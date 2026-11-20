@@ -1,0 +1,692 @@
+use super::resources::Resources;
+use anyhow::{Context, Result, bail};
+use chunk_pipeline::WorldStream;
+use client_session::{NetworkControlEvent, NetworkHandle, WorldIngress};
+use client_ui::ui_runtime::UiRuntime;
+use player_state::PlayerState;
+use poulygon::{geometry::Frame, platform::Display};
+use poulygon_render::{Palette, TerrainScene};
+use render_api::{PublicationAllowance, PublicationServiceConfig};
+use std::{
+    collections::VecDeque,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use web_time::Instant;
+
+pub fn run(
+    core: &mut crate::core::Core,
+    network: &mut NetworkHandle<()>,
+    mut resources: Resources,
+    stopped: &AtomicBool,
+) -> Result<()> {
+    let language = Arc::new(resources.carriers.language);
+    let started = Instant::now();
+    let mut game: Option<Game> = None;
+    let mut pending = VecDeque::new();
+    let mut sequence = 0;
+    let mut previous = started;
+    let mut report = started;
+    while !stopped.load(Ordering::Acquire) {
+        core.check_running()?;
+        let now = Instant::now();
+        let delta = now.duration_since(previous);
+        previous = now;
+        for control in client_runtime::ingress::drain_network_controls(
+            network.control_events_mut(),
+            client_runtime::ingress::NETWORK_CONTROL_BUDGET_PER_FRAME,
+        ) {
+            match control {
+                NetworkControlEvent::Bootstrap {
+                    world,
+                    custom_blocks,
+                    player_rotation,
+                    rewind_history_size,
+                    base_game_version,
+                    inventory,
+                    item_registry,
+                    player_game_mode,
+                    world_default_game_mode,
+                    player_game_mode_uses_world_default,
+                    server_authoritative_block_breaking,
+                    overworld_range,
+                    hardcore,
+                    hud_rules,
+                    death_rules,
+                    crafting_rules,
+                    level_name,
+                    identity,
+                    ..
+                } => {
+                    if game.is_some() {
+                        bail!("A second bootstrap arrived in the same session");
+                    }
+                    let registration = resources
+                        .collisions
+                        .begin_session_blocks(&custom_blocks, world.block_network_ids_are_hashes);
+                    anyhow::ensure!(
+                        registration.supported,
+                        "The server's block palette is unsupported"
+                    );
+                    let mut stream = WorldStream::new_with_asset_sets(
+                        world,
+                        Arc::clone(&resources.carriers.world),
+                        Arc::new(resources.carriers.entities.clone()),
+                        world.player_position,
+                        None,
+                    );
+                    stream.set_start_game_overworld_range(overworld_range);
+                    stream.set_world_default_game_mode(world_default_game_mode);
+                    stream.set_local_game_mode_follows_default(player_game_mode_uses_world_default);
+                    stream.set_sequential_id_remap(registration.remap);
+                    if let Some(ids) = registration.custom_ids {
+                        stream.set_custom_block_ids(ids);
+                    }
+                    stream.set_startup_priority(true);
+                    stream.set_display_interval(Duration::from_millis(33));
+                    let allowance = PublicationAllowance::new(PublicationServiceConfig::DEFAULT);
+                    stream.set_publication_allowance(allowance.clone());
+                    let mut player = PlayerState::new(1);
+                    let mut ui = UiRuntime::new(1);
+                    ui.publish_local_runtime_id(&mut player, 1, world.local_player_runtime_id)
+                        .map_err(|e| anyhow::anyhow!("Local inventory identity: {e:?}"))?;
+                    ui.set_chat_identity(identity.display_name.into(), identity.xuid.into());
+                    ui.set_lang_catalog(Arc::clone(&language));
+                    ui.set_hardcore(hardcore);
+                    ui.apply_hud_rules(hud_rules);
+                    ui.apply_death_rules(death_rules);
+                    player.facts.publish_bootstrap_game_modes(
+                        player_game_mode,
+                        world_default_game_mode
+                            .hud_mode()
+                            .unwrap_or(protocol::PlayerGameMode::Unknown),
+                        player_game_mode_uses_world_default,
+                    );
+                    player.facts.install_block_breaking_mode(
+                        1,
+                        server_authoritative_block_breaking,
+                        true,
+                    );
+                    player.facts.bind_local_abilities(
+                        1,
+                        stream.biome_tint_identity().stream(),
+                        world.local_player_unique_id,
+                        true,
+                    );
+                    anyhow::ensure!(
+                        client_runtime::inventory::publish_bootstrap_inventory(
+                            &mut player,
+                            &mut ui,
+                            item_registry.clone(),
+                            inventory
+                        ),
+                        "Invalid inventory bootstrap"
+                    );
+                    if let Some(items) = item_registry {
+                        anyhow::ensure!(stream.seed_item_registry(items), "Invalid item registry");
+                    }
+                    player
+                        .inventory
+                        .publish_crafting_rules_bootstrap(crafting_rules);
+                    let scene = TerrainScene::new(
+                        world.dimension,
+                        Palette::from_assets(Arc::clone(&resources.carriers.world))?,
+                        false,
+                        192 * 1024 * 1024,
+                    );
+                    writeln!(
+                        std::io::stderr(),
+                        "World login accepted: {}. Loading terrain...",
+                        crate::app::terminal(&level_name)
+                    )?;
+                    game = Some(Game {
+                        stream,
+                        allowance,
+                        player,
+                        ui,
+                        scene,
+                        position: world.player_position,
+                        rotation: player_rotation,
+                        display: None,
+                        frame: None,
+                        input: None,
+                        playing: false,
+                        frames_presented: 0,
+                        last_render: None,
+                        overlay: super::overlay::Overlay::new(
+                            resources
+                                .carriers
+                                .font
+                                .clone()
+                                .context("The native HUD needs the installed font carrier")?,
+                        ),
+                        text_bytes: Vec::new(),
+                        escape_sequence: 0,
+                        text_error: String::new(),
+                        movement: super::movement::Movement::new(
+                            network,
+                            world.player_position,
+                            rewind_history_size,
+                            base_game_version,
+                            resources.collisions.is_complete(),
+                            world.dimension,
+                        )?,
+                    });
+                }
+                NetworkControlEvent::SubChunkRequestSent { receipt, sent_at } => {
+                    if let Some(game) = &mut game {
+                        game.stream
+                            .acknowledge_sub_chunk_request_sent(&receipt, sent_at);
+                    }
+                }
+                NetworkControlEvent::Failed { message, .. } => {
+                    bail!("Game connection failed: {}", crate::app::terminal(&message))
+                }
+                NetworkControlEvent::Transferred { target, .. } => bail!(
+                    "The server transferred this session to {}:{}; reconnect there",
+                    crate::app::terminal(&target.host),
+                    target.port
+                ),
+                NetworkControlEvent::Stopped { .. } => bail!("The game connection closed"),
+                NetworkControlEvent::BlobCacheTelemetry { .. } => {}
+                NetworkControlEvent::PhysicsPacketSent { identity } => {
+                    if let Some(game) = &mut game {
+                        game.movement.ticker.acknowledge_physics_send(identity);
+                    }
+                }
+                NetworkControlEvent::PhysicsPacketCancelled {
+                    identity,
+                    definitely_unsent,
+                } => {
+                    if let Some(game) = &mut game {
+                        game.movement
+                            .ticker
+                            .resolve_cancelled_physics_send(identity, definitely_unsent);
+                    }
+                }
+                NetworkControlEvent::ChatPacketSent { session, sequence } => {
+                    if let Some(game) = &mut game {
+                        game.ui.acknowledge_chat_send(session, sequence);
+                    }
+                }
+                NetworkControlEvent::ChatPacketSendFailed {
+                    session,
+                    sequence,
+                    message,
+                } => {
+                    if let Some(game) = &mut game {
+                        game.ui.fail_chat_send(session, sequence);
+                    }
+                    tracing::warn!(%message, "Chat was not delivered");
+                }
+            }
+        }
+        if let Some(game) = &mut game {
+            sequence += 1;
+            game.stream.begin_frame_work();
+            game.allowance.begin_frame(sequence, 8, 1024 * 1024, 32, 16);
+            let mut ingress = client_runtime::ingress::WorldIngressDrain::new(
+                now + client_runtime::ingress::WORLD_INGRESS_DRAIN_BUDGET,
+            );
+            while let Some(event) = ingress.next(
+                network.world_events_mut(),
+                &mut pending,
+                Some(&mut game.stream),
+                Instant::now,
+            )? {
+                game.ingress(network, event)?;
+            }
+            game.stream.poll(game.position, 2);
+            if let Some(error) = game.stream.take_fatal_error() {
+                return Err(error.into());
+            }
+            super::ui::apply(
+                &mut game.stream,
+                &mut game.player,
+                &mut game.ui,
+                started.elapsed().as_millis() as u64,
+            )
+            .map_err(|e| anyhow::anyhow!("UI admission: {e:?}"))?;
+            if let Some(input) = &mut game.input {
+                input.poll(delta, game.ui.chat_focused())?;
+                if input.quit {
+                    return Ok(());
+                }
+            }
+            game.console_input(network, started.elapsed().as_millis() as u64)?;
+            if game.playing && !game.ui.chat_focused() {
+                let mode = game.player.facts.player_game_mode();
+                let current = game
+                    .player
+                    .inventory
+                    .selected_hotbar_slot(mode)
+                    .unwrap_or(0);
+                let selection = game.input.as_ref().and_then(|input| {
+                    input.hotbar.or_else(|| {
+                        (input.scroll != 0).then_some(
+                            (i32::from(current) + input.scroll)
+                                .rem_euclid(i32::from(protocol::HOTBAR_SLOT_COUNT))
+                                as u8,
+                        )
+                    })
+                });
+                if let Some(slot) = selection {
+                    game.player
+                        .inventory
+                        .queue_local_hotbar_selection(slot, mode);
+                }
+            }
+            game.position = game.movement.advance(
+                &mut game.stream,
+                &resources.collisions,
+                &mut game.player,
+                network,
+                game.input.as_ref(),
+                &mut game.rotation,
+                delta,
+                started.elapsed(),
+                game.playing,
+            )?;
+            game.requests(network)?;
+            if now.duration_since(report) >= Duration::from_secs(5) {
+                report = now;
+                writeln!(
+                    std::io::stderr(),
+                    "World: committed {}, terrain publications {}, requests {}, presented frames {}",
+                    game.stream.committed_sequence(),
+                    game.stream.pending_mesh_change_count(),
+                    game.stream.outstanding_sub_chunk_count(),
+                    game.frames_presented
+                )?;
+                if let Some((vertices, prepare_ms, timing)) = game.last_render {
+                    writeln!(
+                        std::io::stderr(),
+                        "Last frame: vertices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms; tick {}, position {:?}",
+                        timing.construct_ms,
+                        timing.submit_ms,
+                        timing.completion_ms,
+                        timing.present_ms,
+                        game.movement.ticker.completed_tick(),
+                        game.position,
+                    )?;
+                }
+            }
+            while let Some(change) = game.stream.pop_mesh_change() {
+                game.scene
+                    .apply(change, &game.stream)
+                    .map_err(|(error, _)| error)?;
+            }
+            if !game.draw()? {
+                return Ok(());
+            }
+            if !game.playing
+                && game.display.is_some()
+                && game.stream.dimension_transfer_presentable(game.position)
+                && network.finish_loading()
+            {
+                game.playing = true;
+                game.stream.finish_startup_priority();
+                tracing::info!(position = ?game.position, "Native world is presented; player controls enabled");
+            }
+        }
+        network.advance_simulation(delta);
+        network.flush_frame();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+struct Game {
+    stream: WorldStream,
+    allowance: PublicationAllowance,
+    player: PlayerState,
+    ui: UiRuntime,
+    scene: TerrainScene,
+    position: [f32; 3],
+    rotation: [f32; 2],
+    display: Option<Display>,
+    frame: Option<Frame>,
+    input: Option<super::input::Input>,
+    movement: super::movement::Movement,
+    playing: bool,
+    frames_presented: u64,
+    last_render: Option<(usize, f64, poulygon::platform::Metrics)>,
+    overlay: super::overlay::Overlay,
+    text_bytes: Vec<u8>,
+    escape_sequence: u8,
+    text_error: String,
+}
+
+impl Game {
+    fn ingress(&mut self, network: &NetworkHandle<()>, ingress: WorldIngress) -> Result<()> {
+        anyhow::ensure!(
+            ingress.identity().0 == 1,
+            "Ingress belongs to another session"
+        );
+        match ingress {
+            WorldIngress::Event(event) => {
+                network.record_readiness_event_consumed(&event.event);
+                let sequence = event.sequence.get();
+                match &event.event {
+                    protocol::WorldEvent::Inventory(_) => {
+                        client_runtime::inventory::route_inventory_ingress(
+                            &mut self.player,
+                            &mut self.ui,
+                            event,
+                        )
+                        .map_err(|e| anyhow::anyhow!("Inventory admission: {e:?}"))?;
+                        self.stream.commit(sequence)?;
+                    }
+                    _ => {
+                        if matches!(
+                            event.event,
+                            protocol::WorldEvent::ItemActor(protocol::ItemActorEvent::Registry(_))
+                        ) {
+                            client_runtime::inventory::route_item_registry_ingress(
+                                &mut self.player,
+                                &mut self.ui,
+                                &event,
+                            )
+                            .map_err(|e| anyhow::anyhow!("Inventory admission: {e:?}"))?;
+                        }
+                        if matches!(event.event, protocol::WorldEvent::GameRules(_)) {
+                            client_runtime::inventory::route_crafting_rules_ingress(
+                                &mut self.player,
+                                &mut self.ui,
+                                &event,
+                            )
+                            .map_err(|e| anyhow::anyhow!("Inventory admission: {e:?}"))?;
+                        }
+                        self.stream.submit(sequence, event.event)?;
+                    }
+                }
+            }
+            WorldIngress::LevelChunk {
+                sequence,
+                event,
+                payload,
+                ..
+            } => {
+                network.record_level_chunk_consumed();
+                self.stream
+                    .submit_level_chunk_bytes(sequence.get(), event, payload)?;
+            }
+            WorldIngress::FastTransferBarrier { .. } => {
+                bail!("A world transfer requires a new native session")
+            }
+        }
+        Ok(())
+    }
+
+    fn requests(&mut self, network: &NetworkHandle<()>) -> Result<()> {
+        let center = [
+            (self.position[0].floor() as i32).div_euclid(16),
+            0,
+            (self.position[2].floor() as i32).div_euclid(16),
+        ];
+        if let Some(batch) = self.stream.prepare_sub_chunk_request(
+            center,
+            client_runtime::ingress::OUTBOUND_SEND_BUDGET_PER_FRAME,
+        ) {
+            let packet = protocol::request_sub_chunks(
+                batch.receipt.dimension,
+                batch.center,
+                batch.receipt.members.iter().map(|member| member.position),
+            )?;
+            match network.send_sub_chunk_request(batch.receipt.clone(), packet) {
+                Ok(()) => self
+                    .stream
+                    .record_sub_chunk_request_transport_pending(&batch),
+                Err(error) => {
+                    let closed = error.is_closed();
+                    self.stream
+                        .retry_sub_chunk_request_front(batch)
+                        .map_err(|_| {
+                            anyhow::anyhow!("Could not retain the unsent terrain request")
+                        })?;
+                    anyhow::ensure!(!closed, "The terrain request channel closed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn console_input(&mut self, network: &NetworkHandle<()>, millis: u64) -> Result<()> {
+        let Some(display) = self.display.as_mut() else {
+            return Ok(());
+        };
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.escape_pressed)
+            && self.ui.chat_focused()
+        {
+            self.ui.close_chat();
+        }
+        let mut bytes = [0_u8; 256];
+        loop {
+            let count = display.read_input(&mut bytes).map_err(anyhow::Error::msg)?;
+            if count == 0 {
+                break;
+            }
+            for &byte in &bytes[..count] {
+                if self.escape_sequence == 2 {
+                    if (b'@'..=b'~').contains(&byte) {
+                        self.escape_sequence = 0;
+                        if self.ui.chat_focused() {
+                            match byte {
+                                b'D' => self.ui.move_chat_cursor_left(),
+                                b'C' => self.ui.move_chat_cursor_right(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if self.escape_sequence == 1 {
+                    self.escape_sequence = 0;
+                    if byte == b'[' || byte == b'O' {
+                        self.escape_sequence = 2;
+                        continue;
+                    }
+                }
+                if byte == 27 {
+                    self.escape_sequence = 1;
+                    self.text_bytes.clear();
+                    continue;
+                }
+                if !self.ui.chat_focused() {
+                    if byte == b't' || byte == b'T' || byte == b'/' {
+                        self.ui.open_chat(&mut self.player);
+                        if byte == b'/' {
+                            let _ = self.ui.insert_chat_text("/");
+                        }
+                    }
+                    continue;
+                }
+                match byte {
+                    b'\r' | b'\n' => {
+                        if !self.ui.chat_editor().as_str().trim().is_empty() {
+                            match self.ui.queue_chat_send(millis) {
+                                Ok(_) => {
+                                    self.ui.close_chat();
+                                    self.text_error.clear();
+                                }
+                                Err(e) => self.text_error = format!("Chat not sent: {e:?}"),
+                            }
+                        } else {
+                            self.ui.close_chat();
+                        }
+                    }
+                    8 | 127 => {
+                        self.ui.backspace_chat_text();
+                        self.text_bytes.clear();
+                    }
+                    0..=31 => {}
+                    _ => {
+                        self.text_bytes.push(byte);
+                        match std::str::from_utf8(&self.text_bytes) {
+                            Ok(text) => {
+                                if let Err(e) = self.ui.insert_chat_text(text) {
+                                    self.text_error = format!("Chat: {e:?}");
+                                }
+                                self.text_bytes.clear();
+                            }
+                            Err(e) if e.error_len().is_some() => self.text_bytes.clear(),
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        match client_ui::ui_runtime::flush_chat_sends(
+            &mut self.ui,
+            client_runtime::ingress::OUTBOUND_SEND_BUDGET_PER_FRAME,
+            |session, sequence, transfer, packet| {
+                network.send_chat_packet(session, sequence, transfer, packet)
+            },
+        ) {
+            Ok(_)
+            | Err(client_ui::ui_runtime::ChatFlushError::Transport(
+                client_session::PacketSendError::Full(_),
+            )) => {}
+            Err(error) => anyhow::bail!("Chat delivery stopped: {error:?}"),
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<bool> {
+        if self.scene.storage_bytes() == 0 {
+            return Ok(true);
+        }
+        if self.display.is_none() {
+            let display = Display::open().map_err(anyhow::Error::msg)?;
+            self.frame = Some(Frame::new(display.indexed_capacity()));
+            self.input = Some(super::input::Input::open()?);
+            self.display = Some(display);
+        }
+        let display = self.display.as_mut().context("Missing display")?;
+        let frame = self.frame.as_mut().context("Missing frame")?;
+        let prepare_started = Instant::now();
+        self.scene.prepare(
+            frame,
+            camera(self.rotation, display.width as f32 / display.height as f32),
+            self.position.map(f64::from),
+            &self.stream,
+        )?;
+        // The opaque backend still needs geometry when the camera faces open sky.
+        frame
+            .append(
+                &[poulygon::geometry::Quad::new(
+                    [
+                        [-1., -1., 0.99999],
+                        [1., -1., 0.99999],
+                        [1., 1., 0.99999],
+                        [-1., 1., 0.99999],
+                    ],
+                    [104, 155, 211, 255],
+                )
+                .map_err(anyhow::Error::msg)?],
+                [
+                    [1., 0., 0., 0.],
+                    [0., 1., 0., 0.],
+                    [0., 0., 1., 0.],
+                    [0., 0., 0., 1.],
+                ],
+            )
+            .map_err(anyhow::Error::msg)?;
+        let health = self
+            .ui
+            .hud()
+            .health()
+            .map(|v| format!("{}/{}", v.current(), v.maximum()))
+            .unwrap_or_else(|| "?".into());
+        let hunger = self
+            .ui
+            .hud()
+            .hunger()
+            .map(|v| format!("{}/{}", v.current(), v.maximum()))
+            .unwrap_or_else(|| "?".into());
+        let slot = self
+            .player
+            .inventory
+            .selected_hotbar_slot(self.player.facts.player_game_mode())
+            .map(|v| (v + 1).to_string())
+            .unwrap_or_else(|| "?".into());
+        let mut lines = vec![format!(
+            "HP {health}  Food {hunger}  Slot {slot} | T chat  Esc leave"
+        )];
+        for message in self
+            .ui
+            .chat()
+            .messages()
+            .iter()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            lines.push(format!(
+                "{}{}{}",
+                message.source.as_deref().unwrap_or(""),
+                if message.source.is_some() { ": " } else { "" },
+                message.message
+            ));
+        }
+        if self.ui.chat_focused() {
+            lines.push(format!("> {}_", self.ui.chat_editor().as_str()));
+        }
+        if !self.text_error.is_empty() {
+            lines.push(self.text_error.clone());
+        }
+        self.overlay
+            .prepare(display.width, display.height, &lines)?;
+        tracing::debug!(
+            terrain_vertices = frame.vertices().len(),
+            "Native terrain frame prepared"
+        );
+        self.overlay
+            .append(frame, display.width, display.height)
+            .context("Native text frame capacity")?;
+        let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+        let (status, timing) = display
+            .frame(frame.vertices())
+            .map_err(anyhow::Error::msg)?;
+        if status == 0 {
+            return Ok(false);
+        }
+        anyhow::ensure!(status == 1, "Native presentation stopped ({status})");
+        self.scene.presented(&mut self.stream, Instant::now())?;
+        self.frames_presented += 1;
+        self.last_render = Some((frame.vertices().len(), prepare_ms, timing));
+        Ok(true)
+    }
+}
+
+fn camera([pitch, yaw]: [f32; 2], aspect: f32) -> [[f32; 4]; 4] {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let scale = 1.0 / (70_f32.to_radians() * 0.5).tan();
+    let near = 0.05;
+    let far = 256.0;
+    let depth = (far + near) / (far - near);
+    let forward = [-sy * cp, -sp, cy * cp];
+    let right = [-cy, 0.0, -sy];
+    let up = [-sy * sp, cp, cy * sp];
+    let mut matrix = [[0.0; 4]; 4];
+    for i in 0..3 {
+        matrix[i] = [
+            right[i] * scale / aspect,
+            up[i] * scale,
+            forward[i] * depth,
+            forward[i],
+        ];
+    }
+    matrix[3][2] = -2.0 * far * near / (far - near);
+    matrix
+}

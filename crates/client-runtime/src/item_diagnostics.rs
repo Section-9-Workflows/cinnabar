@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bevy::log::info;
 use client_world::{EquipmentNotice, EquipmentOutcome};
 use protocol::{InventoryEvent, ItemRegistryEvent};
+use tracing::info;
 
 use client_ui::ui_runtime::presentation::SessionIcons;
 

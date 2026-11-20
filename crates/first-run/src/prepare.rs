@@ -60,6 +60,7 @@ pub(super) fn check(layout: &InstallLayout, dir: &Path) -> Result<Selection> {
 }
 
 /// Consent-free preparation. Ends with a `Done` or `Failed` report; failures also go to the log.
+#[cfg(feature = "desktop-window")]
 pub(super) fn prepare(
     layout: &InstallLayout,
     cancel: &AtomicBool,

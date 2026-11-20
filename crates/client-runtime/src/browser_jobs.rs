@@ -8,6 +8,7 @@ thread_local! {
 }
 
 /// Queues geometry preparation, superseding unstarted work abandoned by a session reset.
+#[cfg(any(feature = "bevy-host", test))]
 pub(crate) fn geometry(work: impl FnOnce() + 'static) {
     GEOMETRY.with_borrow_mut(|pending| {
         *pending = Some(Box::new(work));
@@ -26,7 +27,7 @@ pub(crate) fn retire(work: impl FnOnce() + 'static) {
     if let Some(oldest) = oldest {
         let started = web_time::Instant::now();
         oldest();
-        bevy::log::warn!(
+        tracing::warn!(
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "browser retirement queue full; released oldest snapshot on the frame"
         );

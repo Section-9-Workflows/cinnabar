@@ -21,6 +21,24 @@ evidence; the [workspace map](docs/architecture/workspace.md) explains code owne
 
 ## Current priorities
 
+### Poulygon fork
+
+The native console host now signs in, joins a real Bedrock server, applies world
+and inventory ingress, prepares terrain and runs shared player prediction.
+Live VAIO P joins reached native presentation and enabled controls. The first
+runs then stopped at the checked geometry capacity; visibility and compact-view
+changes are under live validation. This is not yet a fully playable client.
+
+Terrain includes asset-derived colors, biome tint, model placements and liquids.
+Transparent surfaces use geometric coverage patches, a provisional visual choice.
+Native hotbar controls and a compact text HUD/chat adapter are implemented;
+interactive input, delivery and readability still need live checks. Full JSON-UI
+screens, item images, actors, mining, placement, crafting, audio, respawn and
+dimension transitions remain incomplete. Resource-pack worlds are explicitly
+refused until their full presentation can be applied. See the
+[implementation checklist](docs/poulygon-playable.md) and
+[port guide](docs/poulygon.md). This work closes no upstream parity gate.
+
 1. Identify and resolve confirmed terrain, actor, movement and UI behavior gaps with version-matched evidence.
 2. Qualify frame pacing, streaming, joining and retained memory on the reference hardware.
    Windows VSync queue depth uses coarse work estimates to try one queued frame and

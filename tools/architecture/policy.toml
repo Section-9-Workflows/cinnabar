@@ -179,6 +179,18 @@ allowed_dependencies = ["assets", "block-transform", "world"]
 forbidden_dependencies = ["asset-compiler", "bevy", "wgpu"]
 
 [[crates]]
+name = "poulygon-render"
+path = "crates/poulygon-render"
+allowed_dependencies = ["assets", "meshing", "chunk-pipeline", "render-api", "world"]
+forbidden_transitive_dependencies = ["bevy", "bevy_*", "wgpu", "wgpu-*"]
+
+[[crates]]
+name = "poulygon-launcher"
+path = "crates/poulygon-launcher"
+allowed_dependencies = ["bridge", "first-run", "launcher", "launcher-host", "assets", "client-session", "client-runtime", "client-ui", "client-world", "chunk-pipeline", "gameplay", "pack-runtime", "player-state", "protocol", "render-api", "simulation-clock", "poulygon-render", "sim", "semantic-input"]
+forbidden_transitive_dependencies = ["bevy*", "wgpu*"]
+
+[[crates]]
 name = "far-terrain"
 path = "crates/far-terrain"
 allowed_dependencies = ["assets", "world", "test-time"]
@@ -303,7 +315,7 @@ contract_only = true
 [[crates]]
 name = "client-runtime"
 path = "crates/client-runtime"
-allowed_dependencies = ["env-compat", "bridge", "chunk-pipeline", "client-session", "client-state", "client-ui", "client-world", "diagnostics", "launcher-host", "meshing", "pack-runtime", "protocol", "protocol-ids", "render", "render-api", "render-scene", "simulation-clock", "test-time"]
+allowed_dependencies = ["env-compat", "bridge", "chunk-pipeline", "client-session", "client-state", "client-ui", "client-world", "player-state", "diagnostics", "launcher-host", "meshing", "pack-runtime", "protocol", "protocol-ids", "render", "render-api", "render-scene", "simulation-clock", "test-time"]
 forbidden_transitive_dependencies = ["app", "cinnabar", "client-presentation", "client-audio", "client-interaction", "client-shell", "client-extensions", "acceptance", "asset-compiler"]
 test_support_features = ["test-support"]
 

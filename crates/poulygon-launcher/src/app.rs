@@ -1,0 +1,244 @@
+//! Terminal access to Cinnabar's Microsoft sign-in and Bedrock Realm catalog.
+
+use crate::core::{self, Core};
+use anyhow::{Context, Result, bail};
+use bridge::contract::{AuthState, ConnectTarget, REALM_TARGET_PREFIX};
+use std::{io::Write, path::Path, time::Duration};
+
+const HELP: &str = "Poulygon native Bedrock client
+
+  poulygon-realms setup                Prepare and validate the real game assets
+  poulygon-realms login                Sign in with Microsoft's browser code
+  poulygon-realms list                 List the Realms your account can access
+  poulygon-realms select \"Realm name\"  Save a Realm by exact name or realm_id/ID
+  poulygon-realms play <address>       Connect using the native console client
+  poulygon-realms status               Show the saved selection without connecting
+
+Use a Microsoft/Xbox account with access to the Bedrock Realm.
+The experimental play command needs an active Linux console and device access.
+It supports world loading and movement; full survival gameplay is still in development.
+Tokens stay in your private local state directory. Ctrl+C cancels sign-in.
+";
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn main() -> std::process::ExitCode {
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "Cannot handle termination: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+    let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "Cannot handle hangup: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let result = tokio::select! {
+        result = run() => result,
+        signal = tokio::signal::ctrl_c() => signal.context("Handle Ctrl+C").and_then(|()| Err(anyhow::anyhow!("Cancelled"))),
+        _ = terminate.recv() => Err(anyhow::anyhow!("Terminated")),
+        _ = hangup.recv() => Err(anyhow::anyhow!("Terminal closed")),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
+        return Ok(write!(std::io::stdout(), "{HELP}")?);
+    }
+    let command = args[0].as_str();
+    if !matches!(
+        command,
+        "setup" | "login" | "list" | "select" | "status" | "play"
+    ) || args.len()
+        != if matches!(command, "select" | "play") {
+            2
+        } else {
+            1
+        }
+    {
+        bail!("Invalid arguments. Run poulygon-realms --help");
+    }
+    let (state, lock) = core::state_directory()?;
+    if command == "setup" {
+        return crate::setup::run(&state, lock).await;
+    }
+    if command == "status" {
+        return show_selection(&state);
+    }
+    let mut core = Core::start(&state).await?;
+    authenticate(&mut core).await?;
+    if command == "login" {
+        return Ok(());
+    }
+    while bridge::read_status(core.path()).await?.lifecycle != bridge::contract::Lifecycle::Running
+    {
+        core.check_running()?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    core.check_running()?;
+    if command == "play" {
+        let target = args[1]
+            .strip_prefix(REALM_TARGET_PREFIX)
+            .map(|id| ConnectTarget::Realm(id.to_owned()))
+            .unwrap_or_else(|| ConnectTarget::RakNet(args[1].clone()));
+        bridge::connect_target(core.path(), &target)
+            .await
+            .context("Select game server")?;
+        return crate::play::run(core, state, lock, args[1].clone()).await;
+    }
+    let realms = bridge::list_realms(core.path())
+        .await
+        .context("Read the live Bedrock Realm list")?;
+    if realms.is_empty() {
+        bail!(
+            "No Realms are visible to this account. Check that this Xbox account has received and accepted a Realm invitation in Minecraft Bedrock."
+        );
+    }
+    if command == "list" {
+        for realm in &realms {
+            writeln!(
+                std::io::stdout(),
+                "{}\n  Owner: {} | State: {}{} | Players: {}\n  {}",
+                terminal(&realm.name),
+                terminal(&realm.owner),
+                terminal(&realm.state),
+                if realm.expired { " (expired)" } else { "" },
+                realm.online_players,
+                terminal(&realm.target)
+            )?;
+        }
+        return Ok(());
+    }
+    let matches: Vec<_> = realms
+        .iter()
+        .filter(|r| r.target == args[1] || r.name.eq_ignore_ascii_case(&args[1]))
+        .collect();
+    let realm = match matches.as_slice() {
+        [realm] => *realm,
+        [] => bail!("No Realm matches that exact name or target. Run poulygon-realms list"),
+        _ => bail!("More than one Realm has that name. Select its realm_id/ID from the list"),
+    };
+    let id = realm
+        .target
+        .strip_prefix(REALM_TARGET_PREFIX)
+        .filter(|id| !id.is_empty())
+        .context("The Realm has no supported native join target")?;
+    let selection =
+        serde_json::json!({ "name": realm.name, "target": ConnectTarget::Realm(id.to_owned()) });
+    let mut file = tempfile::NamedTempFile::new_in(&state)?;
+    serde_json::to_writer_pretty(&mut file, &selection)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(state.join("selected-realm.json"))?;
+    writeln!(
+        std::io::stdout(),
+        "Selected: {}. Saved locally; no game connection was started.",
+        terminal(&realm.name)
+    )?;
+    Ok(())
+}
+
+async fn authenticate(core: &mut Core) -> Result<()> {
+    writeln!(std::io::stdout(), "Checking your Microsoft/Xbox account...")?;
+    let mut previous = None;
+    loop {
+        core.check_running()?;
+        let account = bridge::account_status(core.path())
+            .await
+            .context("Read the core's sign-in status")?;
+        if previous.as_ref() != Some(&account) {
+            match account.state {
+                AuthState::AwaitingCode => {
+                    let uri = account
+                        .verification_uri
+                        .as_deref()
+                        .context("Sign-in has no verification URL")?;
+                    let code = account
+                        .user_code
+                        .as_deref()
+                        .context("Sign-in has no browser code")?;
+                    writeln!(
+                        std::io::stdout(),
+                        "Open {} on your phone or another computer and enter {}.\nWaiting for Microsoft to finish sign-in...",
+                        terminal(uri),
+                        terminal(code)
+                    )?;
+                }
+                AuthState::SignedIn => {
+                    writeln!(
+                        std::io::stdout(),
+                        "Signed in{}.",
+                        account
+                            .gamertag
+                            .as_ref()
+                            .map(|tag| format!(" as {}", terminal(tag)))
+                            .unwrap_or_default()
+                    )?;
+                    return Ok(());
+                }
+                AuthState::Failed => bail!(
+                    "Sign-in failed: {}",
+                    terminal(
+                        account
+                            .reason
+                            .as_deref()
+                            .unwrap_or("the core returned no reason")
+                    )
+                ),
+                AuthState::Offline | AuthState::SignedOut => {}
+            }
+            previous = Some(account);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn show_selection(state: &Path) -> Result<()> {
+    let path = state.join("selected-realm.json");
+    let value: serde_json::Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("Read saved Realm selection")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            writeln!(
+                std::io::stdout(),
+                "No Realm selected. Run poulygon-realms list, then select its name."
+            )?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let target: ConnectTarget = serde_json::from_value(value["target"].clone())?;
+    let ConnectTarget::Realm(id) = target else {
+        bail!("Saved target is not a Realm");
+    };
+    writeln!(
+        std::io::stdout(),
+        "Selected: {}\n{}{}\nSelection only; no live game connection.",
+        terminal(
+            value["name"]
+                .as_str()
+                .context("Saved selection has no Realm name")?
+        ),
+        REALM_TARGET_PREFIX,
+        terminal(&id)
+    )?;
+    Ok(())
+}
+
+pub(crate) fn terminal(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}

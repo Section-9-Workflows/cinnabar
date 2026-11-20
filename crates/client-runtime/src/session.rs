@@ -1,10 +1,10 @@
 //! Shared session generation, transfer addressing and off-frame retirement.
 
-use client_state::PlayerRuntime;
 use client_ui::ui_runtime::UiRuntime;
+use player_state::PlayerState;
 
 /// Moves UI and player authority to `generation` together; repeating it is a no-op.
-pub fn begin_session(ui: &mut UiRuntime, player: &mut PlayerRuntime, generation: u64) {
+pub fn begin_session(ui: &mut UiRuntime, player: &mut PlayerState, generation: u64) {
     if ui.session_id() != generation {
         player.begin_session(generation);
         ui.begin_session(generation);
@@ -40,11 +40,11 @@ pub fn release_off_frame(retired: impl Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("session-release".to_owned())
         .spawn(move || {
-            let _span = bevy::log::info_span!("session.release_allocations").entered();
+            let _span = tracing::info_span!("session.release_allocations").entered();
             drop(retired);
         });
     if let Err(error) = spawned {
-        bevy::log::warn!("session release thread unavailable, released on the frame: {error}");
+        tracing::warn!("session release thread unavailable, released on the frame: {error}");
     }
 }
 

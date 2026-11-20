@@ -15,6 +15,8 @@ reads = [
 ]
 
 [features]
+default = ["desktop-clipboard"]
+desktop-clipboard = ["dep:arboard"]
 test-support = ["render-model/test-support", "oreui/test-support", "ui-engine/test-support", "ui-screens/test-support", "mod-ui/test-support"]
 tracy = ["oreui/tracy"]
 
@@ -65,7 +67,7 @@ server-experience = { path = "../server-experience", features = ["host"] }
 
 # Android and iOS have no clipboard adapter yet; their chat copy and paste report unavailable.
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.104"

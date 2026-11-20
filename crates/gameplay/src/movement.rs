@@ -21,6 +21,7 @@ pub mod diagnostics_config;
 mod effects;
 mod emote;
 mod encoding;
+pub mod held_equipment;
 mod input_state;
 mod interaction_rotation;
 

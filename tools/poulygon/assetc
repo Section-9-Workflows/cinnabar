@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/../../../.." && pwd)
+export SSL_CERT_FILE="$root/ca-certificates.crt"
+exec "$root/lib/ld-linux.so.2" --library-path "$root/lib" "$root/bin/assetc" "$@"

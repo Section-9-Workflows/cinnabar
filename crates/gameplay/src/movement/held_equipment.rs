@@ -1,11 +1,11 @@
 //! Equipment eligibility retained until admission within one movement authority.
 
-use client_interaction::movement::MovementTicker;
+use super::MovementTicker;
 use simulation_clock::identity::{PositionAuthorityGeneration, SessionGeneration};
 
 /// Retains unsent per-hand work without retaining stale inventory packet payloads.
 #[derive(Default)]
-pub(crate) struct HeldEquipmentSchedule {
+pub struct HeldEquipmentSchedule {
     scope: Option<(SessionGeneration, PositionAuthorityGeneration)>,
     observed_completed_tick: Option<u64>,
     mainhand: Option<u64>,
@@ -14,7 +14,7 @@ pub(crate) struct HeldEquipmentSchedule {
 
 impl HeldEquipmentSchedule {
     /// Admits new hand changes only against newly observed local physics ticks.
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         movement: &MovementTicker,
         recent_ticks: usize,
@@ -64,22 +64,22 @@ impl HeldEquipmentSchedule {
     }
 
     /// Checks whether this input may carry the still-unadmitted mainhand change.
-    pub(super) fn mainhand_due(&self, tick: u64) -> bool {
+    pub fn mainhand_due(&self, tick: u64) -> bool {
         self.mainhand.is_some_and(|first| tick >= first)
     }
 
     /// Checks whether this input may carry the still-unadmitted offhand change.
-    pub(super) fn offhand_due(&self, tick: u64) -> bool {
+    pub fn offhand_due(&self, tick: u64) -> bool {
         self.offhand.is_some_and(|first| tick >= first)
     }
 
     /// Clears only the hand whose current packet entered the transport FIFO.
-    pub(super) fn mainhand_admitted(&mut self) {
+    pub fn mainhand_admitted(&mut self) {
         self.mainhand = None;
     }
 
     /// Clears only the hand whose current packet entered the transport FIFO.
-    pub(super) fn offhand_admitted(&mut self) {
+    pub fn offhand_admitted(&mut self) {
         self.offhand = None;
     }
 }

@@ -1,0 +1,76 @@
+# Poulygon console launcher
+
+This terminal launcher uses Cinnabar's Go core for Microsoft/Xbox sign-in and
+Bedrock Realm discovery. Use an account invited to the Realm. No Microsoft
+password goes into the terminal: sign in through Microsoft's device-code page
+on a phone or another computer.
+
+Run these as your normal user, inside or outside fbterm. They do not open a GPU
+display, switch consoles or enter the Realm.
+
+```sh
+poulygon-realms setup
+poulygon-realms login
+poulygon-realms list
+poulygon-realms select "the exact Realm name from the list"
+poulygon-realms status
+```
+
+`setup` prepares the game's resources through Cinnabar's existing first-run
+flow. It asks for consent in the terminal, downloads the pinned official sample
+pack, checks its hash, and compiles the required assets. It needs no desktop
+window. Resources stay under the sibling `poulygon/minecraft` directory in your
+state folder. A later run checks for missing or stale assets before rebuilding.
+The package includes the compiler and preparation kit, but no downloaded game
+assets. This step does not require a Realm invitation or enter a world.
+
+`list` reads the live Realm list. It also starts sign-in if the local account
+needs it. If names overlap, select the `realm_id/ID` printed under the right
+entry. Selection stores the core's typed Realm target. It does not store a
+temporary server address or claim that a game connection succeeded.
+
+Ctrl+C cancels the request and closes the helper through its native stdin
+lifeline. Authentication and Realm discovery keep their upstream retry behavior.
+Only one launcher may use the local account files at a time.
+
+The private files are under `$XDG_STATE_HOME/poulygon/realms`, or
+`~/.local/state/poulygon/realms` when that variable is unset. Authentication
+tokens belong to the Go core. `selected-realm.json` holds the selected name and
+typed target, and `core.log` holds the helper's diagnostics. The state directory
+must be owned by you with mode 700. Run without sudo.
+
+The experimental `play <server-address>` command connects the native display,
+world queues and player prediction to a live session. Unlike the setup commands,
+it needs an active Linux VT outside fbterm and access to the GPU and input devices.
+The account/network process must still run as the normal user. A privileged
+console launcher can grant device access and restore the previous console.
+
+Controls: WASD moves, mouse or arrows look, Space jumps, Shift sneaks, Ctrl
+sprints, and number keys or the wheel select a hotbar slot. T opens chat; Enter
+sends it. Escape closes chat, or leaves the world when chat is closed. The
+compact status view reads the actual health, hunger and selected-slot state.
+
+This is not a complete playable release: mining, placement, inventory screens,
+crafting, actor presentation, audio, respawn and dimension travel remain under
+development. Resource-pack worlds currently fail explicitly. Java Realms are
+unsupported. Do not use this build in a valuable survival world yet.
+
+## Verify Realm access
+
+Complete `login`, then confirm that `list` includes the intended Realm. Select it and
+check `status`. If the list is empty, check that the signed-in Xbox account has
+accepted the Realm invitation in Minecraft Bedrock. Report the visible error
+if a step fails; do not share token files or a pending sign-in code.
+
+### Console input access
+
+On a logind host, install `tools/poulygon/70-poulygon-console-input.rules` in
+`/etc/udev/rules.d/` and reload udev. The rule gives the active local login
+access to keyboard and pointer events. It does not add the account to the
+input group. Reconnect the input devices or trigger their change events to
+apply it to devices that are already present.
+
+Run the account and game client as your normal user from a free Linux VT.
+The rule does not grant an SSH login control of the display. A root-managed
+launch service may grant its non-root game process the input group when
+remote deployment is required.

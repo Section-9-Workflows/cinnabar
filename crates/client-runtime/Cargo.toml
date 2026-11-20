@@ -6,37 +6,48 @@ rust-version.workspace = true
 publish = false
 
 [features]
+default = ["bevy-host"]
+ui = ["dep:client-ui", "dep:player-state", "dep:tracing"]
+bevy-host = [
+    "ui", "client-ui/desktop-clipboard",
+    "dep:env-compat", "dep:anyhow", "dep:bevy", "dep:bridge",
+    "dep:client-state", "dep:client-ui", "dep:diagnostics", "dep:meshing",
+    "dep:pack-runtime", "dep:render", "dep:render-scene", "dep:render-api",
+    "dep:simulation-clock", "dep:tracing", "dep:launcher-host", "dep:redb",
+    "dep:raw-window-handle", "dep:wayland-client",
+]
 test-support = ["client-session/test-support"]
 
 [dependencies]
 web-time.workspace = true
-env-compat = { path = "../env-compat" }
-anyhow.workspace = true
-bevy.workspace = true
-bridge = { path = "../bridge" }
+env-compat = { path = "../env-compat", optional = true }
+anyhow = { workspace = true, optional = true }
+bevy = { workspace = true, optional = true }
+bridge = { path = "../bridge", optional = true }
 chunk-pipeline = { path = "../chunk-pipeline" }
 client-session = { path = "../client-session" }
-client-state = { path = "../client-state" }
-client-ui = { path = "../client-ui" }
+client-state = { path = "../client-state", optional = true }
+client-ui = { path = "../client-ui", default-features = false, optional = true }
+player-state = { path = "../player-state", optional = true }
 client-world = { path = "../client-world" }
-diagnostics = { path = "../diagnostics" }
-meshing = { path = "../meshing" }
-pack-runtime = { path = "../pack-runtime" }
+diagnostics = { path = "../diagnostics", optional = true }
+meshing = { path = "../meshing", optional = true }
+pack-runtime = { path = "../pack-runtime", optional = true }
 protocol = { path = "../protocol" }
-tracing.workspace = true
-render = { path = "../render" }
-render-scene = { path = "../render-scene" }
-render-api = { path = "../render-api" }
-simulation-clock = { path = "../simulation-clock" }
+tracing = { workspace = true, optional = true }
+render = { path = "../render", optional = true }
+render-scene = { path = "../render-scene", optional = true }
+render-api = { path = "../render-api", optional = true }
+simulation-clock = { path = "../simulation-clock", optional = true }
 tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-launcher-host = { path = "../launcher-host" }
-redb = "4.3"
+launcher-host = { path = "../launcher-host", optional = true }
+redb = { version = "4.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-raw-window-handle = "0.6"
-wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+raw-window-handle = { version = "0.6", optional = true }
+wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
 
 [dev-dependencies]
 protocol-ids = { path = "../protocol-ids" }

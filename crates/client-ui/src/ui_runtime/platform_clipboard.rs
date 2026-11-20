@@ -1,14 +1,27 @@
-//! Arboard-backed bounded clipboard adapter for chat paste and copy.
+//! Bounded clipboard access; console builds report that no platform adapter is available.
 
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "desktop-clipboard",
+    not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
+))]
 use arboard::{Clipboard as SystemClipboard, Error as SystemClipboardError};
 use ui::ChatClipboard;
-#[cfg(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))]
+#[cfg(any(
+    not(feature = "desktop-clipboard"),
+    target_os = "android",
+    target_os = "ios",
+    target_arch = "wasm32"
+))]
 use unavailable::{Clipboard as SystemClipboard, Error as SystemClipboardError};
 
-#[cfg(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))]
+#[cfg(any(
+    not(feature = "desktop-clipboard"),
+    target_os = "android",
+    target_os = "ios",
+    target_arch = "wasm32"
+))]
 mod unavailable;
 
 /// Handle to the process-wide platform clipboard.
@@ -177,9 +190,10 @@ impl<B: ClipboardBackend> ClipboardOwner<B> {
     }
 }
 
-// The fakes report arboard's errors, which Android and iOS builds lack.
+// These existing checks use arboard's concrete error type.
 #[cfg(all(
     test,
+    feature = "desktop-clipboard",
     not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
 ))]
 mod tests {

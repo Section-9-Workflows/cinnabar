@@ -767,7 +767,8 @@ const fn add_normal(mut block: [i32; 3], normal: [i32; 3]) -> [i32; 3] {
     block
 }
 
-pub(crate) const fn cube_face_positions(face: Face) -> [[i16; 3]; 4] {
+/// Face corners in perimeter order, with one block represented by 256 units.
+pub const fn cube_face_positions(face: Face) -> [[i16; 3]; 4] {
     match face {
         Face::NegativeX => [[0, 0, 0], [0, 0, 256], [0, 256, 256], [0, 256, 0]],
         Face::PositiveX => [[256, 0, 0], [256, 256, 0], [256, 256, 256], [256, 0, 256]],

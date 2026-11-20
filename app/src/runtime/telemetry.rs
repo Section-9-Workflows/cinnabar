@@ -10,10 +10,9 @@ use acceptance::publication_evidence::{
 use client_runtime::network::NetworkHandle;
 use web_time::Instant;
 mod attribution;
-mod held_equipment;
 use attribution::DiagnosticAttributionLogState;
 pub(crate) use attribution::refresh_diagnostic_attribution;
-use held_equipment::HeldEquipmentSchedule;
+use gameplay::movement::held_equipment::HeldEquipmentSchedule;
 
 #[cfg(feature = "acceptance")]
 use bevy::prelude::{Transform, With};

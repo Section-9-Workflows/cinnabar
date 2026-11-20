@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+root=$(dirname -- "$(readlink -f -- "$0")")
+export POULYGON_CORE="$root/bin/bedrock-core"
+export POULYGON_LAUNCHER="$root/bin/poulygon-realms"
+export SSL_CERT_FILE="$root/ca-certificates.crt"
+exec "$root/lib/ld-linux.so.2" --library-path "$root/lib" "$root/bin/poulygon-realms" "$@"

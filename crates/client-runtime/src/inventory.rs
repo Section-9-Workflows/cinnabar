@@ -6,7 +6,7 @@ use client_session::SequencedWorldEvent;
 
 /// Publishes initial inventory authority and its optional item registry as one bootstrap.
 pub fn publish_bootstrap_inventory(
-    player_runtime: &mut client_state::PlayerRuntime,
+    player_runtime: &mut player_state::PlayerState,
     runtime: &mut UiRuntime,
     registry: Option<ItemRegistryEvent>,
     inventory: InventoryEvent,
@@ -26,7 +26,7 @@ pub fn publish_bootstrap_inventory(
 
 /// Queues a sequenced inventory event and returns its FIFO commit position.
 pub fn route_inventory_ingress(
-    player_runtime: &mut client_state::PlayerRuntime,
+    player_runtime: &mut player_state::PlayerState,
     runtime: &mut UiRuntime,
     sequenced: SequencedWorldEvent,
 ) -> Result<u64, UiRuntimeError> {
@@ -50,7 +50,7 @@ pub fn route_inventory_ingress(
 
 /// Queues item registry facts at the same generation and sequence as their world event.
 pub fn route_item_registry_ingress(
-    player_runtime: &mut client_state::PlayerRuntime,
+    player_runtime: &mut player_state::PlayerState,
     runtime: &mut UiRuntime,
     sequenced: &SequencedWorldEvent,
 ) -> Result<(), UiRuntimeError> {
@@ -67,7 +67,7 @@ pub fn route_item_registry_ingress(
 
 /// Queues crafting rules alongside their world packet without moving its FIFO position.
 pub fn route_crafting_rules_ingress(
-    player_runtime: &mut client_state::PlayerRuntime,
+    player_runtime: &mut player_state::PlayerState,
     runtime: &mut UiRuntime,
     sequenced: &SequencedWorldEvent,
 ) -> Result<(), UiRuntimeError> {

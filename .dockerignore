@@ -1,0 +1,9 @@
+.git
+.local
+.worktrees
+.claude
+target
+target-*
+reports
+*.log
+**/__pycache__

@@ -1,0 +1,22 @@
+[package]
+name = "poulygon-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+native = ["poulygon/native"]
+
+[dependencies]
+assets = { path = "../assets" }
+meshing = { path = "../meshing" }
+chunk-pipeline = { path = "../chunk-pipeline" }
+render-api = { path = "../render-api" }
+world = { path = "../world" }
+web-time.workspace = true
+poulygon.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

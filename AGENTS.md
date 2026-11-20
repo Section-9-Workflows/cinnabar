@@ -70,3 +70,13 @@ download, validation, caching, rendering and small stable regression fixtures.
 Do not copy new catalog items into the client for tests. Use the external-catalog
 compatibility check documented in `crates/render-model/src/hats/README.md` when
 validating the complete private catalog.
+
+## Public project writing
+
+Keep public repository documentation, comments, CLI messages, commit messages
+and PR prose focused on the project and its users. Do not include personal or
+family names, relationships, private hostnames, deployment state, or conversation
+handover language. Hardware model details may stay where they define the target
+platform or substantiate testing. Preserve required licensing, attribution and
+upstream contribution disclosures. Before publishing previously local work,
+check both its current files and the history that will become reachable.

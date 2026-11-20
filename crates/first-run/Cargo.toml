@@ -9,10 +9,14 @@ publish = false
 platform-specific = ["macos", "windows"]
 reads = ["assets/fonts/CinnanglesSans.ttf"]
 
+[features]
+default = ["desktop-window"]
+desktop-window = ["dep:bootstrap-ui", "dep:winit"]
+
 [dependencies]
 anyhow.workspace = true
 assets = { path = "../assets" }
-bootstrap-ui = { path = "../bootstrap-ui" }
+bootstrap-ui = { path = "../bootstrap-ui", optional = true }
 diagnostics = { path = "../diagnostics" }
 launcher = { path = "../launcher" }
 launcher-host = { path = "../launcher-host" }
@@ -24,7 +28,7 @@ sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ui = { path = "../ui" }
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "stdio"] }

@@ -14,26 +14,35 @@ mod ownership;
 mod prepare;
 mod progress;
 mod runner;
+// Console progress shares the screen model, but not its window input methods.
+#[cfg_attr(not(feature = "desktop-window"), allow(dead_code))]
 mod screen;
 mod status;
 #[cfg(test)]
 mod test_support;
+#[cfg(feature = "desktop-window")]
 mod window;
 
 use std::{fs, path::PathBuf, sync::atomic::AtomicBool};
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "desktop-window")]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 pub use headless::prepare_headless;
+#[cfg(feature = "desktop-window")]
+use launcher_host::native_dialog::NativePrompter;
 pub use next::prepare_next_release;
+#[cfg(feature = "desktop-window")]
 use prepare::prepare;
 pub use progress::Progress;
 use status::Status;
+#[cfg(feature = "desktop-window")]
 pub use window::{SETUP_FLAG, run_setup_process};
 use {
     launcher::install_layout::InstallLayout,
-    launcher_host::native_dialog::{Consent, NativePrompter, Prompter},
+    launcher_host::native_dialog::{Consent, Prompter},
 };
 
 const CONSENT_ENV: &str = "CINNABAR_ACCEPT_MOJANG_EULA";
@@ -51,19 +60,60 @@ pub enum Outcome {
     Quit,
 }
 
+/// Runs the normal ownership and asset setup flow without creating a window.
+/// The caller owns prompts, progress and cancellation; downloads keep their original pins.
+pub fn ensure_console(
+    layout: &InstallLayout,
+    prompter: &dyn Prompter,
+    cancel: &AtomicBool,
+    progress: impl FnMut(&Progress),
+) -> Result<Outcome> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Quit);
+    }
+    if layout.is_installed() && !ownership::open_without_asking(layout) {
+        reporter(layout, |_| {})(Status::awaiting_ownership());
+        let owned = ownership::with_dialogs(
+            launcher::ownership::sources(),
+            prompter,
+            &setup_title(None),
+            &mut |sign_in, on_code| ownership::verify(layout, sign_in, cancel, on_code),
+        );
+        if !owned || cancel.load(Ordering::Relaxed) {
+            return Ok(Outcome::Quit);
+        }
+    }
+    let promoted = next::promote(layout);
+    let outcome = prepare_headless(
+        layout,
+        cancel,
+        |title, body| env_consent() || prompter.confirm(title, body) == Consent::Accepted,
+        progress,
+    )?;
+    Ok(if promoted && outcome == Outcome::NotNeeded {
+        Outcome::Prepared
+    } else {
+        outcome
+    })
+}
+
 /// Runs the ownership gate, then prepares a packaged install's resources when they are missing or
 /// stale; a no-op for development checkouts. Carriers the previous version built in the
 /// background are promoted without setup. Android's setup activity also tries to prepare local
 /// worlds before starting the game.
+#[cfg(feature = "desktop-window")]
 pub fn ensure_prepared(layout: &InstallLayout) -> Result<Outcome> {
     ensure(layout, true)
 }
 
 /// Runs only the ownership gate, for launches that bring their own carriers.
+#[cfg(feature = "desktop-window")]
 pub fn ensure_owned(layout: &InstallLayout) -> Result<Outcome> {
     ensure(layout, false)
 }
 
+#[cfg(feature = "desktop-window")]
 fn ensure(layout: &InstallLayout, prepare: bool) -> Result<Outcome> {
     let verify = layout.is_installed() && !ownership::open_without_asking(layout);
     let promoted = prepare && next::promote(layout);
@@ -96,6 +146,7 @@ fn ensure(layout: &InstallLayout, prepare: bool) -> Result<Outcome> {
 /// Finishes setup once the setup window process has ended with `child`. A window that could not
 /// open, or whose process crashed (often inside a graphics driver), leaves the rest of `plan` to
 /// `prompter`.
+#[cfg(feature = "desktop-window")]
 fn after_window(
     layout: &InstallLayout,
     child: window::ChildOutcome,
@@ -141,6 +192,7 @@ fn after_window(
 
 /// Whether required assets need setup. Local worlds are optional, so an unprepared server
 /// never blocks remote play. An unreadable kit is reported during setup.
+#[cfg(feature = "desktop-window")]
 fn needs_preparation(layout: &InstallLayout) -> bool {
     headless::assets_needed(layout)
 }
@@ -208,6 +260,7 @@ fn setup_title(override_title: Option<&str>) -> String {
 }
 
 /// The native-dialog flow, used when no setup window can open.
+#[cfg(feature = "desktop-window")]
 fn ensure_with(
     layout: &InstallLayout,
     prompter: &dyn Prompter,
@@ -272,5 +325,5 @@ fn ensure_with(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop-window"))]
 mod tests;

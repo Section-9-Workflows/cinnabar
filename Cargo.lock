@@ -2648,6 +2648,7 @@ dependencies = [
  "launcher-host",
  "meshing",
  "pack-runtime",
+ "player-state",
  "protocol",
  "protocol-ids",
  "raw-window-handle",
@@ -7187,6 +7188,59 @@ name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
+
+[[package]]
+name = "poulygon"
+version = "0.1.0"
+source = "git+https://github.com/Section-9-Workflows/poulygon?rev=23876d8b97a1f2d20787a0c60228ed3dd1c7527e#23876d8b97a1f2d20787a0c60228ed3dd1c7527e"
+
+[[package]]
+name = "poulygon-launcher"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "assets",
+ "bridge",
+ "chunk-pipeline",
+ "client-runtime",
+ "client-session",
+ "client-ui",
+ "client-world",
+ "first-run",
+ "gameplay",
+ "launcher",
+ "launcher-host",
+ "libc",
+ "pack-runtime",
+ "player-state",
+ "poulygon",
+ "poulygon-render",
+ "protocol",
+ "render-api",
+ "semantic-input",
+ "serde_json",
+ "sim",
+ "simulation-clock",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "web-time",
+]
+
+[[package]]
+name = "poulygon-render"
+version = "0.2.1"
+dependencies = [
+ "assets",
+ "chunk-pipeline",
+ "meshing",
+ "poulygon",
+ "render-api",
+ "thiserror 2.0.18",
+ "web-time",
+ "world",
+]
 
 [[package]]
 name = "pp-rs"
