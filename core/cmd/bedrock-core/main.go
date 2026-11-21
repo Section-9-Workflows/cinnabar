@@ -109,6 +109,7 @@ type options struct {
 	ownershipClientID         string
 	ownershipSignIn           bool
 	resourcePackCacheDir      string
+	skipResourcePacks         bool
 	resourcePackCacheQuota    uint64
 	resourcePackCacheQuotaSet bool
 	controlStatus             bool
@@ -150,6 +151,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	flags.StringVar(&opts.ownershipClientID, "ownership-client-id", "", "the Microsoft app registration that signs in the license account (requires -ownership)")
 	flags.BoolVar(&opts.ownershipSignIn, "ownership-sign-in", false, "sign in a new license account before checking (requires -ownership)")
 	flags.StringVar(&opts.resourcePackCacheDir, "resource-pack-cache-dir", "", "enable the persistent verified resource-pack cache in this directory")
+	flags.BoolVar(&opts.skipResourcePacks, "skip-resource-packs", false, "skip resource-pack downloads and log offered IDs and versions")
 	flags.Uint64Var(&opts.resourcePackCacheQuota, "resource-pack-cache-quota-bytes", packcache.DefaultQuota, "maximum resource-pack cache bytes (requires -resource-pack-cache-dir)")
 	flags.BoolVar(&opts.controlStatus, "control-status", false, "enable the local read-only Status v1 control endpoint")
 	flags.BoolVar(&opts.xboxPresence, "xbox-presence", false, "own Xbox title presence for the account (requires -control-status)")
@@ -491,6 +493,7 @@ func runWithResourcePackCacheFactory(
 		NetworkObservation:  networkObservation,
 		LocalTarget:         localTarget,
 		ResourcePackCache:   resourcePackCache,
+		SkipResourcePacks:   opts.skipResourcePacks,
 		ResourcePackAdmission: func(snapshot proxy.ResourcePackAdmissionSnapshot) {
 			logger.Info("RESOURCE_PACK_ADMISSION",
 				"attempt_id", snapshot.AttemptID,

@@ -49,8 +49,9 @@ Native hotbar controls and a compact text HUD/chat adapter are implemented;
 interactive input, delivery and readability still need live checks. Full JSON-UI
 screens, item images, actors, mining, placement, crafting, audio, respawn and
 dimension transitions remain incomplete. Observer mode can enter resource-pack
-worlds with base visuals and server-supplied block physics; it does not apply or
-claim to apply pack presentation. Custom objects may be missing or inaccurate.
+worlds with base visuals and server-supplied block physics. It skips pack downloads,
+logs the offered identities, and does not claim to apply pack presentation.
+Custom objects may be missing or inaccurate.
 Normal play still refuses these worlds. Live Realm acceptance remains open. See the
 [implementation checklist](docs/poulygon-playable.md) and
 [port guide](docs/poulygon.md). This work closes no upstream parity gate.

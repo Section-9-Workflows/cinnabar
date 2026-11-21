@@ -35,6 +35,8 @@ type Config struct {
 	UpstreamClientCache bool
 	// ResourcePackCache is an optional process-owned cache. Serve never closes it.
 	ResourcePackCache minecraft.ResourcePackCache
+	// SkipResourcePacks declines pack acquisition for clients using base visuals.
+	SkipResourcePacks bool
 	// ResourcePackAdmission receives one secret-safe final snapshot per upstream
 	// preparation attempt. Callbacks must return promptly.
 	ResourcePackAdmission func(ResourcePackAdmissionSnapshot)
@@ -84,6 +86,7 @@ func Serve(ctx context.Context, cfg Config) (err error) {
 	defer cancel()
 	prepared := newPreparedConnections(cfg.Upstream, cfg.Account, logger)
 	prepared.resourcePackCache = cfg.ResourcePackCache
+	prepared.skipResourcePacks = cfg.SkipResourcePacks
 	prepared.resourcePackAdmission = cfg.ResourcePackAdmission
 	prepared.resourcePackAdmissionUpdate = cfg.ResourcePackAdmissionUpdate
 	prepared.connectProgress = cfg.ConnectProgress

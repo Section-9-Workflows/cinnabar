@@ -73,6 +73,8 @@ func reportConnectStage(ctx context.Context, stage ConnectStage) {
 type resourcePackAcquisitionBudget struct {
 	proto  minecraft.Protocol
 	cancel context.CancelCauseFunc
+	skip   bool
+	logger *slog.Logger
 
 	mu       sync.Mutex
 	accepted []bool
@@ -118,6 +120,11 @@ func (budget *resourcePackAcquisitionBudget) admitOffer(info *packet.ResourcePac
 	budget.accepted = make([]bool, len(info.TexturePacks))
 	seen := make(map[string]bool, len(info.TexturePacks))
 	for index, pack := range info.TexturePacks {
+		if budget.skip {
+			budget.logger.Info("resource pack skipped", "uuid", pack.UUID.String(),
+				"version", pack.Version, "bytes", pack.Size, "required", info.TexturePackRequired)
+			continue
+		}
 		id := resourcePackIdentity(pack.UUID.String(), pack.Version)
 		if seen[id] {
 			continue
@@ -455,6 +462,7 @@ type preparedConnections struct {
 	dialTarget                  func(context.Context, *resolvedUpstreamTarget, minecraft.Dialer) (upstreamSession, error)
 	captureResourcePackStack    func(upstreamSession, func(*resource.Pack) bool) (*selectedResourcePackStack, error)
 	resourcePackCache           minecraft.ResourcePackCache
+	skipResourcePacks           bool
 	resourcePackAdmission       func(ResourcePackAdmissionSnapshot)
 	resourcePackAdmissionUpdate func(ResourcePackAdmissionSnapshot)
 	connectProgress             func(ConnectProgress)
@@ -633,6 +641,8 @@ func (connections *preparedConnections) connect(ctx context.Context, downstream 
 	report(ConnectProgress{Stage: ConnectStageConnecting})
 	dialCtx, cancelDial := context.WithCancelCause(ctx)
 	budget := newResourcePackAcquisitionBudget(downstream.Proto(), cancelDial)
+	budget.skip = connections.skipResourcePacks
+	budget.logger = connections.logger
 	budget.onProgress = report
 	var cache minecraft.ResourcePackCache
 	if connections.resourcePackCache != nil {

@@ -80,7 +80,7 @@ async fn run() -> Result<()> {
     if command == "status" {
         return show_selection(&state);
     }
-    let mut core = Core::start(&state).await?;
+    let mut core = Core::start(&state, command == "observe").await?;
     authenticate(&mut core).await?;
     if command == "login" {
         return Ok(());

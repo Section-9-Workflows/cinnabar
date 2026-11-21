@@ -14,7 +14,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub async fn start(state: &Path) -> Result<Self> {
+    pub async fn start(state: &Path, skip_resource_packs: bool) -> Result<Self> {
         let executable = std::env::var_os("POULYGON_CORE")
             .map(PathBuf::from)
             .context("Use the packaged poulygon-realms launcher (POULYGON_CORE is unset)")?;
@@ -27,7 +27,11 @@ impl Core {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&log)?;
-        let child = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        if skip_resource_packs {
+            command.arg("-skip-resource-packs");
+        }
+        let child = command
             .arg("-socket-dir")
             .arg(directory.path())
             .arg("-auth-cache")
