@@ -65,18 +65,25 @@ unsupported. Do not use this build in a valuable survival world yet.
 Run `poulygon-realms observe` to enter the saved Realm, or give it a server address
 or `realm_id/ID`. The client rotates between nearby players every 40 seconds,
 turns toward them and follows at walking speed, keeping roughly five blocks away.
-With nobody nearby, it explores by walking clear routes and varying its heading.
-If progress stops, it turns to try another route. A nearby player takes priority
+With nobody nearby, it plans routes toward less-visited terrain. Both modes use
+an incremental graph search over loaded collision geometry. Searches cover the
+next 16 blocks and continue in short CPU slices across frames. Completed routes
+lead to another search, so that radius does not limit the total journey.
+The observer remembers visited surfaces and avoids failed passages for a minute.
+If movement stalls or a passage changes, it replans. A nearby player takes priority
 over exploration. O toggles manual control. Chat pauses automatic movement;
 Escape still leaves.
-The HUD identifies the current target, distance and whether the route is blocked.
+The HUD shows route progress, travel distance, and the current action.
+Navigation logs report distance, visited surfaces, routes and recoveries each minute.
 Player silhouettes use live server positions and body bounds. They are a provisional
 presentation, without skins, equipment or animation.
 
-Following uses ordinary player prediction and collision handling. Local steering
-can climb a clear one-block step and avoids unloaded terrain, liquids and drops
-larger than half a block. It cannot solve mazes or find players outside the server's
-loaded actor range. It does not teleport, mine, attack, place blocks or send chat.
+Following uses ordinary player prediction and collision handling. Routes include
+one-block climbs and descents, with landing clearance and jump-headroom checks.
+Unknown terrain, liquids, cobwebs and powder snow are excluded. Routes cannot cross
+closed doors, swim, dig, or find players outside the server's loaded actor range.
+Complex passages and custom blocks may still prevent progress. The observer does
+not teleport, mine, attack, place blocks or send chat.
 This is still a survival character: mobs, environmental damage and server events
 can affect it. There is no automatic respawn or reconnect.
 

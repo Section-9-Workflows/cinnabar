@@ -1,9 +1,9 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
+mod navigation;
 use super::input::Input;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use semantic_input::{ActionPhase, MovementButtons};
-use sim::{Aabb, BlockPhysicsFlags, CollisionWorld, Vec3};
 use std::time::Duration;
 
 pub struct Observer {
@@ -13,10 +13,13 @@ pub struct Observer {
     next_target: Duration,
     dimension: Option<i32>,
     jumping: bool,
-    roam_heading: Option<f32>,
-    turn_at: Duration,
-    checkpoint: Option<[f32; 3]>,
-    checkpoint_at: Duration,
+    jump_until: Duration,
+    jump_again: Duration,
+    navigation: navigation::Navigator,
+    waypoint: Option<[f32; 3]>,
+    best_distance: f32,
+    stalled: Duration,
+    last_update: Duration,
 }
 
 impl Observer {
@@ -28,10 +31,13 @@ impl Observer {
             next_target: Duration::ZERO,
             dimension: None,
             jumping: false,
-            roam_heading: None,
-            turn_at: Duration::ZERO,
-            checkpoint: None,
-            checkpoint_at: Duration::ZERO,
+            jump_until: Duration::ZERO,
+            jump_again: Duration::ZERO,
+            navigation: Default::default(),
+            waypoint: None,
+            best_distance: f32::INFINITY,
+            stalled: Duration::ZERO,
+            last_update: Duration::ZERO,
         }
     }
 
@@ -52,251 +58,178 @@ impl Observer {
         input.sprint = ActionPhase::default();
         input.sneak = ActionPhase::default();
         let was_jumping = self.jumping;
+        self.jumping = false;
         input.jump = ActionPhase {
             released: was_jumping,
             ..Default::default()
         };
-        self.jumping = false;
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
-            self.roam_heading = None;
-            self.checkpoint = None;
+            self.navigation = Default::default();
         }
+        if elapsed.saturating_sub(self.last_update) > Duration::from_secs(1) {
+            self.navigation.clear_route();
+            self.waypoint = None;
+            self.stalled = Duration::ZERO;
+        }
+        self.last_update = elapsed;
+        let Some(feet) = feet.filter(|p| p.iter().all(|v| v.is_finite())) else {
+            self.status = "Explorer: waiting for player position | O manual".into();
+            return;
+        };
+        self.navigation.visit(feet, elapsed);
         let mut players: Vec<_> = stream
             .authority()
             .present_remote_players()
             .filter(|a| a.position.iter().all(|v| v.is_finite()))
             .collect();
         players.sort_unstable_by_key(|a| a.unique_id);
+        let previous_target = self.target;
         if players.is_empty() {
             self.target = None;
-            let world = sim::PaletteWorld::for_movement(
-                stream.collision_store(),
-                collisions.registry(stream.network_id_mode()),
-                stream.current_dimension(),
-            );
-            self.explore(&world, input, feet, rotation, elapsed, delta, was_jumping);
-            return;
-        }
-        let current = players
-            .iter()
-            .position(|a| Some(a.unique_id) == self.target);
-        if current.is_none() || elapsed >= self.next_target {
-            let index = current.map_or(0, |i| (i + 1) % players.len());
+        } else if elapsed >= self.next_target
+            || !players.iter().any(|a| Some(a.unique_id) == self.target)
+        {
+            let index = players
+                .iter()
+                .position(|a| Some(a.unique_id) == self.target)
+                .map_or(0, |i| (i + 1) % players.len());
             self.target = Some(players[index].unique_id);
             self.next_target = elapsed + Duration::from_secs(40);
+        }
+        let target = players.iter().find(|a| Some(a.unique_id) == self.target);
+        let goal = target.map(|a| a.position);
+        let name = target
+            .and_then(|a| stream.authority().actor_display_name(a.unique_id))
+            .map(|n| crate::app::terminal(&n))
+            .unwrap_or_else(|| "player".into());
+        if previous_target != self.target {
+            self.navigation.clear_route();
             tracing::info!(target = ?self.target, nearby = players.len(), "Observer selected player");
         }
-        let Some(target) = players.iter().find(|a| Some(a.unique_id) == self.target) else {
-            return;
-        };
-        let name = stream
-            .authority()
-            .actor_display_name(target.unique_id)
-            .map(|name| crate::app::terminal(&name))
-            .unwrap_or_else(|| "player".into());
-        let aim = target.bounding_box().map_or(target.position, |(min, max)| {
-            [
-                target.position[0],
-                min[1] + (max[1] - min[1]) * 0.85,
-                target.position[2],
-            ]
-        });
-        let dx = aim[0] - eye[0];
-        let dz = aim[2] - eye[2];
-        let distance = dx.hypot(dz);
-        let yaw = (-dx).atan2(dz).to_degrees();
-        let pitch = (-(aim[1] - eye[1]))
-            .atan2(distance)
-            .to_degrees()
-            .clamp(-75., 75.);
-        let turn = 100. * delta.as_secs_f32().min(0.1);
+        if let (Some(goal), Some(end)) = (goal, self.navigation.route.back()) {
+            if (goal[0] - end[0]).hypot(goal[2] - end[2]) > 12.
+                && (goal[0] - feet[0]).hypot(goal[2] - feet[2]) < 16.
+            {
+                self.navigation.clear_route();
+            }
+        }
+        if let Some(goal) = goal {
+            let distance = (goal[0] - eye[0]).hypot(goal[2] - eye[2]);
+            if distance < 4.5 && (goal[1] - eye[1]).abs() < 3. {
+                self.navigation.clear_route();
+                steer(input, rotation, eye, goal, delta);
+                self.status = format!("Observer: watching {name} ({distance:.0} m) | O manual");
+                return;
+            }
+        }
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        let route = feet.and_then(|feet| {
-            [0., 35., -35., 70., -70.].into_iter().find_map(|offset| {
-                let heading = yaw + offset;
-                safe_step(&world, feet, heading).map(|jump| (heading, jump))
-            })
-        });
-        let desired_yaw = if distance > 4.5 {
-            route.map_or(yaw, |r| r.0)
-        } else {
-            yaw
-        };
-        let difference = (desired_yaw - rotation[1] + 180.).rem_euclid(360.) - 180.;
-        input.look = [
-            difference.clamp(-turn, turn),
-            (pitch - rotation[0]).clamp(-turn, turn),
-        ];
-        let mut action = "watching";
-        if distance > 4.5 {
-            action = "waiting for a clear route";
-            if let (Some(feet), Some(_)) = (feet, route) {
-                if difference.abs() < 12. {
-                    if let Some(jump) = safe_step(&world, feet, rotation[1] + input.look[0]) {
-                        input.movement = [0., 1.];
-                        input.buttons.forward = true;
-                        input.jump = ActionPhase {
-                            pressed: jump && !was_jumping,
-                            held: jump,
-                            released: !jump && was_jumping,
-                        };
-                        self.jumping = jump;
-                        action = "following";
-                    }
-                } else {
-                    action = "turning";
-                }
-            }
+        while self.navigation.route.front().is_some_and(|p| {
+            (p[0] - feet[0]).hypot(p[2] - feet[2]) < 0.3 && (p[1] - feet[1]).abs() < 0.3
+        }) {
+            self.navigation.route.pop_front();
         }
-        self.status = format!(
-            "Observer: {action} {name} ({distance:.0} m, {} nearby) | O manual",
-            players.len()
-        );
-    }
-
-    fn explore(
-        &mut self,
-        world: &impl CollisionWorld,
-        input: &mut Input,
-        feet: Option<[f32; 3]>,
-        rotation: [f32; 2],
-        elapsed: Duration,
-        delta: Duration,
-        was_jumping: bool,
-    ) {
-        let Some(feet) = feet else {
-            self.status = "Explorer: waiting for player position | O manual".into();
+        self.navigation
+            .plan(&world, feet, goal, rotation[1], elapsed);
+        let Some(next) = self.navigation.route.front().copied() else {
+            let action = if self.navigation.planning() {
+                "planning route"
+            } else {
+                "waiting for walkable terrain"
+            };
+            self.status = format!("Explorer: {action} | O manual");
             return;
         };
-        let heading = self.roam_heading.get_or_insert(rotation[1]);
-        if elapsed >= self.checkpoint_at {
-            if let Some(previous) = self.checkpoint {
-                if (feet[0] - previous[0]).hypot(feet[2] - previous[2]) < 0.3 {
-                    *heading += 95.;
-                }
-            }
-            self.checkpoint = Some(feet);
-            self.checkpoint_at = elapsed + Duration::from_secs(3);
+        let distance = (next[0] - feet[0]).hypot(next[2] - feet[2]);
+        if self.waypoint != Some(next) {
+            self.waypoint = Some(next);
+            self.best_distance = distance;
+            self.stalled = Duration::ZERO;
         }
-        if elapsed >= self.turn_at {
-            *heading += if (elapsed.as_secs() / 14).is_multiple_of(2) {
-                30.
-            } else {
-                -55.
+        if distance < self.best_distance - 0.1 {
+            self.best_distance = distance;
+            self.stalled = Duration::ZERO;
+        }
+        if distance > 2.5 {
+            self.navigation.blocked(elapsed);
+            self.status = "Explorer: recovering route after position change | O manual".into();
+            return;
+        }
+        let facing = steer(
+            input,
+            rotation,
+            eye,
+            [next[0], eye[1] - 0.2, next[2]],
+            delta,
+        );
+        let mut action = "turning";
+        if facing {
+            let airborne_jump = elapsed < self.jump_until;
+            let passage = navigation::passage(&world, feet, next);
+            if passage.is_none() && !airborne_jump {
+                self.navigation.blocked(elapsed);
+                self.status = "Explorer: replanning blocked passage | O manual".into();
+                return;
+            }
+            if passage == Some(true) && elapsed >= self.jump_again {
+                self.jump_until = elapsed + Duration::from_millis(650);
+                self.jump_again = elapsed + Duration::from_millis(950);
+            }
+            self.jumping = elapsed < self.jump_until;
+            input.jump = ActionPhase {
+                pressed: self.jumping && !was_jumping,
+                held: self.jumping,
+                released: !self.jumping && was_jumping,
             };
-            self.turn_at = elapsed + Duration::from_secs(14);
-        }
-        let route = [0., 45., -45., 90., -90., 135., -135., 180.]
-            .into_iter()
-            .find_map(|offset| {
-                let yaw = *heading + offset;
-                safe_step(world, feet, yaw).map(|_| yaw)
-            });
-        if let Some(yaw) = route {
-            *heading = (yaw + 180.).rem_euclid(360.) - 180.;
-        }
-        let difference = (*heading - rotation[1] + 180.).rem_euclid(360.) - 180.;
-        let turn = 75. * delta.as_secs_f32().min(0.1);
-        input.look = [
-            difference.clamp(-turn, turn),
-            (12. - rotation[0]).clamp(-turn, turn),
-        ];
-        let mut action = "looking for a clear route";
-        if route.is_some() {
-            action = "turning";
-            if difference.abs() < 12. {
-                if let Some(jump) = safe_step(world, feet, rotation[1] + input.look[0]) {
-                    input.movement = [0., 1.];
-                    input.buttons.forward = true;
-                    input.jump = ActionPhase {
-                        pressed: jump && !was_jumping,
-                        held: jump,
-                        released: !jump && was_jumping,
-                    };
-                    self.jumping = jump;
-                    action = "walking";
-                }
+            input.movement = [0., (distance * 2.).clamp(0.3, 1.)];
+            input.buttons.forward = true;
+            self.stalled += delta.min(Duration::from_millis(500));
+            action = if self.jumping { "jumping" } else { "walking" };
+            if self.stalled >= Duration::from_secs(3) {
+                self.navigation.blocked(elapsed);
+                input.movement = [0.; 2];
+                input.buttons.forward = false;
+                action = "recovering";
             }
         }
-        self.status = format!("Explorer: {action}; no nearby players | O manual");
+        self.status = if self.target.is_some() {
+            format!("Observer: {action} toward {name} | O manual")
+        } else {
+            format!(
+                "Explorer: {action}, {} steps, {} m explored | O manual",
+                self.navigation.route.len(),
+                self.navigation.distance as u64
+            )
+        };
     }
 }
 
-// shortcut: local steering cannot solve mazes; add pathfinding if real routes need it.
-fn safe_step(world: &impl CollisionWorld, feet: [f32; 3], yaw: f32) -> Option<bool> {
-    let (sin, cos) = yaw.to_radians().sin_cos();
-    let origin = Vec3::new(feet[0].into(), feet[1].into(), feet[2].into());
-    let mut jump = false;
-    for distance in [0.4, 0.9] {
-        let next = origin + Vec3::new(f64::from(-sin) * distance, 0., f64::from(cos) * distance);
-        let support = Aabb::new(
-            next + Vec3::new(-0.25, -0.55, -0.25),
-            next + Vec3::new(0.25, 1.05, 0.25),
-        );
-        let ground = world
-            .collision_boxes(support)
-            .ok()?
-            .value
-            .into_iter()
-            .filter(|b| b.intersects(support) && b.max.y <= origin.y + 1.05)
-            .map(|b| b.max.y)
-            .max_by(f64::total_cmp)?;
-        if ground < origin.y - 0.5 {
-            return None;
-        }
-        jump |= ground > origin.y + 0.55;
-        let clear = Aabb::new(
-            next + Vec3::new(-0.3, (ground - origin.y).max(0.) + 0.02, -0.3),
-            next + Vec3::new(0.3, (ground - origin.y).max(0.) + 1.82, 0.3),
-        );
-        if world
-            .collision_boxes(clear)
-            .ok()?
-            .value
-            .iter()
-            .any(|b| b.intersects(clear))
-        {
-            return None;
-        }
-        for y in [ground - 0.05, ground + 0.1, ground + 1.] {
-            let sample = world
-                .block_physics([
-                    next.x.floor() as i32,
-                    y.floor() as i32,
-                    next.z.floor() as i32,
-                ])
-                .ok()?;
-            if sample.layers.iter().any(|facts| {
-                facts.fluid_height_blocks > 0.
-                    || facts.flags.contains(BlockPhysicsFlags::LAVA)
-                    || facts.flags.contains(BlockPhysicsFlags::POWDER_SNOW)
-            }) {
-                return None;
-            }
-        }
-    }
-    if jump {
-        let headroom = Aabb::new(
-            origin + Vec3::new(-0.3, 1.8, -0.3),
-            origin + Vec3::new(0.3, 3., 0.3),
-        );
-        if world
-            .collision_boxes(headroom)
-            .ok()?
-            .value
-            .iter()
-            .any(|b| b.intersects(headroom))
-        {
-            return None;
-        }
-    }
-    Some(jump)
+fn steer(
+    input: &mut Input,
+    rotation: [f32; 2],
+    eye: [f32; 3],
+    aim: [f32; 3],
+    delta: Duration,
+) -> bool {
+    let dx = aim[0] - eye[0];
+    let dz = aim[2] - eye[2];
+    let yaw = (-dx).atan2(dz).to_degrees();
+    let pitch = (-(aim[1] - eye[1]))
+        .atan2(dx.hypot(dz))
+        .to_degrees()
+        .clamp(-60., 60.);
+    let difference = (yaw - rotation[1] + 180.).rem_euclid(360.) - 180.;
+    let turn = 100. * delta.as_secs_f32().min(0.15);
+    input.look = [
+        difference.clamp(-turn, turn),
+        (pitch - rotation[0]).clamp(-turn, turn),
+    ];
+    difference.abs() < 10.
 }
 
 /// Draws depth-tested player silhouettes from the server's current body bounds.

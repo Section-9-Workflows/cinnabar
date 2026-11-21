@@ -163,7 +163,7 @@ impl Overlay {
         let [x, y] = [width as f32 * 0.5, height as f32 * 0.5];
         self.quads.push(rect(x - 6., y - 1., 12., 2., white)?);
         self.quads.push(rect(x - 1., y - 6., 2., 12., white)?);
-        tracing::info!(
+        tracing::debug!(
             quads = self.quads.len(),
             lines = lines.len(),
             "Native text geometry prepared"

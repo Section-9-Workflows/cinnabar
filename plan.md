@@ -39,9 +39,11 @@ The native launcher also reads an optional classic player PNG from its persisten
 `skins/player.png` and includes it in the normal login skin data. Other players
 seeing that skin still needs live multiplayer confirmation.
 
-An optional observer now follows loaded remote players using ordinary movement,
-with local obstacle checks and rotating targets. With nobody nearby it explores
-clear routes. Simple body silhouettes are
+An optional observer follows loaded remote players using ordinary movement,
+with rotating targets. An incremental route search uses live collision geometry
+for both following and autonomous exploration. Visited surfaces and failed
+passages guide replanning; minute logs record travel and recovery progress.
+Extended unattended navigation still needs live acceptance. Simple body silhouettes are
 provisional; Realm following and multiplayer presentation still need live acceptance.
 Native hotbar controls and a compact text HUD/chat adapter are implemented;
 interactive input, delivery and readability still need live checks. Full JSON-UI
