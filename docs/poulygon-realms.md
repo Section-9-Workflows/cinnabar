@@ -60,7 +60,10 @@ unsupported. Do not use this build in a valuable survival world yet.
 Run `poulygon-realms observe` to enter the saved Realm, or give it a server address
 or `realm_id/ID`. The client rotates between nearby players every 40 seconds,
 turns toward them and follows at walking speed, keeping roughly five blocks away.
-O toggles manual control. Chat pauses automatic movement; Escape still leaves.
+With nobody nearby, it explores by walking clear routes and varying its heading.
+If progress stops, it turns to try another route. A nearby player takes priority
+over exploration. O toggles manual control. Chat pauses automatic movement;
+Escape still leaves.
 The HUD identifies the current target, distance and whether the route is blocked.
 Player silhouettes use live server positions and body bounds. They are a provisional
 presentation, without skins, equipment or animation.

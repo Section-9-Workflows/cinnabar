@@ -158,6 +158,7 @@ pub fn run(
                         observer: super::observer::Observer::new(observe),
                         playing: false,
                         frames_presented: 0,
+                        reported_frames: 0,
                         last_render: None,
                         overlay: super::overlay::Overlay::new(
                             resources
@@ -309,14 +310,18 @@ pub fn run(
             )?;
             game.requests(network)?;
             if now.duration_since(report) >= Duration::from_secs(5) {
+                let fps = (game.frames_presented - game.reported_frames) as f64
+                    / now.duration_since(report).as_secs_f64();
+                game.reported_frames = game.frames_presented;
                 report = now;
                 writeln!(
                     std::io::stderr(),
-                    "World: committed {}, terrain publications {}, requests {}, presented frames {}",
+                    "World: committed {}, terrain publications {}, requests {}, presented frames {}, {fps:.1} FPS, terrain {:.1} MiB",
                     game.stream.committed_sequence(),
                     game.stream.pending_mesh_change_count(),
                     game.stream.outstanding_sub_chunk_count(),
-                    game.frames_presented
+                    game.frames_presented,
+                    game.scene.storage_bytes() as f64 / (1024. * 1024.)
                 )?;
                 if let Some((vertices, prepare_ms, timing)) = game.last_render {
                     writeln!(
@@ -374,6 +379,7 @@ struct Game {
     movement: super::movement::Movement,
     playing: bool,
     frames_presented: u64,
+    reported_frames: u64,
     last_render: Option<(usize, f64, poulygon::platform::Metrics)>,
     overlay: super::overlay::Overlay,
     text_bytes: Vec<u8>,

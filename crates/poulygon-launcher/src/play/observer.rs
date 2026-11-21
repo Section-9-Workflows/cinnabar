@@ -13,6 +13,10 @@ pub struct Observer {
     next_target: Duration,
     dimension: Option<i32>,
     jumping: bool,
+    roam_heading: Option<f32>,
+    turn_at: Duration,
+    checkpoint: Option<[f32; 3]>,
+    checkpoint_at: Duration,
 }
 
 impl Observer {
@@ -24,6 +28,10 @@ impl Observer {
             next_target: Duration::ZERO,
             dimension: None,
             jumping: false,
+            roam_heading: None,
+            turn_at: Duration::ZERO,
+            checkpoint: None,
+            checkpoint_at: Duration::ZERO,
         }
     }
 
@@ -52,6 +60,8 @@ impl Observer {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
+            self.roam_heading = None;
+            self.checkpoint = None;
         }
         let mut players: Vec<_> = stream
             .authority()
@@ -61,7 +71,12 @@ impl Observer {
         players.sort_unstable_by_key(|a| a.unique_id);
         if players.is_empty() {
             self.target = None;
-            self.status = "Observer: waiting for a nearby player | O manual".into();
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            self.explore(&world, input, feet, rotation, elapsed, delta, was_jumping);
             return;
         }
         let current = players
@@ -143,6 +158,73 @@ impl Observer {
             "Observer: {action} {name} ({distance:.0} m, {} nearby) | O manual",
             players.len()
         );
+    }
+
+    fn explore(
+        &mut self,
+        world: &impl CollisionWorld,
+        input: &mut Input,
+        feet: Option<[f32; 3]>,
+        rotation: [f32; 2],
+        elapsed: Duration,
+        delta: Duration,
+        was_jumping: bool,
+    ) {
+        let Some(feet) = feet else {
+            self.status = "Explorer: waiting for player position | O manual".into();
+            return;
+        };
+        let heading = self.roam_heading.get_or_insert(rotation[1]);
+        if elapsed >= self.checkpoint_at {
+            if let Some(previous) = self.checkpoint {
+                if (feet[0] - previous[0]).hypot(feet[2] - previous[2]) < 0.3 {
+                    *heading += 95.;
+                }
+            }
+            self.checkpoint = Some(feet);
+            self.checkpoint_at = elapsed + Duration::from_secs(3);
+        }
+        if elapsed >= self.turn_at {
+            *heading += if (elapsed.as_secs() / 14).is_multiple_of(2) {
+                30.
+            } else {
+                -55.
+            };
+            self.turn_at = elapsed + Duration::from_secs(14);
+        }
+        let route = [0., 45., -45., 90., -90., 135., -135., 180.]
+            .into_iter()
+            .find_map(|offset| {
+                let yaw = *heading + offset;
+                safe_step(world, feet, yaw).map(|_| yaw)
+            });
+        if let Some(yaw) = route {
+            *heading = (yaw + 180.).rem_euclid(360.) - 180.;
+        }
+        let difference = (*heading - rotation[1] + 180.).rem_euclid(360.) - 180.;
+        let turn = 75. * delta.as_secs_f32().min(0.1);
+        input.look = [
+            difference.clamp(-turn, turn),
+            (12. - rotation[0]).clamp(-turn, turn),
+        ];
+        let mut action = "looking for a clear route";
+        if route.is_some() {
+            action = "turning";
+            if difference.abs() < 12. {
+                if let Some(jump) = safe_step(world, feet, rotation[1] + input.look[0]) {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    input.jump = ActionPhase {
+                        pressed: jump && !was_jumping,
+                        held: jump,
+                        released: !jump && was_jumping,
+                    };
+                    self.jumping = jump;
+                    action = "walking";
+                }
+            }
+        }
+        self.status = format!("Explorer: {action}; no nearby players | O manual");
     }
 }
 

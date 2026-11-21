@@ -32,7 +32,8 @@ changes are under live validation. This is not yet a fully playable client.
 Terrain includes asset-derived colors, biome tint, model placements and liquids.
 Transparent surfaces use geometric coverage patches, a provisional visual choice.
 An optional observer now follows loaded remote players using ordinary movement,
-with local obstacle checks and rotating targets. Simple body silhouettes are
+with local obstacle checks and rotating targets. With nobody nearby it explores
+clear routes. Simple body silhouettes are
 provisional; Realm following and multiplayer presentation still need live acceptance.
 Native hotbar controls and a compact text HUD/chat adapter are implemented;
 interactive input, delivery and readability still need live checks. Full JSON-UI
