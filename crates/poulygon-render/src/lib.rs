@@ -12,6 +12,8 @@ pub use terrain::{TerrainMesh, UnsupportedGeometry};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("native terrain upload: {0}")]
+    Upload(String),
     #[error("material {0} has no readable texture layer")]
     MissingMaterial(u32),
     #[error("cube geometry and lighting have different lengths")]

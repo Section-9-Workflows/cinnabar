@@ -326,7 +326,7 @@ pub fn run(
                 if let Some((vertices, prepare_ms, timing)) = game.last_render {
                     writeln!(
                         std::io::stderr(),
-                        "Last frame: vertices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms; tick {}, position {:?}",
+                        "Last frame: indices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms; tick {}, position {:?}",
                         timing.construct_ms,
                         timing.submit_ms,
                         timing.completion_ms,
@@ -602,7 +602,8 @@ impl Game {
         let display = self.display.as_mut().context("Missing display")?;
         let frame = self.frame.as_mut().context("Missing frame")?;
         let prepare_started = Instant::now();
-        self.scene.prepare(
+        let terrain_matrix = self.scene.prepare_gpu(
+            display,
             frame,
             camera(self.rotation, display.width as f32 / display.height as f32),
             self.position.map(f64::from),
@@ -690,7 +691,8 @@ impl Game {
         self.overlay
             .prepare(display.width, display.height, &lines)?;
         tracing::debug!(
-            terrain_vertices = frame.vertices().len(),
+            terrain_vertices = frame.index_count(),
+            visible_chunks = self.scene.visible_meshes(),
             "Native terrain frame prepared"
         );
         self.overlay
@@ -698,7 +700,7 @@ impl Game {
             .context("Native text frame capacity")?;
         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
         let (status, timing) = display
-            .frame(frame.vertices())
+            .scene(frame, terrain_matrix)
             .map_err(anyhow::Error::msg)?;
         if status == 0 {
             return Ok(false);
@@ -706,7 +708,7 @@ impl Game {
         anyhow::ensure!(status == 1, "Native presentation stopped ({status})");
         self.scene.presented(&mut self.stream, Instant::now())?;
         self.frames_presented += 1;
-        self.last_render = Some((frame.vertices().len(), prepare_ms, timing));
+        self.last_render = Some((frame.index_count(), prepare_ms, timing));
         Ok(true)
     }
 }

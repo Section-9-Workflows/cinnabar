@@ -18,6 +18,9 @@ struct Publication {
 /// Create a new scene when the session, dimension, or active assets change.
 pub struct TerrainScene {
     dimension: i32,
+    #[cfg(feature = "native")]
+    origin: Option<[f64; 3]>,
+    visible_meshes: usize,
     meshes: BTreeMap<SubChunkKey, TerrainMesh>,
     pending: BTreeMap<SubChunkKey, Publication>,
     palette: Palette,
@@ -35,6 +38,9 @@ impl TerrainScene {
     pub fn new(dimension: i32, palette: Palette, patterned: bool, capacity_bytes: usize) -> Self {
         Self {
             dimension,
+            #[cfg(feature = "native")]
+            origin: None,
+            visible_meshes: 0,
             meshes: BTreeMap::new(),
             pending: BTreeMap::new(),
             palette,
@@ -133,7 +139,65 @@ impl TerrainScene {
         stream: &WorldStream,
     ) -> Result<(), Error> {
         frame.clear();
+        self.visit_visible(matrix, camera, stream, |_, mesh, local, offset| {
+            mesh.append(frame, local, offset.map(|v| -v))
+        })
+    }
+
+    #[cfg(feature = "native")]
+    pub fn prepare_gpu(
+        &mut self,
+        display: &mut poulygon::platform::Display,
+        frame: &mut Frame,
+        matrix: [[f32; 4]; 4],
+        camera: [f64; 3],
+        stream: &WorldStream,
+    ) -> Result<[[f32; 4]; 4], Error> {
+        frame.clear();
+        if !camera.iter().all(|v| v.is_finite()) {
+            return Err(Error::Geometry("non-finite camera"));
+        }
+        // Rebase before float precision affects block edges far from the spawn area.
+        if self
+            .origin
+            .is_none_or(|origin| (0..3).any(|axis| (camera[axis] - origin[axis]).abs() > 4096.0))
+        {
+            for mesh in self.meshes.values_mut() {
+                mesh.gpu = None;
+            }
+            self.origin = Some(camera.map(|v| (v / 16.0).floor() * 16.0));
+        }
+        let origin = self.origin.unwrap();
+        self.visit_visible(matrix, camera, stream, |key, mesh, _, offset| {
+            let chunk = [key.x, key.y, key.z];
+            let position =
+                std::array::from_fn(|axis| (f64::from(chunk[axis]) * 16.0 - origin[axis]) as f32);
+            mesh.append_gpu(display, frame, position, offset.map(|v| -v))
+        })?;
+        let mut transform = matrix;
+        transform[3] = std::array::from_fn(|row| {
+            matrix[3][row]
+                + (0..3)
+                    .map(|axis| matrix[axis][row] * (origin[axis] - camera[axis]) as f32)
+                    .sum::<f32>()
+        });
+        Ok(transform)
+    }
+
+    fn visit_visible(
+        &mut self,
+        matrix: [[f32; 4]; 4],
+        camera: [f64; 3],
+        stream: &WorldStream,
+        mut append: impl FnMut(
+            SubChunkKey,
+            &mut TerrainMesh,
+            [[f32; 4]; 4],
+            [f32; 3],
+        ) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.prepared = false;
+        self.visible_meshes = 0;
         if !camera.iter().all(|value| value.is_finite())
             || !matrix.iter().flatten().all(|value| value.is_finite())
         {
@@ -155,7 +219,7 @@ impl TerrainScene {
         ) {
             std::mem::swap(&mut self.visible, &mut self.next_visible);
         }
-        for (key, mesh) in &self.meshes {
+        for (key, mesh) in &mut self.meshes {
             if stream.has_sub_chunk_connectivity(*key) && !self.visible.contains(key) {
                 continue;
             }
@@ -169,10 +233,11 @@ impl TerrainScene {
                     + matrix[1][row] * offset[1]
                     + matrix[2][row] * offset[2]
             });
-            if let Err(error) = mesh.append(frame, local, offset.map(|v| -v)) {
-                frame.clear();
-                return Err(error);
+            if !mesh.in_view(local) {
+                continue;
             }
+            append(*key, mesh, local, offset)?;
+            self.visible_meshes += 1;
         }
         self.prepared = true;
         Ok(())
@@ -193,6 +258,10 @@ impl TerrainScene {
         }
         self.prepared = false;
         Ok(())
+    }
+
+    pub fn visible_meshes(&self) -> usize {
+        self.visible_meshes
     }
 
     pub fn storage_bytes(&self) -> usize {

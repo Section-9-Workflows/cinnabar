@@ -26,8 +26,11 @@ Linux VT; grant input-device access separately.
 - Cutout and translucent materials use open geometric patches. This is a visual
   approximation, not texture or alpha-blending parity. Invisible terrain markers
   remain invisible in the normal view.
-- Geometry stays in CPU memory. Cave connectivity and cube-face direction reject
-  hidden work before expanded vertices are uploaded to the native backend.
+- Converted terrain is retained in shared GPU storage. Cave connectivity, whole-mesh
+  bounds and cube-face direction reject hidden work before compact index lists are
+  uploaded. The GPU transforms four shared vertices per quad. Geometry is replaced
+  only when its publication changes or the nearby coordinate origin is rebased.
+  Models and liquids contribute their actual extents to visibility bounds.
 - The current native buffer has a fixed capacity. Overflow ends the session
   before GPU submission; it must not cause a partial world or a driver retry.
 - The compact text HUD is provisional. Image-based inventory screens, actor

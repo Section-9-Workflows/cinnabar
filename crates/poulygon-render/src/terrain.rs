@@ -25,6 +25,9 @@ impl UnsupportedGeometry {
 /// Merged faces stay merged. Detailed faces use four patches per merged face.
 pub struct TerrainMesh {
     quads: Vec<Quad>,
+    bounds: Option<[[f32; 3]; 2]>,
+    #[cfg(feature = "native")]
+    pub(crate) gpu: Option<poulygon::platform::Mesh>,
     unsupported: UnsupportedGeometry,
     cube_ranges: Vec<(std::ops::Range<usize>, Face, [f32; 3], bool)>,
 }
@@ -48,6 +51,9 @@ impl TerrainMesh {
         };
         let mut result = Self {
             quads: Vec::with_capacity(source.cube_quads().len()),
+            bounds: None,
+            #[cfg(feature = "native")]
+            gpu: None,
             cube_ranges: Vec::with_capacity(source.cube_quads().len()),
             unsupported: UnsupportedGeometry {
                 model_references: 0,
@@ -131,6 +137,13 @@ impl TerrainMesh {
         result.unsupported.model_references =
             super::models::append(source, &surfaces, &mut result.quads)?;
         super::liquids::append(source, &surfaces, &mut result.quads)?;
+        for point in result.quads.iter().flat_map(Quad::points) {
+            let bounds = result.bounds.get_or_insert([*point; 2]);
+            for axis in 0..3 {
+                bounds[0][axis] = bounds[0][axis].min(point[axis]);
+                bounds[1][axis] = bounds[1][axis].max(point[axis]);
+            }
+        }
         Ok(result)
     }
 
@@ -162,26 +175,76 @@ impl TerrainMesh {
                 "terrain includes unsupported material, model, liquid, or marker geometry",
             ));
         }
-        let mut models_start = 0;
-        for (range, face, point, two_sided) in &self.cube_ranges {
-            models_start = range.end;
-            let visible = match face {
-                Face::NegativeX => camera[0] <= point[0],
-                Face::PositiveX => camera[0] >= point[0],
-                Face::NegativeY => camera[1] <= point[1],
-                Face::PositiveY => camera[1] >= point[1],
-                Face::NegativeZ => camera[2] <= point[2],
-                Face::PositiveZ => camera[2] >= point[2],
-            };
-            if visible || *two_sided {
-                frame
-                    .append(&self.quads[range.clone()], matrix)
-                    .map_err(Error::Geometry)?;
-            }
+        for range in self.visible_ranges(camera) {
+            frame
+                .append(&self.quads[range], matrix)
+                .map_err(Error::Geometry)?;
+        }
+        Ok(())
+    }
+
+    /// Conservatively rejects the complete mesh, including model and liquid extents.
+    pub fn in_view(&self, matrix: [[f32; 4]; 4]) -> bool {
+        let Some([min, max]) = self.bounds else {
+            return false;
+        };
+        let clip: [[f32; 4]; 8] = std::array::from_fn(|corner| {
+            let p: [f32; 3] = std::array::from_fn(|axis| {
+                if corner & (1 << axis) == 0 {
+                    min[axis]
+                } else {
+                    max[axis]
+                }
+            });
+            std::array::from_fn(|row| {
+                matrix[0][row] * p[0]
+                    + matrix[1][row] * p[1]
+                    + matrix[2][row] * p[2]
+                    + matrix[3][row]
+            })
+        });
+        !(0..3)
+            .any(|axis| clip.iter().all(|p| p[axis] < -p[3]) || clip.iter().all(|p| p[axis] > p[3]))
+    }
+
+    #[cfg(feature = "native")]
+    pub fn append_gpu(
+        &mut self,
+        display: &mut poulygon::platform::Display,
+        frame: &mut Frame,
+        offset: [f32; 3],
+        camera: [f32; 3],
+    ) -> Result<(), Error> {
+        if self.quads.is_empty() {
+            return Ok(());
+        }
+        if self.gpu.is_none() {
+            self.gpu = Some(display.mesh(&self.quads, offset).map_err(Error::Upload)?);
         }
         frame
-            .append(&self.quads[models_start..], matrix)
+            .mesh(self.gpu.as_ref().unwrap(), self.visible_ranges(camera))
             .map_err(Error::Geometry)
+    }
+
+    fn visible_ranges(
+        &self,
+        camera: [f32; 3],
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let models_start = self.cube_ranges.last().map_or(0, |(range, ..)| range.end);
+        self.cube_ranges
+            .iter()
+            .filter_map(move |(range, face, point, two_sided)| {
+                let visible = match face {
+                    Face::NegativeX => camera[0] <= point[0],
+                    Face::PositiveX => camera[0] >= point[0],
+                    Face::NegativeY => camera[1] <= point[1],
+                    Face::PositiveY => camera[1] >= point[1],
+                    Face::NegativeZ => camera[2] <= point[2],
+                    Face::PositiveZ => camera[2] >= point[2],
+                };
+                (visible || *two_sided).then(|| range.clone())
+            })
+            .chain(std::iter::once(models_start..self.quads.len()))
     }
 }
 

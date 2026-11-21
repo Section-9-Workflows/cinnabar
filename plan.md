@@ -169,6 +169,10 @@ history. World depth and native colour may have different resolutions. Runtime
 composition, scheduling/bypass policy, latency, hardware cost and platform visual
 acceptance remain incomplete; see the [backend contract](crates/render/src/frame_generation/README.md).
 
+Native terrain now uses shared resident GPU vertices, indexed quads, whole-mesh
+frustum rejection and GPU camera transforms. Live performance and visual acceptance
+remain required for this path.
+
 ### Terrain, materials and biome acceptance
 
 - [ ] Close server-pack block and entity material parity. The behavior baseline, native
