@@ -202,6 +202,7 @@ pub struct Navigator {
     pub distance: f64,
     previous: Option<[f32; 3]>,
     next_report: Duration,
+    last_wait: Option<String>,
 }
 impl Navigator {
     pub fn clear_route(&mut self) {
@@ -268,9 +269,22 @@ impl Navigator {
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
             let Some(start) = standing(world, feet[0], feet[2], feet[1]) else {
-                self.retry_at = now + Duration::from_secs(1);
+                let floor = [
+                    feet[0].floor() as i32,
+                    (feet[1] - 0.05).floor() as i32,
+                    feet[2].floor() as i32,
+                ];
+                let support = world.block_physics(floor).map(|_| "known");
+                let clearance = world.collision_boxes(body(feet, 1.8)).map(|q| q.value);
+                let reason = format!("support={support:?} clearance={clearance:?}");
+                if self.last_wait.as_ref() != Some(&reason) {
+                    tracing::warn!(position = ?feet, %reason, "Observer cannot establish standing surface");
+                    self.last_wait = Some(reason);
+                }
+                self.retry_at = now + Duration::from_secs(3);
                 return;
             };
+            self.last_wait = None;
             if (start[1] - feet[1]).abs() > 0.15 {
                 return;
             }
