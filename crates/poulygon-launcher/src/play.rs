@@ -99,11 +99,17 @@ fn play(
             if cancelled() {
                 return None;
             }
-            // shortcut: this host renders vanilla worlds; add pack presentation before Realms with custom packs.
+            // shortcut: observers omit pack artwork until native pack presentation is available.
             packs.prepare_application(|_| Some(()), |_| {}).map(|admitted| {
                 admitted.map_err(|error| error.to_string())?;
                 if packs.has_packs() || !packs.inputs.blocks.blocks.is_empty() {
-                    return Err("This native renderer cannot yet apply this server's resource packs or custom blocks".into());
+                    if !observe {
+                        return Err("This native renderer cannot yet apply this server's resource packs or custom blocks; use observe for approximate visuals".into());
+                    }
+                    eprintln!(
+                        "Observer: skipping resource-pack presentation; retaining {} custom block definitions. Custom objects may be missing or inaccurate.",
+                        packs.inputs.blocks.blocks.len()
+                    );
                 }
                 Ok(PreparedSession {
                     custom_blocks: packs.inputs.blocks.clone(),

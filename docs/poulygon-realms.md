@@ -55,7 +55,9 @@ for characters the HUD face does not supply.
 
 This is not a complete playable release: mining, placement, inventory screens,
 crafting, full actor presentation, audio, respawn and dimension travel remain under
-development. Resource-pack worlds currently fail explicitly. Java Realms are
+development. Normal play refuses resource-pack worlds. Observer mode can join
+with base visuals and server-supplied block physics, without applying pack artwork
+or reporting it as applied. Custom objects may be missing or inaccurate. Java Realms are
 unsupported. Do not use this build in a valuable survival world yet.
 
 ## Observer mode
