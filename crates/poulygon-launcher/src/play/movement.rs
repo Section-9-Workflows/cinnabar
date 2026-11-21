@@ -16,7 +16,8 @@ pub struct Movement {
 
 impl Movement {
     pub fn feet(&self) -> Option<[f32; 3]> {
-        self.physics.render_feet_position()
+        let position = self.physics.state()?.position;
+        Some([position.x as f32, position.y as f32, position.z as f32])
     }
 
     pub fn new(

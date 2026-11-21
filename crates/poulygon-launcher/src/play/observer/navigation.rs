@@ -28,6 +28,13 @@ fn body(p: [f32; 3], height: f64) -> Aabb {
     bounds
 }
 
+// Rounded feet lose the resolved contact faces retained by physics. Ignore sub-millimetre contact.
+fn obstructs(bounds: Aabb, shape: Aabb) -> bool {
+    bounds
+        .overlap_minimal_translation(shape)
+        .is_some_and(|translation| translation.length_squared() > 0.0001_f64.powi(2))
+}
+
 /// Finds a supported standing position without treating missing terrain as empty space.
 fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
     let column = Aabb::new(
@@ -64,7 +71,7 @@ fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<
             .ok()?
             .value
             .iter()
-            .any(|s| bounds.overlap_minimal_translation(*s).is_some())
+            .any(|s| obstructs(bounds, *s))
         {
             continue;
         }
@@ -115,7 +122,7 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
         .ok()?
         .value
         .iter()
-        .any(|s| sweep.overlap_minimal_translation(*s).is_some())
+        .any(|s| obstructs(sweep, *s))
     {
         return None;
     }
@@ -137,7 +144,7 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
             .ok()?
             .value
             .iter()
-            .any(|s| head.overlap_minimal_translation(*s).is_some())
+            .any(|s| obstructs(head, *s))
         {
             return None;
         }
