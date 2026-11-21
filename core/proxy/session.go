@@ -342,6 +342,9 @@ func selectSessionPacks(stack *selectedResourcePackStack, logger *slog.Logger) (
 	if stack == nil {
 		return nil, nil, errResourcePackStackUnavailable
 	}
+	if stack.skipped {
+		return nil, nil, nil
+	}
 	var offers []sessionOffer
 	for _, entry := range stack.offer.TexturePacks() {
 		offers = append(offers, sessionOffer{info: entry.Info(), pack: entry.Pack()})

@@ -322,6 +322,7 @@ type resourcePackStackSource interface {
 type selectedResourcePackStack struct {
 	packs    []*resource.Pack // admitted content, in offer order
 	required bool
+	skipped  bool
 	offer    minecraft.ResourcePackOfferSnapshot
 	snapshot minecraft.ResourcePackStackSnapshot
 }
@@ -330,6 +331,10 @@ type selectedResourcePackStack struct {
 // admitted identities without charging repeated stack entries again. A server that requires its
 // packs must acquire the required offer and retain every selected offered identity.
 func captureSelectedResourcePackStack(upstream upstreamSession, excluded func(*resource.Pack) bool) (*selectedResourcePackStack, error) {
+	return captureResourcePackStack(upstream, excluded, false)
+}
+
+func captureResourcePackStack(upstream upstreamSession, excluded func(*resource.Pack) bool, skip bool) (*selectedResourcePackStack, error) {
 	source, ok := upstream.(resourcePackStackSource)
 	if !ok {
 		return nil, errResourcePackStackUnavailable
@@ -341,6 +346,12 @@ func captureSelectedResourcePackStack(upstream upstreamSession, excluded func(*r
 	offer, ok := source.ResourcePackOffer()
 	if !ok {
 		return nil, errResourcePackStackUnavailable
+	}
+	if skip {
+		return &selectedResourcePackStack{
+			required: offer.TexturePackRequired() || snapshot.Required(),
+			offer:    offer, snapshot: snapshot, skipped: true,
+		}, nil
 	}
 	admitted := map[string]bool{}
 	for _, pack := range snapshot.Packs() {
@@ -701,7 +712,11 @@ func (connections *preparedConnections) connect(ctx context.Context, downstream 
 		}
 		return nil, err
 	}
-	packStack, err = connections.captureResourcePackStack(upstream, budget.excludes)
+	if connections.skipResourcePacks {
+		packStack, err = captureResourcePackStack(upstream, budget.excludes, true)
+	} else {
+		packStack, err = connections.captureResourcePackStack(upstream, budget.excludes)
+	}
 	if err != nil {
 		var admission *PackAdmissionError
 		if errors.As(err, &admission) {
