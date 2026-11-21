@@ -23,6 +23,7 @@ pub fn run(
     network: &mut NetworkHandle<()>,
     mut resources: Resources,
     stopped: &AtomicBool,
+    observe: bool,
 ) -> Result<()> {
     let language = Arc::new(resources.carriers.language);
     let started = Instant::now();
@@ -154,6 +155,7 @@ pub fn run(
                         display: None,
                         frame: None,
                         input: None,
+                        observer: super::observer::Observer::new(observe),
                         playing: false,
                         frames_presented: 0,
                         last_render: None,
@@ -258,6 +260,20 @@ pub fn run(
                 }
             }
             game.console_input(network, started.elapsed().as_millis() as u64)?;
+            if game.observer.enabled && game.playing && !game.ui.chat_focused() {
+                if let Some(input) = &mut game.input {
+                    game.observer.update(
+                        &game.stream,
+                        &resources.collisions,
+                        input,
+                        game.position,
+                        game.movement.feet(),
+                        game.rotation,
+                        started.elapsed(),
+                        delta,
+                    );
+                }
+            }
             if game.playing && !game.ui.chat_focused() {
                 let mode = game.player.facts.player_game_mode();
                 let current = game
@@ -314,6 +330,9 @@ pub fn run(
                         game.position,
                     )?;
                 }
+                if game.observer.enabled {
+                    writeln!(std::io::stderr(), "{}", game.observer.status)?;
+                }
             }
             while let Some(change) = game.stream.pop_mesh_change() {
                 game.scene
@@ -351,6 +370,7 @@ struct Game {
     display: Option<Display>,
     frame: Option<Frame>,
     input: Option<super::input::Input>,
+    observer: super::observer::Observer,
     movement: super::movement::Movement,
     playing: bool,
     frames_presented: u64,
@@ -500,6 +520,10 @@ impl Game {
                     continue;
                 }
                 if !self.ui.chat_focused() {
+                    if byte == b'o' || byte == b'O' {
+                        self.observer.enabled = !self.observer.enabled;
+                        tracing::info!(enabled = self.observer.enabled, "Observer toggled");
+                    }
                     if byte == b't' || byte == b'T' || byte == b'/' {
                         self.ui.open_chat(&mut self.player);
                         if byte == b'/' {
@@ -578,6 +602,16 @@ impl Game {
             self.position.map(f64::from),
             &self.stream,
         )?;
+        super::observer::draw_players(
+            frame,
+            &self.stream,
+            self.position,
+            camera(self.rotation, display.width as f32 / display.height as f32),
+            self.observer
+                .enabled
+                .then_some(self.observer.target)
+                .flatten(),
+        )?;
         // The opaque backend still needs geometry when the camera faces open sky.
         frame
             .append(
@@ -618,8 +652,11 @@ impl Game {
             .map(|v| (v + 1).to_string())
             .unwrap_or_else(|| "?".into());
         let mut lines = vec![format!(
-            "HP {health}  Food {hunger}  Slot {slot} | T chat  Esc leave"
+            "HP {health}  Food {hunger}  Slot {slot} | O observer  T chat  Esc leave"
         )];
+        if self.observer.enabled {
+            lines.push(self.observer.status.clone());
+        }
         for message in self
             .ui
             .chat()

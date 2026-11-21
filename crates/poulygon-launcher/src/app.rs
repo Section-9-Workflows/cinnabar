@@ -12,6 +12,7 @@ const HELP: &str = "Poulygon native Bedrock client
   poulygon-realms list                 List the Realms your account can access
   poulygon-realms select \"Realm name\"  Save a Realm by exact name or realm_id/ID
   poulygon-realms play <address>       Connect using the native console client
+  poulygon-realms observe [address]    Follow nearby players, or use the saved Realm
   poulygon-realms status               Show the saved selection without connecting
 
 Use a Microsoft/Xbox account with access to the Bedrock Realm.
@@ -60,13 +61,15 @@ async fn run() -> Result<()> {
     let command = args[0].as_str();
     if !matches!(
         command,
-        "setup" | "login" | "list" | "select" | "status" | "play"
-    ) || args.len()
-        != if matches!(command, "select" | "play") {
-            2
-        } else {
-            1
-        }
+        "setup" | "login" | "list" | "select" | "status" | "play" | "observe"
+    ) || (command == "observe" && args.len() > 2)
+        || (command != "observe"
+            && args.len()
+                != if matches!(command, "select" | "play") {
+                    2
+                } else {
+                    1
+                })
     {
         bail!("Invalid arguments. Run poulygon-realms --help");
     }
@@ -88,15 +91,27 @@ async fn run() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     core.check_running()?;
-    if command == "play" {
-        let target = args[1]
+    if matches!(command, "play" | "observe") {
+        let address = if let Some(address) = args.get(1) {
+            address.clone()
+        } else {
+            let value: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(state.join("selected-realm.json"))
+                    .context("No saved Realm. Run list, then select its name")?,
+            )?;
+            let ConnectTarget::Realm(id) = serde_json::from_value(value["target"].clone())? else {
+                bail!("Saved target is not a Realm");
+            };
+            format!("{REALM_TARGET_PREFIX}{id}")
+        };
+        let target = address
             .strip_prefix(REALM_TARGET_PREFIX)
             .map(|id| ConnectTarget::Realm(id.to_owned()))
-            .unwrap_or_else(|| ConnectTarget::RakNet(args[1].clone()));
+            .unwrap_or_else(|| ConnectTarget::RakNet(address.clone()));
         bridge::connect_target(core.path(), &target)
             .await
             .context("Select game server")?;
-        return crate::play::run(core, state, lock, args[1].clone()).await;
+        return crate::play::run(core, state, lock, address, command == "observe").await;
     }
     let realms = bridge::list_realms(core.path())
         .await

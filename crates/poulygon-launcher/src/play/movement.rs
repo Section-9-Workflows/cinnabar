@@ -15,6 +15,10 @@ pub struct Movement {
 }
 
 impl Movement {
+    pub fn feet(&self) -> Option<[f32; 3]> {
+        self.physics.render_feet_position()
+    }
+
     pub fn new(
         network: &NetworkHandle<()>,
         position: [f32; 3],

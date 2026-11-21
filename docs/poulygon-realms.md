@@ -51,9 +51,26 @@ sends it. Escape closes chat, or leaves the world when chat is closed. The
 compact status view reads the actual health, hunger and selected-slot state.
 
 This is not a complete playable release: mining, placement, inventory screens,
-crafting, actor presentation, audio, respawn and dimension travel remain under
+crafting, full actor presentation, audio, respawn and dimension travel remain under
 development. Resource-pack worlds currently fail explicitly. Java Realms are
 unsupported. Do not use this build in a valuable survival world yet.
+
+## Observer mode
+
+Run `poulygon-realms observe` to enter the saved Realm, or give it a server address
+or `realm_id/ID`. The client rotates between nearby players every 40 seconds,
+turns toward them and follows at walking speed, keeping roughly five blocks away.
+O toggles manual control. Chat pauses automatic movement; Escape still leaves.
+The HUD identifies the current target, distance and whether the route is blocked.
+Player silhouettes use live server positions and body bounds. They are a provisional
+presentation, without skins, equipment or animation.
+
+Following uses ordinary player prediction and collision handling. Local steering
+can climb a clear one-block step and avoids unloaded terrain, liquids and drops
+larger than half a block. It cannot solve mazes or find players outside the server's
+loaded actor range. It does not teleport, mine, attack, place blocks or send chat.
+This is still a survival character: mobs, environmental damage and server events
+can affect it. There is no automatic respawn or reconnect.
 
 ## Verify Realm access
 

@@ -1,6 +1,7 @@
 //! Console ownership for a real Bedrock session.
 mod input;
 mod movement;
+mod observer;
 mod overlay;
 mod resources;
 mod ui;
@@ -31,13 +32,14 @@ pub async fn run(
     state: PathBuf,
     lock: File,
     address: String,
+    observe: bool,
 ) -> Result<()> {
     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
     let stopped = Arc::clone(&cancel.0);
     tokio::task::spawn_blocking(move || {
         // The account and socket directory remain owned until the game has stopped.
         let _lock = lock;
-        play(core, state, address, stopped)
+        play(core, state, address, stopped, observe)
     })
     .await
     .context("Native game thread stopped")?
@@ -48,6 +50,7 @@ fn play(
     state: PathBuf,
     address: String,
     stopped: Arc<AtomicBool>,
+    observe: bool,
 ) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let log = std::fs::OpenOptions::new()
@@ -113,7 +116,7 @@ fn play(
         None,
     )?;
     writeln!(std::io::stderr(), "Connecting to the world...")?;
-    let result = world::run(&mut core, &mut network, resources, &stopped);
+    let result = world::run(&mut core, &mut network, resources, &stopped, observe);
     if let Err(error) = &result {
         tracing::error!(%error, "Native session stopped");
     }
