@@ -22,11 +22,10 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 fn body(p: [f32; 3], height: f64) -> Aabb {
-    let p = Vec3::new(p[0].into(), p[1].into(), p[2].into());
-    Aabb::new(
-        p + Vec3::new(-0.3, 0.02, -0.3),
-        p + Vec3::new(0.3, height, 0.3),
-    )
+    let mut bounds =
+        Aabb::player_with_height_at(Vec3::new(p[0].into(), p[1].into(), p[2].into()), height);
+    bounds.min.y += 0.02;
+    bounds
 }
 
 /// Finds a supported standing position without treating missing terrain as empty space.
@@ -65,7 +64,7 @@ fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<
             .ok()?
             .value
             .iter()
-            .any(|s| s.intersects(bounds))
+            .any(|s| bounds.overlap_minimal_translation(*s).is_some())
         {
             continue;
         }
@@ -116,7 +115,7 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
         .ok()?
         .value
         .iter()
-        .any(|s| s.intersects(sweep))
+        .any(|s| sweep.overlap_minimal_translation(*s).is_some())
     {
         return None;
     }
@@ -138,7 +137,7 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
             .ok()?
             .value
             .iter()
-            .any(|s| s.intersects(head))
+            .any(|s| head.overlap_minimal_translation(*s).is_some())
         {
             return None;
         }
@@ -363,10 +362,13 @@ impl Navigator {
                 {
                     continue;
                 }
-                let priority = cost
-                    + search
-                        .goal
-                        .map_or(0, |g| (horizontal(next, g) * 10.) as u32);
+                let (sin, cos) = search.heading.to_radians().sin_cos();
+                let destination = search.goal.unwrap_or([
+                    start[0] - sin * RADIUS as f32,
+                    start[1],
+                    start[2] + cos * RADIUS as f32,
+                ]);
+                let priority = cost + (horizontal(next, destination) * 10.) as u32;
                 let next_index = search.nodes.len();
                 search.nodes.push(Node {
                     point: next,

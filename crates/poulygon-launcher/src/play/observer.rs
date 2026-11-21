@@ -20,6 +20,7 @@ pub struct Observer {
     best_distance: f32,
     stalled: Duration,
     last_update: Duration,
+    last_feet: Option<[f32; 3]>,
 }
 
 impl Observer {
@@ -38,6 +39,7 @@ impl Observer {
             best_distance: f32::INFINITY,
             stalled: Duration::ZERO,
             last_update: Duration::ZERO,
+            last_feet: None,
         }
     }
 
@@ -78,6 +80,10 @@ impl Observer {
             self.status = "Explorer: waiting for player position | O manual".into();
             return;
         };
+        let vertical_motion = self
+            .last_feet
+            .is_some_and(|previous| (feet[1] - previous[1]).abs() > 0.02);
+        self.last_feet = Some(feet);
         self.navigation.visit(feet, elapsed);
         let mut players: Vec<_> = stream
             .authority()
@@ -171,7 +177,9 @@ impl Observer {
         if facing {
             let airborne_jump = elapsed < self.jump_until;
             let passage = navigation::passage(&world, feet, next);
-            if passage.is_none() && !airborne_jump {
+            let descending_step =
+                vertical_motion && feet[1] >= next[1] - 0.1 && feet[1] <= next[1] + 1.5;
+            if passage.is_none() && !airborne_jump && !descending_step {
                 self.navigation.blocked(elapsed);
                 self.status = "Explorer: replanning blocked passage | O manual".into();
                 return;
