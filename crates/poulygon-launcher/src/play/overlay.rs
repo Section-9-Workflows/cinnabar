@@ -17,13 +17,27 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(font: Arc<RuntimeFontCatalog>) -> Self {
-        Self {
-            font,
+    pub fn new(fallback: Arc<RuntimeFontCatalog>) -> Result<Self> {
+        // Rasterize the original 8-pixel grid once; the HUD doubles each pixel.
+        let font = assets::rasterize_outline_font(
+            include_bytes!("../../../../assets/fonts/PressStart2P-Regular.ttf"),
+            8.,
+            1,
+            512,
+        )
+        .map_err(anyhow::Error::msg)?
+        .with_line_metrics(assets::FontLineMetrics {
+            em_64: 8 * 64,
+            ascent_64: 8 * 64,
+            descent_64: 0,
+        })?
+        .with_last_fallback(&|_| Some(Arc::clone(&fallback)));
+        Ok(Self {
+            font: Arc::new(font),
             glyphs: HashMap::new(),
             quads: Vec::new(),
             previous: None,
-        }
+        })
     }
 
     fn glyph(&mut self, ch: char) -> Result<&Glyph> {
@@ -44,7 +58,7 @@ impl Overlay {
                 .map_or(assets::FONT_RASTER_EM_PIXELS as f32, |m| {
                     m.em_64 as f32 / 64.
                 });
-            let scale = 12. / em;
+            let scale = 8. / em;
             let mut runs: Vec<[f32; 4]> = Vec::new();
             if right > left && bottom > top {
                 let w = (size[0] * scale).ceil().max(1.) as u32;

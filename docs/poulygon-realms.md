@@ -49,6 +49,9 @@ Controls: WASD moves, mouse or arrows look, Space jumps, Shift sneaks, Ctrl
 sprints, and number keys or the wheel select a hotbar slot. T opens chat; Enter
 sends it. Escape closes chat, or leaves the world when chat is closed. The
 compact status view reads the actual health, hunger and selected-slot state.
+The HUD uses [Press Start 2P](https://fonts.google.com/specimen/Press+Start+2P)
+at twice its original pixel grid, with the installed font carrier as a fallback
+for characters the HUD face does not supply.
 
 This is not a complete playable release: mining, placement, inventory screens,
 crafting, full actor presentation, audio, respawn and dimension travel remain under

@@ -121,6 +121,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 <!-- END BEDSIM-MIT -->
 
+## Press Start 2P
+
+The native Poulygon HUD embeds the unmodified `assets/fonts/PressStart2P-Regular.ttf`.
+It is rasterized at startup on its 8-pixel grid and displayed at integer scale.
+
+- Copyright 2012 The Press Start 2P Project Authors (cody@zone38.net).
+- Reserved Font Name: Press Start 2P.
+- Source: https://github.com/google/fonts/tree/e06fe11c39051bddaef73ec338a9d1c8175723f1/ofl/pressstart2p
+- License: SIL Open Font License 1.1, included in `assets/licenses/PressStart2P-OFL-1.1.txt`.
+- Source identity: `assets/press-start-2p-source.json`.
+
 ## Cinnangles fonts
 
 The client ships `assets/fonts/CinnanglesSans.ttf`, `CinnanglesTen.ttf`,

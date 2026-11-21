@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[package.metadata.cinnabar]
+reads = ["assets/fonts/PressStart2P-Regular.ttf"]
+
 [[bin]]
 name = "poulygon-realms"
 path = "src/main.rs"

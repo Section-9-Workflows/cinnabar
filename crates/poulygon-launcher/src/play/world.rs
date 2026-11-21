@@ -166,7 +166,7 @@ pub fn run(
                                 .font
                                 .clone()
                                 .context("The native HUD needs the installed font carrier")?,
-                        ),
+                        )?,
                         text_bytes: Vec::new(),
                         escape_sequence: 0,
                         text_error: String::new(),
