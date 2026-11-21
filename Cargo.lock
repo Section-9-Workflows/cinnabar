@@ -7192,7 +7192,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "poulygon"
 version = "0.1.0"
-source = "git+https://github.com/Section-9-Workflows/poulygon?rev=9b0e273cb3b10418bfdee728d7dc212b72abc865#9b0e273cb3b10418bfdee728d7dc212b72abc865"
+source = "git+https://github.com/Section-9-Workflows/poulygon?rev=bf6f08353e7aa479e5de8d9761104769da8b5695#bf6f08353e7aa479e5de8d9761104769da8b5695"
 
 [[package]]
 name = "poulygon-launcher"
@@ -7208,6 +7208,7 @@ dependencies = [
  "client-world",
  "first-run",
  "gameplay",
+ "image",
  "launcher",
  "launcher-host",
  "libc",
@@ -7219,6 +7220,7 @@ dependencies = [
  "render-api",
  "semantic-input",
  "serde_json",
+ "sha2",
  "sim",
  "simulation-clock",
  "tempfile",

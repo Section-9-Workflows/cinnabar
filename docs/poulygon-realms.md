@@ -97,3 +97,17 @@ Run the account and game client as your normal user from a free Linux VT.
 The rule does not grant an SSH login control of the display. A root-managed
 launch service may grant its non-root game process the input group when
 remote deployment is required.
+
+## Custom player skin
+
+Place a classic-model PNG at `~/.local/state/poulygon/minecraft/data/skins/player.png`
+(or the equivalent under `XDG_STATE_HOME`). The launcher reads it at the next
+join and sends it through the existing Bedrock login skin fields. The file stays
+in user data across client upgrades. Supported sizes are 64x32, 64x64, 128x64 and
+128x128; legacy layouts are expanded by the shared skin converter. A malformed
+file stops the join with an error. Removing the file restores the starter skin.
+
+This sets a client-provided classic skin; it does not change the Microsoft
+account's cloud Dressing Room. Other players' trusted-skins settings may hide
+imported skins. The native observer's simple actor silhouettes do not display
+full player skins yet.

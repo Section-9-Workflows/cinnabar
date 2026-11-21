@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use assets::carriers::startup::delivery::{DeliveryManifest, MemoryCarriers, StartupCarriers};
 use launcher::install_layout::InstallLayout;
+use sha2::{Digest, Sha256};
 
 pub struct Resources {
     pub carriers: StartupCarriers,
@@ -36,16 +37,57 @@ impl Resources {
             .skins
             .first()
             .context("The starter skin carrier is empty")?;
-        let model = if skin.slim {
+        let custom_path = layout.dressing_room_dir().join("player.png");
+        let custom = match std::fs::File::open(&custom_path) {
+            Ok(file) => {
+                let mut reader = image::ImageReader::with_format(
+                    std::io::BufReader::new(file),
+                    image::ImageFormat::Png,
+                );
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(render_api::MAX_CLASSIC_SKIN_SIDE as u32);
+                limits.max_image_height = Some(render_api::MAX_CLASSIC_SKIN_SIDE as u32);
+                reader.limits(limits);
+                let pixels = reader
+                    .decode()
+                    .context("Decode custom player skin PNG")?
+                    .into_rgba8();
+                let (width, height) = pixels.dimensions();
+                anyhow::ensure!(
+                    (width == render_api::CLASSIC_SKIN_SIDE as u32
+                        || width == render_api::MAX_CLASSIC_SKIN_SIDE as u32)
+                        && (height == width || height == width / 2),
+                    "Custom skin must use the classic 64x32, 64x64, 128x64 or 128x128 layout"
+                );
+                let rgba = if height == width {
+                    pixels.into_raw()
+                } else {
+                    render_api::expand_legacy_skin_rgba8(pixels.as_raw(), width as usize)
+                };
+                let id = protocol::custom_skin_id(&format!("{:x}", Sha256::digest(&rgba)));
+                eprintln!("Custom classic skin loaded: {width}x{width}");
+                Some((id, rgba, width))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Read custom player skin"),
+        };
+        let model = if custom.is_none() && skin.slim {
             launcher::dressing_room::SkinModel::Slim
         } else {
             launcher::dressing_room::SkinModel::Classic
         };
+        let (id, rgba8, width) = custom.unwrap_or_else(|| {
+            (
+                protocol::builtin_skin_id(&skin.name),
+                skin.rgba8.to_vec(),
+                assets::starter_skins::STARTER_SKIN_SIDE,
+            )
+        });
         let skin = protocol::ClientSkin {
-            id: protocol::builtin_skin_id(&skin.name),
-            rgba8: skin.rgba8.to_vec(),
-            width: assets::starter_skins::STARTER_SKIN_SIDE,
-            height: assets::starter_skins::STARTER_SKIN_SIDE,
+            id,
+            rgba8,
+            width,
+            height: width,
             arm_size: model.arm_size().into(),
             cape: None,
             geometry: Some(protocol::ClientSkinGeometry {

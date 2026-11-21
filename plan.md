@@ -31,6 +31,14 @@ changes are under live validation. This is not yet a fully playable client.
 
 Terrain includes asset-derived colors, biome tint, model placements and liquids.
 Transparent surfaces use geometric coverage patches, a provisional visual choice.
+Native terrain now uses shared resident GPU vertices, indexed quads, whole-mesh
+frustum rejection and GPU camera transforms. Live performance and visual acceptance
+remain required for this path.
+
+The native launcher also reads an optional classic player PNG from its persistent
+`skins/player.png` and includes it in the normal login skin data. Other players
+seeing that skin still needs live multiplayer confirmation.
+
 An optional observer now follows loaded remote players using ordinary movement,
 with local obstacle checks and rotating targets. With nobody nearby it explores
 clear routes. Simple body silhouettes are
@@ -168,10 +176,6 @@ and storage preparation runs before use; invalid inputs and explicit cuts reset
 history. World depth and native colour may have different resolutions. Runtime
 composition, scheduling/bypass policy, latency, hardware cost and platform visual
 acceptance remain incomplete; see the [backend contract](crates/render/src/frame_generation/README.md).
-
-Native terrain now uses shared resident GPU vertices, indexed quads, whole-mesh
-frustum rejection and GPU camera transforms. Live performance and visual acceptance
-remain required for this path.
 
 ### Terrain, materials and biome acceptance
 
