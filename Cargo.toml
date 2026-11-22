@@ -113,7 +113,7 @@ edition = "2024"
 rust-version = "1.99.0"
 
 [workspace.dependencies]
-poulygon = { git = "https://github.com/Section-9-Workflows/poulygon", rev = "bf6f08353e7aa479e5de8d9761104769da8b5695" }
+poulygon = { git = "https://github.com/Section-9-Workflows/poulygon", rev = "476869043f37db4259b66c7dd1832fd6ed365096" }
 glam = { version = "0.33.2", default-features = false, features = ["std", "f64"] }
 # One feature set per heavy dependency: any per-crate difference rebuilds it and every dependent.
 # wayland/x11 only select winit backends on Linux; winit ignores them on other targets.

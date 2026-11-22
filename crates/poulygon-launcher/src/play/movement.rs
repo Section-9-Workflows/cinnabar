@@ -280,6 +280,17 @@ impl Movement {
             "Player prediction stopped: {:?}",
             self.ticker.pending_authority_fault()
         );
+        if self.ticker.physics_is_authorized()
+            && let Some(position) = self.feet()
+        {
+            let authority = stream.authority();
+            stream.retain_for_local_player(
+                authority.actor_session_id(),
+                authority.current_dimension(),
+                authority.form_dimension_epoch(),
+                position,
+            );
+        }
         self.physics
             .render_eye_position()
             .ok_or_else(|| anyhow::anyhow!("No authoritative player position"))

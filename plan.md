@@ -32,8 +32,9 @@ changes are under live validation. This is not yet a fully playable client.
 Terrain includes asset-derived colors, biome tint, model placements and liquids.
 Transparent surfaces use geometric coverage patches, a provisional visual choice.
 Native terrain now uses shared resident GPU vertices, indexed quads, whole-mesh
-frustum rejection and GPU camera transforms. Live performance and visual acceptance
-remain required for this path.
+frustum rejection and GPU camera transforms. Terrain retention follows local physics;
+unchanged visible indices are reused on the CPU and GPU. Live performance and
+visual acceptance remain required for this path.
 
 The native launcher also reads an optional classic player PNG from its persistent
 `skins/player.png` and includes it in the normal login skin data. Other players

@@ -7192,7 +7192,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "poulygon"
 version = "0.1.0"
-source = "git+https://github.com/Section-9-Workflows/poulygon?rev=bf6f08353e7aa479e5de8d9761104769da8b5695#bf6f08353e7aa479e5de8d9761104769da8b5695"
+source = "git+https://github.com/Section-9-Workflows/poulygon?rev=476869043f37db4259b66c7dd1832fd6ed365096#476869043f37db4259b66c7dd1832fd6ed365096"
 
 [[package]]
 name = "poulygon-launcher"

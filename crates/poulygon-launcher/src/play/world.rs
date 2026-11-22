@@ -316,21 +316,23 @@ pub fn run(
                 report = now;
                 writeln!(
                     std::io::stderr(),
-                    "World: committed {}, terrain publications {}, requests {}, presented frames {}, {fps:.1} FPS, terrain {:.1} MiB",
+                    "World: committed {}, terrain publications {}, requests {}, presented frames {}, {fps:.1} FPS, terrain {:.1} MiB, columns {}",
                     game.stream.committed_sequence(),
                     game.stream.pending_mesh_change_count(),
                     game.stream.outstanding_sub_chunk_count(),
                     game.frames_presented,
-                    game.scene.storage_bytes() as f64 / (1024. * 1024.)
+                    game.scene.storage_bytes() as f64 / (1024. * 1024.),
+                    game.stream.loaded_column_count(),
                 )?;
                 if let Some((vertices, prepare_ms, timing)) = game.last_render {
                     writeln!(
                         std::io::stderr(),
-                        "Last frame: indices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms; tick {}, position {:?}",
+                        "Last frame: indices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms, index upload {} bytes; tick {}, position {:?}",
                         timing.construct_ms,
                         timing.submit_ms,
                         timing.completion_ms,
                         timing.present_ms,
+                        timing.index_upload_bytes,
                         game.movement.ticker.completed_tick(),
                         game.position,
                     )?;

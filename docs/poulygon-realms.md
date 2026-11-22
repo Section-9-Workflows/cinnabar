@@ -63,6 +63,11 @@ their manifests; content keys and download URLs are never logged.
 Custom objects may be missing or inaccurate. Java Realms are
 unsupported. Do not use this build in a valuable survival world yet.
 
+Terrain retention follows completed player physics through the shared world stream.
+Retained GPU vertices and unchanged visible index lists survive between frames.
+The frame log includes retained columns and index-upload bytes; zero upload bytes
+means the previous index buffer was reused, not that the frame skipped rendering.
+
 ## Observer mode
 
 Run `poulygon-realms observe` to enter the saved Realm, or give it a server address
