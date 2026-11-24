@@ -52,13 +52,7 @@ fn play(
     stopped: Arc<AtomicBool>,
     observe: bool,
 ) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(state.join("game.log"))?;
+    let log = crate::core::open_log(&state.join("game.log"))?;
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)

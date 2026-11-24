@@ -35,7 +35,21 @@ const CANCEL_POLL: Duration = Duration::from_millis(100);
 pub fn local_install_found() -> bool {
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
-        Storage::Packaging::Appx::GetPackagesByPackageFamily,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    };
+    // Windows 7 has no Store registration API. The account license check still applies.
+    type GetPackages =
+        unsafe extern "system" fn(*const u16, *mut u32, *mut *mut u16, *mut u32, *mut u16) -> u32;
+    let get_packages: GetPackages = unsafe {
+        let module = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        if module.is_null() {
+            return false;
+        }
+        let Some(function) = GetProcAddress(module, c"GetPackagesByPackageFamily".as_ptr().cast())
+        else {
+            return false;
+        };
+        std::mem::transmute(function)
     };
     let family: Vec<u16> = MINECRAFT_PACKAGE_FAMILY
         .encode_utf16()
@@ -44,7 +58,7 @@ pub fn local_install_found() -> bool {
     let (mut count, mut length) = (0u32, 0u32);
     // SAFETY: the family name is NUL-terminated; null buffers with zero lengths ask only for counts.
     let status = unsafe {
-        GetPackagesByPackageFamily(
+        get_packages(
             family.as_ptr(),
             &mut count,
             std::ptr::null_mut(),

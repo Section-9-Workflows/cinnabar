@@ -4,13 +4,16 @@ use anyhow::{Context, Result, bail};
 use launcher::install_layout::{InstallEnvironment, InstallLayout, Platform};
 use launcher_host::native_dialog::{Consent, Prompter};
 use std::{
-    io::{IsTerminal, Write},
+    io::Write,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+#[cfg(unix)]
+use std::io::IsTerminal;
 
 struct Cancellation(Arc<AtomicBool>);
 
@@ -62,6 +65,7 @@ struct ConsolePrompter<'a> {
 }
 
 impl Prompter for ConsolePrompter<'_> {
+    #[cfg(unix)]
     fn confirm(&self, title: &str, body: &str) -> Consent {
         if !std::io::stdin().is_terminal() || self.cancel.load(Ordering::Relaxed) {
             return Consent::Unavailable;
@@ -126,6 +130,14 @@ impl Prompter for ConsolePrompter<'_> {
         }
     }
 
+    #[cfg(windows)]
+    fn confirm(&self, title: &str, body: &str) -> Consent {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Consent::Declined;
+        }
+        launcher_host::native_dialog::NativePrompter.confirm(title, body)
+    }
+
     fn info(&self, title: &str, body: &str) {
         let _ = writeln!(
             std::io::stderr(),
@@ -142,13 +154,14 @@ impl Prompter for ConsolePrompter<'_> {
 
 pub(crate) fn layout(state: &Path) -> Result<InstallLayout> {
     InstallLayout::resolve(
-        Platform::Linux,
+        if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        },
         &InstallEnvironment {
             // The bundled ELF loader is /proc/self/exe; the wrapper supplies the client path.
-            executable: std::env::var_os("POULYGON_LAUNCHER")
-                .map(std::path::PathBuf::from)
-                .context("Use the packaged poulygon-realms launcher (POULYGON_LAUNCHER is unset)")?
-                .canonicalize()?,
+            executable: executable_path()?,
             user_root: Some(
                 state
                     .parent()
@@ -164,4 +177,15 @@ pub(crate) fn layout(state: &Path) -> Result<InstallLayout> {
     )
     .map(InstallLayout::with_prepared_assets)
     .map_err(Into::into)
+}
+
+fn executable_path() -> Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    return Ok(std::env::current_exe()?);
+    #[cfg(unix)]
+    std::env::var_os("POULYGON_LAUNCHER")
+        .map(std::path::PathBuf::from)
+        .context("Use the packaged poulygon-realms launcher (POULYGON_LAUNCHER is unset)")?
+        .canonicalize()
+        .map_err(Into::into)
 }

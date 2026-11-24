@@ -1,0 +1,21 @@
+--- a/src/windows/state.rs
++++ b/src/windows/state.rs
+@@ -51,7 +51,18 @@
+     //     reserved: usize,
+     // );
+     fn _invalid_parameter_noinfo_noreturn() -> !;
++    #[cfg(not(target_env = "gnu"))]
+     fn _invoke_watson() -> !;
++}
++
++// MinGW's system CRT does not export _invoke_watson. End an unhandled
++// invalid-parameter fault through Windows after the crash callback has run.
++#[cfg(target_env = "gnu")]
++unsafe fn _invoke_watson() -> ! {
++    unsafe extern "system" {
++        fn ExitProcess(code: u32) -> !;
++    }
++    unsafe { ExitProcess(ExceptionCode::InvalidParameter as u32) }
+ }
+ 
+ type _invalid_parameter_handler = unsafe extern "C" fn(

@@ -23,6 +23,13 @@ evidence; the [workspace map](docs/architecture/workspace.md) explains code owne
 
 ### Poulygon fork
 
+A Windows 7 x64 port is in bring-up. The separate OpenGL backend has run the
+Poulygon cube on a GeForce 310M. The game client and resource compiler cross-compile
+on Depot with a Windows 7 Rust standard library and the documented compatibility
+patches. A live Realm join reached 60 FPS with observer movement on that GPU.
+Visual acceptance and manual controls still need owner validation.
+See [Windows build notes](tools/poulygon/windows/README.md).
+
 The native console host now signs in, joins a real Bedrock server, applies world
 and inventory ingress, prepares terrain and runs shared player prediction.
 Live VAIO P joins reached native presentation and enabled controls. The first

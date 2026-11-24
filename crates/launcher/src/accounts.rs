@@ -449,7 +449,8 @@ fn open_lock(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+/// Creates an account directory with access limited to its owner and administrators.
+pub fn private_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(invalid("account directory is not a directory"));

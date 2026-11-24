@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Instant,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 pub struct Core {
     child: Child,
@@ -15,19 +17,24 @@ pub struct Core {
 
 impl Core {
     pub async fn start(state: &Path, skip_resource_packs: bool) -> Result<Self> {
-        let executable = std::env::var_os("POULYGON_CORE")
-            .map(PathBuf::from)
-            .context("Use the packaged poulygon-realms launcher (POULYGON_CORE is unset)")?;
+        let executable = core_executable()?;
         // A short private directory keeps the Unix sockets inside their owning directory.
+        #[cfg(unix)]
         let directory = tempfile::Builder::new().prefix("poulygon-").tempdir()?;
+        #[cfg(windows)]
+        let directory = tempfile::Builder::new()
+            .prefix("poulygon-")
+            .tempdir_in(state)?;
+        #[cfg(windows)]
+        launcher::accounts::private_directory(directory.path())?;
         let log = state.join("core.log");
-        let stderr = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log)?;
+        let stderr = open_log(&log)?;
         let mut command = Command::new(&executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         if skip_resource_packs {
             command.arg("-skip-resource-packs");
         }
@@ -86,6 +93,7 @@ impl Drop for Core {
     }
 }
 
+#[cfg(unix)]
 pub fn state_directory() -> Result<(PathBuf, File)> {
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
@@ -121,6 +129,69 @@ pub fn state_directory() -> Result<(PathBuf, File)> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(state.join("launcher.lock"))?;
+    lock.try_lock()
+        .context("Another Realm launcher is using this account")?;
+    Ok((state, lock))
+}
+
+/// Opens a log without following a substituted symlink or reparse point.
+pub fn open_log(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    reject_reparse(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn core_executable() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("POULYGON_CORE") {
+        return Ok(path.into());
+    }
+    #[cfg(windows)]
+    return Ok(std::env::current_exe()?.with_file_name("bedrock-core.exe"));
+    #[cfg(unix)]
+    bail!("Use the packaged poulygon-realms launcher (POULYGON_CORE is unset)");
+}
+
+#[cfg(windows)]
+fn reject_reparse(metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & 0x400 != 0 {
+        bail!("Refusing a reparse point in the account directory");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn state_directory() -> Result<(PathBuf, File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unset")?);
+    if !base.is_absolute() {
+        bail!("LOCALAPPDATA must be absolute");
+    }
+    let state = base.join("Poulygon").join("realms");
+    for path in [base.join("Poulygon"), state.clone()] {
+        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+            reject_reparse(&metadata)?;
+        }
+        launcher::accounts::private_directory(&path)?;
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(0x0020_0000)
+        .open(state.join("launcher.lock"))?;
+    reject_reparse(&lock.metadata()?)?;
     lock.try_lock()
         .context("Another Realm launcher is using this account")?;
     Ok((state, lock))

@@ -16,13 +16,14 @@ const HELP: &str = "Poulygon native Bedrock client
   poulygon-realms status               Show the saved selection without connecting
 
 Use a Microsoft/Xbox account with access to the Bedrock Realm.
-The experimental play command needs an active Linux console and device access.
+On Linux, play needs an active console and device access. Windows opens a game window.
 It supports world loading and movement; full survival gameplay is still in development.
 Tokens stay in your private local state directory. Ctrl+C cancels sign-in.
 ";
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
     let mut terminate =
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(signal) => signal,
@@ -31,6 +32,7 @@ pub async fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
+    #[cfg(unix)]
     let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
         Ok(signal) => signal,
         Err(error) => {
@@ -38,11 +40,17 @@ pub async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    #[cfg(unix)]
     let result = tokio::select! {
         result = run() => result,
         signal = tokio::signal::ctrl_c() => signal.context("Handle Ctrl+C").and_then(|()| Err(anyhow::anyhow!("Cancelled"))),
         _ = terminate.recv() => Err(anyhow::anyhow!("Terminated")),
         _ = hangup.recv() => Err(anyhow::anyhow!("Terminal closed")),
+    };
+    #[cfg(windows)]
+    let result = tokio::select! {
+        result = run() => result,
+        signal = tokio::signal::ctrl_c() => signal.context("Handle Ctrl+C").and_then(|()| Err(anyhow::anyhow!("Cancelled"))),
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

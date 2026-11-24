@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use poulygon::input::Device;
 use semantic_input::{ActionPhase, MovementButtons};
 use std::time::Duration;
@@ -20,22 +22,29 @@ pub struct Input {
 
 impl Input {
     pub fn open() -> Result<Self> {
-        let mut paths = std::collections::BTreeSet::new();
-        for entry in
-            std::fs::read_dir("/dev/input/by-path").context("Find console input devices")?
-        {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.ends_with("event-kbd") || name.ends_with("event-mouse") {
-                paths.insert(entry.path().canonicalize()?);
+        #[cfg(unix)]
+        let devices = {
+            let mut paths = std::collections::BTreeSet::new();
+            for entry in
+                std::fs::read_dir("/dev/input/by-path").context("Find console input devices")?
+            {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with("event-kbd") || name.ends_with("event-mouse") {
+                    paths.insert(entry.path().canonicalize()?);
+                }
             }
-        }
-        ensure!(
-            !paths.is_empty(),
-            "No console keyboard or pointer was found"
-        );
-        let devices = paths.iter().map(|path| Device::open(path).with_context(|| format!("Open {}; grant the logged-in user device access, do not run the game as root", path.display()))).collect::<Result<Vec<_>>>()?;
+            ensure!(
+                !paths.is_empty(),
+                "No console keyboard or pointer was found"
+            );
+            let devices = paths.iter().map(|path| Device::open(path).with_context(|| format!("Open {}; grant the logged-in user device access, do not run the game as root", path.display()))).collect::<Result<Vec<_>>>()?;
+            devices
+        };
+        #[cfg(windows)]
+        let devices =
+            vec![Device::open(std::path::Path::new("window")).context("Open window input")?];
         Ok(Self {
             devices,
             previous: [false; 3],

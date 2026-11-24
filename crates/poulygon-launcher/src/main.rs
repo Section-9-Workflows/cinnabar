@@ -1,24 +1,24 @@
 //! Console launcher for the Linux Poulygon port.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod app;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod core;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod play;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod setup;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() -> std::process::ExitCode {
     app::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
     let _ = writeln!(
         std::io::stderr(),
-        "The Poulygon Realm launcher requires Linux."
+        "The Poulygon Realm launcher requires Linux or Windows."
     );
     std::process::ExitCode::FAILURE
 }
