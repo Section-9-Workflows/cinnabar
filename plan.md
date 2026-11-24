@@ -28,7 +28,11 @@ Poulygon cube on a GeForce 310M. The game client and resource compiler cross-com
 on Depot with a Windows 7 Rust standard library and the documented compatibility
 patches. A live Realm join reached 60 FPS with observer movement on that GPU.
 Terrain, HUD and observer movement were confirmed on the live display.
-Manual controls and the fullscreen, level-gaze update still need visual validation.
+Fullscreen and the level observer gaze were confirmed in live use.
+The native loop retires unsupported sound, particle, camera and shape events so
+they cannot consume all world-ingress credit. It advances remote actors on the
+existing physics clock. These effects are still not presented by this host;
+streaming progress and omitted event counts are logged for live validation.
 See [Windows build notes](tools/poulygon/windows/README.md).
 
 The native console host now signs in, joins a real Bedrock server, applies world

@@ -32,6 +32,7 @@ pub fn run(
     let mut sequence = 0;
     let mut previous = started;
     let mut report = started;
+    let mut omitted_effects = [0_u64; 4];
     while !stopped.load(Ordering::Acquire) {
         core.check_running()?;
         let now = Instant::now();
@@ -297,6 +298,7 @@ pub fn run(
                         .queue_local_hotbar_selection(slot, mode);
                 }
             }
+            let previous_tick = game.movement.ticker.completed_tick();
             game.position = game.movement.advance(
                 &mut game.stream,
                 &resources.collisions,
@@ -308,12 +310,50 @@ pub fn run(
                 started.elapsed(),
                 game.playing,
             )?;
+            let ticks = game
+                .movement
+                .ticker
+                .completed_tick()
+                .saturating_sub(previous_tick);
+            game.stream
+                .advance_actor_interpolation_frame(ticks.try_into().unwrap_or(u32::MAX));
+            // Unsupported presentation events still own admission credit until consumed.
+            omitted_effects[0] += game.stream.take_committed_audio().len() as u64;
+            omitted_effects[1] += game.stream.take_committed_particles().len() as u64;
+            omitted_effects[2] += game.stream.take_committed_camera().len() as u64;
+            while game.stream.pop_primitive_shapes().is_some() {
+                omitted_effects[3] += 1;
+            }
             game.requests(network)?;
             if now.duration_since(report) >= Duration::from_secs(5) {
                 let fps = (game.frames_presented - game.reported_frames) as f64
                     / now.duration_since(report).as_secs_f64();
                 game.reported_frames = game.frames_presented;
                 report = now;
+                let stats = game.stream.stats();
+                let head = pending.front().map(|event| match event {
+                    WorldIngress::Event(event) => event.sequence.get(),
+                    WorldIngress::LevelChunk { sequence, .. }
+                    | WorldIngress::FastTransferBarrier { sequence, .. } => sequence.get(),
+                });
+                tracing::info!(
+                    committed = game.stream.committed_sequence(),
+                    received = network.world_events_mut().len(),
+                    retained = pending.len(),
+                    ?head,
+                    footprint = ?head.map(|sequence| game.stream.retained_ingress_footprint(sequence)),
+                    admission = game.stream.remaining_admission_capacity(),
+                    light_admission = game.stream.light_admission_capacity(),
+                    radius = ?stats.received_radius_chunks,
+                    publisher_radius = ?stats.publisher_radius_chunks,
+                    retained_commits = game.stream.authority().retained_commit_count(),
+                    omitted_audio = omitted_effects[0],
+                    omitted_particles = omitted_effects[1],
+                    omitted_camera = omitted_effects[2],
+                    omitted_shapes = omitted_effects[3],
+                    stages = ?stats.publication_stages,
+                    "Terrain streaming progress"
+                );
                 writeln!(
                     std::io::stderr(),
                     "World: committed {}, terrain publications {}, requests {}, presented frames {}, {fps:.1} FPS, terrain {:.1} MiB, columns {}",
