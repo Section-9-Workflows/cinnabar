@@ -166,11 +166,12 @@ impl Observer {
             self.status = "Explorer: recovering route after position change | O manual".into();
             return;
         }
+        // Looking below a nearby waypoint makes pitch oscillate at every step.
         let facing = steer(
             input,
             rotation,
             eye,
-            [next[0], eye[1] - 0.2, next[2]],
+            [next[0], eye[1], next[2]],
             delta,
         );
         let mut action = "turning";

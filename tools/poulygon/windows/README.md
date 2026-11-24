@@ -29,9 +29,9 @@ Run `poulygon-realms.exe setup` to prepare the game resources, then `login`
 and `list`. Use `select "Realm name"` followed by `observe` to enter a Realm.
 `play <address>` connects to a server with manual controls.
 
-The game opens a fixed-size window. WASD moves, the arrow keys look around,
+The game opens fullscreen at the desktop resolution. WASD moves, the arrow keys look around,
 and clicking the window captures relative mouse motion. Alt+Tab releases the
-mouse. Escape or the window's Close button exits. Credentials and logs stay
+mouse. Escape or Alt+F4 exits. Credentials and logs stay
 under the current user's Local AppData directory, in `Poulygon\realms`.
 
 ## Compatibility sources
