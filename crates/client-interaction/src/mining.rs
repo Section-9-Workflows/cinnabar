@@ -30,31 +30,7 @@ pub fn verified_selection(
 pub fn hand_interaction_selection(
     player_runtime: &client_state::PlayerRuntime,
 ) -> Option<FrozenMiningSelection> {
-    let selected = player_runtime
-        .inventory
-        .selected_backing_stack_snapshot(player_runtime.facts.player_game_mode())?;
-    if player_runtime
-        .inventory
-        .pending_hotbar_selection()
-        .is_some()
-        || player_runtime
-            .inventory
-            .ledger()
-            .slot_backing_transport_pending(selected.slot)
-    {
-        return None;
-    }
-    let stack = match selected.state {
-        PlayerInventorySlot::Unknown | PlayerInventorySlot::Empty => {
-            protocol::NetworkItemStack::empty()
-        }
-        PlayerInventorySlot::Present(stack) => stack.clone(),
-    };
-    let item = VerifiedNetworkItemStack::try_new(stack.clone(), stack.nbt_digest).ok()?;
-    Some(FrozenMiningSelection {
-        slot: selected.slot,
-        item,
-    })
+    gameplay::mining::hand_interaction_selection(player_runtime)
 }
 
 #[cfg(test)]

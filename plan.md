@@ -33,6 +33,17 @@ The native loop retires unsupported sound, particle, camera and shape events so
 they cannot consume all world-ingress credit. It advances remote actors on the
 existing physics clock. These effects are still not presented by this host;
 streaming progress and omitted event counts are logged for live validation.
+Death now withholds movement until the server's respawn handshake completes.
+Observer mode requests recovery automatically; manual mode exposes R to respawn,
+with hardcore restrictions preserved. Health and food use their declared display scale.
+The observer favors escape routes around known hostile mobs. After server damage,
+it may strike a nearby hostile while retreating, using shared melee hit picking,
+inventory authority and packet admission. It never targets players or passive mobs;
+neutral and unknown custom mobs remain unsupported for retaliation. Creepers are
+avoided without stopping to fight. Healing, equipment choice and broader survival
+planning are unfinished. A live Realm rejoin began at zero health, completed the
+respawn handshake and recovered to 20/20 with observer movement. Defensive-combat
+acceptance and prolonged survival remain pending.
 See [Windows build notes](tools/poulygon/windows/README.md).
 
 The native console host now signs in, joins a real Bedrock server, applies world

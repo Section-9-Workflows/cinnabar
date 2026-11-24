@@ -1,3 +1,4 @@
+mod defense;
 use anyhow::{Result, ensure};
 use chunk_pipeline::WorldStream;
 use client_session::NetworkHandle;
@@ -12,6 +13,12 @@ pub struct Movement {
     speed: LocalMovementSpeedAuthority,
     locomotion: LocomotionState,
     equipment: held_equipment::HeldEquipmentSchedule,
+    melee: gameplay::melee::MeleeRuntime,
+    swings: gameplay::melee::SwingTracker,
+    mining: gameplay::survival_mining::SurvivalMiningRuntime,
+    attack_after: Duration,
+    respawn_search: bool,
+    respawn_completion: bool,
 }
 
 impl Movement {
@@ -55,6 +62,12 @@ impl Movement {
             speed,
             locomotion: Default::default(),
             equipment: Default::default(),
+            melee: Default::default(),
+            swings: Default::default(),
+            mining: Default::default(),
+            attack_after: Duration::ZERO,
+            respawn_search: false,
+            respawn_completion: false,
         })
     }
 
@@ -69,6 +82,7 @@ impl Movement {
         delta: Duration,
         elapsed: Duration,
         playing: bool,
+        defense_target: Option<u64>,
     ) -> Result<[f32; 3]> {
         let controls = stream.take_committed_controls();
         let registry = collisions.registry(stream.network_id_mode());
@@ -92,6 +106,30 @@ impl Movement {
         }
         for control in controls {
             match control {
+                CommittedControlEvent::LocalDeath { .. } => {
+                    if !self.respawn_search {
+                        self.ticker.begin_respawn_search(&mut self.physics);
+                        self.locomotion.reset();
+                    }
+                    self.respawn_search = true;
+                    self.respawn_completion = false;
+                    continue;
+                }
+                CommittedControlEvent::Respawn { respawn, .. } => {
+                    if respawn.searching_for_spawn() {
+                        if !self.respawn_search {
+                            self.ticker.begin_respawn_search(&mut self.physics);
+                            self.locomotion.reset();
+                        }
+                        self.respawn_search = true;
+                        self.respawn_completion = false;
+                        continue;
+                    }
+                    if respawn.ready_to_spawn() {
+                        self.respawn_search = false;
+                        self.respawn_completion = true;
+                    }
+                }
                 CommittedControlEvent::NetworkStackLatency { creation_time, .. } => {
                     network
                         .send_latency_reply(creation_time)
@@ -150,6 +188,28 @@ impl Movement {
                 _ => {}
             }
         }
+        if self.respawn_completion {
+            match network.send_movement_packet(protocol::respawn_ready_packet(
+                stream.local_player_runtime_id(),
+            )) {
+                Ok(()) => {
+                    self.respawn_completion = false;
+                    tracing::info!("Respawn completion queued before movement");
+                }
+                Err(client_session::PacketSendError::Full(_)) => {}
+                Err(error) => anyhow::bail!("Respawn completion: {error:?}"),
+            }
+        }
+        let playing = playing && !self.respawn_search && !self.respawn_completion;
+        self.defend(
+            stream,
+            &world,
+            player,
+            network,
+            defense_target.filter(|_| playing),
+            elapsed,
+        );
+        let input = input.filter(|_| playing);
         if let Some(input) = input {
             rotation[0] = (rotation[0] + input.look[1]).clamp(-90.0, 90.0);
             rotation[1] = wire_yaw(rotation[1] + input.look[0]);

@@ -1,5 +1,6 @@
 //! Console ownership for a real Bedrock session.
 mod input;
+mod life;
 mod movement;
 mod observer;
 mod overlay;

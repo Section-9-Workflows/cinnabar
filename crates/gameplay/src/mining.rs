@@ -172,3 +172,35 @@ mod reach_tests {
         }
     }
 }
+
+/// Freezes the held backing stack for hand actions, deferring unsent inventory changes.
+pub fn hand_interaction_selection(
+    player_runtime: &player_state::PlayerState,
+) -> Option<FrozenMiningSelection> {
+    use inventory::inventory_ledger::PlayerInventorySlot;
+    let selected = player_runtime
+        .inventory
+        .selected_backing_stack_snapshot(player_runtime.facts.player_game_mode())?;
+    if player_runtime
+        .inventory
+        .pending_hotbar_selection()
+        .is_some()
+        || player_runtime
+            .inventory
+            .ledger()
+            .slot_backing_transport_pending(selected.slot)
+    {
+        return None;
+    }
+    let stack = match selected.state {
+        PlayerInventorySlot::Unknown | PlayerInventorySlot::Empty => {
+            protocol::NetworkItemStack::empty()
+        }
+        PlayerInventorySlot::Present(stack) => stack.clone(),
+    };
+    let item = VerifiedNetworkItemStack::try_new(stack.clone(), stack.nbt_digest).ok()?;
+    Some(FrozenMiningSelection {
+        slot: selected.slot,
+        item,
+    })
+}

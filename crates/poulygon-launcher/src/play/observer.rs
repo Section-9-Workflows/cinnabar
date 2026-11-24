@@ -1,15 +1,20 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
 mod navigation;
+mod survival;
 use super::input::Input;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use semantic_input::{ActionPhase, MovementButtons};
 use std::time::Duration;
+pub(super) use survival::hostile;
 
 pub struct Observer {
     pub enabled: bool,
     pub status: String,
     pub target: Option<i64>,
+    pub defense_target: Option<u64>,
+    survival: survival::Survival,
+    escaping: bool,
     next_target: Duration,
     dimension: Option<i32>,
     jumping: bool,
@@ -29,6 +34,9 @@ impl Observer {
             enabled,
             status: String::new(),
             target: None,
+            defense_target: None,
+            survival: Default::default(),
+            escaping: false,
             next_target: Duration::ZERO,
             dimension: None,
             jumping: false,
@@ -53,7 +61,9 @@ impl Observer {
         rotation: [f32; 2],
         elapsed: Duration,
         delta: Duration,
+        health: Option<f32>,
     ) {
+        self.defense_target = None;
         input.movement = [0.; 2];
         input.look = [0.; 2];
         input.buttons = MovementButtons::default();
@@ -105,7 +115,15 @@ impl Observer {
             self.next_target = elapsed + Duration::from_secs(40);
         }
         let target = players.iter().find(|a| Some(a.unique_id) == self.target);
-        let goal = target.map(|a| a.position);
+        let escape = self.survival.update(stream, feet, health, elapsed);
+        if self.escaping != escape.is_some() || escape.as_ref().is_some_and(|e| e.changed) {
+            self.navigation.clear_route();
+        }
+        self.escaping = escape.is_some();
+        let goal = escape
+            .as_ref()
+            .map(|e| e.goal)
+            .or_else(|| target.map(|a| a.position));
         let name = target
             .and_then(|a| stream.authority().actor_display_name(a.unique_id))
             .map(|n| crate::app::terminal(&n))
@@ -121,7 +139,7 @@ impl Observer {
                 self.navigation.clear_route();
             }
         }
-        if let Some(goal) = goal {
+        if let Some(goal) = goal.filter(|_| escape.is_none()) {
             let distance = (goal[0] - eye[0]).hypot(goal[2] - eye[2]);
             if distance < 4.5 && (goal[1] - eye[1]).abs() < 3. {
                 self.navigation.clear_route();
@@ -148,7 +166,18 @@ impl Observer {
             } else {
                 "waiting for walkable terrain"
             };
-            self.status = format!("Explorer: {action} | O manual");
+            self.status = if escape.is_some() {
+                format!("Survival: {action} to escape | O manual")
+            } else {
+                format!("Explorer: {action} | O manual")
+            };
+            if let Some(threat) = escape.as_ref().filter(|e| e.defend) {
+                let mut aim = threat.position;
+                aim[1] += 1.0;
+                if steer(input, rotation, eye, aim, delta) {
+                    self.defense_target = Some(threat.threat);
+                }
+            }
             return;
         };
         let distance = (next[0] - feet[0]).hypot(next[2] - feet[2]);
@@ -167,13 +196,7 @@ impl Observer {
             return;
         }
         // Looking below a nearby waypoint makes pitch oscillate at every step.
-        let facing = steer(
-            input,
-            rotation,
-            eye,
-            [next[0], eye[1], next[2]],
-            delta,
-        );
+        let facing = steer(input, rotation, eye, [next[0], eye[1], next[2]], delta);
         let mut action = "turning";
         if facing {
             let airborne_jump = elapsed < self.jump_until;
@@ -206,7 +229,38 @@ impl Observer {
                 action = "recovering";
             }
         }
-        self.status = if self.target.is_some() {
+        if let Some(threat) = &escape {
+            if threat.defend {
+                let mut aim = threat.position;
+                aim[1] += 1.0;
+                if steer(input, rotation, eye, aim, delta) {
+                    self.defense_target = Some(threat.threat);
+                }
+                if navigation::passage(&world, feet, next) == Some(false) {
+                    let dx = next[0] - feet[0];
+                    let dz = next[2] - feet[2];
+                    let length = dx.hypot(dz).max(0.1);
+                    let (sy, cy) = rotation[1].to_radians().sin_cos();
+                    input.movement = [(dx * cy + dz * sy) / length, (-dx * sy + dz * cy) / length];
+                    input.buttons.left = input.movement[0] < -0.1;
+                    input.buttons.right = input.movement[0] > 0.1;
+                    input.buttons.forward = input.movement[1] > 0.1;
+                    input.buttons.backward = input.movement[1] < -0.1;
+                }
+            } else if input.buttons.forward {
+                input.sprint = ActionPhase {
+                    held: true,
+                    ..Default::default()
+                };
+            }
+        }
+        self.status = if escape.is_some() {
+            if self.defense_target.is_some() {
+                "Survival: defending while retreating | O manual".into()
+            } else {
+                format!("Survival: {action} away from hostile mob | O manual")
+            }
+        } else if self.target.is_some() {
             format!("Observer: {action} toward {name} | O manual")
         } else {
             format!(

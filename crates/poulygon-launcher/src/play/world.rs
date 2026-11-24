@@ -157,6 +157,7 @@ pub fn run(
                         frame: None,
                         input: None,
                         observer: super::observer::Observer::new(observe),
+                        life: Default::default(),
                         playing: false,
                         frames_presented: 0,
                         reported_frames: 0,
@@ -262,7 +263,17 @@ pub fn run(
                 }
             }
             game.console_input(network, started.elapsed().as_millis() as u64)?;
-            if game.observer.enabled && game.playing && !game.ui.chat_focused() {
+            if game.life.update(
+                &game.ui,
+                game.observer.enabled,
+                game.stream.local_player_runtime_id(),
+                network,
+                started.elapsed(),
+            )? {
+                game.observer = super::observer::Observer::new(game.observer.enabled);
+            }
+            let alive = !game.life.dead();
+            if game.observer.enabled && game.playing && alive && !game.ui.chat_focused() {
                 if let Some(input) = &mut game.input {
                     game.observer.update(
                         &game.stream,
@@ -273,6 +284,10 @@ pub fn run(
                         game.rotation,
                         started.elapsed(),
                         delta,
+                        game.ui
+                            .hud()
+                            .health()
+                            .map(|h| f32::from(h.current()) / f32::from(h.scale())),
                     );
                 }
             }
@@ -304,11 +319,16 @@ pub fn run(
                 &resources.collisions,
                 &mut game.player,
                 network,
-                game.input.as_ref(),
+                (alive && !game.ui.chat_focused())
+                    .then_some(game.input.as_ref())
+                    .flatten(),
                 &mut game.rotation,
                 delta,
                 started.elapsed(),
-                game.playing,
+                game.playing && alive,
+                (game.observer.enabled && !game.ui.chat_focused())
+                    .then_some(game.observer.defense_target)
+                    .flatten(),
             )?;
             let ticks = game
                 .movement
@@ -352,6 +372,9 @@ pub fn run(
                     omitted_camera = omitted_effects[2],
                     omitted_shapes = omitted_effects[3],
                     stages = ?stats.publication_stages,
+                    health = ?game.ui.hud().health().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
+                    alive = ?game.ui.local_player_alive(),
+                    respawn_ready = game.ui.local_player_respawn_ready(),
                     "Terrain streaming progress"
                 );
                 writeln!(
@@ -419,6 +442,7 @@ struct Game {
     input: Option<super::input::Input>,
     observer: super::observer::Observer,
     movement: super::movement::Movement,
+    life: super::life::Life,
     playing: bool,
     frames_presented: u64,
     reported_frames: u64,
@@ -572,6 +596,9 @@ impl Game {
                         self.observer.enabled = !self.observer.enabled;
                         tracing::info!(enabled = self.observer.enabled, "Observer toggled");
                     }
+                    if (byte == b'r' || byte == b'R') && self.life.dead() {
+                        self.life.manual_respawn = true;
+                    }
                     if byte == b't' || byte == b'T' || byte == b'/' {
                         self.ui.open_chat(&mut self.player);
                         if byte == b'/' {
@@ -686,13 +713,25 @@ impl Game {
             .ui
             .hud()
             .health()
-            .map(|v| format!("{}/{}", v.current(), v.maximum()))
+            .map(|v| {
+                format!(
+                    "{}/{}",
+                    f32::from(v.current()) / f32::from(v.scale()),
+                    f32::from(v.maximum()) / f32::from(v.scale())
+                )
+            })
             .unwrap_or_else(|| "?".into());
         let hunger = self
             .ui
             .hud()
             .hunger()
-            .map(|v| format!("{}/{}", v.current(), v.maximum()))
+            .map(|v| {
+                format!(
+                    "{}/{}",
+                    f32::from(v.current()) / f32::from(v.scale()),
+                    f32::from(v.maximum()) / f32::from(v.scale())
+                )
+            })
             .unwrap_or_else(|| "?".into());
         let slot = self
             .player
@@ -703,7 +742,9 @@ impl Game {
         let mut lines = vec![format!(
             "HP {health}  Food {hunger}  Slot {slot} | O observer  T chat  Esc leave"
         )];
-        if self.observer.enabled {
+        if self.life.dead() {
+            lines.push(self.life.status(&self.ui));
+        } else if self.observer.enabled {
             lines.push(self.observer.status.clone());
         }
         for message in self
