@@ -1,0 +1,507 @@
+//! A small hillside refuge uses native mining and door placement.
+use super::super::observer::navigation;
+use super::{Gear, door, equip, items, select_tool, terrain};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use std::time::Duration;
+
+const ROOM_DEPTH: i32 = 2;
+
+pub(super) struct Shelter {
+    pub dimension: i32,
+    pub(super) mouth: [i32; 3],
+    pub(super) cavity: Vec<[i32; 3]>,
+    pub(super) rooms_planned: usize,
+    pub(super) exit: Option<([i32; 3], [i32; 3])>,
+    inward: [i32; 2],
+    last_block: Option<[i32; 3]>,
+    progress_at: Duration,
+}
+
+fn soil(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:dirt" | "minecraft:grass_block" | "minecraft:grass" | "minecraft:coarse_dirt"
+    )
+}
+
+impl Shelter {
+    fn loaded(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+        self.dimension == stream.current_dimension()
+            && (0..=3).all(|d| {
+                (-1..=1).all(|a| {
+                    (-1..=2).all(|h| {
+                        terrain::identifier(stream, collisions, self.cell(d, h, a)).is_some()
+                    })
+                })
+            })
+    }
+
+    fn room_clear(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+        (0..ROOM_DEPTH).all(|d| {
+            (0..2).all(|h| {
+                let id = terrain::identifier(stream, collisions, self.cell(d, h, 0));
+                id == Some("minecraft:air") || (d == 0 && id.is_some_and(door))
+            })
+        })
+    }
+    pub fn resume(&mut self) {
+        self.last_block = None;
+    }
+
+    pub(super) fn cell(&self, depth: i32, height: i32, across: i32) -> [i32; 3] {
+        [
+            self.mouth[0] + depth * self.inward[0] - across * self.inward[1],
+            self.mouth[1] + height,
+            self.mouth[2] + depth * self.inward[1] + across * self.inward[0],
+        ]
+    }
+
+    pub(super) fn center(&self) -> [f32; 3] {
+        let p = self.cell(ROOM_DEPTH - 1, 0, 0);
+        [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]
+    }
+
+    pub fn has_door(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+        terrain::identifier(stream, collisions, self.mouth).is_some_and(door)
+    }
+
+    fn door_open(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> Option<bool> {
+        open_bit(stream, collisions, self.mouth)
+    }
+
+    fn intact_shell(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+        if !self.cavity.is_empty() {
+            return self.safe_cavity(stream, collisions, &self.cavity);
+        }
+        for depth in 0..=3 {
+            for across in -1..=1 {
+                for height in -1..=2 {
+                    if depth < 3 && across == 0 && (0..=1).contains(&height) {
+                        continue;
+                    }
+                    if !terrain::identifier(stream, collisions, self.cell(depth, height, across))
+                        .is_some_and(terrain::natural_solid)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn near_shell(&self, p: [i32; 3]) -> bool {
+        self.cavity
+            .iter()
+            .chain(std::iter::once(&self.mouth))
+            .any(|q| {
+                (p[0] - q[0]).abs() <= 2 && (p[1] - q[1]).abs() <= 3 && (p[2] - q[2]).abs() <= 2
+            })
+    }
+
+    pub(super) fn safe_cavity(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        extension: &[[i32; 3]],
+    ) -> bool {
+        let mut cavity: std::collections::HashSet<_> = extension.iter().copied().collect();
+        for d in 0..ROOM_DEPTH {
+            for h in 0..2 {
+                cavity.insert(self.cell(d, h, 0));
+            }
+        }
+        let mut openings = vec![self.cell(-1, 0, 0), self.cell(-1, 1, 0)];
+        if let Some((_, outside)) = self.exit {
+            openings.push(outside);
+            openings.push([outside[0], outside[1] + 1, outside[2]]);
+        }
+        for p in &cavity {
+            for v in [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ] {
+                let q = [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
+                if cavity.contains(&q) || openings.contains(&q) {
+                    continue;
+                }
+                if !terrain::identifier(stream, collisions, q).is_some_and(terrain::natural_solid) {
+                    return false;
+                }
+            }
+            let Some(id) = terrain::identifier(stream, collisions, *p) else {
+                return false;
+            };
+            // Existing furnishings belong to already planned interior cells only.
+            if !terrain::natural_solid(id)
+                && id != "minecraft:air"
+                && !door(id)
+                && !self.cavity.contains(p)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find(
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        rejected: &[([i32; 3], Duration)],
+    ) -> Option<Self> {
+        let base = feet.map(|v| v.floor() as i32);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let mut best = None;
+        let mut best_score = f32::INFINITY;
+        let mut shells = 0;
+        let mut approaches = 0;
+        for x in -12..=12 {
+            for z in -12..=12 {
+                for y in -2..=2 {
+                    let mouth = [base[0] + x, base[1] + y, base[2] + z];
+                    if rejected.iter().any(|(p, until)| {
+                        *until > now && (p[0] - mouth[0]).abs() <= 3 && (p[2] - mouth[2]).abs() <= 3
+                    }) {
+                        continue;
+                    }
+                    let score = (x * x + z * z + 9 * y * y) as f32;
+                    if score >= best_score
+                        || !terrain::identifier(stream, collisions, mouth)
+                            .is_some_and(terrain::natural_solid)
+                    {
+                        continue;
+                    }
+                    let near_actor = stream.authority().remote_actors().any(|a| {
+                        let distance = (a.position[0] - mouth[0] as f32)
+                            .hypot(a.position[2] - mouth[2] as f32);
+                        distance < 12.
+                            && (a.position[1] - mouth[1] as f32).abs() < 6.
+                            && (super::super::observer::hostile(a)
+                                || matches!(a.kind, protocol::ActorKind::Player { .. }))
+                    });
+                    if near_actor {
+                        continue;
+                    }
+                    for inward in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                        let site = Self {
+                            dimension: stream.current_dimension(),
+                            mouth,
+                            inward,
+                            cavity: Vec::new(),
+                            rooms_planned: 0,
+                            exit: None,
+                            last_block: None,
+                            progress_at: now,
+                        };
+                        if !site.intact_shell(stream, collisions) {
+                            continue;
+                        }
+                        shells += 1;
+                        let mut excavation = 0;
+                        let tunnel = (0..ROOM_DEPTH).all(|d| {
+                            (0..2).all(|h| {
+                                terrain::identifier(stream, collisions, site.cell(d, h, 0))
+                                    .is_some_and(|id| {
+                                        excavation += if id == "minecraft:air" {
+                                            0
+                                        } else if soil(id) {
+                                            1
+                                        } else {
+                                            8
+                                        };
+                                        id == "minecraft:air" || terrain::natural_solid(id)
+                                    })
+                            })
+                        });
+                        let outer = site.cell(-2, 0, 0).map(|v| v as f32);
+                        let inner = site.cell(-1, 0, 0).map(|v| v as f32);
+                        let outer = [outer[0] + 0.5, outer[1], outer[2] + 0.5];
+                        let inner = [inner[0] + 0.5, inner[1], inner[2] + 0.5];
+                        let approach = navigation::standing(&world, outer[0], outer[2], outer[1])
+                            .is_some_and(|p| (p[1] - outer[1]).abs() < 0.1)
+                            && navigation::passage(&world, outer, inner) == Some(false);
+                        if !tunnel || !approach {
+                            continue;
+                        }
+                        approaches += 1;
+                        // Avoid excavation beside structures, including a buried wall beyond the chosen room.
+                        let natural = (-3..=4).all(|d| {
+                            (-3..=3).all(|a| {
+                                (-1..=4).all(|h| {
+                                    terrain::identifier(stream, collisions, site.cell(d, h, a))
+                                        .is_some_and(|id| {
+                                            terrain::natural_solid(id)
+                                                || id == "minecraft:air"
+                                                || id.ends_with("_leaves")
+                                                || id.ends_with("_log")
+                                                || matches!(
+                                                    id,
+                                                    "minecraft:short_grass"
+                                                        | "minecraft:tallgrass"
+                                                        | "minecraft:tall_grass"
+                                                        | "minecraft:fern"
+                                                        | "minecraft:leaf_litter"
+                                                )
+                                        })
+                                })
+                            })
+                        });
+                        let score = score + excavation as f32 * 4.;
+                        if natural && score < best_score {
+                            best_score = score;
+                            best = Some(site);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            shells,
+            approaches,
+            selected = best.is_some(),
+            "Shelter site search"
+        );
+        best
+    }
+}
+
+impl Gear {
+    pub(super) fn can_secure_refuge(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+    ) -> bool {
+        self.shelter.as_ref().is_some_and(|s| {
+            s.dimension == stream.current_dimension()
+                && s.intact_shell(stream, collisions)
+                && s.room_clear(stream, collisions)
+                && (s.has_door(stream, collisions) || items(player).any(|(_, id, _)| door(id)))
+        })
+    }
+
+    pub(super) fn refuge_ready(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        self.shelter.as_ref().is_some_and(|s| {
+            s.dimension == stream.current_dimension()
+                && s.intact_shell(stream, collisions)
+                && s.room_clear(stream, collisions)
+                && s.has_door(stream, collisions)
+        })
+    }
+    pub(super) fn restore_shelter(&mut self, value: &serde_json::Value) {
+        let (Ok(mouth), Ok(inward), Some(dimension)) = (
+            serde_json::from_value::<[i32; 3]>(value["mouth"].clone()),
+            serde_json::from_value::<[i32; 2]>(value["inward"].clone()),
+            value["dimension"]
+                .as_i64()
+                .and_then(|d| i32::try_from(d).ok()),
+        ) else {
+            return;
+        };
+        if ![[1, 0], [-1, 0], [0, 1], [0, -1]].contains(&inward)
+            || mouth.iter().any(|v| v.unsigned_abs() > 30_000_000)
+        {
+            return;
+        }
+        self.shelter = Some(Shelter {
+            cavity: serde_json::from_value(value["cavity"].clone()).unwrap_or_default(),
+            exit: serde_json::from_value(value["exit"].clone()).unwrap_or_default(),
+            rooms_planned: value["rooms_planned"].as_u64().unwrap_or(0).min(3) as usize,
+            dimension,
+            mouth,
+            inward,
+            last_block: None,
+            progress_at: Duration::ZERO,
+        });
+    }
+
+    pub fn site_snapshot(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> serde_json::Value {
+        let Some(site) = &self.shelter else {
+            return serde_json::Value::Null;
+        };
+        let current = site.dimension == stream.current_dimension();
+        let cells: Vec<_> = (0..ROOM_DEPTH).flat_map(|d| (0..2).map(move |h| (d,h))).map(|(d,h)| {
+            let p = site.cell(d,h,0);
+            let id = current.then(|| terrain::identifier(stream,collisions,p)).flatten();
+            serde_json::json!({"position":p,"block":id,"clear":id.map(|id| id == "minecraft:air" || (d==0 && door(id)))})
+        }).collect();
+        let clear = cells.iter().filter(|v| v["clear"] == true).count();
+        let known = cells.iter().filter(|v| !v["block"].is_null()).count();
+        let required = cells.len();
+        let shell = current && site.intact_shell(stream, collisions);
+        let has_door = current && site.has_door(stream, collisions);
+        let open = if current {
+            site.door_open(stream, collisions)
+        } else {
+            None
+        };
+        serde_json::json!({"key":super::super::progress::location(site.dimension,site.mouth),
+            "dimension":site.dimension,"mouth":site.mouth,"inward":site.inward,
+            "cavity":site.cavity,"rooms_planned":site.rooms_planned,"exit":site.exit,
+            "cells":cells,"clear_cells":clear,"required_cells":required,"known_cells":known,
+            "shell_verified":shell,"door_present":has_door,"door_open":open,
+            "complete":known==required && clear==required && shell && has_door && open==Some(false)})
+    }
+
+    pub(super) fn build_shelter(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.shelter.is_none() && now >= self.shelter_search {
+            self.shelter_search = now + Duration::from_secs(5);
+            self.shelter = Shelter::find(stream, collisions, feet, now, &self.rejected);
+            if let Some(site) = &self.shelter {
+                tracing::info!(mouth=?site.mouth, inward=?site.inward, "Selected dry hillside shelter with level approach and solid shell");
+            }
+        }
+        let Some(site) = &mut self.shelter else {
+            select_tool(player, "_sword");
+            self.note("Exploring for a safe hillside shelter");
+            return;
+        };
+        if !site.loaded(stream, collisions) {
+            let approach = site.cell(-2, 0, 0);
+            self.goal = Some([
+                approach[0] as f32 + 0.5,
+                approach[1] as f32,
+                approach[2] as f32 + 0.5,
+            ]);
+            self.note("Returning to the remembered shelter to load and check its terrain");
+            return;
+        }
+        if !site.intact_shell(stream, collisions) {
+            self.events.push(serde_json::json!({"kind":"shelter_invalidated","dimension":site.dimension,"mouth":site.mouth}));
+            self.rejected
+                .push((site.mouth, now + Duration::from_secs(300)));
+            self.shelter = None;
+            self.shelter_search = now + Duration::from_secs(5);
+            self.note("Exploring for another shelter; the previous shell changed");
+            return;
+        }
+        let center = site.center();
+        let inside = (feet[0] - center[0]).hypot(feet[2] - center[2]) < 0.65
+            && (feet[1] - center[1]).abs() < 0.3;
+        let has_door = site.has_door(stream, collisions);
+        let next = (0..ROOM_DEPTH)
+            .flat_map(|depth| [1, 0].map(move |height| (depth, height)))
+            .find_map(|(d, h)| {
+                let p = site.cell(d, h, 0);
+                let id = terrain::identifier(stream, collisions, p);
+                if id == Some("minecraft:air") || (d == 0 && id.is_some_and(door)) {
+                    None
+                } else {
+                    Some((p, id))
+                }
+            });
+        if let Some((target, id)) = next {
+            if !id.is_some_and(terrain::natural_solid) {
+                self.note("Shelter excavation stopped at changed terrain");
+                return;
+            }
+            if site.last_block != Some(target) {
+                site.last_block = Some(target);
+                site.progress_at = now;
+                tracing::info!(?target, "Shelter excavation next block");
+            }
+            if now.saturating_sub(site.progress_at) > Duration::from_secs(45) {
+                self.note("Shelter excavation stalled; G pauses or resumes");
+                return;
+            }
+            select_tool(
+                player,
+                if id.is_some_and(soil) {
+                    "_shovel"
+                } else {
+                    "_pickaxe"
+                },
+            );
+            self.goal = Some(target.map(|v| v as f32 + 0.5));
+            self.mine = Some(target);
+            self.mine_exact = true;
+            self.note("Excavating shelter; preserving floor and roof");
+            return;
+        }
+        self.goal = Some(center);
+        if !inside {
+            if has_door && site.door_open(stream, collisions) == Some(false) {
+                self.use_block = Some((site.mouth, false));
+                self.note("Opening shelter door to return inside");
+            } else {
+                self.note("Moving into shelter before securing entrance");
+            }
+            return;
+        }
+        // The interior cell leaves the doorway clear for the server's two-block door placement.
+        if has_door {
+            match site.door_open(stream, collisions) {
+                Some(true) => {
+                    self.use_block = Some((site.mouth, false));
+                    self.note("Closing shelter door");
+                }
+                Some(false) => {
+                    self.goal = None;
+                    select_tool(player, "_sword");
+                    self.note("Sheltered behind a closed door | O manual");
+                }
+                None => self.note("Waiting for confirmed shelter door state"),
+            }
+            return;
+        }
+        let slot = items(player)
+            .find(|(_, id, _)| door(id))
+            .map(|(slot, _, _)| slot);
+        let Some(slot) = slot else {
+            self.note("Shelter excavated; crafting an entrance door");
+            return;
+        };
+        if equip(player, slot) {
+            self.use_block = Some((site.cell(0, -1, 0), true));
+            self.note("Placing shelter door from inside");
+        } else {
+            self.note("Moving shelter door into the hotbar");
+        }
+    }
+}
+
+pub(super) fn open_bit(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+) -> Option<bool> {
+    let id = terrain::runtime_id(stream, p)?;
+    let value: serde_json::Value =
+        serde_json::from_str(collisions.block_canonical_state(stream.network_id_mode(), id)?)
+            .ok()?;
+    let state = value.get("open_bit")?;
+    let state = state.get("value").unwrap_or(state);
+    state.as_bool().or_else(|| state.as_i64().map(|v| v != 0))
+}

@@ -2,7 +2,7 @@ use super::AudioEngine;
 
 use assets::audio_category::AudioCategory;
 impl AudioEngine {
-    pub(in crate::audio) fn is_category_active(&self, category: AudioCategory) -> bool {
+    pub fn is_category_active(&self, category: AudioCategory) -> bool {
         self.is_playing_category(category)
             || self.queue.iter().any(|request| {
                 self.bank

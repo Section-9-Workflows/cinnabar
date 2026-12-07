@@ -1,6 +1,8 @@
 //! Small native status and chat overlay built from the verified font carrier.
+mod hud;
 use anyhow::{Context, Result};
 use assets::RuntimeFontCatalog;
+pub use hud::{Hud, Slot};
 use poulygon::geometry::{Frame, Quad};
 use std::{collections::HashMap, sync::Arc};
 
@@ -13,7 +15,7 @@ pub struct Overlay {
     font: Arc<RuntimeFontCatalog>,
     glyphs: HashMap<char, Glyph>,
     quads: Vec<Quad>,
-    previous: Option<([u32; 2], Vec<String>)>,
+    previous: Option<([u32; 2], Hud)>,
 }
 
 impl Overlay {
@@ -119,57 +121,6 @@ impl Overlay {
             );
         }
         Ok(&self.glyphs[&ch])
-    }
-
-    pub fn prepare(&mut self, width: u32, height: u32, lines: &[String]) -> Result<()> {
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|(size, text)| *size == [width, height] && text == lines)
-        {
-            return Ok(());
-        }
-        self.quads.clear();
-        let white = [245, 245, 245, 255];
-        let top = height as f32 - 28. * lines.len() as f32 - 28.;
-        self.quads.push(
-            Quad::new(
-                [
-                    [0., top, -0.998],
-                    [width as f32, top, -0.998],
-                    [width as f32, height as f32, -0.998],
-                    [0., height as f32, -0.998],
-                ],
-                [12, 16, 24, 255],
-            )
-            .map_err(anyhow::Error::msg)?,
-        );
-        for (row, line) in lines.iter().enumerate() {
-            let mut x = 18.;
-            let y = height as f32 - 28. * (lines.len() - row) as f32;
-            for ch in line.chars().filter(|c| !c.is_control()) {
-                let glyph = self.glyph(ch)?;
-                let advance = glyph.advance;
-                let runs = glyph.runs.clone();
-                if x + advance >= width as f32 - 18. {
-                    break;
-                }
-                for [gx, gy, w, h] in runs {
-                    self.quads.push(rect(x + gx, y + gy, w, h, white)?);
-                }
-                x += advance;
-            }
-        }
-        let [x, y] = [width as f32 * 0.5, height as f32 * 0.5];
-        self.quads.push(rect(x - 6., y - 1., 12., 2., white)?);
-        self.quads.push(rect(x - 1., y - 6., 2., 12., white)?);
-        tracing::debug!(
-            quads = self.quads.len(),
-            lines = lines.len(),
-            "Native text geometry prepared"
-        );
-        self.previous = Some(([width, height], lines.to_vec()));
-        Ok(())
     }
 
     pub fn append(&self, frame: &mut Frame, width: u32, height: u32) -> Result<()> {

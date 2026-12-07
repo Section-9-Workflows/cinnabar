@@ -106,7 +106,7 @@ mod platform {
             } else {
                 0
             };
-            bevy::log::warn!(
+            tracing::warn!(
                 "audio MMCSS registration failed ({mmcss_error}); thread priority fallback error: {fallback_error}"
             );
         }

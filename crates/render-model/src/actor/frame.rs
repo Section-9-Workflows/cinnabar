@@ -886,7 +886,8 @@ fn outside_clip_plane(corners: &[Vec4; 8], outside: impl Fn(&Vec4) -> bool) -> b
 }
 
 /// Builds finite affine rows, rejecting invalid inputs and overflow during composition.
-fn affine_matrix(transform: RenderBoneTransform, bind_pivot: [f32; 3]) -> Option<[[f32; 4]; 3]> {
+/// Builds the skinning transform about a mesh bone's bind pivot.
+pub fn affine_matrix(transform: RenderBoneTransform, bind_pivot: [f32; 3]) -> Option<[[f32; 4]; 3]> {
     if !transform.is_finite() || bind_pivot.iter().any(|value| !value.is_finite()) {
         return None;
     }

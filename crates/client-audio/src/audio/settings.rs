@@ -1,11 +1,13 @@
 //! Per-category volume sliders and the sound-definition category they gate.
 
+#[cfg(feature = "ecs")]
 use bevy::prelude::Resource;
 
 use assets::audio_category::AudioCategory;
 
 /// Volume sliders in `[0, 1]`; the master slider scales every other category.
-#[derive(Resource, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ecs", derive(Resource))]
 pub struct AudioSettings {
     volumes: [f32; AudioCategory::COUNT],
     /// Skips definitions marked `load_on_low_memory: false`.

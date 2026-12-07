@@ -1,9 +1,22 @@
 //! Admitted sources wait here without advancing until an output transport is ready.
 
 use super::{AudioEngine, VoiceSource};
-use crate::named_audio::AudioDevice;
+use crate::AudioDevice;
 
 impl AudioEngine {
+    /// Advances playback and submits voices through the shared output transport.
+    pub fn output_frame(
+        &mut self,
+        listener: super::Listener,
+        dt: f32,
+        settings: &super::AudioSettings,
+        device: Option<&mut AudioDevice>,
+    ) {
+        self.poll_server();
+        let sources = self.pump(Some(listener), dt, settings);
+        self.submit_sources(sources, device);
+    }
+
     /// Retains live sources during opening; cancellation and voice admission bound the queue.
     /// Ready transports consume each source once; absence or failure drops the remaining sources.
     pub(in crate::audio) fn submit_sources(

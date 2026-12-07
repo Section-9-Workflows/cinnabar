@@ -3,22 +3,18 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use super::block::{HIT_INTERVAL, center};
+pub use super::block::{LocalBlockCue, MiningAudio};
 use bevy::prelude::{Local, Message, MessageReader, MessageWriter, Res, ResMut, Time};
+#[cfg(test)]
 use client_world::ActorStatusNotice;
-use protocol::{ActorKind, ActorStatusKind};
-use sim::PaletteWorld;
+#[cfg(test)]
+use protocol::ActorStatusKind;
 
-use super::{
-    echo::{EchoOrigin, EchoSubject},
-    engine::{AudioEngine, SoundRequest},
-    systems::{ACTOR_ECHO_SECONDS, BLOCK_ECHO_SECONDS, block_lookup, identifier_ref},
-};
+use super::engine::{AudioEngine, SoundRequest};
 
 const PLAYER: &str = assets::facts::VanillaEntity::Player.identifier();
-/// Height fraction of an actor's box standing in for its head attach point.
-const HEAD_HEIGHT_FRACTION: f32 = 0.9;
-/// Seconds between block hit sounds while mining (vanilla 200 ms).
-const HIT_INTERVAL: f32 = 0.2;
 /// Seconds between eating/drinking sounds while an item is in use; needs native measurement.
 const CONSUME_INTERVAL: f32 = 0.25;
 const SECONDS_PER_TICK: f32 = simulation_clock::TICK_DURATION.as_secs_f32();
@@ -31,41 +27,7 @@ pub struct LocalEatingCue {
     pub metadata: u32,
 }
 
-/// A local block interaction the audio runtime should voice before the server confirms it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-pub enum LocalBlockCue {
-    /// A locally completed destroy; preserve its id before prediction replaces it with air.
-    Break {
-        position: [i32; 3],
-        block_runtime_id: i32,
-    },
-}
-
-/// The local player's attack sound, voiced on the frame the attack is sent. Servers send
-/// it only to other players, so no server copy is expected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-pub struct LocalAttackCue {
-    /// The player's level sound event, such as `attack.strong`.
-    pub event: &'static str,
-}
-
-#[derive(Debug, Default)]
-pub struct MiningAudio {
-    target: Option<([i32; 3], Option<String>, Option<String>)>,
-    hit_timer: f32,
-}
-
-/// A predicted block sound with the material captured before the world changes.
-struct BlockSoundCue {
-    event: &'static str,
-    identifier: Option<String>,
-    component_material: Option<String>,
-    cell: [i32; 3],
-}
-
-fn center(cell: [i32; 3]) -> [f32; 3] {
-    cell.map(|axis| axis as f32 + 0.5)
-}
+pub use super::combat::LocalAttackCue;
 
 /// Selects the sound event from the same admitted consumption fact as first-person animation.
 pub fn consume_event(consumption: assets::item_use::ItemConsumption) -> Option<&'static str> {
@@ -87,9 +49,7 @@ pub fn predicts_bites(consumption: assets::item_use::ItemConsumption) -> bool {
     )
 }
 
-/// Voices mining hits and the predicted break of the mined block. Placement has no local sound:
-/// vanilla's client-side `LevelSoundManager::broadcastSoundEvent` returns early, so only the
-/// server's `place` event voices it.
+/// Adapts ECS messages to the shared mining sound runtime.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_block_cues(
     mut cues: MessageReader<LocalBlockCue>,
@@ -100,110 +60,16 @@ pub fn drive_block_cues(
     mut engine: ResMut<AudioEngine>,
     mut mining: Local<MiningAudio>,
 ) {
-    let (Some(stream), Some(collisions)) = (world.stream.as_ref(), collisions) else {
-        cues.clear();
-        *mining = MiningAudio::default();
-        return;
-    };
-    if !engine.has_bank() {
-        cues.clear();
-        return;
-    }
-    let mode = stream.network_id_mode();
-    let lookup = block_lookup(Some(collisions), mode);
-    let palette = PaletteWorld::new(
-        stream.collision_store(),
-        collisions.registry(mode),
-        stream.current_dimension(),
-        Default::default(),
+    super::block::drive_block_cues(
+        cues.read().copied(),
+        time.delta_secs(),
+        world,
+        collisions,
+        survival,
+        &mut engine,
+        &mut mining,
     );
-    let mut requests = Vec::new();
-    for cue in cues.read() {
-        let LocalBlockCue::Break {
-            position,
-            block_runtime_id,
-        } = *cue;
-        let event = "break";
-        let runtime_id = block_runtime_id as u32;
-        requests.push(BlockSoundCue {
-            event,
-            identifier: lookup(runtime_id),
-            component_material: collisions
-                .block_sound_material(mode, runtime_id)
-                .map(str::to_owned),
-            cell: position,
-        });
-    }
-    let target = survival
-        .and_then(|survival| survival.destroying_target())
-        .map(|(cell, _face)| cell);
-    let previous = mining.target.as_ref().map(|(cell, _, _)| *cell);
-    if target != previous {
-        mining.hit_timer = 0.0;
-        mining.target = target.map(|cell| {
-            let runtime_id = palette.primary_runtime_id(cell).ok();
-            let identifier = identifier_ref(&palette, collisions, mode, cell).map(str::to_owned);
-            let component_material = runtime_id
-                .and_then(|runtime_id| collisions.block_sound_material(mode, runtime_id))
-                .map(str::to_owned);
-            (cell, identifier, component_material)
-        });
-    }
-    if let Some(cell) = mining.target.as_ref().map(|(cell, _, _)| *cell) {
-        mining.hit_timer -= time.delta_secs();
-        if mining.hit_timer <= 0.0 {
-            mining.hit_timer = HIT_INTERVAL;
-            let (identifier, component_material) = mining
-                .target
-                .as_ref()
-                .map(|(_, identifier, component_material)| {
-                    (identifier.clone(), component_material.clone())
-                })
-                .unwrap_or_default();
-            requests.push(BlockSoundCue {
-                event: "hit",
-                identifier,
-                component_material,
-                cell,
-            });
-        }
-    }
-    let built: Vec<(&'static str, [i32; 3], SoundRequest)> = {
-        let Some(bank) = engine.bank() else { return };
-        let tables = bank.tables();
-        requests
-            .into_iter()
-            .filter_map(
-                |BlockSoundCue {
-                     event,
-                     identifier,
-                     component_material,
-                     cell,
-                 }| {
-                    let identifier = identifier?;
-                    let material = tables
-                        .material_of_with_component(&identifier, component_material.as_deref());
-                    let route = tables.block(material, event)?;
-                    let request = SoundRequest::new(route.sound)
-                        .with_ranges(route.volume, route.pitch)
-                        .at(center(cell));
-                    Some((event, cell, request))
-                },
-            )
-            .collect()
-    };
-    for (event, cell, request) in built {
-        if event == "hit"
-            || engine.admit_echo(
-                EchoOrigin::Client,
-                event,
-                EchoSubject::Cell(cell),
-                BLOCK_ECHO_SECONDS,
-            )
-        {
-            engine.enqueue(request);
-        }
-    }
+    cues.clear();
 }
 
 #[derive(Debug, Default)]
@@ -345,150 +211,31 @@ pub fn drive_consume_audio(
     }
 }
 
-/// Voices the local player's attack cues at `position`, unless the player is silent.
+/// Adapts attack messages to the shared combat sound runtime.
 pub fn drive_attack_cues(
     mut cues: MessageReader<LocalAttackCue>,
     world: crate::observations::WorldObservation<'_>,
     position: bevy::prelude::Vec3,
     mut engine: ResMut<AudioEngine>,
 ) {
-    use actor_animation::AnimatedActor;
-    let silent = world.stream.as_ref().is_none_or(|stream| {
-        stream
-            .authority()
-            .actor(stream.local_player_runtime_id())
-            .is_some_and(|actor| actor.flag(protocol_ids::ActorFlag::Silent.wire_value()))
-    });
-    let requests: Vec<SoundRequest> = match engine.bank() {
-        Some(bank) if !silent => cues
-            .read()
-            .filter_map(|cue| attack_request(bank.tables(), *cue, position.into()))
-            .collect(),
-        _ => {
-            cues.clear();
-            return;
-        }
-    };
-    for request in requests {
-        engine.enqueue(request);
-    }
+    super::combat::drive_attack_cues(cues.read().copied(), world, position.into(), &mut engine);
+    cues.clear();
 }
 
-/// The player's sound for an attack cue at `position`.
-fn attack_request(
-    tables: &assets::SoundEventTables,
-    cue: LocalAttackCue,
-    position: [f32; 3],
-) -> Option<SoundRequest> {
-    let route = tables.entity(PLAYER, cue.event, None)?;
-    Some(
-        SoundRequest::new(route.sound)
-            .with_ranges(route.volume, route.pitch)
-            .at(position),
-    )
-}
-
-/// Hurt or death sound of `identifier` for a status `notice`, from the actor's head.
-fn status_request(
-    tables: &assets::SoundEventTables,
-    identifier: &str,
-    class: assets::facts::entity::NativeEntityClass,
-    notice: &ActorStatusNotice,
-) -> Option<(&'static str, SoundRequest)> {
-    let event = match notice.kind {
-        ActorStatusKind::Hurt | ActorStatusKind::HurtWithoutDamage => "hurt",
-        ActorStatusKind::Death
-            if class == assets::facts::entity::NativeEntityClass::EnderDragon =>
-        {
-            return None;
-        }
-        ActorStatusKind::Death => "death",
-        _ => return None,
-    };
-    let route = tables.entity(identifier, event, None)?;
-    let mut head = notice.position;
-    head[1] += notice.height.unwrap_or(0.0).max(0.0) * HEAD_HEIGHT_FRACTION;
-    let request = SoundRequest::new(route.sound)
-        .with_ranges(route.volume, route.pitch)
-        .at(head);
-    Some((event, request))
-}
-
-/// Splash a fishing hook plays from itself when a fish bites; a silent hook stays quiet.
-fn fishing_bite_request(
-    tables: &assets::SoundEventTables,
-    notice: &ActorStatusNotice,
-) -> Option<SoundRequest> {
-    let hook = notice.fishing.as_ref()?;
-    if notice.kind != ActorStatusKind::FishHookBite || hook.silent {
-        return None;
-    }
-    let route = tables.entity(&hook.identifier, super::route::SPLASH_EVENT, None)?;
-    Some(
-        SoundRequest::new(route.sound)
-            .with_ranges(route.volume, route.pitch)
-            .at(notice.position),
-    )
-}
-
-/// Voices every actor's hurt/death status and a fishing hook's bite.
+/// Adapts actor notices to the shared combat sound runtime.
 pub fn drive_actor_audio(
     world: crate::observations::WorldObservation<'_>,
     inbox: Option<&mut dyn crate::observations::ParticleAudioObservation>,
     mut engine: ResMut<AudioEngine>,
 ) {
-    let Some(stream) = world.stream.as_ref() else {
-        if let Some(inbox) = inbox {
-            inbox.take_status_audio();
-        }
-        return;
-    };
     let notices = inbox
         .map(|inbox| inbox.take_status_audio())
         .unwrap_or_default();
-    if !engine.has_bank() {
-        return;
-    }
-    let local = stream.local_player_runtime_id();
-    for notice in &notices {
-        // Native plays the bite locally with no server copy to pair, so it bypasses the echo
-        // ledger. The notice carries the hook's identifier, so a hook removed in the same batch
-        // still splashes.
-        if let Some(request) = engine
-            .bank()
-            .and_then(|bank| fishing_bite_request(bank.tables(), notice))
-        {
-            engine.enqueue(request);
-            continue;
-        }
-        let (identifier, unique_id, class) = if notice.runtime_id == local {
-            (
-                PLAYER,
-                stream.authority().local_player_unique_id(),
-                assets::facts::entity::NativeEntityClass::Player,
-            )
-        } else {
-            let Some(actor) = stream.authority().actor(notice.runtime_id) else {
-                continue;
-            };
-            let identifier = match &actor.kind {
-                ActorKind::Player { .. } => PLAYER,
-                ActorKind::Entity { identifier } => identifier.as_ref(),
-            };
-            (identifier, actor.unique_id, actor.entity_fact.native_class)
-        };
-        let Some((event, request)) = engine
-            .bank()
-            .and_then(|bank| status_request(bank.tables(), identifier, class, notice))
-        else {
-            continue;
-        };
-        let subject = EchoSubject::Actor(unique_id);
-        if engine.admit_echo(EchoOrigin::Client, event, subject, ACTOR_ECHO_SECONDS) {
-            engine.enqueue(request);
-        }
-    }
+    super::combat::drive_actor_audio(world, &notices, &mut engine);
 }
+
+#[cfg(test)]
+use super::combat::{attack_request, fishing_bite_request, status_request};
 
 #[cfg(test)]
 mod tests {

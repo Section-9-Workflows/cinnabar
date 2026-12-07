@@ -14,6 +14,7 @@ name = "poulygon-realms"
 path = "src/main.rs"
 
 [dependencies]
+client-audio = { path = "../client-audio", default-features = false }
 anyhow.workspace = true
 image.workspace = true
 sha2.workspace = true
@@ -24,12 +25,15 @@ client-ui = { path = "../client-ui", default-features = false }
 client-world = { path = "../client-world" }
 chunk-pipeline = { path = "../chunk-pipeline" }
 gameplay = { path = "../gameplay" }
+inventory = { path = "../inventory" }
+world = { path = "../world" }
 sim = { path = "../sim" }
 semantic-input = { path = "../input" }
 pack-runtime = { path = "../pack-runtime" }
 player-state = { path = "../player-state" }
 protocol = { path = "../protocol" }
 render-api = { path = "../render-api" }
+render-model = { path = "../render-model" }
 simulation-clock = { path = "../simulation-clock" }
 web-time.workspace = true
 tracing.workspace = true
@@ -42,6 +46,7 @@ launcher = { path = "../launcher" }
 launcher-host = { path = "../launcher-host" }
 libc = "0.2"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["signal"] }
 

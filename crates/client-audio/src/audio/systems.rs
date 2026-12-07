@@ -1,13 +1,15 @@
 //! Frame systems feeding the audio engine: packets, local motion, ambience, weather and output.
 
 use crate::{
-    audio_ingress::SequencedAudioEvent, named_audio::AudioDevice,
-    observations::CollisionLookup as PhysicsCollisionRegistries,
+    audio_ingress::SequencedAudioEvent, observations::CollisionLookup as PhysicsCollisionRegistries,
 };
 use assets::audio_category::AudioCategory;
 
 use std::collections::HashSet;
 
+#[cfg(feature = "ecs")]
+use crate::{AudioDevice, audio::settings::AudioSettings};
+#[cfg(feature = "ecs")]
 use bevy::prelude::{Local, Message, MessageReader, NonSendMut, Res, ResMut, Time};
 use sim::PaletteWorld;
 
@@ -16,18 +18,19 @@ use super::{
     engine::{AudioEngine, SoundRequest},
     local::{LocalCue, LocalMotion, MotionSample},
     route,
-    settings::AudioSettings,
 };
 
 pub mod ambience;
 
 const PLAYER: &str = assets::facts::VanillaEntity::Player.identifier();
 const FEET_PROBE_BELOW: f64 = 0.2;
+#[cfg(feature = "ecs")]
 const THUNDER_GRACE_SECONDS: f32 = 0.3;
 
 /// A local interface sound request by sound definition name; ECS callers may send this instead of
 /// using the named interface sound queue.
-#[derive(Debug, Clone, PartialEq, Message)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "ecs", derive(Message))]
 pub struct UiSoundCue(pub &'static str);
 
 pub fn block_lookup<'a>(
@@ -187,6 +190,7 @@ const RECORD_STOP_SOUND: &str = "record.null";
 const MAX_RECORDS: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ecs")]
 pub fn ingest_audio_events(
     mut messages: MessageReader<SequencedAudioEvent>,
     mut cues: MessageReader<UiSoundCue>,
@@ -212,13 +216,24 @@ pub fn ingest_audio_events(
         }
         return;
     };
+    ingest_stream_audio(messages.read(), stream, collisions, &mut engine, &mut state);
+}
+
+/// Routes committed audio for both the ECS client and native renderers.
+pub fn ingest_stream_audio<'a>(
+    events: impl IntoIterator<Item = &'a SequencedAudioEvent>,
+    stream: &chunk_pipeline::WorldStream,
+    collisions: Option<&dyn crate::observations::CollisionLookup>,
+    engine: &mut AudioEngine,
+    state: &mut IngestState,
+) {
     state.bind(
         stream.authority().actor_session_id(),
         stream.form_dimension_epoch(),
-        &mut engine,
+        engine,
     );
     let lookup = network_block_lookup(collisions, stream);
-    for event in messages.read() {
+    for event in events {
         let synchronized_actor_alive = event.actor_synchronization.is_some_and(|owner| {
             owner.session_id == stream.authority().actor_session_id()
                 && owner.dimension == stream.current_dimension()
@@ -249,7 +264,7 @@ pub fn ingest_audio_events(
                     level,
                     &lookup,
                     network_block_material(collisions, stream, level.data as u32),
-                    &mut engine,
+                    engine,
                 );
                 continue;
             }
@@ -271,7 +286,7 @@ pub fn ingest_audio_events(
                             ACTOR_ECHO_SECONDS,
                         )
                     } else {
-                        admit_level_echo(&mut engine, level)
+                        admit_level_echo(engine, level)
                     };
                 if request.is_some() && !admitted {
                     continue;
@@ -292,7 +307,7 @@ pub fn ingest_audio_events(
                             .is_some_and(|bank| bank.definition(name).is_some())
                     });
                 let request = name.map(|name| SoundRequest::new(name).at(level.position));
-                state.start_record(level.position, request, &mut engine);
+                state.start_record(level.position, request, engine);
                 continue;
             }
             protocol::AudioEvent::LevelEvent(level) => {
@@ -355,6 +370,7 @@ fn launch_subject(level: &protocol::LevelAudioEvent) -> EchoSubject {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ecs")]
 pub fn drive_local_motion(
     world: crate::observations::WorldObservation<'_>,
     collisions: Option<&dyn crate::observations::CollisionLookup>,
@@ -363,15 +379,41 @@ pub fn drive_local_motion(
     mut motion: Local<LocalMotion>,
     mut last_tick: Local<Option<u64>>,
 ) {
+    drive_motion(
+        world,
+        collisions,
+        physics,
+        &mut engine,
+        &mut motion,
+        &mut last_tick,
+    );
+}
+
+/// Counts motion cues and routes admitted from completed physics ticks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionReport {
+    pub cues: u64,
+    pub routed: u64,
+}
+
+/// Voices completed movement ticks without owning a render loop.
+pub fn drive_motion(
+    world: crate::observations::WorldObservation<'_>,
+    collisions: Option<&dyn crate::observations::CollisionLookup>,
+    physics: &dyn crate::observations::PhysicsObservation,
+    engine: &mut AudioEngine,
+    motion: &mut LocalMotion,
+    last_tick: &mut Option<u64>,
+) -> MotionReport {
     let (Some(stream), Some(collisions), Some(state)) =
         (world.stream.as_ref(), collisions, physics.state())
     else {
         motion.reset();
         *last_tick = None;
-        return;
+        return MotionReport::default();
     };
     if *last_tick == Some(state.tick) || !engine.has_bank() {
-        return;
+        return MotionReport::default();
     }
     if last_tick.is_some_and(|tick| tick > state.tick) {
         motion.reset();
@@ -385,6 +427,7 @@ pub fn drive_local_motion(
         Default::default(),
     );
     let after = *last_tick;
+    let mut report = MotionReport::default();
     physics.visit_motion_ticks(after, &mut |tick, sample| {
         if last_tick.is_some_and(|previous| tick != previous + 1) {
             motion.reset();
@@ -403,6 +446,7 @@ pub fn drive_local_motion(
             .and_then(|runtime_id| collisions.block_sound_material(mode, runtime_id));
         let cues = motion.advance(sample);
         for cue in cues {
+            report.cues += 1;
             let request = {
                 let Some(bank) = engine.bank() else { return };
                 let tables = bank.tables();
@@ -436,14 +480,25 @@ pub fn drive_local_motion(
                     });
                     SoundRequest::new(route.sound)
                         .with_ranges(volume, route.pitch)
+                        // Local footsteps need to remain audible under environmental sounds.
+                        .scaled(
+                            if matches!(cue, LocalCue::Step) {
+                                2.0
+                            } else {
+                                1.0
+                            },
+                            1.0,
+                        )
                         .at(local_cue_position(cue, sample))
                 })
             };
             if let Some(request) = request {
+                report.routed += 1;
                 engine.enqueue(request);
             }
         }
     });
+    report
 }
 
 /// Splashes originate at water sensing before travel; other cues use the completed position.
@@ -459,6 +514,7 @@ fn local_cue_position(cue: LocalCue, sample: MotionSample) -> [f32; 3] {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ecs")]
 pub fn drive_weather_and_particles(
     time: Res<Time>,
     world: crate::observations::WorldObservation<'_>,
@@ -564,6 +620,7 @@ fn enqueue_destroy_sound(engine: &mut AudioEngine, position: [f32; 3], request: 
 }
 
 /// Pumps pending sounds at the sampled listener and submits them to the optional device.
+#[cfg(feature = "ecs")]
 pub fn pump_audio(
     time: Res<Time>,
     listener: super::engine::Listener,
@@ -571,12 +628,16 @@ pub fn pump_audio(
     mut engine: ResMut<AudioEngine>,
     mut device: Option<NonSendMut<AudioDevice>>,
 ) {
-    engine.poll_server();
-    let sources = engine.pump(Some(listener), time.delta_secs(), &settings);
-    engine.submit_sources(sources, device.as_deref_mut());
+    engine.output_frame(
+        listener,
+        time.delta_secs(),
+        &settings,
+        device.as_deref_mut(),
+    );
 }
 
 /// Applies optional sound decisions before submitting admitted sources to the device.
+#[cfg(feature = "ecs")]
 pub fn pump_audio_filtered(
     time: Res<Time>,
     listener: super::engine::Listener,

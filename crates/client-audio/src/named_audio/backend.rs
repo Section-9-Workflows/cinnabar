@@ -4,6 +4,7 @@ use assets::RuntimeAudioPcm;
 use native::{Opening, Output, open_default_output, open_on_owner_thread};
 use rodio::Source;
 #[cfg(target_arch = "wasm32")]
+#[path = "backend/browser.rs"]
 mod browser;
 #[cfg(target_arch = "wasm32")]
 pub use browser::BrowserAudio;
@@ -21,8 +22,10 @@ use std::{
     time::Duration,
 };
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "backend/native.rs"]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "backend/priority.rs"]
 mod priority;
 
 pub(super) const VOICE_LIMIT: usize = 16;
@@ -198,7 +201,7 @@ impl AudioDevice {
                 ..Self::disabled()
             },
             Err(error) => {
-                bevy::log::warn!(
+                tracing::warn!(
                     "named audio disabled: audio output thread failed to start: {error}"
                 );
                 Self::disabled()

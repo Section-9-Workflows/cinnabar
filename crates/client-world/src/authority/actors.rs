@@ -74,6 +74,12 @@ impl WorldAuthority {
         self.actors.player_list_skin(uuid)
     }
 
+    /// The server's current roster appearance for the local player.
+    pub fn local_player_list_profile(&self) -> Option<&PlayerProfile> {
+        self.actors
+            .player_profile_by_unique_id(self.local_player_unique_id)
+    }
+
     /// Counts named players on the authoritative roster.
     pub fn player_count(&self) -> usize {
         self.actors.player_list_count()

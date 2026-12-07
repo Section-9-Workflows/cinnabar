@@ -93,7 +93,7 @@ pub(super) fn trace_clock(clock: &mut WorldClock, packet: &'static str, elapsed_
         return;
     }
     clock.last_diagnostic_seconds = Some(elapsed_seconds);
-    bevy::log::info!(
+    tracing::info!(
         packet,
         session = clock.session_generation,
         sequence = ?clock.last_update_sequence,

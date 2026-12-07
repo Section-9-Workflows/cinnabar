@@ -7202,6 +7202,7 @@ dependencies = [
  "assets",
  "bridge",
  "chunk-pipeline",
+ "client-audio",
  "client-runtime",
  "client-session",
  "client-ui",
@@ -7209,6 +7210,7 @@ dependencies = [
  "first-run",
  "gameplay",
  "image",
+ "inventory",
  "launcher",
  "launcher-host",
  "libc",
@@ -7218,7 +7220,9 @@ dependencies = [
  "poulygon-render",
  "protocol",
  "render-api",
+ "render-model",
  "semantic-input",
+ "serde",
  "serde_json",
  "sha2",
  "sim",
@@ -7228,6 +7232,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "web-time",
+ "world",
 ]
 
 [[package]]

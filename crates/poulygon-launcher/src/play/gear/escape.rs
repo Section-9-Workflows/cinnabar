@@ -1,0 +1,559 @@
+//! Recover toward verified open ground; excavation alone does not complete recovery.
+mod destination;
+use super::{Gear, select_tool, terrain};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use sim::CollisionWorld;
+use std::{collections::HashSet, time::Duration};
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    position: Option<[f32; 3]>,
+    pub(super) requested: bool,
+    moved_at: Duration,
+    step: Option<([i32; 3], Duration, [i32; 3])>,
+    retry_at: Duration,
+    rejection: Option<String>,
+    visited: HashSet<[i32; 3]>,
+    new_ground_at: Duration,
+    active: Option<Escape>,
+    failed_steps: Vec<([i32; 3], Duration)>,
+    clearing: bool,
+    search: destination::Search,
+    rejected_destinations: Vec<([f32; 3], Duration)>,
+}
+
+impl Recovery {
+    pub(super) fn reconsider(&mut self, now: Duration) {
+        if let Some(goal) = self.active.take().and_then(|e| e.destination) {
+            self.rejected_destinations
+                .push((goal, now + Duration::from_secs(600)));
+        }
+        if let Some((step, _, _)) = self.step.take() {
+            self.failed_steps
+                .push((step, now + Duration::from_secs(120)));
+        }
+        self.search = Default::default();
+        self.clearing = false;
+        self.requested = true;
+    }
+}
+
+struct Escape {
+    destination: Option<[f32; 3]>,
+    best: f32,
+    progress_at: Duration,
+    canopy: bool,
+}
+
+fn tree_support(id: &str) -> bool {
+    id.starts_with("minecraft:") && (id.ends_with("_leaves") || id.ends_with("_log"))
+}
+
+fn clearable(id: &str) -> bool {
+    terrain::natural_solid(id)
+        || matches!(id, "minecraft:leaf_litter" | "minecraft:vine")
+        || (id.starts_with("minecraft:") && id.ends_with("_leaves"))
+}
+
+impl Gear {
+    pub fn recovering(&self) -> bool {
+        self.recovery.active.is_some() || self.securing_refuge
+    }
+
+    pub fn descending(&self) -> bool {
+        false
+    }
+
+    pub fn recovery_advancing(&self, now: Duration) -> bool {
+        self.recovery.active.as_ref().is_some_and(|e| {
+            e.destination.is_some() && now.saturating_sub(e.progress_at) < Duration::from_secs(90)
+        })
+    }
+
+    pub(super) fn recover_ground(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        route_blocked: bool,
+        travelling: bool,
+        retreat_goal: Option<[f32; 3]>,
+    ) -> bool {
+        let evading = retreat_goal.is_some();
+        let base = feet.map(|v| v.floor() as i32);
+        let floor = terrain::identifier(stream, collisions, [base[0], base[1] - 1, base[2]]);
+        let on_tree = floor.is_some_and(tree_support);
+        let canopy = on_tree || self.recovery.active.as_ref().is_some_and(|e| e.canopy);
+        let support = |id: &str| terrain::natural_solid(id) || (canopy && tree_support(id));
+        let has_pick = super::items(player).any(|(_, id, _)| id.ends_with("_pickaxe"));
+        // Walking around the same pocket does not make it an escape route.
+        let trapped = (route_blocked
+            && now.saturating_sub(self.recovery.moved_at) >= Duration::from_secs(8))
+            || now.saturating_sub(self.recovery.new_ground_at) >= Duration::from_secs(8);
+        let committed_step = self.recovery.step.is_some();
+        let diggable = |id: &str| {
+            (clearable(id) || (canopy && tree_support(id)))
+                && (!evading
+                    || has_pick
+                    || trapped
+                    || committed_step
+                    || !matches!(
+                        id,
+                        "minecraft:stone"
+                            | "minecraft:granite"
+                            | "minecraft:diorite"
+                            | "minecraft:andesite"
+                    ))
+        };
+        let recovery = &mut self.recovery;
+        if !travelling && recovery.active.is_none() {
+            recovery.visited.clear();
+            recovery.position = None;
+            recovery.new_ground_at = now;
+            return false;
+        }
+        let cell = feet.map(|v| v.floor() as i32);
+        if recovery.visited.insert(cell) {
+            recovery.new_ground_at = now;
+            if recovery.visited.len() > 8192 {
+                recovery.visited.clear();
+                recovery.visited.insert(cell);
+            }
+        }
+        if recovery.position.is_none_or(|p| {
+            (p[0] - feet[0]).hypot(p[2] - feet[2]) > 0.8 || (p[1] - feet[1]).abs() > 0.4
+        }) {
+            recovery.position = Some(feet);
+            recovery.moved_at = now;
+        }
+        let circling = now.saturating_sub(recovery.new_ground_at)
+            >= Duration::from_secs(if evading { 6 } else { 30 });
+        let stalled = now.saturating_sub(recovery.moved_at)
+            >= Duration::from_secs(if evading { 3 } else { 12 });
+        let stationary = stalled && (route_blocked || evading);
+        if recovery.active.is_none() && (circling || stationary || recovery.requested) {
+            recovery.requested = false;
+            recovery.active = Some(Escape {
+                destination: None,
+                best: 0.,
+                progress_at: now,
+                canopy,
+            });
+            if let Some(tree) = self.tree.take() {
+                self.rejected.push((tree, now + Duration::from_secs(120)));
+            }
+            self.pickup = None;
+            tracing::info!(
+                ?feet,
+                circling,
+                evading,
+                visited = recovery.visited.len(),
+                "Terrain escape committed; gathering paused until outside trapped area"
+            );
+        }
+        let Some(escape) = &mut recovery.active else {
+            return false;
+        };
+        if on_tree && !escape.canopy {
+            escape.canopy = true;
+            tracing::info!(
+                ?feet,
+                "Terrain escape reached canopy; seeking a supported descent"
+            );
+        }
+        recovery
+            .rejected_destinations
+            .retain(|(_, until)| *until > now);
+        if escape
+            .destination
+            .is_some_and(|goal| !destination::usable(stream, collisions, goal))
+        {
+            escape.destination = None;
+            recovery.step = None;
+        }
+        if escape.destination.is_some()
+            && now.saturating_sub(escape.progress_at) > Duration::from_secs(90)
+        {
+            let goal = escape.destination.take().unwrap();
+            recovery
+                .rejected_destinations
+                .push((goal, now + Duration::from_secs(600)));
+            recovery.step = None;
+            self.events.push(serde_json::json!({"kind":"recovery_destination_rejected","destination":goal,"reason":"No approach progress; selecting different open ground"}));
+        }
+        if escape.destination.is_none() {
+            escape.destination = recovery.search.poll(
+                stream,
+                collisions,
+                feet,
+                retreat_goal,
+                &recovery.rejected_destinations,
+                now,
+            );
+            let Some(goal) = escape.destination else {
+                self.goal = retreat_goal;
+                self.note("Looking for verified open ground before choosing an escape route");
+                return true;
+            };
+            escape.best = destination::distance(feet, goal);
+            escape.progress_at = now;
+            self.events.push(serde_json::json!({"kind":"recovery_destination_selected","origin":feet,"destination":goal}));
+            tracing::info!(?feet, destination=?goal, "Recovery selected verified open ground");
+        }
+        let goal = escape.destination.unwrap();
+        let gap = destination::distance(feet, goal);
+        if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 1.2
+            && (feet[1] - goal[1]).abs() < 0.2
+            && destination::usable(stream, collisions, feet)
+        {
+            self.events.push(serde_json::json!({"kind":"recovery_destination_reached","destination":goal,"position":feet}));
+            tracing::info!(?feet, destination=?goal, "Recovery reached verified open ground");
+            recovery.active = None;
+            recovery.step = None;
+            recovery.clearing = false;
+            recovery.rejection = None;
+            recovery.retry_at = now;
+            self.next_search = now;
+            return false;
+        }
+        if gap + 0.5 < escape.best {
+            escape.best = gap;
+            escape.progress_at = now;
+        }
+        self.goal = Some(goal);
+        let direction = [goal[0] - feet[0], goal[2] - feet[2]];
+        let mut cleared = false;
+        if let Some((step, until, _)) = recovery.step {
+            let reached = (feet[0] - (step[0] as f32 + 0.5))
+                .hypot(feet[2] - (step[2] as f32 + 0.5))
+                < crate::play::observer::ARRIVAL_DISTANCE
+                && (feet[1] - (step[1] as f32 + 1.)).abs() < 0.1;
+            let unreachable = route_blocked && stalled && !self.digging && !recovery.clearing;
+            if now > until || reached || unreachable {
+                if !reached {
+                    recovery
+                        .failed_steps
+                        .push((step, now + Duration::from_secs(120)));
+                    tracing::info!(
+                        ?step,
+                        unreachable,
+                        "Terrain escape step failed; choosing another route"
+                    );
+                }
+                recovery.step = None;
+                recovery.clearing = false;
+                recovery.moved_at = now;
+                recovery.retry_at = now + Duration::from_secs(1);
+                cleared = true;
+            }
+        }
+        recovery.failed_steps.retain(|(_, until)| *until > now);
+        if recovery.step.is_none()
+            && !cleared
+            && (route_blocked || circling || stalled)
+            && now >= recovery.retry_at
+        {
+            recovery.retry_at = now + Duration::from_millis(if evading { 500 } else { 2000 });
+            let base = feet.map(|v| v.floor() as i32);
+            if (feet[1] - base[1] as f32).abs() > 0.05 {
+                self.note("Escaping repeated routes; seeking a safe exit");
+                return true;
+            }
+            let mut directions = [(0, 1), (1, 0), (0, -1), (-1, 0)];
+            directions.sort_by(|&(ax, az), &(bx, bz)| {
+                let score = |x: i32, z: i32| x as f32 * direction[0] + z as f32 * direction[1];
+                score(bx, bz).total_cmp(&score(ax, az))
+            });
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let mut candidates: Vec<_> = [-1, 0, -2, -3]
+                .into_iter()
+                .flat_map(|rise| directions.into_iter().map(move |(x, z)| (rise, x, z)))
+                .collect();
+            if canopy {
+                candidates.extend([(-2, 0, 0), (-3, 0, 0)]);
+            }
+            candidates.sort_by(|&(ar, ax, az), &(br, bx, bz)| {
+                let score = |rise: i32, x: i32, z: i32| {
+                    let p = [base[0] + x, base[1] + rise + 1, base[2] + z];
+                    destination::distance([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], goal)
+                        + if recovery.visited.contains(&p) {
+                            3.
+                        } else {
+                            0.
+                        }
+                };
+                score(ar, ax, az).total_cmp(&score(br, bx, bz))
+            });
+            for (rise, x, z) in candidates {
+                let landing = [
+                    (base[0] + x) as f32 + 0.5,
+                    (base[1] + rise + 1) as f32,
+                    (base[2] + z) as f32 + 0.5,
+                ];
+                if destination::distance(landing, goal) > gap + 1.5 {
+                    continue;
+                }
+                // Store the supporting block; the landing is always one block above it.
+                let step = [base[0] + x, base[1] + rise, base[2] + z];
+                if recovery
+                    .failed_steps
+                    .iter()
+                    .any(|(failed, _)| *failed == step)
+                    || !terrain::identifier(stream, collisions, step).is_some_and(support)
+                {
+                    continue;
+                }
+                let top = if rise < -1 { base[1] + 1 } else { step[1] + 2 };
+                let passage: Vec<_> = (step[1] + 1..=top)
+                    .map(|y| terrain::identifier(stream, collisions, [step[0], y, step[2]]))
+                    .collect();
+                if !passage
+                    .iter()
+                    .all(|id| id.is_some_and(|id| diggable(id) || id == "minecraft:air"))
+                    || (rise == -1 && !passage.iter().any(|id| id.is_some_and(diggable)))
+                {
+                    continue;
+                }
+                // Nearby water does not block every exit; check what each cut would expose.
+                let cuts = (step[1] + 1..=top).map(|y| [step[0], y, step[2]]).chain(
+                    (2..=3)
+                        .filter(|_| rise == 0)
+                        .map(|y| [base[0], base[1] + y, base[2]]),
+                );
+                if !cuts
+                    .filter(|p| {
+                        terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
+                    })
+                    .all(|p| dry_cut(&world, p) && natural_surroundings(stream, collisions, p))
+                {
+                    continue;
+                }
+                if !(step[1]..=base[1] + 1).all(|y| {
+                    world
+                        .block_physics([step[0], y, step[2]])
+                        .is_ok_and(|sample| {
+                            sample.layers.iter().all(|layer| {
+                                layer.fluid_height_blocks <= 0.
+                                    && !layer.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                            })
+                        })
+                }) {
+                    continue;
+                }
+                if rise == 0
+                    && !(2..=3).all(|y| {
+                        terrain::identifier(stream, collisions, [base[0], base[1] + y, base[2]])
+                            .is_some_and(|id| diggable(id) || id == "minecraft:air")
+                    })
+                {
+                    continue;
+                }
+                recovery.step = Some((step, now + Duration::from_secs(90), base));
+                recovery.moved_at = now;
+                tracing::info!(
+                    ?step,
+                    evading,
+                    circling,
+                    stalled,
+                    uphill = rise == 0,
+                    descent = (-rise - 1).max(0),
+                    canopy,
+                    "Cutting escape passage through natural terrain"
+                );
+                break;
+            }
+            if recovery.step.is_none() {
+                let states: Vec<_> = [(0, 1), (1, 0), (0, -1), (-1, 0), (0, 0)]
+                    .into_iter()
+                    .map(|(x, z)| {
+                        (
+                            x,
+                            z,
+                            (0..=3)
+                                .map(|y| {
+                                    terrain::identifier(
+                                        stream,
+                                        collisions,
+                                        [base[0] + x, base[1] + y, base[2] + z],
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                let reason = format!("{base:?} {states:?}");
+                if recovery.rejection.as_ref() != Some(&reason) {
+                    tracing::info!(%reason, "Escape excavation has no safe step");
+                    recovery.rejection = Some(reason);
+                }
+            }
+        }
+        let Some((step, _, approach)) = recovery.step else {
+            self.note("Escaping repeated routes; seeking a safe exit");
+            return true;
+        };
+        if !terrain::identifier(stream, collisions, step).is_some_and(support) {
+            recovery.step = None;
+            self.note("Escape terrain changed; choosing another route");
+            return true;
+        }
+        let uphill = step[1] >= approach[1];
+        let descending = step[1] + 1 < approach[1];
+        // Clear from the top down and retain the verified landing block.
+        let top = if descending {
+            approach[1] + 1
+        } else {
+            step[1] + 2
+        };
+        let headroom = [
+            uphill.then_some([approach[0], approach[1] + 2, approach[2]]),
+            uphill.then_some([approach[0], approach[1] + 3, approach[2]]),
+        ];
+        for target in headroom
+            .into_iter()
+            .flatten()
+            .chain((step[1] + 1..=top).rev().map(|y| [step[0], y, step[2]]))
+        {
+            let id = terrain::identifier(stream, collisions, target);
+            if id == Some("minecraft:air") {
+                continue;
+            }
+            if !id.is_some_and(diggable) {
+                recovery.step = None;
+                self.note("Escaping repeated routes; seeking a safe exit");
+                return true;
+            }
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            if !dry_cut(&world, target) || !natural_surroundings(stream, collisions, target) {
+                recovery
+                    .failed_steps
+                    .push((step, now + Duration::from_secs(120)));
+                recovery.step = None;
+                self.note("Escape cut borders fluid or protected terrain; choosing another route");
+                return true;
+            }
+            select_tool(
+                player,
+                if id.is_some_and(|id| id.contains("dirt") || id.contains("grass")) {
+                    "_shovel"
+                } else if id.is_some_and(|id| tree_support(id) || id == "minecraft:leaf_litter") {
+                    "_axe"
+                } else {
+                    "_pickaxe"
+                },
+            );
+            self.mine = Some(target);
+            recovery.clearing = true;
+            self.mine_exact = true;
+            self.goal = Some(target.map(|v| v as f32 + 0.5));
+            self.note(if descending {
+                "Clearing a short descent to verified support"
+            } else if evading {
+                "Digging an escape passage from hostiles; keeping the floor"
+            } else {
+                "Clearing an escape passage; keeping the floor"
+            });
+            return true;
+        }
+        if recovery.clearing {
+            recovery.clearing = false;
+            recovery.moved_at = now;
+            tracing::info!(
+                ?step,
+                "Escape excavation finished; allowing time to walk the cleared passage"
+            );
+        }
+        self.goal = Some([
+            step[0] as f32 + 0.5,
+            step[1] as f32 + 1.,
+            step[2] as f32 + 0.5,
+        ]);
+        self.note(if descending {
+            "Descending onto the checked landing"
+        } else if uphill {
+            "Climbing the cleared escape step"
+        } else {
+            "Moving through the cleared escape passage"
+        });
+        true
+    }
+}
+
+fn dry_cut(world: &impl CollisionWorld, target: [i32; 3]) -> bool {
+    [
+        [0, 0, 0],
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [0, 1, 0],
+    ]
+    .into_iter()
+    .all(|d| {
+        world
+            .block_physics([target[0] + d[0], target[1] + d[1], target[2] + d[2]])
+            .is_ok_and(|s| {
+                s.layers.iter().all(|l| {
+                    l.fluid_height_blocks <= 0. && !l.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                })
+            })
+    })
+}
+
+// Protection belongs to the proposed cut, not every possible exit from the player's cell.
+fn natural_surroundings(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+) -> bool {
+    (-1..=1).all(|x| {
+        (-1..=1).all(|z| {
+            (-1..=1).all(|y| {
+                terrain::identifier(
+                    stream,
+                    collisions,
+                    [target[0] + x, target[1] + y, target[2] + z],
+                )
+                .is_some_and(|id| {
+                    clearable(id)
+                        || tree_support(id)
+                        || matches!(
+                            id,
+                            "minecraft:air"
+                                | "minecraft:water"
+                                | "minecraft:flowing_water"
+                                | "minecraft:short_grass"
+                                | "minecraft:tallgrass"
+                                | "minecraft:fern"
+                        )
+                })
+            })
+        })
+    })
+}
+
+/// Reuse excavation's fluid and structure checks for resource gathering.
+pub(super) fn safe_resource_cut(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+) -> bool {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    dry_cut(&world, p) && natural_surroundings(stream, collisions, p)
+}

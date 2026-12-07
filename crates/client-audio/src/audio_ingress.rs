@@ -1,9 +1,11 @@
+#[cfg(feature = "ecs")]
 use bevy::prelude::Message;
 use chunk_pipeline::WorldStream;
 
 /// App-facing audio transport seam. Playback and sound resolution intentionally
 /// live downstream of this packet-preserving ingress message.
-#[derive(Debug, Clone, PartialEq, Message)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "ecs", derive(Message))]
 pub struct SequencedAudioEvent {
     /// Immutable local WorldStream lifetime, not a sampled clock or account identity.
     pub origin_stream_session_id: u64,

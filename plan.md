@@ -29,21 +29,266 @@ on Depot with a Windows 7 Rust standard library and the documented compatibility
 patches. A live Realm join reached 60 FPS with observer movement on that GPU.
 Terrain, HUD and observer movement were confirmed on the live display.
 Fullscreen and the level observer gaze were confirmed in live use.
-The native loop retires unsupported sound, particle, camera and shape events so
-they cannot consume all world-ingress credit. It advances remote actors on the
-existing physics clock. These effects are still not presented by this host;
-streaming progress and omitted event counts are logged for live validation.
+The native loop routes committed sound events and completed movement cues through
+the shared audio mixer. Admitted melee attacks and server actor hurt/death notices
+now use the same combat sound routing as the ECS client. A live Windows run
+consumed five attack cues and seven actor-status notices without audio-backend
+failures; audible combat was confirmed in live use. The native loop now advances the shared
+cave/underwater/dimension ambience and music scheduler. Overworld music uses the
+current biome definition when available, with a pending countdown retained across
+biome changes. Local footsteps receive a provisional 6 dB boost. Music recordings
+must be installed separately from the sample pack. Live movement routed 788 of 788 cues,
+and the music category became active after its normal delay, with no output or file failures.
+Comparative footstep volume and audible ambience acceptance
+remain pending. Resource-pack sounds remain incomplete. Particle, camera and shape events are retired without presentation so
+they cannot consume all world-ingress credit. Remote actors advance on the existing
+physics clock; streaming progress and omitted event counts are logged.
 Death now withholds movement until the server's respawn handshake completes.
-Observer mode requests recovery automatically; manual mode exposes R to respawn,
-with hardcore restrictions preserved. Health and food use their declared display scale.
-The observer favors escape routes around known hostile mobs. After server damage,
-it may strike a nearby hostile while retreating, using shared melee hit picking,
-inventory authority and packet admission. It never targets players or passive mobs;
-neutral and unknown custom mobs remain unsupported for retaliation. Creepers are
-avoided without stopping to fight. Healing, equipment choice and broader survival
-planning are unfinished. A live Realm rejoin began at zero health, completed the
+Both control modes request recovery automatically, and R requests it immediately,
+with hardcore restrictions preserved. A manual-mode Realm rejoin recovered from
+zero health to 20/20. A subsequent death and audible sound acceptance remain pending.
+Windows output opened and started 13 sounds during live movement without backend
+failures; audible acceptance remains pending. The live HUD displayed the waypoint
+arrow and distance at 60 FPS after terrain loading. Health and food use their declared display scale.
+Automatic travel engages nearby known hostile mobs when a sword or axe is ready
+in the hotbar. It pauses gathering, approaches within melee reach, and holds
+position while shared melee admission handles each strike. Creepers retain
+avoidance. Unarmed retreat commits to a distant goal and persists through brief
+loss of sight; automatic aiming does not turn the character back toward pursuers.
+Players and pets still require the existing correlated attack evidence for
+retaliation. Recovery now takes priority at four hearts until eight hearts, eats
+supported safe food through shared item-use admission, and rests when hunger
+permits regeneration. Hungry gathering seeks dropped food, ripe berries, adult
+unnamed sheep/cows/pigs away from visible construction, or oak leaves. Named,
+owned/tamed and baby animals are excluded. Craft failures pause equipment work
+without disabling recovery. Food acquisition, consumption and regeneration await
+live confirmation; cooking and broader survival planning remain unfinished.
+Sustained retreat and automatic respawn were observed in a live Realm; difficult
+terrain still allowed unarmed deaths. Armed engagement awaits live acceptance. Ranged threat checks now include head
+visibility and greater vertical separation. Retreat uses existing collision
+passage checks to choose a local exit before a distant heading; stalled movement
+can reconsider it. Ranged avoidance and recovery remain pending live acceptance.
+Live logs also showed successful sword, axe, shovel, pickaxe and door crafting,
+followed by deaths and empty-route recovery loops. Retreat now ends after sustained
+loss of enemy visibility with no recent damage, without requiring an unreachable
+minimum travel distance. Goal searches retain a checked detour when no closer
+endpoint exists. Ordinary terrain recovery no longer biases its goal uphill and
+can select a short supported descent. Death/respawn reset gathering recovery.
+Armed melee assistance remains available within reach while retreating, preserving
+the travel direction. A live run ended retreat behind cover with only 3.2m of
+travel and used a checked detour to leave its trapped area. That run also exposed
+an immediate-retry loop: a failed waypoint kept its stalled timer, and the initial
+centering step bypassed the failed-cell check. Both now use the normal failure
+state, and search arrival matches waypoint arrival. Unreachable escape steps can
+be abandoned before the mining deadline. The next live run made 77m of progress
+with 16 routes and one recovery, but still died to a zombie while unarmed. Source
+review found that recovery suppressed the sprint request and camera turns stopped
+escape movement. Escape now retains sprint during recovery and uses camera-relative
+input to keep travelling along its checked path while turning. Ordinary escape
+destinations keep their starting height and only rotate after stalled or repeated
+travel, so a progressing detour can finish. The combined live build still lost
+one unarmed life to a zombie, then respawned, cleared three obstructing blocks,
+left its trapped area and travelled 116m with five route recoveries and full
+health/food. The immediate retry loop did not recur in that observation. A longer run rebuilt tools but suffered repeated deaths and never started a
+shelter. Durable per-world progress now separates retained inventory from craft
+activity, records death and excavation locations, and tracks the required shelter
+cells and door state. Recent death locations affect route cost and gathering;
+work without material progress is reconsidered. A sword and door now precede
+shelter construction, without an intervening full tool set. Craft responses are
+retained separately from output observations, and rejected crafts reopen the
+inventory rather than permanently pausing equipment work. Normal travel can turn
+while following checked passages and keeps speed through clear level waypoints.
+The Windows build compiles. The initial recorder captured accepted plank, table
+and sword crafts with increased inventory. Manual accounting, matching-plank
+door preparation and readiness scoring compile but await live validation.
+Returning from manual control restores the previous full-auto equipment mode.
+Explicit objectives, remembered-refuge reuse, a food reserve, and nearby visible
+lost-supply recovery compile. The live record confirms the objective and enabled
+state, plus stone removal during a trapped retreat. The first run still died;
+walking now gets its own stall timer after excavation, tiny rounded wall contacts
+no longer count as elevated support, and equipment waits preserve retreat input.
+The live O handoff now disables work and restores both observer and equipment.
+The next run completed terrain recovery, but repeated deaths near spawn remain
+an acceptance failure. Nearby water must not veto unrelated safe cuts: each
+proposed excavation now checks its own fluid and construction exposure. Trapped
+ground recovery prefers upward cuts, including natural ore, while canopy
+recovery still descends. Deliberate idle waits do not start terrain recovery.
+Automatic steering and the melee camera adjustment now use the same axis
+convention as the physics input. A live run left the trapped position, climbed
+to the surface, reached trees and crafted planks, sticks, a table, a wooden sword
+and three doors, with accepted responses and retained sword/doors in inventory.
+No death occurred in that observation. Refuge reuse, reserve provisioning and
+item recovery still need live acceptance.
+The longer run lost its supplies in repeated deaths and never selected a shelter.
+Site selection now accepts solid natural stone as well as soil, checks the actual
+walking clearance at the entrance, and favors less excavation. Full-auto no longer
+falls back to following players while searching for supplies or shelter. These
+changes await live confirmation. Prolonged survival and completed shelter
+construction remain unverified.
+Live recovery also exposed repeated short routes inside a closed pocket. A
+walkable loop no longer prevents excavation, and the walking-stall check waits
+until all blocks for the committed escape step are clear. The corrected live run
+activated recovery, climbed, and later gathered wood and crafted sticks.
+Recovery now also retains visited cells and requires recently reached new ground
+before declaring a horizontal escape complete; this follow-up awaits validation.
+The live site search selected an intact stone enclosure and cleared five of six
+planned cells, but combat repeatedly interrupted completion. The starter chamber
+now needs only the front four cells. When it is usable and a door is available,
+threats and low health prioritize entering and closing it before further exposure.
+Door placement retains the interior waypoint until closure is confirmed. These
+changes compile; completed-refuge acceptance remains pending.
+Evasive excavation now starts after three seconds stationary or six seconds
+without new ground, follows the retreat heading, and supports level passages
+through dirt/leaves as well as uphill steps. It retains support and surroundings
+checks. It prefers a pickaxe for stone while evading, but allows normal slow
+excavation if retreat remains trapped. A live Realm run detected
+a skeleton 27m away, cut two level passages during retreat, received terrain
+removal, and moved through the cleared cells. Vines are allowed after live
+surroundings checks exposed them as an unnecessary excavation block. A later live
+run circled an oak canopy because recovery only supported ground/uphill steps.
+Canopy recovery now prefers lower goals and checked one- or two-block descents,
+allows tree support, and restricts downward mining to its exact target. The first live run exposed uphill route reuse and an arrival check based on eye
+height. Canopy routes now exclude uphill moves and pending jumps; recovery arrival
+requires the feet to reach the landing. A later live stop exposed a narrower standing query (0.29m half-width) than the
+physics body (0.30m): valid edge contact was rejected as unsupported. Standing
+queries now derive their footprint from the physics AABB. The next live run
+cleared successive downward steps and reached natural ground from the canopy
+(Y79 to Y64), then resumed gathering. Health remained 19/20 during the early
+steps but fell to 14.04 near the final descent; the damage source is unconfirmed.
+Damage-free descent and prolonged recovery acceptance remain pending. Water still
+uses swimming without excavation. A live Realm rejoin began at zero health, completed the
 respawn handshake and recovered to 20/20 with observer movement. Defensive-combat
 acceptance and prolonged survival remain pending.
+Manual left-click melee now uses the same hit picking and packet admission.
+Held native mining uses the shared destroy runtime after physics and before
+movement drains, with server permissions, native tool wear and destroy progress
+in the HUD. The server publishes terrain removal; no local air overlay is used.
+Custom component tools and custom mining conditions remain incomplete. A live
+Realm run sent bare-hand block breaks and the owner confirmed escape from the
+trapped area with the existing pathfinder. Tool-wear and custom-block acceptance
+remain pending.
+Automatic defense also selects nearby known hostiles during manual play, with
+line-of-sight checks and available hotbar sword selection. B toggles defense.
+Nearby players and creatures can gain a two-second retaliation window when
+local damage matches a recent swing toward the player or a mob's declared target.
+The response takes aim priority, but does not move toward an attacker. Death,
+actor replacement and expiry revoke permission. This is approximate attribution,
+not proof of the damage source; simultaneous candidates are ignored. Long-range
+retaliation and attacks without a usable cue remain incomplete. Live combat
+acceptance remains pending. First-person swords use a simple shared silhouette
+with the native swing clock; exact materials and other held items are incomplete.
+The HUD names the selected hotbar item. Native player rendering uses prepared
+skin meshes and bone poses, with cached color subdivisions. Fine skin detail,
+capes, equipment and animated skin layers remain incomplete. Live acceptance
+for melee and the new player appearance is pending.
+Native Windows presentation now consumes the shared server clock and weather
+snapshots. Rain/snow visibility uses loaded biome and roof data; sound uses the
+shared rain scheduler. Sky and retained OpenGL terrain light follow the day and
+storm levels without rebuilding meshes. Mobs use shared geometry and poses,
+with simple colors and visible bounds when appearance preparation fails.
+A live Windows Realm run received clock updates and rain level 1.0, submitted
+precipitation and creature geometry, and sustained roughly 56–60 FPS. A frame
+capture confirmed rain streaks and darker lighting. A later live capture showed
+a zombie's green head and arms, cyan torso and purple legs during automatic
+defense. Other close-up mob appearances, snow and thunder remain unqualified.
+Independent emissive lighting, full mob
+materials, clouds and lightning flashes are incomplete. The desktop ECS adapter
+and non-Windows presentation were not compiled in this validation.
+Starter-equipment gathering now uses loaded tree identities, held mining,
+recipe and inventory actions. `POULYGON_SURVIVAL=1` enables this routine on an
+automatic observer join. The Windows survival launcher retries failed sessions
+with backoff, retains recent launch logs, and stops on a normal quit or explicit
+stop request. It keeps the system awake without requesting display wakefulness.
+Table and shelter travel participate in terrain recovery; active mining and
+pending inventory operations keep their existing handling. Overnight completion
+and shelter construction remain live acceptance work. Windows compilation,
+automatic survival after world readiness, direct-file logging, the explicit
+stop control and a subsequent start passed a live Realm run. Idle sleep
+prevention was visible in Windows power requests. Recovery from a real failed
+session has not yet been observed under the supervisor; no failure was injected.
+G starts gathering;
+O cancels it for manual control. The routine places a workbench through an
+ordinary ray-checked block use and requests a wooden sword through the recipe
+book. Placement now uses the actual collision surface and checks reach and
+visibility from the player’s eye. It searches elsewhere when no top face is
+reachable; a confirmed craft after this placement change remains unverified. The routine now continues through a wooden axe, shovel, pickaxe and door.
+It retains a sword in the hotbar and uses the appropriate gathering tool.
+The next stage searches loaded terrain for an unoccupied dirt hillside with
+a level, dry approach, a solid floor and roof, and no nearby construction.
+It excavates a narrow horizontal refuge, enters, places a door and waits for
+the server to confirm that it is closed. The floor and roof are not mined.
+Worksite and route memory persist across death, mode toggles and client restarts.
+Persistent jobs retain blocked work while route recovery and repeated-loss priorities adapt; full-auto remains running until explicitly stopped. Staged home expansion, owned chest/furnace operations, bed spawn confirmation,
+food reserves, a protected crop plot and a second exit are implemented but have not
+passed a complete live construction run. Tests were not added or run under the
+current validation policy. Existing footprint classification was kept exhaustive
+for the new native player-spawn event. Completed shelter construction and
+door interaction still need a live end-to-end run. Windows compilation and a
+real Realm join passed; the current resource run encountered inaccessible trees
+and hostile attacks before obtaining new supplies. Right-click can use wooden
+doors in manual mode. Threat avoidance now respects intervening terrain.
+Recovery now targets verified open ground and records target selection, rejection and arrival. Incidental digging is excluded from objective progress. Live gameplay confirmed one selected destination, three obstructing blocks cleared, verified arrival, and a return to the equipment objective. Sustained resource gathering, shelter construction, and stalled-destination replacement remain unverified.
+A committed escape suspends resource targets until the player leaves the local
+trap, retains its heading across individual steps, and remembers failed steps.
+Terrain recovery owns the travel destination while active; hostile avoidance
+cannot replace its route or suppress its mining target. Defense stays active.
+A live Realm run climbed six blocks from the trapped position after this
+priority correction. Automatic aiming now permits the full vertical range for
+overhead mining; live acceptance of that change is pending.
+Leaf litter is accepted around excavation and in removable headroom, while
+step supports retain the solid-natural-block requirement. The live Realm
+confirmed that the old surroundings check refused leaf litter; headroom
+clearance with the updated rule still needs live acceptance.
+Grid searches include a checked move from the actual feet to the cell centre,
+and waypoint arrival keeps the body within that cell's clearance. Recovery
+waits for the landing height before releasing a step. A live Windows Realm run
+travelled 17 metres, gained four blocks of height and continued exploring after
+abandoning an unreachable tree. The exact narrow-ceiling climb still needs a
+repeat run; these checks do not qualify every terrain layout.
+A live Windows Realm run escaped the reported ledge, collected a log and
+received crafted oak planks from the server. A second escape also completed.
+The following run crafted sticks and a workbench, placed and opened the workbench,
+and received a wooden sword confirmed in server inventory.
+Low-ceiling recovery now clears natural jump headroom before the next stair;
+that added case still needs live acceptance.
+Swimming
+recovery holds jump and searches for dry bank clearance. Shoreline navigation
+ignores water surfaces below the feet when checking dry standing space.
+Compilation passed for gathering and swimming. A live Realm run collected wood,
+crafted planks, sticks and a workbench, placed and opened the workbench, then
+equipped a server-confirmed wooden sword. A later skeleton death dropped the
+equipment, and automatic respawn resumed gathering. Shoreline recovery and
+prolonged survival remain under validation. These changes do not close
+the crafting, navigation or survival parity gates.
+Live logs exposed a two-cell route loop at a blocked tree. Interaction goals
+now require a clear ray within gathering reach, and partial routes must improve
+the goal distance. Gathering drops a target after fifteen seconds without
+approach or harvest progress and excludes it for two minutes. It then explores
+for twenty seconds before selecting another tree; the search includes trunks
+uphill rather than only those near the current feet height. If walking stays
+blocked, recovery can mine headroom for one uphill step through known natural
+soil or stone. It preserves the supporting block and rejects construction,
+unknown surroundings and unsafe materials. This recovery still needs live
+qualification and does not replace general terrain-aware excavation. Turning counts
+toward the waypoint stall timer. The shared melee controller owns combat aim;
+navigation no longer applies a second combat turn. Automatic defense turns
+faster and retains a valid nearby target. Escape goals remain stable while useful.
+Server teleports and large position corrections reset automatic route, target
+and gathering state. A live run left the original two-cell loop, followed a
+longer route and exercised blocked-tree rejection; other inaccessible terrain
+still stops navigation. Teleport recovery has not had an owner-observed rerun.
+Mining feedback now draws the native swing with an empty hand as well as a sword,
+outlines the admitted block face, and shares material-aware hit/break audio with
+the desktop host. Approach and mining statuses are separate. A live Windows run showed the empty-hand
+swing, target border and progress bar while mining a grass block. Audio voices
+started without missing-file or backend failures; speaker listening confirmation
+is pending. The client returned to automatic gathering. This does not qualify
+long-term unattended survival or shelter construction.
+The compact native HUD uses edge-mounted health, hunger, mode symbols, hotbar
+slots and waypoint distance. Mining progress sits below the crosshair; chat
+expands separately. A live Windows capture confirmed the layout while automatic
+gathering was active. Item symbols are generic silhouettes; pack-specific item
+artwork and a fully populated hotbar capture remain unqualified.
 See [Windows build notes](tools/poulygon/windows/README.md).
 
 The native console host now signs in, joins a real Bedrock server, applies world
@@ -61,7 +306,14 @@ visual acceptance remain required for this path.
 
 The native launcher also reads an optional classic player PNG from its persistent
 `skins/player.png` and includes it in the normal login skin data. Other players
-seeing that skin still needs live multiplayer confirmation.
+seeing that skin still needs live multiplayer confirmation. A diagnostic compares
+the local player skin returned in the server roster with the selected PNG; it does
+not establish whether another client accepts imported skins. A live Realm returned
+the selected 64x64 skin with an identical pixel digest. The Persona account tool
+can read and save Dressing Room slots through native service discovery. A real
+save and readback confirmed the collection and service-issued profile hash.
+In-game Persona selection, part assembly and peer acceptance remain incomplete.
+Saving an appearance does not establish multiplayer trust or piece ownership.
 
 An optional observer follows loaded remote players using ordinary movement,
 with rotating targets. An incremental route search uses live collision geometry
@@ -71,8 +323,9 @@ Extended unattended navigation still needs live acceptance. Simple body silhouet
 provisional; Realm following and multiplayer presentation still need live acceptance.
 Native hotbar controls and a compact text HUD/chat adapter are implemented;
 interactive input, delivery and readability still need live checks. Full JSON-UI
-screens, item images, actors, mining, placement, crafting, audio, respawn and
-dimension transitions remain incomplete. Observer mode can enter resource-pack
+screens, item images, actors, mining, placement, crafting, full sound coverage and
+dimension transitions remain incomplete. A private local waypoint supplies a HUD
+bearing, distance and height difference without changing server movement or spawn. Observer mode can enter resource-pack
 worlds with base visuals and server-supplied block physics. It skips pack downloads,
 logs the offered identities, and does not claim to apply pack presentation.
 Custom objects may be missing or inaccurate.

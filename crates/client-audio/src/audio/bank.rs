@@ -117,7 +117,7 @@ impl BankEntry {
                 Ok(read) => consumed += read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    bevy::log::debug!(%error, offset, "sound bank read failed");
+                    tracing::debug!(%error, offset, "sound bank read failed");
                     return None;
                 }
             }
@@ -232,7 +232,7 @@ impl Decoder {
 /// Decodes one sound into shared playback data on a worker.
 fn decode_pcm(bytes: &[u8], path: &str) -> Option<Pcm> {
     let sound = decode_sound(bytes)
-        .map_err(|error| bevy::log::debug!(%error, path, "sound decode failed"))
+        .map_err(|error| tracing::debug!(%error, path, "sound decode failed"))
         .ok()?;
     Some(Pcm {
         channels: sound.channels,

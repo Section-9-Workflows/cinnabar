@@ -138,6 +138,13 @@ impl ActorStore {
         self.players.get(uuid).map(|profile| &profile.skin)
     }
 
+    /// Reads a roster appearance by server actor identity, without requiring a spawned actor.
+    pub(crate) fn player_profile_by_unique_id(&self, unique_id: i64) -> Option<&PlayerProfile> {
+        self.players
+            .values()
+            .find(|profile| profile.unique_id == unique_id)
+    }
+
     /// Counts named entries in the authoritative roster.
     pub(crate) fn player_list_count(&self) -> usize {
         self.players

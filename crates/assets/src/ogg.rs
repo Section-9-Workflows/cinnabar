@@ -4,11 +4,15 @@ use std::io::Cursor;
 
 use lewton::inside_ogg::OggStreamReader;
 
-use crate::fsb::{DecodedSound, FsbError, MAX_FSB_INPUT_BYTES, MAX_FSB_PCM_BYTES, decode_fsb5};
+use crate::fsb::{DecodedSound, FsbError, decode_fsb5};
+
+// Music includes recordings larger and longer than the FSB effects bank allows.
+const MAX_OGG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OGG_PCM_BYTES: usize = 192 * 1024 * 1024;
 
 /// Decodes mono or stereo Ogg Vorbis; other channel layouts and oversized output are rejected.
 pub fn decode_ogg(input: &[u8]) -> Result<DecodedSound, FsbError> {
-    if input.len() > MAX_FSB_INPUT_BYTES {
+    if input.len() > MAX_OGG_INPUT_BYTES {
         return Err(FsbError::TooLarge);
     }
     let mut reader = OggStreamReader::new(Cursor::new(input))
@@ -27,7 +31,7 @@ pub fn decode_ogg(input: &[u8]) -> Result<DecodedSound, FsbError> {
                 {
                     return Err(FsbError::Unsupported("chained vorbis format change"));
                 }
-                if (samples.len() + packet.len()) * 2 > MAX_FSB_PCM_BYTES {
+                if (samples.len() + packet.len()) * 2 > MAX_OGG_PCM_BYTES {
                     return Err(FsbError::TooLarge);
                 }
                 samples.extend(packet);

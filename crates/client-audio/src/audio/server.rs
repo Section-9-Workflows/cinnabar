@@ -236,10 +236,13 @@ pub(super) fn release_if_current(seen: u64) {
         }
     };
     if let Some(pack) = released {
+        #[cfg(feature = "ecs")]
         match bevy::tasks::AsyncComputeTaskPool::try_get() {
             Some(pool) => pool.spawn(async move { drop(pack) }).detach(),
             None => drop(pack),
         }
+        #[cfg(not(feature = "ecs"))]
+        drop(pack);
     }
 }
 

@@ -2,6 +2,11 @@ use super::*;
 use protocol_ids::Attribute;
 
 impl WorldAuthority {
+    /// The latest server-confirmed personal spawn, distinct from world spawn.
+    pub fn personal_spawn(&self) -> Option<(i32, [i32; 3])> {
+        self.personal_spawn
+    }
+
     /// Applies a non-terrain event at its current ordered commit position.
     // Keep a routing failure intact without adding an allocation to every commit.
     #[allow(clippy::result_large_err)]
@@ -47,6 +52,10 @@ impl WorldAuthority {
                 }
             }
             WorldEvent::WorldSpawn(update) => self.world_spawn = update.position,
+            WorldEvent::PlayerSpawn {
+                position,
+                dimension,
+            } => self.personal_spawn = Some((dimension, position)),
             WorldEvent::SetTime(update) => {
                 let sequence = sequence.expect("sequenced SetTime commits through submit");
                 self.push_committed_control(CommittedControlEvent::SetTime { sequence, update });

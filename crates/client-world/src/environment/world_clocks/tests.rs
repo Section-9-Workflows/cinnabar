@@ -1,5 +1,5 @@
 use super::*;
-use client_world::CommittedControlEvent;
+use crate::CommittedControlEvent;
 use protocol::{
     DaylightCycleUpdateEvent, SetTimeEvent, WorldClockDefinition, WorldEnvironmentBootstrap,
 };

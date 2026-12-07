@@ -613,9 +613,12 @@ world_packets! {
     },
     SetTime(packet) => WorldEvent::SetTime(SetTimeEvent { time: packet.time.0 }),
     SetSpawnPosition(packet) => {
-        // Player respawn points are not carried; compasses only read the world spawn.
+        // Keep personal spawn confirmation separate from the compass world spawn.
         if packet.spawn_position_type != bedrock_protocol_1_26_60::enums::SpawnPositionType::WorldSpawn {
-            return Ok(None);
+            return Ok(Some(WorldEvent::PlayerSpawn {
+                position: [packet.spawn_block_pos.x.0,packet.spawn_block_pos.y.0,packet.spawn_block_pos.z.0],
+                dimension: packet.dimension_type.0,
+            }));
         }
         WorldEvent::WorldSpawn(WorldSpawnEvent {
             position: [

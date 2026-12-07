@@ -54,6 +54,35 @@ impl PlayerInventoryLedger {
         self.begin_quick_move_into(source, Some(&[Cell::Storage(0)]), None, |_| true)
     }
 
+    /// Transfers a bounded count between explicit cells through normal gesture validation.
+    pub fn begin_transfer_count(
+        &mut self,
+        source: InventoryTarget,
+        destination: InventoryTarget,
+        amount: u16,
+    ) -> Result<i32, InventoryGestureError> {
+        if amount == 0 || source == destination {
+            return Err(InventoryGestureError::EmptyGesture);
+        }
+        self.begin_quick_move_into(source, Some(&[destination.cell()]), Some(amount), |_| true)
+    }
+
+    /// Deposits a bounded amount into confirmed storage, merging compatible stacks first.
+    pub fn begin_deposit_count(
+        &mut self,
+        source: InventoryTarget,
+        amount: u16,
+    ) -> Result<i32, InventoryGestureError> {
+        if amount == 0 || matches!(source, InventoryTarget::Storage(_)) {
+            return Err(InventoryGestureError::EmptyGesture);
+        }
+        let destinations: Vec<_> = (0..self.storage_slot_count().unwrap_or(0))
+            .map(|slot| Cell::Storage(slot as u16))
+            .filter(|cell| self.confirmed.contains(*cell))
+            .collect();
+        self.begin_quick_move_into(source, Some(&destinations), Some(amount), |_| true)
+    }
+
     /// Moves a hovered stack across every cell that accepts it: compatible
     /// partial stacks first, then empty cells, until nothing is left.
     pub fn begin_quick_move(

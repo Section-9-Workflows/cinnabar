@@ -24,8 +24,14 @@ impl MusicScheduler {
     ) -> bool {
         let roll = |unit: &mut dyn FnMut() -> f32| delay.0 + (delay.1 - delay.0).max(0.0) * unit();
         if self.key.as_deref() != Some(key) {
+            let delay = roll(&mut unit);
+            self.remaining = if self.key.is_some() {
+                // Crossing biome boundaries must not postpone music indefinitely.
+                self.remaining.min(delay)
+            } else {
+                delay
+            };
             self.key = Some(key.into());
-            self.remaining = roll(&mut unit);
         }
         if playing {
             self.was_playing = true;

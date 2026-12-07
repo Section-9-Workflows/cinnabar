@@ -1,0 +1,13 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,10 @@
+ #[cfg(all(windows, not(target_arch = "x86")))]
+ #[macro_export]
+ macro_rules! link {
++    // Windows 7 exposes this COM allocator entry point through Ole32.
++    ("combase.dll" $abi:literal fn CoTaskMemFree $($signature:tt)*) => (
++        $crate::link!("ole32.dll" $abi fn CoTaskMemFree $($signature)*);
++    );
+     ($library:literal $abi:literal $($link_name:literal)? fn $($function:tt)*) => (
+         #[link(name = $library, kind = "raw-dylib", modifiers = "+verbatim")]
+         extern $abi {

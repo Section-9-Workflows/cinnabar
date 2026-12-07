@@ -1,4 +1,4 @@
-//! Conservative observer policy: avoid hostile mobs and defend only after damage.
+//! Fight or retreat goals for automatic travel; shared melee admission owns each strike.
 use std::time::Duration;
 
 #[derive(Default)]
@@ -9,15 +9,17 @@ pub struct Survival {
     hurt_until: Duration,
     threat: Option<u64>,
     goal: Option<[f32; 3]>,
-    reconsider_at: Duration,
+    engaging: bool,
+    retreat_origin: Option<[f32; 3]>,
+    clear_since: Option<Duration>,
+    progress: Option<([f32; 3], Duration)>,
+    goal_at: Duration,
 }
 
-pub struct Escape {
+pub struct Response {
     pub goal: [f32; 3],
-    pub threat: u64,
-    pub position: [f32; 3],
-    pub defend: bool,
     pub changed: bool,
+    pub engage: Option<u64>,
 }
 
 /// Neutral mobs and custom actors require additional evidence before retaliation is safe.
@@ -25,7 +27,8 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
     let protocol::ActorKind::Entity { identifier } = &actor.kind else {
         return false;
     };
-    !actor.life().dead
+    !actor.is_owned_or_tamed()
+        && !actor.life().dead
         && matches!(
             identifier.as_ref(),
             "minecraft:zombie"
@@ -52,14 +55,123 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
         )
 }
 
+fn ranged(actor: &client_world::ActorSnapshot) -> bool {
+    matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
+        if matches!(identifier.as_ref(), "minecraft:skeleton" | "minecraft:stray"
+            | "minecraft:bogged" | "minecraft:pillager" | "minecraft:witch" | "minecraft:blaze"))
+}
+
+fn exposed(
+    world: &sim::PaletteWorld<'_>,
+    feet: [f32; 3],
+    actor: &client_world::ActorSnapshot,
+) -> bool {
+    let Some((min, max)) = actor.bounding_box() else {
+        return false;
+    };
+    let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+    [0.5, 0.9].into_iter().any(|height| {
+        let target = sim::Vec3::new(
+            f64::from((min[0] + max[0]) * 0.5),
+            f64::from(min[1] + (max[1] - min[1]) * height),
+            f64::from((min[2] + max[2]) * 0.5),
+        );
+        let delta = target - eye;
+        let length = delta.length_squared().sqrt();
+        length < 0.01
+            || world
+                .block_interaction_ray_current(eye, delta * (1. / length), length)
+                .is_ok_and(|hit| hit.is_none())
+    })
+}
+
+/// Prefer a checked local exit before committing the navigator to a distant heading.
+fn retreat(
+    world: &sim::PaletteWorld<'_>,
+    feet: [f32; 3],
+    actor: &client_world::ActorSnapshot,
+) -> [f32; 3] {
+    let away = [feet[0] - actor.position[0], feet[2] - actor.position[2]];
+    let length = away[0].hypot(away[1]);
+    let direction = if length > 0.1 {
+        [away[0] / length, away[1] / length]
+    } else {
+        [1., 0.]
+    };
+    let mut best = None;
+    for (x, z) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+    ] {
+        let mut point = feet;
+        let mut steps = 0;
+        for _ in 0..4 {
+            let Some(next) = super::navigation::standing(
+                world,
+                point[0] + x as f32,
+                point[2] + z as f32,
+                point[1],
+            ) else {
+                break;
+            };
+            if super::navigation::passage(world, point, next).is_none() {
+                break;
+            }
+            point = next;
+            steps += 1;
+        }
+        if steps == 0 {
+            continue;
+        }
+        let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
+        if separation < length - 0.5 {
+            continue;
+        }
+        let cover = ranged(actor) && !exposed(world, point, actor);
+        let score = separation - length + steps as f32 * 2. + if cover { 12. } else { 0. };
+        if best.is_none_or(|(_, previous)| score > previous) {
+            best = Some((point, score));
+        }
+    }
+    if let Some((point, _)) = best {
+        let dx = point[0] - feet[0];
+        let dz = point[2] - feet[2];
+        let length = dx.hypot(dz).max(0.1);
+        // Keep a useful local cover point; the next response extends the retreat from there.
+        if ranged(actor) && !exposed(world, point, actor) {
+            return point;
+        }
+        [
+            feet[0] + dx / length * 48.,
+            point[1],
+            feet[2] + dz / length * 48.,
+        ]
+    } else {
+        // No walkable exit: terrain recovery can cut along this heading.
+        [
+            feet[0] + direction[0] * 48.,
+            feet[1],
+            feet[2] + direction[1] * 48.,
+        ]
+    }
+}
+
 impl Survival {
     pub fn update(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
+        world: &sim::PaletteWorld<'_>,
         feet: [f32; 3],
         health: Option<f32>,
         now: Duration,
-    ) -> Option<Escape> {
+        armed: bool,
+    ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
         self.health = health;
         for event in stream.authority().combat_evidence() {
@@ -72,45 +184,126 @@ impl Survival {
         self.initialized = true;
         if hurt {
             self.hurt_until = now + Duration::from_secs(12);
-            tracing::warn!(?health, "Observer took damage; prioritizing escape");
+            tracing::warn!(
+                ?health,
+                armed,
+                "Observer took damage; assessing combat response"
+            );
         }
         let threat = stream
             .authority()
             .remote_actors()
             .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
-            .filter(|a| (a.position[1] - feet[1]).abs() < 5.0)
+            .filter(|a| (a.position[1] - feet[1]).abs() < if ranged(a) { 16.0 } else { 5.0 })
+            .filter(|actor| exposed(world, feet, actor))
             .map(|a| (a, (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])))
-            .filter(|(_, d)| *d < if now < self.hurt_until { 16.0 } else { 8.0 })
-            .min_by(|(_, a), (_, b)| a.total_cmp(b));
+            .filter(|(a, d)| {
+                *d < if ranged(a) || self.retreat_origin.is_some() {
+                    32.0
+                } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                    16.0
+                } else {
+                    8.0
+                }
+            })
+            .min_by(|(a, da), (b, db)| {
+                let score = |id, distance| {
+                    if self.threat == Some(id) {
+                        distance * 0.75
+                    } else {
+                        distance
+                    }
+                };
+                score(a.runtime_id, *da).total_cmp(&score(b.runtime_id, *db))
+            });
         let Some((actor, distance)) = threat else {
+            if let Some(origin) = self.retreat_origin {
+                let clear_since = *self.clear_since.get_or_insert(now);
+                let separation = (feet[0] - origin[0]).hypot(feet[2] - origin[2]);
+                if now.saturating_sub(clear_since) < Duration::from_secs(8) || now < self.hurt_until
+                {
+                    // Require sustained cover and no recent damage before resuming supplies.
+                    let mut goal = self.goal?;
+                    let reached = (goal[0] - feet[0]).hypot(goal[2] - feet[2]) < 3.0;
+                    if reached {
+                        let dx = goal[0] - origin[0];
+                        let dz = goal[2] - origin[2];
+                        let length = dx.hypot(dz).max(0.1);
+                        goal = [
+                            feet[0] + dx / length * 48.0,
+                            feet[1],
+                            feet[2] + dz / length * 48.0,
+                        ];
+                        self.goal = Some(goal);
+                    }
+                    return Some(Response {
+                        goal,
+                        changed: reached,
+                        engage: None,
+                    });
+                }
+                tracing::info!(separation, "Observer completed sustained retreat");
+            }
             self.threat = None;
             self.goal = None;
+            self.engaging = false;
+            self.retreat_origin = None;
+            self.clear_since = None;
+            self.progress = None;
             return None;
         };
-        let changed = self.threat != Some(actor.runtime_id) || now >= self.reconsider_at;
-        if changed {
-            let dx = feet[0] - actor.position[0];
-            let dz = feet[2] - actor.position[2];
-            let length = dx.hypot(dz);
-            let (dx, dz) = if length > 0.1 {
-                (dx / length, dz / length)
-            } else {
-                (1.0, 0.0)
-            };
-            self.goal = Some([feet[0] + dx * 12.0, feet[1], feet[2] + dz * 12.0]);
+        self.clear_since = None;
+        let creeper = matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
+            if identifier.as_ref() == "minecraft:creeper");
+        let close_attacker = distance < 4. && (now < self.hurt_until || !ranged(actor));
+        if armed && !creeper && health.is_some_and(|h| h >= 10.) && close_attacker {
+            let changed = !self.engaging || self.threat != Some(actor.runtime_id);
+            self.engaging = true;
+            self.retreat_origin = None;
             self.threat = Some(actor.runtime_id);
-            self.reconsider_at = now + Duration::from_secs(2);
-            tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, "Observer avoiding nearby hostile mob");
+            self.goal = Some(actor.position);
+            if changed {
+                tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance,
+                    "Observer engaging hostile with equipped weapon available");
+            }
+            return Some(Response {
+                goal: actor.position,
+                changed,
+                engage: self.threat,
+            });
         }
-        let creeper = matches!(&actor.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:creeper");
-        Some(Escape {
+        let useful_goal = self.goal.is_some_and(|g| {
+            let (dx, dz) = (g[0] - feet[0], g[2] - feet[2]);
+            dx.hypot(dz) > 3.
+                && dx * (feet[0] - actor.position[0]) + dz * (feet[2] - actor.position[2]) > 0.
+        });
+        if self
+            .progress
+            .is_none_or(|(p, _)| (p[0] - feet[0]).hypot(p[2] - feet[2]) > 0.8)
+        {
+            self.progress = Some((feet, now));
+        }
+        let stalled = self
+            .progress
+            .is_some_and(|(_, at)| now.saturating_sub(at) > Duration::from_secs(3));
+        let changed = self.engaging
+            || self.retreat_origin.is_none()
+            || ((!useful_goal || stalled)
+                && now.saturating_sub(self.goal_at) >= Duration::from_secs(2));
+        if changed {
+            self.goal = Some(retreat(world, feet, actor));
+            self.goal_at = now;
+            self.progress = Some((feet, now));
+            self.retreat_origin.get_or_insert(feet);
+            tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, armed,
+                goal = ?self.goal, ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
+        }
+        self.engaging = false;
+        self.threat = Some(actor.runtime_id);
+        Some(Response {
             goal: self.goal?,
-            threat: actor.runtime_id,
-            position: actor.position,
             changed,
-            // Damage does not identify its source. Only an already hostile mob in contact
-            // range qualifies; creepers are escaped without stopping to trade blows.
-            defend: !creeper && now < self.hurt_until && distance < 3.0,
+            engage: None,
         })
     }
 }

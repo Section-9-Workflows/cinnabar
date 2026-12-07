@@ -73,7 +73,7 @@ fn kind(event: &WorldEvent) -> usize {
         WorldEvent::ActorPropertySync(_) => 43,
         WorldEvent::Ui(_) => 44,
         WorldEvent::BlockCrack(_) => 45,
-        WorldEvent::WorldSpawn(_) => 46,
+        WorldEvent::WorldSpawn(_) | WorldEvent::PlayerSpawn { .. } => 46,
         WorldEvent::OpenCommandBlock(_) => 48,
         WorldEvent::Equipment(_)
         | WorldEvent::ArmorEquipment(_)

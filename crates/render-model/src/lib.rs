@@ -42,6 +42,7 @@ mod visibility;
 pub mod visibility_bounds;
 
 pub use actor::{
+    affine_matrix,
     ACTOR_RIG_VERTEX_WORDS, ActorEmitterTransform, ActorMaterialMasks, ActorRigGeometry,
     ActorRigGeometryError, ActorRigSurface, ActorRigVertex, ActorSkinPixels, ActorVertex,
     DEFAULT_PLAYER_SKIN_PATH, DEFAULT_SKIN_PROVENANCE, DIAGNOSTIC_RIG_ID, EntityRigId,

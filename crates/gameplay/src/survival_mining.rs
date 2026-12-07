@@ -541,6 +541,14 @@ pub struct SurvivalMiningRuntime {
 }
 
 impl SurvivalMiningRuntime {
+    /// Local destroy progress for a crosshair indicator; the server still confirms removal.
+    pub fn progress_percent(&self) -> Option<u8> {
+        self.machine
+            .destroying
+            .filter(|d| !d.completed)
+            .map(|d| d.abort_percent())
+    }
+
     /// The block and face the local player is breaking, for hit particles.
     pub fn destroying_target(&self) -> Option<([i32; 3], u8)> {
         self.machine.destroying_target()

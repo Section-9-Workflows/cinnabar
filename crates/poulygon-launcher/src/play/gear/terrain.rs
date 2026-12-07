@@ -1,0 +1,181 @@
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+
+/// Solid natural terrain that can be excavated without dismantling a structure.
+pub(super) fn natural_solid(id: &str) -> bool {
+    (id.starts_with("minecraft:") && id.ends_with("_ore"))
+        || matches!(
+            id,
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:grass"
+                | "minecraft:coarse_dirt"
+                | "minecraft:stone"
+                | "minecraft:granite"
+                | "minecraft:diorite"
+                | "minecraft:andesite"
+        )
+}
+
+pub fn identifier<'a>(
+    stream: &WorldStream,
+    collisions: &'a PhysicsCollisionRegistries,
+    p: [i32; 3],
+) -> Option<&'a str> {
+    collisions.block_identifier(stream.network_id_mode(), runtime_id(stream, p)?)
+}
+
+pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
+    let section = stream
+        .collision_store()
+        .sub_chunk_ref(world::SubChunkKey::new(
+            stream.current_dimension(),
+            p[0] >> 4,
+            p[1] >> 4,
+            p[2] >> 4,
+        ))?;
+    section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
+}
+
+pub fn tree(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    rejected: &[([i32; 3], std::time::Duration)],
+) -> Option<[i32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<([i32; 3], i32)> = None;
+    for x in -12_i32..=12 {
+        for z in -12_i32..=12 {
+            for y in -2_i32..=2 {
+                let score = x * x + z * z + y * y * 4;
+                if best.is_some_and(|(_, s)| score >= s) {
+                    continue;
+                }
+                let p = [base[0] + x, base[1] + y, base[2] + z];
+                if rejected
+                    .iter()
+                    .any(|(point, _)| point[0] == p[0] && point[2] == p[2])
+                {
+                    continue;
+                }
+                if !identifier(stream, collisions, p).is_some_and(super::log) {
+                    continue;
+                }
+                let leaves = (1..=6).any(|dy| {
+                    (-2..=2).any(|dx| {
+                        (-2..=2).any(|dz| {
+                            identifier(stream, collisions, [p[0] + dx, p[1] + dy, p[2] + dz])
+                                .is_some_and(|id| id.ends_with("_leaves"))
+                        })
+                    })
+                });
+                if leaves {
+                    best = Some((p, score));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+/// Find reachable foliage on the approach to a trunk without removing footing.
+pub(super) fn tree_obstruction(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    trunk: [i32; 3],
+) -> Option<[i32; 3]> {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+    let target = sim::Vec3::new(
+        trunk[0] as f64 + 0.5,
+        trunk[1] as f64 + 0.5,
+        trunk[2] as f64 + 0.5,
+    );
+    let delta = target - eye;
+    let length = delta.length_squared().sqrt();
+    if length < 0.01 {
+        return None;
+    }
+    let hit = world
+        .block_interaction_ray_current(
+            eye,
+            delta * (1. / length),
+            f64::from(super::INTERACTION_DISTANCE),
+        )
+        .ok()??;
+    let p = hit.block_pos;
+    (p[1] as f32 >= feet[1].floor()
+        && identifier(stream, collisions, p).is_some_and(|id| id.ends_with("_leaves"))
+        && super::escape::safe_resource_cut(stream, collisions, p))
+    .then_some(p)
+}
+
+/// Resolve an exposed top face from collision geometry, including partial-height blocks.
+pub fn top_face(world: &sim::PaletteWorld<'_>, block: [i32; 3]) -> Option<[f32; 3]> {
+    let origin = sim::Vec3::new(
+        block[0] as f64 + 0.5,
+        block[1] as f64 + 1.01,
+        block[2] as f64 + 0.5,
+    );
+    let hit = world
+        .block_interaction_ray_current(origin, sim::Vec3::new(0., -1., 0.), 1.02)
+        .ok()??;
+    (hit.block_pos == block && hit.face == 1).then_some([
+        block[0] as f32 + hit.hit_local.x as f32,
+        block[1] as f32 + hit.hit_local.y as f32 - 0.001,
+        block[2] as f32 + hit.hit_local.z as f32,
+    ])
+}
+
+pub fn placement(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+) -> Option<([i32; 3], [i32; 3])> {
+    use sim::CollisionWorld;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let base = feet.map(|v| v.floor() as i32);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
+        let destination = [base[0] + dx, base[1], base[2] + dz];
+        let ground = [destination[0], destination[1] - 1, destination[2]];
+        if world.is_air(destination) != Ok(true) {
+            continue;
+        }
+        let Ok(sample) = world.block_physics(ground) else {
+            continue;
+        };
+        if sample.layers.iter().any(|v| v.fluid_height_blocks > 0.) {
+            continue;
+        }
+        let Some(aim) = top_face(&world, ground) else {
+            continue;
+        };
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+        let delta = target - eye;
+        let distance = delta.length_squared().sqrt();
+        if distance > f64::from(super::INTERACTION_DISTANCE) || distance < 0.01 {
+            continue;
+        }
+        // A vertical support check alone can select a face hidden from the player.
+        if world
+            .block_interaction_ray_current(eye, delta * (1. / distance), distance + 0.01)
+            .ok()
+            .flatten()
+            .is_some_and(|hit| hit.block_pos == ground && hit.face == 1)
+        {
+            return Some((ground, destination));
+        }
+    }
+    None
+}

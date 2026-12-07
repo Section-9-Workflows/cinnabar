@@ -1,5 +1,6 @@
 //! Environment loops, biome ambience and music scheduling.
 
+#[cfg(feature = "ecs")]
 use bevy::prelude::{Local, Res, ResMut, Time};
 use sim::PaletteWorld;
 
@@ -47,7 +48,13 @@ fn ambience_prefix(
             .biome_definitions_snapshot()
             .iter()
             .find(|definition| u32::from(definition.biome_id.unwrap_or(u16::MAX)) == id)
-            .map(|definition| definition.name.to_string())
+            .map(|definition| {
+                definition
+                    .name
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(&definition.name)
+                    .to_owned()
+            })
     });
     let own = biome
         .map(|name| format!("ambient.{name}"))
@@ -59,7 +66,8 @@ fn ambience_prefix(
     Some(own.unwrap_or_else(|| fallback.to_owned()))
 }
 
-/// Advances environmental loops and music from current world and player observations.
+/// Adapts ECS observations to the shared environmental sound scheduler.
+#[cfg(feature = "ecs")]
 #[allow(clippy::too_many_arguments)]
 pub fn drive_ambience(
     time: Res<Time>,
@@ -71,16 +79,38 @@ pub fn drive_ambience(
     mut engine: ResMut<AudioEngine>,
     mut state: Local<AmbientState>,
 ) {
-    if !engine.has_bank() {
-        return;
-    }
-    let dt = time.delta_secs();
-    let stream = world.stream.as_ref();
-    let dimension = stream.map_or(0, |stream| stream.current_dimension());
     let creative = player_runtime
         .and_then(|player| player.facts.player_game_mode())
         .is_some_and(|mode| matches!(mode, protocol::PlayerGameMode::Creative));
+    drive_environment(
+        time.delta_secs(),
+        world,
+        collisions,
+        eye.into(),
+        creative,
+        credits_active,
+        &mut engine,
+        &mut state,
+    );
+}
 
+/// Advances environmental loops and music from current world and player observations.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_environment(
+    dt: f32,
+    world: crate::observations::WorldObservation<'_>,
+    collisions: Option<&dyn crate::observations::CollisionLookup>,
+    eye: [f32; 3],
+    creative: bool,
+    credits_active: bool,
+    engine: &mut AudioEngine,
+    state: &mut AmbientState,
+) {
+    if !engine.has_bank() {
+        return;
+    }
+    let stream = world.stream.as_ref();
+    let dimension = stream.map_or(0, |stream| stream.current_dimension());
     let underwater = match (stream, collisions) {
         (Some(stream), Some(collisions)) => {
             let mode = stream.network_id_mode();
@@ -91,9 +121,9 @@ pub fn drive_ambience(
                 Default::default(),
             );
             let block = [
-                eye.x.floor() as i32,
-                eye.y.floor() as i32,
-                eye.z.floor() as i32,
+                eye[0].floor() as i32,
+                eye[1].floor() as i32,
+                eye[2].floor() as i32,
             ];
             palette
                 .primary_runtime_id(block)
@@ -123,7 +153,7 @@ pub fn drive_ambience(
             .then(|| loop_spec("ambient.underwater.loop"))
             .flatten(),
     );
-    let at = [eye.x, eye.y, eye.z];
+    let at = [eye[0], eye[1], eye[2]];
     let block = at.map(f32::floor);
     let biome = stream.and_then(|stream| {
         state
@@ -133,7 +163,7 @@ pub fn drive_ambience(
             })
     });
     let prefix: Option<String> =
-        stream.and_then(|stream| ambience_prefix(stream, dimension, biome, &engine));
+        stream.and_then(|stream| ambience_prefix(stream, dimension, biome, engine));
     engine.set_loop(
         "dimension",
         prefix
@@ -160,6 +190,26 @@ pub fn drive_ambience(
         engine.enqueue(SoundRequest::new(format!("{prefix}.additions")));
     }
 
-    let key = music_key(stream.is_some(), dimension, creative, credits_active);
-    super::super::music::drive_music(&mut engine, &mut state.music, key, dt);
+    let base_key = music_key(stream.is_some(), dimension, creative, credits_active);
+    let biome_key = (base_key == "game")
+        .then(|| stream.zip(biome))
+        .flatten()
+        .and_then(|(stream, biome)| {
+            stream
+                .biome_definitions_snapshot()
+                .iter()
+                .find(|definition| u32::from(definition.biome_id.unwrap_or(u16::MAX)) == biome)
+                .map(|definition| {
+                    definition
+                        .name
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(&definition.name)
+                        .to_owned()
+                })
+        });
+    let key = biome_key
+        .as_deref()
+        .filter(|name| engine.bank().is_some_and(|bank| bank.music(name).is_some()))
+        .unwrap_or(base_key);
+    super::super::music::drive_music(engine, &mut state.music, key, dt);
 }

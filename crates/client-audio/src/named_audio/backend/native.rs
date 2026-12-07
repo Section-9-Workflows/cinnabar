@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+#[path = "native/hardware.rs"]
 mod hardware;
 
 /// Device checks and retries stay off the game thread.
@@ -143,7 +144,7 @@ impl<D, S> Route<D, S> {
         if self.stream.is_some()
             && let Some(error) = self.failure.get()
         {
-            bevy::log::warn!(%error, "audio output stream failed; reopening default output");
+            tracing::warn!(%error, "audio output stream failed; reopening default output");
         }
         // Drop on the owner thread before lending the mixer to another callback.
         self.stream = None;
@@ -218,10 +219,10 @@ pub(super) fn refresh_output(route: &mut Route<rodio::cpal::Device, rodio::cpal:
     let failure = failure.or_else(|| missing.then(|| "no default output device".to_owned()));
     match route.settle(failure) {
         Some((error, true)) => {
-            bevy::log::warn!(%error, "audio output unavailable; sounds stay queued while it retries");
+            tracing::warn!(%error, "audio output unavailable; sounds stay queued while it retries");
         }
         Some((error, false)) => {
-            bevy::log::debug!(%error, "audio output still unavailable; will retry");
+            tracing::debug!(%error, "audio output still unavailable; will retry");
         }
         None => {}
     }
@@ -273,4 +274,5 @@ pub(super) fn open_on_owner_thread<S: 'static, H: Send + 'static>(
 }
 
 #[cfg(test)]
+#[path = "native/tests.rs"]
 mod tests;

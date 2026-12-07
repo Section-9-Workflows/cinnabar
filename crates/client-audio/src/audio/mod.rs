@@ -2,14 +2,19 @@
 
 pub mod ambient;
 mod bank;
+pub mod block;
+pub mod combat;
 pub mod echo;
 pub mod engine;
+#[cfg(feature = "ecs")]
 pub mod inventory;
+#[cfg(feature = "ecs")]
 pub mod listener;
 pub mod local;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media;
 mod music;
+#[cfg(feature = "ecs")]
 pub mod predicted;
 mod route;
 mod server;
@@ -22,6 +27,7 @@ pub mod weather;
 pub use bank::{SoundBank, SoundDecodeDriver, SoundDecodeRequest, sound_bank_path};
 
 pub use engine::AudioEngine;
+#[cfg(feature = "ecs")]
 pub use predicted::LocalBlockCue;
 #[cfg(any(test, feature = "test-support"))]
 pub use server::{SERVER_SOUNDS_TEST_LOCK, current_generation as server_sounds_generation};

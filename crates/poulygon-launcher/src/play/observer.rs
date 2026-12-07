@@ -1,26 +1,37 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
-mod navigation;
+pub(super) mod navigation;
+mod routes;
 mod survival;
+mod swim;
 use super::input::Input;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use semantic_input::{ActionPhase, MovementButtons};
 use std::time::Duration;
 pub(super) use survival::hostile;
+pub(super) const ARRIVAL_DISTANCE: f32 = 0.15;
 
 pub struct Observer {
     pub enabled: bool,
+    pub work_goal: Option<[f32; 3]>,
+    working: bool,
+    swim: swim::Swim,
+    swimming: bool,
     pub status: String,
     pub target: Option<i64>,
-    pub defense_target: Option<u64>,
+    work_target: Option<[i32; 3]>,
+    recovering: bool,
     survival: survival::Survival,
-    escaping: bool,
+    pub(super) escaping: bool,
+    pub(super) engaging: bool,
+    pub(super) in_melee: bool,
+    pub(super) retreat_goal: Option<[f32; 3]>,
     next_target: Duration,
     dimension: Option<i32>,
     jumping: bool,
     jump_until: Duration,
     jump_again: Duration,
-    navigation: navigation::Navigator,
+    pub(super) navigation: navigation::Navigator,
     waypoint: Option<[f32; 3]>,
     best_distance: f32,
     stalled: Duration,
@@ -29,14 +40,31 @@ pub struct Observer {
 }
 
 impl Observer {
+    pub fn set_danger(&mut self, danger: Vec<([f32; 3], u32)>) {
+        self.navigation.danger = danger;
+    }
+
+    pub fn replan(&mut self) {
+        self.navigation.clear_route();
+        self.waypoint = None;
+        self.next_target = Duration::ZERO;
+    }
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            work_goal: None,
+            working: false,
+            swim: Default::default(),
+            swimming: false,
             status: String::new(),
             target: None,
-            defense_target: None,
+            work_target: None,
+            recovering: false,
             survival: Default::default(),
             escaping: false,
+            engaging: false,
+            in_melee: false,
+            retreat_goal: None,
             next_target: Duration::ZERO,
             dimension: None,
             jumping: false,
@@ -51,6 +79,55 @@ impl Observer {
         }
     }
 
+    pub fn route_blocked(&self) -> bool {
+        self.navigation.route.is_empty() && !self.navigation.planning()
+    }
+
+    fn block_route(&mut self, now: Duration) {
+        self.navigation.blocked(now);
+        self.waypoint = None;
+        self.stalled = Duration::ZERO;
+    }
+
+    pub fn set_work_goal(
+        &mut self,
+        working: bool,
+        goal: Option<[f32; 3]>,
+        target: Option<[i32; 3]>,
+        recovering: bool,
+        descending: bool,
+    ) {
+        self.working = working;
+        let recovering = recovering && goal.is_some();
+        if self.recovering != recovering {
+            tracing::info!(
+                recovering,
+                ?goal,
+                "Observer terrain recovery priority changed"
+            );
+        }
+        let changed = match (self.work_goal, goal) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[2] - b[2]) > 1. || (a[1] - b[1]).abs() > 1.,
+            (a, b) => a != b,
+        };
+        if changed
+            || self.work_target != target
+            || self.recovering != recovering
+            || self.navigation.descend_only != descending
+        {
+            self.navigation.clear_route();
+            self.waypoint = None;
+        }
+        self.work_goal = goal;
+        self.work_target = target;
+        self.recovering = recovering;
+        self.navigation.descend_only = descending;
+        self.navigation.require_return = working && !recovering;
+        if descending {
+            self.jump_until = Duration::ZERO;
+        }
+    }
+
     pub fn update(
         &mut self,
         stream: &WorldStream,
@@ -62,8 +139,12 @@ impl Observer {
         elapsed: Duration,
         delta: Duration,
         health: Option<f32>,
+        in_water: bool,
+        armed: bool,
+        attack_reach: f32,
     ) {
-        self.defense_target = None;
+        self.in_melee = false;
+        self.retreat_goal = None;
         input.movement = [0.; 2];
         input.look = [0.; 2];
         input.buttons = MovementButtons::default();
@@ -78,7 +159,10 @@ impl Observer {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
+            let routes = std::mem::take(&mut self.navigation.routes_memory);
             self.navigation = Default::default();
+            self.navigation.routes_memory = routes;
+            self.survival = Default::default();
         }
         if elapsed.saturating_sub(self.last_update) > Duration::from_secs(1) {
             self.navigation.clear_route();
@@ -90,14 +174,77 @@ impl Observer {
             self.status = "Explorer: waiting for player position | O manual".into();
             return;
         };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let response = self
+            .survival
+            .update(stream, &world, feet, health, elapsed, armed);
+        self.retreat_goal = response
+            .as_ref()
+            .filter(|r| r.engage.is_none())
+            .map(|r| r.goal);
+        let close_combat = response
+            .as_ref()
+            .and_then(|r| r.engage)
+            .and_then(|id| stream.authority().actor(id))
+            .and_then(|actor| actor.bounding_box())
+            .is_some_and(|(min, max)| {
+                let squared: f32 = (0..3)
+                    .map(|i| ((min[i] + max[i]) * 0.5 - eye[i]).powi(2))
+                    .sum();
+                squared < (attack_reach - 0.35).max(0.0).powi(2)
+            });
+        self.in_melee = close_combat;
+        // Finish an escape step unless a weapon can already reach the attacker.
+        let response_allowed = !self.recovering || close_combat;
+        if response_allowed
+            && (self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed))
+        {
+            self.navigation.clear_route();
+            self.waypoint = None;
+        }
+        self.escaping = response.is_some();
+        let escape = response.filter(|_| response_allowed);
+        self.engaging = escape.as_ref().is_some_and(|r| r.engage.is_some());
+        if close_combat && !in_water {
+            self.navigation.clear_route();
+            self.status = "Survival: fighting hostile mob | O manual".into();
+            return;
+        }
+        if in_water {
+            if !self.swimming {
+                self.navigation.clear_route();
+                self.swim = Default::default();
+            }
+            self.swimming = true;
+            self.status = self
+                .swim
+                .update(&world, feet, eye, rotation, input, elapsed, delta)
+                .into();
+            return;
+        }
+        if self.swimming {
+            self.navigation.clear_route();
+            self.swimming = false;
+        }
         let vertical_motion = self
             .last_feet
             .is_some_and(|previous| (feet[1] - previous[1]).abs() > 0.02);
         self.last_feet = Some(feet);
+        self.navigation.routes_memory.observe(
+            &world,
+            stream.current_dimension(),
+            feet,
+            self.work_goal,
+        );
         self.navigation.visit(feet, elapsed);
         let mut players: Vec<_> = stream
             .authority()
             .present_remote_players()
+            .filter(|_| !self.working)
             .filter(|a| a.position.iter().all(|v| v.is_finite()))
             .collect();
         players.sort_unstable_by_key(|a| a.unique_id);
@@ -115,69 +262,80 @@ impl Observer {
             self.next_target = elapsed + Duration::from_secs(40);
         }
         let target = players.iter().find(|a| Some(a.unique_id) == self.target);
-        let escape = self.survival.update(stream, feet, health, elapsed);
-        if self.escaping != escape.is_some() || escape.as_ref().is_some_and(|e| e.changed) {
-            self.navigation.clear_route();
-        }
-        self.escaping = escape.is_some();
         let goal = escape
             .as_ref()
             .map(|e| e.goal)
+            .or(self.work_goal)
             .or_else(|| target.map(|a| a.position));
         let name = target
             .and_then(|a| stream.authority().actor_display_name(a.unique_id))
             .map(|n| crate::app::terminal(&n))
             .unwrap_or_else(|| "player".into());
-        if previous_target != self.target {
+        if previous_target != self.target && escape.is_none() {
             self.navigation.clear_route();
             tracing::info!(target = ?self.target, nearby = players.len(), "Observer selected player");
         }
-        if let (Some(goal), Some(end)) = (goal, self.navigation.route.back()) {
-            if (goal[0] - end[0]).hypot(goal[2] - end[2]) > 12.
-                && (goal[0] - feet[0]).hypot(goal[2] - feet[2]) < 16.
+        if let (Some(goal), Some(previous)) = (goal, self.navigation.destination) {
+            if (goal[0] - previous[0]).hypot(goal[2] - previous[2]) > 4.
+                || (goal[1] - previous[1]).abs() > 3.
             {
                 self.navigation.clear_route();
             }
         }
-        if let Some(goal) = goal.filter(|_| escape.is_none()) {
+        if let Some(goal) = goal.filter(|_| escape.is_none() && self.work_target.is_none()) {
             let distance = (goal[0] - eye[0]).hypot(goal[2] - eye[2]);
-            if distance < 4.5 && (goal[1] - eye[1]).abs() < 3. {
+            let arrival = if self.recovering {
+                ARRIVAL_DISTANCE
+            } else if self.work_goal.is_some() {
+                0.7
+            } else {
+                4.5
+            };
+            let landed = if self.recovering {
+                (goal[1] - feet[1]).abs() < 0.15
+            } else {
+                (goal[1] - eye[1]).abs() < 3.
+            };
+            if distance < arrival && landed {
                 self.navigation.clear_route();
                 steer(input, rotation, eye, goal, delta);
-                self.status = format!("Observer: watching {name} ({distance:.0} m) | O manual");
+                self.status = if self.work_goal.is_some() {
+                    "Gathering: reached work site | O manual".into()
+                } else {
+                    format!("Observer: watching {name} ({distance:.0} m) | O manual")
+                };
                 return;
             }
         }
-        let world = sim::PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
         while self.navigation.route.front().is_some_and(|p| {
-            (p[0] - feet[0]).hypot(p[2] - feet[2]) < 0.3 && (p[1] - feet[1]).abs() < 0.3
+            (p[0] - feet[0]).hypot(p[2] - feet[2]) < ARRIVAL_DISTANCE
+                && (p[1] - feet[1]).abs() < 0.3
         }) {
             self.navigation.route.pop_front();
         }
-        self.navigation
-            .plan(&world, feet, goal, rotation[1], elapsed);
+        self.navigation.plan(
+            &world,
+            feet,
+            goal,
+            self.work_target.filter(|_| escape.is_none()),
+            rotation[1],
+            elapsed,
+        );
         let Some(next) = self.navigation.route.front().copied() else {
             let action = if self.navigation.planning() {
                 "planning route"
             } else {
-                "waiting for walkable terrain"
+                "no walkable route found"
             };
-            self.status = if escape.is_some() {
+            self.status = if self.recovering {
+                format!("Recovery: {action} toward a safe exit | O manual")
+            } else if self.engaging {
+                format!("Survival: {action} to reach hostile mob | O manual")
+            } else if escape.is_some() {
                 format!("Survival: {action} to escape | O manual")
             } else {
                 format!("Explorer: {action} | O manual")
             };
-            if let Some(threat) = escape.as_ref().filter(|e| e.defend) {
-                let mut aim = threat.position;
-                aim[1] += 1.0;
-                if steer(input, rotation, eye, aim, delta) {
-                    self.defense_target = Some(threat.threat);
-                }
-            }
             return;
         };
         let distance = (next[0] - feet[0]).hypot(next[2] - feet[2]);
@@ -191,24 +349,30 @@ impl Observer {
             self.stalled = Duration::ZERO;
         }
         if distance > 2.5 {
-            self.navigation.blocked(elapsed);
+            self.block_route(elapsed);
             self.status = "Explorer: recovering route after position change | O manual".into();
             return;
         }
         // Looking below a nearby waypoint makes pitch oscillate at every step.
         let facing = steer(input, rotation, eye, [next[0], eye[1], next[2]], delta);
+        let fleeing = self.escaping && !self.engaging;
         let mut action = "turning";
-        if facing {
+        self.stalled += delta.min(Duration::from_millis(500));
+        if facing || fleeing || self.work_target.is_none() {
             let airborne_jump = elapsed < self.jump_until;
             let passage = navigation::passage(&world, feet, next);
-            let descending_step =
-                vertical_motion && feet[1] >= next[1] - 0.1 && feet[1] <= next[1] + 1.5;
-            if passage.is_none() && !airborne_jump && !descending_step {
-                self.navigation.blocked(elapsed);
+            let descending_step = vertical_motion
+                && feet[1] >= next[1] - 0.1
+                && feet[1] <= next[1] + navigation::MAX_DROP + 0.5;
+            if (self.navigation.descend_only && next[1] > feet[1] + 0.1)
+                || (passage.is_none() && !airborne_jump && !descending_step)
+            {
+                self.block_route(elapsed);
                 self.status = "Explorer: replanning blocked passage | O manual".into();
                 return;
             }
-            if passage == Some(true) && elapsed >= self.jump_again {
+            if passage == Some(true) && !self.navigation.descend_only && elapsed >= self.jump_again
+            {
                 self.jump_until = elapsed + Duration::from_millis(650);
                 self.jump_again = elapsed + Duration::from_millis(950);
             }
@@ -218,53 +382,52 @@ impl Observer {
                 held: self.jumping,
                 released: !self.jumping && was_jumping,
             };
-            input.movement = [0., (distance * 2.).clamp(0.3, 1.)];
-            input.buttons.forward = true;
-            self.stalled += delta.min(Duration::from_millis(500));
-            action = if self.jumping { "jumping" } else { "walking" };
-            if self.stalled >= Duration::from_secs(3) {
-                self.navigation.blocked(elapsed);
-                input.movement = [0.; 2];
-                input.buttons.forward = false;
-                action = "recovering";
-            }
-        }
-        if let Some(threat) = &escape {
-            if threat.defend {
-                let mut aim = threat.position;
-                aim[1] += 1.0;
-                if steer(input, rotation, eye, aim, delta) {
-                    self.defense_target = Some(threat.threat);
-                }
-                if navigation::passage(&world, feet, next) == Some(false) {
-                    let dx = next[0] - feet[0];
-                    let dz = next[2] - feet[2];
-                    let length = dx.hypot(dz).max(0.1);
-                    let (sy, cy) = rotation[1].to_radians().sin_cos();
-                    input.movement = [(dx * cy + dz * sy) / length, (-dx * sy + dz * cy) / length];
-                    input.buttons.left = input.movement[0] < -0.1;
-                    input.buttons.right = input.movement[0] > 0.1;
-                    input.buttons.forward = input.movement[1] > 0.1;
-                    input.buttons.backward = input.movement[1] < -0.1;
-                }
-            } else if input.buttons.forward {
-                input.sprint = ActionPhase {
-                    held: true,
-                    ..Default::default()
-                };
-            }
-        }
-        self.status = if escape.is_some() {
-            if self.defense_target.is_some() {
-                "Survival: defending while retreating | O manual".into()
+            let through = self.navigation.route.get(1).is_some_and(|after| {
+                (after[1] - feet[1]).abs() < 0.1
+                    && passage == Some(false)
+                    && navigation::passage(&world, feet, *after) == Some(false)
+            });
+            let speed = if through {
+                1.
             } else {
-                format!("Survival: {action} away from hostile mob | O manual")
-            }
+                (distance * 2.).clamp(0.3, 1.)
+            };
+            input.movement = if fleeing || self.work_target.is_none() {
+                // Keep travelling toward the checked waypoint while the camera turns.
+                let yaw = (-(next[0] - feet[0])).atan2(next[2] - feet[2]).to_degrees();
+                let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+                [sin * speed, cos * speed]
+            } else {
+                [0., speed]
+            };
+            input.buttons = MovementButtons {
+                right: input.movement[0] > 0.1,
+                left: input.movement[0] < -0.1,
+                forward: input.movement[1] > 0.1,
+                backward: input.movement[1] < -0.1,
+            };
+            input.sprint.held = fleeing;
+            action = if self.jumping { "jumping" } else { "walking" };
+        }
+        if self.stalled >= Duration::from_secs(3) {
+            self.block_route(elapsed);
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            action = "recovering";
+        }
+        self.status = if self.recovering {
+            format!("Recovery: {action} toward a safe exit | O manual")
+        } else if self.engaging {
+            format!("Survival: {action} toward hostile mob | O manual")
+        } else if escape.is_some() {
+            format!("Survival: {action} away from hostile mob | O manual")
+        } else if self.work_goal.is_some() {
+            format!("Gathering: {action} toward work site | O manual")
         } else if self.target.is_some() {
             format!("Observer: {action} toward {name} | O manual")
         } else {
             format!(
-                "Explorer: {action}, {} steps, {} m explored | O manual",
+                "Explorer: {action}, {} steps, {} m travelled | O manual",
                 self.navigation.route.len(),
                 self.navigation.distance as u64
             )
@@ -272,7 +435,7 @@ impl Observer {
     }
 }
 
-fn steer(
+pub(super) fn steer(
     input: &mut Input,
     rotation: [f32; 2],
     eye: [f32; 3],
@@ -285,7 +448,7 @@ fn steer(
     let pitch = (-(aim[1] - eye[1]))
         .atan2(dx.hypot(dz))
         .to_degrees()
-        .clamp(-60., 60.);
+        .clamp(-90., 90.);
     let difference = (yaw - rotation[1] + 180.).rem_euclid(360.) - 180.;
     let turn = 100. * delta.as_secs_f32().min(0.15);
     input.look = [
@@ -293,71 +456,4 @@ fn steer(
         (pitch - rotation[0]).clamp(-turn, turn),
     ];
     difference.abs() < 10.
-}
-
-/// Draws depth-tested player silhouettes from the server's current body bounds.
-pub fn draw_players(
-    frame: &mut poulygon::geometry::Frame,
-    stream: &WorldStream,
-    eye: [f32; 3],
-    matrix: [[f32; 4]; 4],
-    target: Option<i64>,
-) -> anyhow::Result<()> {
-    for actor in stream.authority().present_remote_players() {
-        let Some((min, max)) = actor.bounding_box() else {
-            continue;
-        };
-        let min = std::array::from_fn::<_, 3, _>(|i| min[i] - eye[i]);
-        let max = std::array::from_fn::<_, 3, _>(|i| max[i] - eye[i]);
-        let height = max[1] - min[1];
-        let color = if Some(actor.unique_id) == target {
-            [240, 185, 60, 255]
-        } else {
-            [80, 180, 220, 255]
-        };
-        cuboid(
-            frame,
-            min,
-            [max[0], max[1] - height * 0.25, max[2]],
-            color,
-            matrix,
-        )?;
-        let inset = (max[0] - min[0]) * 0.15;
-        cuboid(
-            frame,
-            [min[0] + inset, max[1] - height * 0.25, min[2] + inset],
-            [max[0] - inset, max[1], max[2] - inset],
-            [220, 200, 170, 255],
-            matrix,
-        )?;
-    }
-    Ok(())
-}
-
-fn cuboid(
-    frame: &mut poulygon::geometry::Frame,
-    min: [f32; 3],
-    max: [f32; 3],
-    color: [u8; 4],
-    matrix: [[f32; 4]; 4],
-) -> anyhow::Result<()> {
-    let [x, y, z] = min;
-    let [a, b, c] = max;
-    let faces = [
-        [[x, y, z], [a, y, z], [a, b, z], [x, b, z]],
-        [[a, y, c], [x, y, c], [x, b, c], [a, b, c]],
-        [[x, y, c], [x, y, z], [x, b, z], [x, b, c]],
-        [[a, y, z], [a, y, c], [a, b, c], [a, b, z]],
-        [[x, b, z], [a, b, z], [a, b, c], [x, b, c]],
-        [[x, y, c], [a, y, c], [a, y, z], [x, y, z]],
-    ];
-    for (i, points) in faces.into_iter().enumerate() {
-        let mut shaded = color;
-        for channel in &mut shaded[..3] {
-            *channel = (u16::from(*channel) * (78 + i as u16 * 4) / 100) as u8;
-        }
-        let quad = poulygon::geometry::Quad::new(points, shaded).map_err(anyhow::Error::msg)?;
-        frame.append(&[quad], matrix).map_err(anyhow::Error::msg)?;
-    }
-    Ok(())
 }

@@ -3,14 +3,13 @@
 
 use crate::audio_ingress::SequencedAudioEvent;
 
+#[cfg(target_arch = "wasm32")]
+pub use crate::audio_output::BrowserAudio;
+pub use crate::audio_output::{AudioDevice, CAPTURE_CHANNELS, CaptureMixer};
+use crate::audio_output::{CancelablePcm, PermitPool, VOICE_LIMIT, VoiceControl};
 use assets::RuntimeAudioPcm;
 use bevy::prelude::{MessageReader, NonSendMut, ResMut, Resource};
 use std::sync::Arc;
-mod backend;
-#[cfg(target_arch = "wasm32")]
-pub use backend::BrowserAudio;
-pub use backend::{AudioDevice, CAPTURE_CHANNELS, CaptureMixer};
-use backend::{CancelablePcm, PermitPool, VOICE_LIMIT, VoiceControl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AudioOwner {

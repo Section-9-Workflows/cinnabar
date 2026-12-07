@@ -8,8 +8,28 @@ use std::{
 
 type Cell = [i32; 3];
 const RADIUS: i32 = 16;
+pub(super) const MAX_DROP: f32 = 2.;
 const MAX_NODES: usize = 2048;
 const MEMORY_CELLS: usize = 8192;
+
+fn interaction_reachable(world: &sim::PaletteWorld<'_>, feet: [f32; 3], target: Cell) -> bool {
+    let eye = Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+    let aim = Vec3::new(
+        target[0] as f64 + 0.5,
+        target[1] as f64 + 0.5,
+        target[2] as f64 + 0.5,
+    );
+    let delta = aim - eye;
+    let distance = delta.length_squared().sqrt();
+    if distance < 0.01 || distance > f64::from(super::super::gear::INTERACTION_DISTANCE) {
+        return false;
+    }
+    world
+        .block_interaction_ray_current(eye, delta * (1. / distance), distance + 0.1)
+        .ok()
+        .flatten()
+        .is_some_and(|hit| hit.block_pos == target)
+}
 
 fn cell(p: [f32; 3]) -> Cell {
     [
@@ -36,28 +56,29 @@ fn obstructs(bounds: Aabb, shape: Aabb) -> bool {
 }
 
 /// Finds a supported standing position without treating missing terrain as empty space.
-fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
+pub(crate) fn standing(
+    world: &impl CollisionWorld,
+    x: f32,
+    z: f32,
+    from_y: f32,
+) -> Option<[f32; 3]> {
+    let footprint = body([x, from_y, z], 1.8);
     let column = Aabb::new(
         Vec3::new(
-            f64::from(x) - 0.29,
-            f64::from(from_y) - 1.05,
-            f64::from(z) - 0.29,
+            footprint.min.x,
+            f64::from(from_y - MAX_DROP) - 0.05,
+            footprint.min.z,
         ),
-        Vec3::new(
-            f64::from(x) + 0.29,
-            f64::from(from_y) + 1.05,
-            f64::from(z) + 0.29,
-        ),
+        Vec3::new(footprint.max.x, f64::from(from_y) + 1.05, footprint.max.z),
     );
     let mut surfaces = world.collision_boxes(column).ok()?.value;
     surfaces.sort_unstable_by(|a, b| b.max.y.total_cmp(&a.max.y));
     for shape in surfaces {
         if shape.max.y > f64::from(from_y) + 1.01
-            || shape.max.y < f64::from(from_y) - 1.01
-            || f64::from(x) < shape.min.x
-            || f64::from(x) > shape.max.x
-            || f64::from(z) < shape.min.z
-            || f64::from(z) > shape.max.z
+            || shape.max.y < f64::from(from_y - MAX_DROP) - 0.01
+            // A rounded contact with a wall is not support on top of that wall.
+            || column.max.x.min(shape.max.x) - column.min.x.max(shape.min.x) <= 0.0001
+            || column.max.z.min(shape.max.z) - column.min.z.max(shape.min.z) <= 0.0001
         {
             continue;
         }
@@ -76,12 +97,13 @@ fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<
             continue;
         }
         let mut unsafe_material = false;
-        for bx in ((x - 0.29).floor() as i32)..=((x + 0.29).floor() as i32) {
-            for bz in ((z - 0.29).floor() as i32)..=((z + 0.29).floor() as i32) {
+        for bx in (footprint.min.x.floor() as i32)..=(footprint.max.x.floor() as i32) {
+            for bz in (footprint.min.z.floor() as i32)..=(footprint.max.z.floor() as i32) {
                 for by in ((p[1] - 0.05).floor() as i32)..=((p[1] + 1.79).floor() as i32) {
                     let sample = world.block_physics([bx, by, bz]).ok()?;
                     unsafe_material |= sample.layers.iter().any(|f| {
-                        f.fluid_height_blocks > 0.
+                        (f.fluid_height_blocks > 0.
+                            && f64::from(by) + f.fluid_height_blocks > f64::from(p[1]) + 0.02)
                             || f.flags.contains(BlockPhysicsFlags::LAVA)
                             || f.flags.contains(BlockPhysicsFlags::POWDER_SNOW)
                             || f.flags.contains(BlockPhysicsFlags::COBWEB)
@@ -98,9 +120,17 @@ fn standing(world: &impl CollisionWorld, x: f32, z: f32, from_y: f32) -> Option<
 
 /// Checks the swept body and jump headroom as well as the landing surface.
 pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Option<bool> {
-    let landing = standing(world, to[0], to[2], from[1])?;
+    checked_passage(world, from, to).ok()
+}
+
+fn checked_passage(
+    world: &impl CollisionWorld,
+    from: [f32; 3],
+    to: [f32; 3],
+) -> Result<bool, &'static str> {
+    let landing = standing(world, to[0], to[2], from[1]).ok_or("no supported landing")?;
     if (landing[1] - to[1]).abs() > 0.12 {
-        return None;
+        return Err("landing height changed");
     }
     let rise = to[1] - from[1];
     let jump = rise > 0.55;
@@ -119,12 +149,12 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
     );
     if world
         .collision_boxes(sweep)
-        .ok()?
+        .map_err(|_| "unknown swept terrain")?
         .value
         .iter()
         .any(|s| obstructs(sweep, *s))
     {
-        return None;
+        return Err("body sweep obstructed");
     }
     if jump {
         let head = Aabb::new(
@@ -141,15 +171,15 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
         );
         if world
             .collision_boxes(head)
-            .ok()?
+            .map_err(|_| "unknown jump headroom")?
             .value
             .iter()
             .any(|s| obstructs(head, *s))
         {
-            return None;
+            return Err("jump headroom obstructed");
         }
     }
-    Some(jump)
+    Ok(jump)
 }
 
 struct Node {
@@ -162,13 +192,21 @@ struct Search {
     seen: HashMap<Cell, usize>,
     open: BinaryHeap<Reverse<(u32, usize)>>,
     goal: Option<[f32; 3]>,
+    interaction: Option<Cell>,
     heading: f32,
     best: usize,
     best_score: f32,
+    detour: usize,
+    detour_score: f32,
     expanded: usize,
 }
 impl Search {
-    fn new(start: [f32; 3], goal: Option<[f32; 3]>, heading: f32) -> Self {
+    fn new(
+        start: [f32; 3],
+        goal: Option<[f32; 3]>,
+        interaction: Option<Cell>,
+        heading: f32,
+    ) -> Self {
         Self {
             nodes: vec![Node {
                 point: start,
@@ -178,10 +216,15 @@ impl Search {
             seen: HashMap::from([(cell(start), 0)]),
             open: BinaryHeap::from([Reverse((0, 0))]),
             goal,
+            interaction,
             heading,
             best: 0,
-            best_score: f32::NEG_INFINITY,
+            best_score: goal.map_or(f32::NEG_INFINITY, |g| {
+                -horizontal(start, g) - (start[1] - g[1]).abs() * 0.5
+            }),
             expanded: 0,
+            detour: 0,
+            detour_score: f32::NEG_INFINITY,
         }
     }
     fn route(&self) -> VecDeque<[f32; 3]> {
@@ -197,7 +240,12 @@ impl Search {
 
 #[derive(Default)]
 pub struct Navigator {
+    pub routes_memory: super::routes::Routes,
+    pub danger: Vec<([f32; 3], u32)>,
+    pub descend_only: bool,
+    pub require_return: bool,
     pub route: VecDeque<[f32; 3]>,
+    pub destination: Option<[f32; 3]>,
     search: Option<Search>,
     visits: HashMap<Cell, (u32, Duration)>,
     blocked: HashMap<Cell, Duration>,
@@ -214,6 +262,7 @@ impl Navigator {
     pub fn clear_route(&mut self) {
         self.route.clear();
         self.search = None;
+        self.destination = None;
         self.retry_at = Duration::ZERO;
     }
     pub fn visit(&mut self, feet: [f32; 3], now: Duration) {
@@ -263,15 +312,17 @@ impl Navigator {
     }
     pub fn plan(
         &mut self,
-        world: &impl CollisionWorld,
+        world: &sim::PaletteWorld<'_>,
         feet: [f32; 3],
         goal: Option<[f32; 3]>,
+        interaction: Option<Cell>,
         yaw: f32,
         now: Duration,
     ) {
         if !self.route.is_empty() || now < self.retry_at {
             return;
         }
+        let goal = goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g));
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
             let Some(start) = standing(world, feet[0], feet[2], feet[1]) else {
@@ -280,9 +331,14 @@ impl Navigator {
                     (feet[1] - 0.05).floor() as i32,
                     feet[2].floor() as i32,
                 ];
-                let support = world.block_physics(floor).map(|_| "known");
+                let support = world.block_physics(floor).map(|sample| sample.layers);
+                let mut contact = body(feet, 1.8);
+                contact.min.y = f64::from(feet[1]) - 0.1;
+                contact.max.y = f64::from(feet[1]) + 0.05;
+                let contact = world.collision_boxes(contact).map(|q| q.value);
                 let clearance = world.collision_boxes(body(feet, 1.8)).map(|q| q.value);
-                let reason = format!("support={support:?} clearance={clearance:?}");
+                let reason =
+                    format!("support={support:?} contact={contact:?} clearance={clearance:?}");
                 if self.last_wait.as_ref() != Some(&reason) {
                     tracing::warn!(position = ?feet, %reason, "Observer cannot establish standing surface");
                     self.last_wait = Some(reason);
@@ -294,7 +350,30 @@ impl Navigator {
             if (start[1] - feet[1]).abs() > 0.15 {
                 return;
             }
-            self.search = Some(Search::new(start, goal, yaw));
+            self.destination = goal;
+            let mut search = Search::new(start, goal, interaction, yaw);
+            // Grid jumps need a centred launch point inside the cleared headroom.
+            if let Some(center) = standing(
+                world,
+                start[0].floor() + 0.5,
+                start[2].floor() + 0.5,
+                start[1],
+            )
+            .filter(|p| {
+                (p[1] - start[1]).abs() < 0.12
+                    && horizontal(*p, start) > 0.05
+                    && !self.blocked.contains_key(&cell(*p))
+                    && passage(world, start, *p).is_some()
+            }) {
+                search.nodes.push(Node {
+                    point: center,
+                    parent: 0,
+                    cost: (horizontal(center, start) * 10.).ceil() as u32,
+                });
+                search.seen.insert(cell(center), 1);
+                search.open = BinaryHeap::from([Reverse((0, 1))]);
+            }
+            self.search = Some(search);
         }
         let search = self.search.as_mut().unwrap();
         let clock = Instant::now();
@@ -313,26 +392,47 @@ impl Navigator {
             let start = search.nodes[0].point;
             search.expanded += 1;
             let range = horizontal(point, start);
+            let reached = if let Some(target) = search.interaction {
+                interaction_reachable(world, point, target)
+            } else {
+                search.goal.is_some_and(|g| {
+                    horizontal(point, g) < super::ARRIVAL_DISTANCE && (point[1] - g[1]).abs() < 0.15
+                })
+            };
+            if reached {
+                search.best = index;
+                finished = true;
+                break;
+            }
             if index != 0 {
                 let visits = self.visits.get(&cell(point)).map_or(0., |(n, _)| *n as f32);
+                let (sin, cos) = search.heading.to_radians().sin_cos();
+                let forward = -(point[0] - start[0]) * sin + (point[2] - start[2]) * cos;
+                let exploration = range + forward * 0.25
+                    - visits.min(20.) * 3.
+                    - cost as f32 * 0.008
+                    - self
+                        .danger
+                        .iter()
+                        .filter(|(p, _)| (p[1] - point[1]).abs() < 8.)
+                        .map(|(p, n)| (16. - horizontal(*p, point)).max(0.) * (*n as f32))
+                        .sum::<f32>();
+                if range >= 2. && exploration > search.detour_score {
+                    search.detour = index;
+                    search.detour_score = exploration;
+                }
                 let score = if let Some(goal) = search.goal {
                     -horizontal(point, goal)
                         - (point[1] - goal[1]).abs() * 0.5
                         - cost as f32 * 0.005
                 } else {
-                    let (sin, cos) = search.heading.to_radians().sin_cos();
-                    let forward = -(point[0] - start[0]) * sin + (point[2] - start[2]) * cos;
-                    range + forward * 0.25 - visits.min(20.) * 3. - cost as f32 * 0.008
+                    exploration
                 };
                 if score > search.best_score {
                     search.best = index;
                     search.best_score = score;
                 }
-                if search
-                    .goal
-                    .is_some_and(|g| horizontal(point, g) < 3.5 && (point[1] - g[1]).abs() < 3.)
-                    || (search.goal.is_none() && range >= RADIUS as f32 - 1. && visits == 0.)
-                {
+                if search.goal.is_none() && range >= RADIUS as f32 - 1. && visits == 0. {
                     finished = true;
                     break;
                 }
@@ -353,15 +453,31 @@ impl Navigator {
                 let Some(next) = standing(world, x as f32 + 0.5, z as f32 + 0.5, point[1]) else {
                     continue;
                 };
+                if self.descend_only && next[1] > point[1] + 0.01 {
+                    continue;
+                }
                 let key = cell(next);
-                if self.blocked.contains_key(&key) {
+                if self.blocked.contains_key(&key) || self.routes_memory.forbidden(point, next) {
+                    continue;
+                }
+                if self.require_return && passage(world, next, point).is_none() {
                     continue;
                 }
                 let Some(jump) = passage(world, point, next) else {
                     continue;
                 };
                 let visits = self.visits.get(&key).map_or(0, |(n, _)| (*n).min(10));
-                let cost = cost + 10 + u32::from(jump) * 8 + visits * 4;
+                let hazard = self
+                    .danger
+                    .iter()
+                    .filter(|(p, _)| (p[1] - next[1]).abs() < 8.)
+                    .map(|(p, n)| ((12. - horizontal(*p, next)).max(0.) * 2.) as u32 * n)
+                    .sum::<u32>();
+                let cost = cost
+                    + 10
+                    + u32::from(jump) * 8
+                    + if goal.is_none() { visits * 4 } else { 0 }
+                    + hazard;
                 if search
                     .seen
                     .get(&key)
@@ -390,10 +506,39 @@ impl Navigator {
             }
         }
         if finished {
+            // A wall can require moving away from the goal before approaching it.
+            let detour = search.best == 0 && search.detour != 0;
+            if detour {
+                search.best = search.detour;
+            }
             self.route = search.route();
-            tracing::info!(expanded = search.expanded, waypoints = self.route.len(), goal = ?self.route.back(), "Observer route planned");
+            tracing::info!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
             self.search = None;
             if self.route.is_empty() {
+                let base = cell(feet);
+                let exits: Vec<_> = [(0, 0), (0, 1), (1, 0), (0, -1), (-1, 0)]
+                    .into_iter()
+                    .map(|(x, z)| {
+                        let landing = standing(
+                            world,
+                            (base[0] + x) as f32 + 0.5,
+                            (base[2] + z) as f32 + 0.5,
+                            feet[1],
+                        );
+                        let reason = landing.map(|p| {
+                            (
+                                checked_passage(world, feet, p),
+                                self.blocked.contains_key(&cell(p)),
+                            )
+                        });
+                        ((x, z), landing, reason)
+                    })
+                    .collect();
+                tracing::info!(
+                    ?feet,
+                    ?exits,
+                    "Navigation exit checks for current live position"
+                );
                 self.retry_at = now + Duration::from_secs(3);
             } else {
                 self.routes += 1;

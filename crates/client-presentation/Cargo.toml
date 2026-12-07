@@ -24,7 +24,7 @@ assets = { path = "../assets" }
 bevy.workspace = true
 glam.workspace = true
 chunk-pipeline = { path = "../chunk-pipeline" }
-client-world = { path = "../client-world" }
+client-world = { path = "../client-world", features = ["ecs"] }
 actor-animation = { path = "../actor-animation" }
 client-ui = { path = "../client-ui" }
 diagnostics = { path = "../diagnostics" }

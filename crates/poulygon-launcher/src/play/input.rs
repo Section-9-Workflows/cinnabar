@@ -9,6 +9,8 @@ pub struct Input {
     devices: Vec<Device>,
     previous: [bool; 3],
     pub jump: ActionPhase,
+    pub attack: ActionPhase,
+    pub interact: bool,
     pub sprint: ActionPhase,
     pub sneak: ActionPhase,
     pub buttons: MovementButtons,
@@ -49,6 +51,8 @@ impl Input {
             devices,
             previous: [false; 3],
             jump: Default::default(),
+            attack: Default::default(),
+            interact: false,
             sprint: Default::default(),
             sneak: Default::default(),
             buttons: Default::default(),
@@ -62,6 +66,8 @@ impl Input {
     }
 
     pub fn poll(&mut self, delta: Duration, text_focused: bool) -> Result<()> {
+        self.attack = ActionPhase::default();
+        self.interact = false;
         self.look = [0.0; 2];
         self.hotbar = None;
         self.escape_pressed = false;
@@ -73,6 +79,13 @@ impl Input {
                 }
                 if event.kind == 1 && event.value == 1 && (2..=10).contains(&event.code) {
                     self.hotbar = Some((event.code - 2) as u8);
+                }
+                if event.kind == 1 && event.code == 272 {
+                    self.attack.pressed |= event.value == 1;
+                    self.attack.released |= event.value == 0;
+                }
+                if event.kind == 1 && event.code == 273 && event.value == 1 {
+                    self.interact = true;
                 }
                 if event.kind == 2 {
                     match event.code {
@@ -86,6 +99,7 @@ impl Input {
         }
         // Linux input-event-codes.h assigns these physical key codes as stable UAPI.
         let held = |key| self.devices.iter().any(|device| device.held(key));
+        self.attack.held = held(272);
         self.quit = self.escape_pressed && !text_focused;
         self.buttons = MovementButtons {
             forward: held(17),
@@ -115,6 +129,8 @@ impl Input {
             self.buttons = Default::default();
             self.movement = [0.; 2];
             self.look = [0.; 2];
+            self.attack = Default::default();
+            self.interact = false;
             self.jump = Default::default();
             self.sprint = Default::default();
             self.sneak = Default::default();

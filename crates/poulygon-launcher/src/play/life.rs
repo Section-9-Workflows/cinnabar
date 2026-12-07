@@ -19,7 +19,6 @@ impl Life {
     pub fn update(
         &mut self,
         ui: &client_ui::ui_runtime::UiRuntime,
-        observer: bool,
         runtime_id: u64,
         network: &client_session::NetworkHandle<()>,
         now: Duration,
@@ -49,8 +48,7 @@ impl Life {
             let controls_ready = now.saturating_sub(since).as_secs_f64()
                 >= launcher::menu::death::STAGE_SECONDS * 2.0;
             if !ui.gameplay_hud().hardcore()
-                && (ui.immediate_respawn()
-                    || controls_ready && (observer || self.manual_respawn || self.requested))
+                && (ui.immediate_respawn() || controls_ready || self.manual_respawn)
                 && now >= self.retry_at
             {
                 match network.send_form_packet(1, protocol::respawn_request_packet(runtime_id)) {
@@ -79,7 +77,7 @@ impl Life {
         } else if self.requested {
             "Waiting for server respawn"
         } else {
-            "R respawn | O automatic recovery"
+            "Respawning automatically | R respawn now"
         };
         format!("DEAD: {reason} | {action}")
     }

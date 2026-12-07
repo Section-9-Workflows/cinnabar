@@ -24,10 +24,14 @@ pub fn run(
     mut resources: Resources,
     stopped: &AtomicBool,
     observe: bool,
+    progress: super::progress::Progress,
 ) -> Result<()> {
+    let mut audio = super::audio::Audio::open(&resources)?;
+    let mut skin_report = None;
     let language = Arc::new(resources.carriers.language);
     let started = Instant::now();
     let mut game: Option<Game> = None;
+    let mut progress = Some(progress);
     let mut pending = VecDeque::new();
     let mut sequence = 0;
     let mut previous = started;
@@ -47,6 +51,7 @@ pub fn run(
                     world,
                     custom_blocks,
                     player_rotation,
+                    environment,
                     rewind_history_size,
                     base_game_version,
                     inventory,
@@ -145,18 +150,37 @@ pub fn run(
                         "World login accepted: {}. Loading terrain...",
                         crate::app::terminal(&level_name)
                     )?;
+                    let mut gear = super::gear::Gear::default();
+                    if observe && std::env::var("POULYGON_SURVIVAL").as_deref() == Ok("1") {
+                        gear.toggle(&mut player);
+                    }
+                    let progress = progress
+                        .take()
+                        .context("Progress already assigned to a world")?;
+                    progress.restore(&mut gear);
+                    let mut observer = super::observer::Observer::new(observe);
+                    progress.restore_routes(&mut observer);
                     game = Some(Game {
+                        resume_survival: gear.enabled,
+                        progress,
                         stream,
                         allowance,
                         player,
                         ui,
                         scene,
+                        environment: super::environment::Environment::new(
+                            environment,
+                            started.elapsed().as_secs_f64(),
+                        ),
                         position: world.player_position,
+                        waypoint: resources.waypoint.take(),
                         rotation: player_rotation,
                         display: None,
                         frame: None,
                         input: None,
-                        observer: super::observer::Observer::new(observe),
+                        observer,
+                        gear,
+                        players: Default::default(),
                         life: Default::default(),
                         playing: false,
                         frames_presented: 0,
@@ -263,16 +287,67 @@ pub fn run(
                 }
             }
             game.console_input(network, started.elapsed().as_millis() as u64)?;
+            game.progress.update(
+                &game.stream,
+                &resources.collisions,
+                &game.player,
+                &mut game.gear,
+                &mut game.observer,
+                game.movement.feet().unwrap_or(game.position),
+                game.ui.local_player_alive().unwrap_or(!game.life.dead()),
+                game.ui
+                    .hud()
+                    .health()
+                    .map(|h| f32::from(h.current()) / f32::from(h.scale())),
+                started.elapsed(),
+            );
             if game.life.update(
                 &game.ui,
-                game.observer.enabled,
                 game.stream.local_player_runtime_id(),
                 network,
                 started.elapsed(),
             )? {
                 game.observer = super::observer::Observer::new(game.observer.enabled);
+                game.progress.restore_routes(&mut game.observer);
+                game.gear.relocated(&mut game.player);
             }
             let alive = !game.life.dead();
+            if game.playing && !game.ui.chat_focused() {
+                game.gear.observe_health(
+                    game.ui
+                        .hud()
+                        .health()
+                        .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+                );
+                game.gear.update(
+                    &game.stream,
+                    &resources.collisions,
+                    &mut game.player,
+                    game.movement.feet().unwrap_or(game.position),
+                    started.elapsed(),
+                    game.movement.in_water(),
+                    alive,
+                    game.observer.escaping,
+                    game.observer.retreat_goal,
+                    game.observer.in_melee,
+                    game.observer.route_blocked(),
+                    game.environment
+                        .prefer_refuge(game.stream.current_dimension()),
+                );
+                game.gear.access_doors(
+                    &game.stream,
+                    &resources.collisions,
+                    game.movement.feet().unwrap_or(game.position),
+                );
+                game.observer.set_work_goal(
+                    game.gear.enabled,
+                    game.gear.goal,
+                    game.gear.mine.or(game.gear.use_block.map(|(p, _)| p)),
+                    game.gear.recovering(),
+                    game.gear.descending(),
+                );
+            }
+
             if game.observer.enabled && game.playing && alive && !game.ui.chat_focused() {
                 if let Some(input) = &mut game.input {
                     game.observer.update(
@@ -288,8 +363,34 @@ pub fn run(
                             .hud()
                             .health()
                             .map(|h| f32::from(h.current()) / f32::from(h.scale())),
+                        game.movement.in_water(),
+                        game.movement.retaliation.enabled
+                            && !game.gear.health_recovery
+                            && super::movement::Movement::weapon_slot(&game.stream, &game.player)
+                                .is_some(),
+                        game.player.facts.game_mode_capabilities().map_or(
+                            client_world::game_mode_capabilities::SURVIVAL_ATTACK_REACH,
+                            |caps| caps.attack_reach,
+                        ) as f32,
                     );
                 }
+            }
+            if game.playing
+                && alive
+                && !game.ui.chat_focused()
+                && (!game.observer.escaping || game.gear.recovering())
+                && !game.observer.engaging
+                && let Some(input) = &mut game.input
+            {
+                game.gear.drive(
+                    &game.stream,
+                    &resources.collisions,
+                    input,
+                    game.position,
+                    game.rotation,
+                    delta,
+                    game.movement.in_water(),
+                );
             }
             if game.playing && !game.ui.chat_focused() {
                 let mode = game.player.facts.player_game_mode();
@@ -314,6 +415,12 @@ pub fn run(
                 }
             }
             let previous_tick = game.movement.ticker.completed_tick();
+            game.progress.watch_mining(
+                &game.stream,
+                &resources.collisions,
+                game.movement.mining_target().map(|(p, _)| p),
+                &game.gear.status,
+            );
             game.position = game.movement.advance(
                 &mut game.stream,
                 &resources.collisions,
@@ -326,10 +433,27 @@ pub fn run(
                 delta,
                 started.elapsed(),
                 game.playing && alive,
-                (game.observer.enabled && !game.ui.chat_focused())
-                    .then_some(game.observer.defense_target)
-                    .flatten(),
+                !game.observer.enabled || game.gear.enabled,
+                game.observer.enabled && game.observer.escaping && !game.observer.engaging,
+                game.ui
+                    .hud()
+                    .health()
+                    .map(|h| f32::from(h.current()) / f32::from(h.scale())),
+                &mut game.gear,
+                &mut game.environment,
             )?;
+            if game.movement.relocated {
+                game.observer = super::observer::Observer::new(game.observer.enabled);
+            }
+            match client_ui::ui_runtime::flush_inventory_send(
+                &mut game.player,
+                &mut game.ui,
+                started.elapsed().as_millis() as u64,
+                |packet| network.send_inventory_packets(vec![packet]),
+            ) {
+                Ok(_) | Err(protocol::BatchSendError::Full) => {}
+                Err(error) => anyhow::bail!("Inventory transport: {error:?}"),
+            }
             let ticks = game
                 .movement
                 .ticker
@@ -338,7 +462,18 @@ pub fn run(
             game.stream
                 .advance_actor_interpolation_frame(ticks.try_into().unwrap_or(u32::MAX));
             // Unsupported presentation events still own admission credit until consumed.
-            omitted_effects[0] += game.stream.take_committed_audio().len() as u64;
+            game.environment
+                .advance(delta, started.elapsed().as_secs_f64());
+            audio.frame(
+                &mut game.stream,
+                &resources.collisions,
+                &mut game.movement,
+                game.position,
+                game.rotation[1],
+                delta.as_secs_f32(),
+                &game.environment.rain_ticks,
+                &game.player,
+            );
             omitted_effects[1] += game.stream.take_committed_particles().len() as u64;
             omitted_effects[2] += game.stream.take_committed_camera().len() as u64;
             while game.stream.pop_primitive_shapes().is_some() {
@@ -346,6 +481,10 @@ pub fn run(
             }
             game.requests(network)?;
             if now.duration_since(report) >= Duration::from_secs(5) {
+                audio.report();
+                super::resources::report_skin(&game.stream, &resources.skin, &mut skin_report);
+                game.environment.report(game.stream.current_dimension());
+                game.players.report(&game.stream);
                 let fps = (game.frames_presented - game.reported_frames) as f64
                     / now.duration_since(report).as_secs_f64();
                 game.reported_frames = game.frames_presented;
@@ -372,6 +511,7 @@ pub fn run(
                     omitted_camera = omitted_effects[2],
                     omitted_shapes = omitted_effects[3],
                     stages = ?stats.publication_stages,
+                    hunger = ?game.ui.hud().hunger().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
                     health = ?game.ui.hud().health().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
                     alive = ?game.ui.local_player_alive(),
                     respawn_ready = game.ui.local_player_respawn_ready(),
@@ -390,7 +530,7 @@ pub fn run(
                 if let Some((vertices, prepare_ms, timing)) = game.last_render {
                     writeln!(
                         std::io::stderr(),
-                        "Last frame: indices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms, index upload {} bytes; tick {}, position {:?}",
+                        "Last frame: indices {vertices}, prepare {prepare_ms:.1} ms, construct {:.1} ms, submit {:.1} ms, GPU {:.1} ms, present {:.1} ms, index upload {} bytes; tick {}, position {:?}, rotation {:?}, mining {:?}",
                         timing.construct_ms,
                         timing.submit_ms,
                         timing.completion_ms,
@@ -398,6 +538,8 @@ pub fn run(
                         timing.index_upload_bytes,
                         game.movement.ticker.completed_tick(),
                         game.position,
+                        game.rotation,
+                        game.movement.mining_progress(),
                     )?;
                 }
                 if game.observer.enabled {
@@ -430,17 +572,23 @@ pub fn run(
 }
 
 struct Game {
+    resume_survival: bool,
+    progress: super::progress::Progress,
     stream: WorldStream,
     allowance: PublicationAllowance,
     player: PlayerState,
     ui: UiRuntime,
     scene: TerrainScene,
+    environment: super::environment::Environment,
+    players: super::players::Players,
     position: [f32; 3],
+    waypoint: Option<super::waypoint::Waypoint>,
     rotation: [f32; 2],
     display: Option<Display>,
     frame: Option<Frame>,
     input: Option<super::input::Input>,
     observer: super::observer::Observer,
+    gear: super::gear::Gear,
     movement: super::movement::Movement,
     life: super::life::Life,
     playing: bool,
@@ -464,7 +612,8 @@ impl Game {
                 network.record_readiness_event_consumed(&event.event);
                 let sequence = event.sequence.get();
                 match &event.event {
-                    protocol::WorldEvent::Inventory(_) => {
+                    protocol::WorldEvent::Inventory(inventory) => {
+                        self.gear.inventory_reply(inventory);
                         client_runtime::inventory::route_inventory_ingress(
                             &mut self.player,
                             &mut self.ui,
@@ -592,8 +741,31 @@ impl Game {
                     continue;
                 }
                 if !self.ui.chat_focused() {
+                    if byte == b'g' || byte == b'G' {
+                        self.gear.toggle(&mut self.player);
+                        self.observer.enabled = self.gear.enabled;
+                        self.resume_survival = self.gear.enabled;
+                    }
+                    if byte == b'b' || byte == b'B' {
+                        self.movement.retaliation.enabled = !self.movement.retaliation.enabled;
+                        self.movement.retaliation.clear();
+                        tracing::info!(
+                            enabled = self.movement.retaliation.enabled,
+                            "Automatic defense toggled"
+                        );
+                    }
                     if byte == b'o' || byte == b'O' {
-                        self.observer.enabled = !self.observer.enabled;
+                        let enabled = !self.observer.enabled;
+                        if !enabled {
+                            self.resume_survival = self.gear.enabled;
+                            if self.gear.enabled {
+                                self.gear.toggle(&mut self.player);
+                            }
+                        } else if self.resume_survival && !self.gear.enabled {
+                            self.gear.toggle(&mut self.player);
+                        }
+                        self.observer = super::observer::Observer::new(enabled);
+                        self.progress.restore_routes(&mut self.observer);
                         tracing::info!(enabled = self.observer.enabled, "Observer toggled");
                     }
                     if (byte == b'r' || byte == b'R') && self.life.dead() {
@@ -678,101 +850,137 @@ impl Game {
             self.position.map(f64::from),
             &self.stream,
         )?;
-        super::observer::draw_players(
+        self.players.draw(
             frame,
             &self.stream,
             self.position,
             camera(self.rotation, display.width as f32 / display.height as f32),
-            self.observer
-                .enabled
-                .then_some(self.observer.target)
-                .flatten(),
+            self.environment.light(self.stream.current_dimension()),
         )?;
-        // The opaque backend still needs geometry when the camera faces open sky.
-        frame
-            .append(
-                &[poulygon::geometry::Quad::new(
-                    [
-                        [-1., -1., 0.99999],
-                        [1., -1., 0.99999],
-                        [1., 1., 0.99999],
-                        [-1., 1., 0.99999],
-                    ],
-                    [104, 155, 211, 255],
-                )
-                .map_err(anyhow::Error::msg)?],
-                [
-                    [1., 0., 0., 0.],
-                    [0., 1., 0., 0.],
-                    [0., 0., 1., 0.],
-                    [0., 0., 0., 1.],
-                ],
-            )
-            .map_err(anyhow::Error::msg)?;
-        let health = self
-            .ui
-            .hud()
-            .health()
-            .map(|v| {
-                format!(
-                    "{}/{}",
-                    f32::from(v.current()) / f32::from(v.scale()),
-                    f32::from(v.maximum()) / f32::from(v.scale())
-                )
-            })
-            .unwrap_or_else(|| "?".into());
-        let hunger = self
-            .ui
-            .hud()
-            .hunger()
-            .map(|v| {
-                format!(
-                    "{}/{}",
-                    f32::from(v.current()) / f32::from(v.scale()),
-                    f32::from(v.maximum()) / f32::from(v.scale())
-                )
-            })
-            .unwrap_or_else(|| "?".into());
-        let slot = self
+        if let Some((cell, face)) = self.movement.mining_target() {
+            super::held::target(
+                frame,
+                cell,
+                face,
+                self.position,
+                camera(self.rotation, display.width as f32 / display.height as f32),
+            )?;
+        }
+        self.environment
+            .lighting(display, self.stream.current_dimension());
+        self.environment.draw(
+            frame,
+            &self.stream,
+            self.position,
+            self.rotation[1],
+            camera(self.rotation, display.width as f32 / display.height as f32),
+        )?;
+        let held_name = |slot: u8| {
+            self.player
+                .presented_hotbar_stack(slot)
+                .and_then(|stack| self.stream.authority().canonical_item_stack(stack))
+                .and_then(|item| item.identifier)
+                .map(|id| {
+                    id.strip_prefix("minecraft:")
+                        .unwrap_or(&id)
+                        .replace('_', " ")
+                })
+                .unwrap_or_default()
+        };
+        let selected = self
             .player
             .inventory
-            .selected_hotbar_slot(self.player.facts.player_game_mode())
-            .map(|v| (v + 1).to_string())
-            .unwrap_or_else(|| "?".into());
-        let mut lines = vec![format!(
-            "HP {health}  Food {hunger}  Slot {slot} | O observer  T chat  Esc leave"
-        )];
-        if self.life.dead() {
-            lines.push(self.life.status(&self.ui));
-        } else if self.observer.enabled {
-            lines.push(self.observer.status.clone());
-        }
+            .selected_hotbar_slot(self.player.facts.player_game_mode());
+        let mut hud = super::overlay::Hud {
+            health: self
+                .ui
+                .hud()
+                .health()
+                .map(|v| f32::from(v.current()) / f32::from(v.maximum()).max(1.)),
+            hunger: self
+                .ui
+                .hud()
+                .hunger()
+                .map(|v| f32::from(v.current()) / f32::from(v.maximum()).max(1.)),
+            selected,
+            slots: std::array::from_fn(|slot| super::overlay::Slot {
+                name: held_name(slot as u8),
+                count: self
+                    .player
+                    .presented_hotbar_stack(slot as u8)
+                    .map_or(0, |stack| u32::from(stack.count)),
+            }),
+            defense: self.movement.retaliation.enabled,
+            automatic: self.observer.enabled,
+            gathering: self.gear.enabled,
+            mining: self.movement.mining_progress(),
+            status: if !self.text_error.is_empty() {
+                self.text_error.clone()
+            } else if self.life.dead() {
+                self.life.status(&self.ui)
+            } else if self
+                .movement
+                .defense_label(&self.stream)
+                .starts_with("Defending")
+            {
+                self.movement.defense_label(&self.stream)
+            } else if self.gear.enabled {
+                self.gear
+                    .feedback(&self.observer.status, self.movement.mining_progress())
+            } else if self.observer.enabled {
+                self.observer
+                    .status
+                    .split(" | ")
+                    .next()
+                    .unwrap_or_default()
+                    .into()
+            } else {
+                String::new()
+            },
+            waypoint: self
+                .waypoint
+                .as_ref()
+                .map(|waypoint| {
+                    waypoint.describe(
+                        self.movement.feet().unwrap_or(self.position),
+                        self.stream.current_dimension(),
+                    )
+                })
+                .unwrap_or_default(),
+            chat: self
+                .ui
+                .chat_focused()
+                .then(|| self.ui.chat_editor().as_str().to_owned()),
+            ..Default::default()
+        };
         for message in self
             .ui
             .chat()
             .messages()
             .iter()
             .rev()
-            .take(2)
+            .take(if self.ui.chat_focused() { 3 } else { 1 })
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
         {
-            lines.push(format!(
+            hud.messages.push(format!(
                 "{}{}{}",
                 message.source.as_deref().unwrap_or(""),
                 if message.source.is_some() { ": " } else { "" },
                 message.message
             ));
         }
-        if self.ui.chat_focused() {
-            lines.push(format!("> {}_", self.ui.chat_editor().as_str()));
+        if !self.life.dead() && !self.ui.chat_focused() {
+            super::held::draw(
+                frame,
+                [display.width, display.height],
+                display.height as f32 - 20.,
+                self.movement.swing_progress(),
+                selected.is_some_and(|s| held_name(s).ends_with(" sword")),
+            )?;
         }
-        if !self.text_error.is_empty() {
-            lines.push(self.text_error.clone());
-        }
-        self.overlay
-            .prepare(display.width, display.height, &lines)?;
+        self.overlay.prepare(display.width, display.height, &hud)?;
         tracing::debug!(
             terrain_vertices = frame.index_count(),
             visible_chunks = self.scene.visible_meshes(),
@@ -781,6 +989,15 @@ impl Game {
         self.overlay
             .append(frame, display.width, display.height)
             .context("Native text frame capacity")?;
+        if let Some(waypoint) = &self.waypoint {
+            waypoint.draw(
+                frame,
+                [display.width, display.height],
+                self.movement.feet().unwrap_or(self.position),
+                self.rotation[1],
+                self.stream.current_dimension(),
+            )?;
+        }
         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
         let (status, timing) = display
             .scene(frame, terrain_matrix)

@@ -329,6 +329,7 @@ fn classify_event(event: &WorldEvent, context: LaneContext) -> Footprint {
         WorldEvent::DimensionChangeAck { .. }
         | WorldEvent::SetTime(_)
         | WorldEvent::WorldSpawn(_)
+        | WorldEvent::PlayerSpawn { .. }
         | WorldEvent::WorldClocks(_)
         | WorldEvent::Weather(_) => Footprint::session(C::CONTROLS),
         WorldEvent::GameRules(rules) => {

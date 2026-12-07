@@ -327,6 +327,34 @@ impl ActorSnapshot {
         self.flag(ActorFlag::Sheared.wire_value())
     }
 
+    /// Returns the server's declared target, when the actor publishes one.
+    pub fn target_unique_id(&self) -> Option<i64> {
+        match self.metadata.get(&ActorDataKey::Target.wire_value()) {
+            Some(ActorMetadataValue::Long(id)) if !matches!(*id, 0 | -1) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Whether the server supplied a nonempty custom name.
+    pub fn is_named(&self) -> bool {
+        matches!(self.metadata.get(&ActorDataKey::Name.wire_value()),
+            Some(ActorMetadataValue::String(name)) if !name.is_empty())
+    }
+
+    /// Returns the admitted baby flag.
+    pub fn is_baby(&self) -> bool {
+        self.flag(ActorFlag::Baby.wire_value())
+    }
+
+    /// Ownership and taming both protect companion actors from automatic attacks.
+    pub fn is_owned_or_tamed(&self) -> bool {
+        self.flag(ActorFlag::Tamed.wire_value())
+            || match self.metadata.get(&ActorDataKey::Owner.wire_value()) {
+                None | Some(ActorMetadataValue::Long(0 | -1)) => false,
+                Some(_) => true,
+            }
+    }
+
     /// Reads a rendering flag, including the local rig's visual primary word.
     pub(crate) fn flag(&self, bit: u32) -> bool {
         if bit < u64::BITS

@@ -127,6 +127,7 @@ pub struct WorldAuthority {
     current_dimension: i32,
     /// The level's default spawn, which compasses point at.
     world_spawn: [i32; 3],
+    personal_spawn: Option<(i32, [i32; 3])>,
     dimension_ranges: std::collections::BTreeMap<i32, (Arc<str>, DimensionRange)>,
     frozen_dimension_ranges: BTreeSet<i32>,
     /// StartGame's generator-selected overworld, used without a server overworld definition.
@@ -234,6 +235,7 @@ impl WorldAuthority {
             biome_tint_revision: 0,
             current_dimension: bootstrap.dimension,
             world_spawn: bootstrap.world_spawn_position,
+            personal_spawn: None,
             dimension_ranges: std::collections::BTreeMap::new(),
             frozen_dimension_ranges: BTreeSet::new(),
             start_game_overworld_range: protocol::MODERN_OVERWORLD_RANGE,

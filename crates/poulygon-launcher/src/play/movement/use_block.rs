@@ -1,0 +1,84 @@
+//! Ray-checked worksite interactions and manual door use.
+impl super::Movement {
+    pub(super) fn gear_use(
+        &mut self,
+        stream: &chunk_pipeline::WorldStream,
+        world: &sim::PaletteWorld<'_>,
+        player: &player_state::PlayerState,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        network: &client_session::NetworkHandle<()>,
+        expected: Option<[i32; 3]>,
+        placement: bool,
+    ) -> anyhow::Result<bool> {
+        let Some(caps) = player.facts.game_mode_capabilities() else {
+            return Ok(false);
+        };
+        if (placement && !caps.can_build) || (!placement && !caps.can_open_containers) {
+            return Ok(false);
+        }
+        let Some(selection) = gameplay::mining::hand_interaction_selection(player) else {
+            return Ok(false);
+        };
+        let Some(sample) = self.ticker.unsent_sample_at(self.ticker.completed_tick()) else {
+            return Ok(false);
+        };
+        let Some((_, eye, direction)) = self
+            .physics
+            .aim_poses_after(None, self.ticker.completed_tick())
+            .next()
+        else {
+            return Ok(false);
+        };
+        let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
+        let reach = gameplay::mining::survival_reach(protocol::PlayerInputMode::Mouse);
+        let Some(hit) = world
+            .block_interaction_ray_current(vector(eye), vector(direction), reach)
+            .ok()
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        if expected.is_some_and(|p| hit.block_pos != p) || (placement && hit.face != 1) {
+            return Ok(false);
+        }
+        if expected.is_none()
+            && !collisions
+                .block_identifier(stream.network_id_mode(), hit.runtime_id)
+                .is_some_and(super::super::gear::door)
+        {
+            return Ok(false);
+        }
+        let Some(wire) = stream.block_network_id(hit.runtime_id) else {
+            return Ok(false);
+        };
+        let request = protocol::BlockUseRequest {
+            hand: protocol::ItemUseHand::Mainhand,
+            block_position: hit.block_pos,
+            face: hit.face,
+            selected_slot: selection.slot,
+            selected_item: selection.item,
+            player_position: sample.position,
+            relative_hit: [
+                hit.hit_local.x as f32,
+                hit.hit_local.y as f32,
+                hit.hit_local.z as f32,
+            ],
+            block_runtime_id: u64::from(wire),
+        };
+        // Leave block and stack changes to server updates; no local placement prediction.
+        let packet = protocol::click_block_transaction_packet(
+            request,
+            protocol::ItemUseTrigger::PlayerInput,
+            false,
+            None,
+        )?;
+        match network.send_inventory_packets(vec![packet]) {
+            Ok(()) => {
+                tracing::info!(?expected, placement, "Equipment block use sent");
+                Ok(true)
+            }
+            Err(protocol::BatchSendError::Full) => Ok(false),
+            Err(error) => Err(anyhow::anyhow!("Equipment block use: {error:?}")),
+        }
+    }
+}

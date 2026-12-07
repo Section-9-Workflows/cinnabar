@@ -187,7 +187,7 @@ forbidden_transitive_dependencies = ["bevy", "bevy_*", "wgpu", "wgpu-*"]
 [[crates]]
 name = "poulygon-launcher"
 path = "crates/poulygon-launcher"
-allowed_dependencies = ["bridge", "first-run", "launcher", "launcher-host", "assets", "client-session", "client-runtime", "client-ui", "client-world", "chunk-pipeline", "gameplay", "pack-runtime", "player-state", "protocol", "render-api", "simulation-clock", "poulygon-render", "sim", "semantic-input"]
+allowed_dependencies = ["inventory", "world", "client-audio", "bridge", "first-run", "launcher", "launcher-host", "assets", "client-session", "client-runtime", "client-ui", "client-world", "chunk-pipeline", "gameplay", "pack-runtime", "player-state", "protocol", "render-api", "render-model", "simulation-clock", "poulygon-render", "sim", "semantic-input"]
 forbidden_transitive_dependencies = ["bevy*", "wgpu*"]
 
 [[crates]]

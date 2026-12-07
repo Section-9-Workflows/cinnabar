@@ -4,6 +4,7 @@ mod block_cracks;
 mod block_entity_visuals;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod browser_jobs;
+pub mod environment;
 pub mod game_mode_capabilities;
 pub mod ingestion;
 mod item;

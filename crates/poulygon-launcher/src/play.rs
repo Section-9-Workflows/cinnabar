@@ -1,11 +1,19 @@
 //! Console ownership for a real Bedrock session.
+mod audio;
+mod environment;
+mod gear;
+mod held;
 mod input;
 mod life;
+mod mobs;
 mod movement;
 mod observer;
 mod overlay;
+mod players;
+mod progress;
 mod resources;
 mod ui;
+mod waypoint;
 mod world;
 mod world_view;
 
@@ -65,7 +73,8 @@ fn play(
         std::io::stderr(),
         "Loading verified world and physics assets..."
     )?;
-    let resources = resources::Resources::load(&layout)?;
+    let mut resources = resources::Resources::load(&layout)?;
+    resources.waypoint = waypoint::Waypoint::load(&state.join("waypoint.json"))?;
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -80,7 +89,7 @@ fn play(
             client_blob_cache: None,
             player_skin: resources.skin.clone(),
             login_settings: protocol::LoginSettings {
-                server_address: address,
+                server_address: address.clone(),
                 memory_tier: protocol::login_memory_tier(memory),
                 graphics_mode: 0,
                 view_distance_chunks: 2,
@@ -117,7 +126,16 @@ fn play(
         None,
     )?;
     writeln!(std::io::stderr(), "Connecting to the world...")?;
-    let result = world::run(&mut core, &mut network, resources, &stopped, observe);
+    let autonomous = observe && std::env::var_os("POULYGON_MANUAL").is_none();
+    let progress = progress::Progress::open(&state, &address)?;
+    let result = world::run(
+        &mut core,
+        &mut network,
+        resources,
+        &stopped,
+        autonomous,
+        progress,
+    );
     if let Err(error) = &result {
         tracing::error!(%error, "Native session stopped");
     }

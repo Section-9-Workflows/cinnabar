@@ -7,6 +7,8 @@ pub struct Resources {
     pub carriers: StartupCarriers,
     pub collisions: gameplay::movement::PhysicsCollisionRegistries,
     pub skin: protocol::ClientSkin,
+    pub waypoint: Option<super::waypoint::Waypoint>,
+    pub audio_path: std::path::PathBuf,
 }
 
 impl Resources {
@@ -101,6 +103,41 @@ impl Resources {
             carriers,
             collisions,
             skin,
+            waypoint: None,
+            audio_path: layout
+                .compiled_assets
+                .join(assets::carriers::AUDIO_BANK.output),
         })
+    }
+}
+
+/// Compares server-returned pixels with the selected image without altering the roster.
+pub fn report_skin(
+    stream: &chunk_pipeline::WorldStream,
+    selected: &protocol::ClientSkin,
+    last: &mut Option<String>,
+) {
+    let Some(profile) = stream.authority().local_player_list_profile() else {
+        return;
+    };
+    let report = match &profile.skin {
+        protocol::PlayerSkin::Standard(skin) => {
+            let digest = format!("{:x}", Sha256::digest(skin.rgba8.as_ref()));
+            let selected_digest = format!("{:x}", Sha256::digest(&selected.rgba8));
+            format!(
+                "{}x{} pixels_match={} sha256={digest}",
+                skin.width,
+                skin.height,
+                digest == selected_digest
+                    && skin.width == selected.width
+                    && skin.height == selected.height
+            )
+        }
+        _ => "server returned an unsupported skin".into(),
+    };
+    if last.as_ref() != Some(&report) {
+        tracing::info!(%report, "Local skin returned by server");
+        eprintln!("Skin: {report}");
+        *last = Some(report);
     }
 }

@@ -314,10 +314,7 @@ fn source(generation: u64, device_rate: u32) -> (Arc<MediaAudio>, MediaSource) {
 }
 
 /// Adds one paused, muted streaming source to Cinnabar's existing Rodio mixer.
-pub fn start(
-    device: &mut crate::named_audio::AudioDevice,
-    generation: u64,
-) -> Option<Arc<MediaAudio>> {
+pub fn start(device: &mut crate::AudioDevice, generation: u64) -> Option<Arc<MediaAudio>> {
     if MEDIA_VOICE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

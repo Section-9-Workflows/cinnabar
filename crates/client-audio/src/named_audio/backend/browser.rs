@@ -51,7 +51,7 @@ impl Output {
                             *sample = mixer.next().unwrap_or(0.0);
                         }
                     },
-                    |error| bevy::log::warn!(%error, "browser audio output failed"),
+                    |error| tracing::warn!(%error, "browser audio output failed"),
                     None,
                 )
                 .ok()?;
@@ -66,7 +66,7 @@ impl Output {
         };
         let output = open();
         if output.is_none() {
-            bevy::log::warn!("browser audio output is unavailable");
+            tracing::warn!("browser audio output is unavailable");
         }
         output
     }

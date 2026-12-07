@@ -22,6 +22,11 @@ RUN curl -fsSL https://static.crates.io/crates/crash-handler/crash-handler-0.8.1
     && mkdir /compat && tar -xzf /tmp/crash-handler.crate -C /compat && rm /tmp/crash-handler.crate
 COPY tools/poulygon/windows/crash-handler-gnu.patch /tmp/crash-handler-gnu.patch
 RUN cd /compat/crash-handler-0.8.1 && patch -p1 < /tmp/crash-handler-gnu.patch
+RUN curl -fsSL https://static.crates.io/crates/windows-link/windows-link-0.2.1.crate -o /tmp/windows-link.crate \
+    && echo 'f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5  /tmp/windows-link.crate' | sha256sum -c - \
+    && tar -xzf /tmp/windows-link.crate -C /compat && rm /tmp/windows-link.crate
+COPY tools/poulygon/windows/windows-link-win7.patch /tmp/windows-link-win7.patch
+RUN cd /compat/windows-link-0.2.1 && patch -p1 < /tmp/windows-link-win7.patch
 COPY --from=engine / /engine/
 WORKDIR /source
 COPY . .
@@ -30,18 +35,20 @@ RUN cat >> Cargo.toml <<'PATCH'
 [patch."https://github.com/Section-9-Workflows/poulygon"]
 poulygon = { path = "/engine" }
 PATCH
-RUN sed -i '/^\[patch.crates-io\]$/a crash-handler = { path = "/compat/crash-handler-0.8.1" }' Cargo.toml
+RUN sed -i '/^\[patch.crates-io\]$/a crash-handler = { path = "/compat/crash-handler-0.8.1" }\nwindows-link = { path = "/compat/windows-link-0.2.1" }' Cargo.toml
 RUN --mount=type=cache,id=poulygon-win7-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cinnabar-poulygon-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cinnabar-win7-target,target=/target \
     cargo build -Z build-std=std,panic_abort --profile poulygon --target x86_64-win7-windows-gnu -p poulygon-launcher --bin poulygon-realms -p asset-compiler --bin assetc \
     && mkdir /out && cp /target/x86_64-win7-windows-gnu/poulygon/poulygon-realms.exe /out/ \
+    && cp tools/poulygon/windows/Run-Survival.ps1 tools/poulygon/windows/Stop-Survival.ps1 /out/ \
     && bash -c 'source packaging/common/stage-payload.sh; stage_resources /out/resources /target/x86_64-win7-windows-gnu/poulygon/assetc.exe'  \
     && x86_64-w64-mingw32-objdump -p /out/poulygon-realms.exe > /out/imports.txt \
     && cp Cargo.lock /out/build-Cargo.lock \
     && cp tools/poulygon/windows/README.md /out/README.md \
     && cp tools/poulygon/windows/LICENSE-go-win7 /out/resources/licenses/ \
     && cp /compat/crash-handler-0.8.1/LICENSE* /out/resources/licenses/ \
+    && mkdir /out/resources/licenses/windows-link && cp /compat/windows-link-0.2.1/license* /out/resources/licenses/windows-link/ \
     && cd /out && sha256sum poulygon-realms.exe > SHA256SUMS
 FROM scratch AS client-artifact
 COPY --from=client /out/ /

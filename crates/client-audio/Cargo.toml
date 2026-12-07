@@ -9,6 +9,8 @@ publish = false
 platform-specific = ["macos", "windows"]
 
 [features]
+default = ["ecs"]
+ecs = ["dep:bevy"]
 test-support = ["dep:test-time"]
 
 [dependencies]
@@ -16,9 +18,10 @@ pack-json = { path = "../pack-json" }
 simulation-clock = { path = "../simulation-clock" }
 anyhow.workspace = true
 assets = { path = "../assets" }
-bevy.workspace = true
+bevy = { workspace = true, optional = true }
+tracing.workspace = true
 chunk-pipeline = { path = "../chunk-pipeline" }
-client-ui = { path = "../client-ui" }
+client-ui = { path = "../client-ui", default-features = false }
 client-world = { path = "../client-world" }
 actor-animation = { path = "../actor-animation" }
 crossbeam-queue = "=0.3.13"
