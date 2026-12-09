@@ -247,9 +247,9 @@ impl Shelter {
         let mut best_score = f32::INFINITY;
         let mut shells = 0;
         let mut approaches = 0;
-        for x in -12..=12 {
-            for z in -12..=12 {
-                for y in -2..=2 {
+        for x in -20..=20 {
+            for z in -20..=20 {
+                for y in -4..=4 {
                     let mouth = [base[0] + x, base[1] + y, base[2] + z];
                     if rejected.iter().any(|(p, until)| {
                         *until > now && (p[0] - mouth[0]).abs() <= 3 && (p[2] - mouth[2]).abs() <= 3
@@ -387,8 +387,39 @@ impl Gear {
         self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
             (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 28.
-                && (feet[1] - center[1]).abs() <= 16.
+                && (feet[1] - center[1]).abs() <= 8.
         })
+    }
+
+    /// Release a bare, unexpandable legacy refuge that sits far away or deep underground so
+    /// the player stops thrashing toward it and builds a proper surface sanctuary instead.
+    pub(super) fn release_cramped_legacy_refuge(&mut self, feet: [f32; 3], now: Duration) {
+        if self.camp.rooms > 0 || !self.camp.owned.is_empty() {
+            return;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return;
+        };
+        let center = site.center();
+        let deep_or_blocked = self.camp.blocked.is_some()
+            || (feet[1] - center[1]).abs() > 10.
+            || (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.;
+        if deep_or_blocked {
+            let mouth = site.mouth;
+            let dimension = site.dimension;
+            self.events.push(serde_json::json!({
+                "kind": "shelter_relocating",
+                "dimension": dimension,
+                "mouth": mouth,
+                "reason": "Releasing bare cramped/deep legacy refuge to build an expandable sanctuary"
+            }));
+            self.rejected
+                .push((mouth, now + Duration::from_secs(1800)));
+            self.shelter = None;
+            self.shelter_search = now;
+            self.camp.blocked = None;
+            self.camp.blocked_at = None;
+        }
     }
 
     pub(super) fn can_secure_refuge(

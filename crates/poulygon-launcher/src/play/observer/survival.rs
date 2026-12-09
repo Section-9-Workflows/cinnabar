@@ -268,12 +268,14 @@ impl Survival {
             .filter(|(a, d)| {
                 *d < if retaliation_target == Some(a.runtime_id) {
                     20.0
-                } else if ranged(a) || self.retreat_origin.is_some() {
+                } else if ranged(a) {
                     32.0
-                } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                } else if self.retreat_origin.is_some() {
                     16.0
+                } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                    12.0
                 } else {
-                    10.0
+                    9.0
                 }
             })
             .collect();

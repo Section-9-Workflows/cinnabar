@@ -132,8 +132,8 @@ impl Observer {
         self.work_target = target;
         self.recovering = recovering;
         self.navigation.descend_only = descending;
-        // Routine recovery must preserve an exit; immediate threats may require a one-way retreat.
-        let require_return = working && !self.escaping;
+        // Only require a checked return step during pit-escape recovery, not normal exploration or gathering.
+        let require_return = self.recovering && !self.escaping;
         if self.navigation.require_return != require_return {
             self.navigation.clear_route();
             self.waypoint = None;

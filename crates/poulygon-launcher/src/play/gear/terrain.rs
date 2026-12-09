@@ -190,10 +190,14 @@ pub fn tree(
 ) -> Option<[i32; 3]> {
     let base = feet.map(|v| v.floor() as i32);
     let mut best: Option<([i32; 3], i32)> = None;
-    for x in -12_i32..=12 {
-        for z in -12_i32..=12 {
-            for y in -2_i32..=2 {
-                let score = x * x + z * z + y * y * 4;
+    for x in -36_i32..=36 {
+        for z in -36_i32..=36 {
+            let h2 = x * x + z * z;
+            if best.is_some_and(|(_, s)| h2 >= s) {
+                continue;
+            }
+            for y in -10_i32..=16 {
+                let score = h2 + y * y * 4;
                 if best.is_some_and(|(_, s)| score >= s) {
                     continue;
                 }
@@ -207,7 +211,14 @@ pub fn tree(
                 if !identifier(stream, collisions, p).is_some_and(super::log) {
                     continue;
                 }
-                let leaves = (1..=6).any(|dy| {
+                // Prefer trunks grounded on soil/wood (not floating canopy logs or underwater trunks).
+                let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
+                if !below.is_some_and(|id| {
+                    natural_solid(id) || super::log(id) || id == "minecraft:mud"
+                }) {
+                    continue;
+                }
+                let leaves = (1..=10).any(|dy| {
                     (-2..=2).any(|dx| {
                         (-2..=2).any(|dz| {
                             identifier(stream, collisions, [p[0] + dx, p[1] + dy, p[2] + dz])

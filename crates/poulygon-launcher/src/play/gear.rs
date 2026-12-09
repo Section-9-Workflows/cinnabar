@@ -225,9 +225,11 @@ impl Gear {
         }
         // Reconcile completed crafts before a higher-priority job can keep bypassing them.
         let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
-        if (escaping || self.health_recovery || self.jobs.recovering_losses())
+        self.release_cramped_legacy_refuge(feet, now);
+        let armed = count(player, sword) > 0;
+        if (escaping || self.health_recovery || (self.jobs.recovering_losses() && armed))
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
-            && (if escaping {
+            && (if escaping || !armed {
                 self.refuge_immediate(feet)
             } else {
                 self.refuge_near(feet)
