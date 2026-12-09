@@ -197,7 +197,8 @@ pub fn tree(
                 continue;
             }
             for y in -12_i32..=20 {
-                let score = h2 + y * y * 4;
+                // Strongly prefer trees near current elevation over cliff-top trunks overhead.
+                let score = h2 + y * y * 16;
                 if best.is_some_and(|(_, s)| score >= s) {
                     continue;
                 }

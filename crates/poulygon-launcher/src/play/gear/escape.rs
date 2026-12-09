@@ -165,12 +165,14 @@ impl Gear {
         let canopy = on_tree || self.recovery.active.as_ref().is_some_and(|e| e.canopy);
         let support = |id: &str| terrain::natural_solid(id) || (canopy && tree_support(id));
         // A trapped player can clear soft cover, must not mine slowly under fire,
-        // and should never chew hard stone bare-handed unless boxed into a tiny pit.
+        // and only breaks hard stone bare-handed when genuinely stone-locked (small ledge/pit
+        // or after a prior escape attempt failed without a soft/water exit).
         let excavation_safe = self.excavation_safe;
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
-        let boxed_in = self.recovery.visited.len() <= 4 && route_blocked;
+        let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
+            || !self.recovery.rejected_destinations.is_empty();
         let diggable = |id: &str| {
-            let material_ok = if has_pickaxe || boxed_in {
+            let material_ok = if has_pickaxe || stone_locked {
                 clearable(id) || (canopy && tree_support(id))
             } else {
                 soft_clearable(id) || (canopy && tree_support(id))

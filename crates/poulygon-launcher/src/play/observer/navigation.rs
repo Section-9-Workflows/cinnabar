@@ -544,9 +544,9 @@ impl Navigator {
                 && !reached_goal
                 && !self.descend_only
                 && (search.expanded < 180
-                    || search
-                        .goal
-                        .is_some_and(|g| horizontal(best_point, g) > 5.0));
+                    || search.goal.is_some_and(|g| {
+                        (g[1] - feet[1]).abs() < 8.0 && horizontal(best_point, g) > 8.0
+                    }));
             if trapped_island && self.pending_crossing.is_none() && now >= self.next_crossing_search
             {
                 self.next_crossing_search = now + Duration::from_secs(3);
