@@ -572,6 +572,15 @@ impl Gear {
                 tracing::info!(?target, "Shelter excavation next block");
             }
             if now.saturating_sub(site.progress_at) > Duration::from_secs(45) {
+                if !site.has_door(stream, collisions) && site.cavity.is_empty() {
+                    tracing::info!(mouth = ?site.mouth, "Unfinished shelter mouth unreachable; selecting another hillside");
+                    self.rejected
+                        .push((site.mouth, now + Duration::from_secs(300)));
+                    self.shelter = None;
+                    self.shelter_search = now + Duration::from_secs(2);
+                    self.note("Exploring for a more accessible hillside shelter");
+                    return;
+                }
                 self.note("Shelter excavation stalled; G pauses or resumes");
                 return;
             }

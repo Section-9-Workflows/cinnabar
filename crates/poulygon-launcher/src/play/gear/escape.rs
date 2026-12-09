@@ -73,6 +73,7 @@ impl Recovery {
 }
 
 struct Escape {
+    origin: [f32; 3],
     destination: Option<[f32; 3]>,
     fixed: bool,
     best: f32,
@@ -206,6 +207,7 @@ impl Gear {
             recovery.requested = false;
             let fixed = fixed_destination.is_some();
             recovery.active = Some(Escape {
+                origin: feet,
                 destination: fixed_destination,
                 fixed,
                 best: 0.,
@@ -284,23 +286,28 @@ impl Gear {
         }
         let goal = escape.destination.unwrap();
         let gap = destination::distance(feet, goal);
+        let escaped_origin = !escape.fixed
+            && !on_tree
+            && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
+            && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
-            (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 1.2
-                && (feet[1] - goal[1]).abs() < 0.2
-                && destination::usable(stream, collisions, feet)
+            escaped_origin
+                || ((feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 1.2
+                    && (feet[1] - goal[1]).abs() < 0.2
+                    && destination::usable(stream, collisions, feet))
         };
         if arrived {
-            self.events.push(serde_json::json!({"kind":"recovery_destination_reached","destination":goal,"position":feet}));
+            self.events.push(serde_json::json!({"kind":"recovery_destination_reached","destination":goal,"position":feet,"escaped_origin":escaped_origin}));
             if escape.fixed {
                 tracing::info!(?feet, destination=?goal, "Recovery reached the fixed destination");
             } else {
-                tracing::info!(?feet, destination=?goal, "Recovery reached verified open ground");
+                tracing::info!(?feet, destination=?goal, escaped_origin, "Recovery reached verified open ground");
                 // Do not accept the same patch of ground as the next escape.
                 recovery
                     .rejected_destinations
-                    .push((goal, now + Duration::from_secs(600)));
+                    .push((feet, now + Duration::from_secs(600)));
             }
             recovery.active = None;
             recovery.step = None;
@@ -408,10 +415,10 @@ impl Gear {
                     (base[2] + z) as f32 + 0.5,
                 ];
                 // A route to a higher exit must not excavate deeper into the
-                // pit, unless this is a ledge with no level or uphill step.
+                // pit, unless this is a ledge or we are stalled in a tiny pocket.
                 let digs_deeper = goal[1] > feet[1] + 0.5 && landing[1] < feet[1];
-                let not_closer = destination::distance(landing, goal) > gap + 1.5;
-                let ledge_descent = !flat_supported && rise < -1;
+                let not_closer = destination::distance(landing, goal) > gap + 3.5;
+                let ledge_descent = (!flat_supported || stalled || circling) && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {
                     rejections.push((rise, x, z, "not closer or would dig deeper"));
                     continue;

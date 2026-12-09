@@ -436,10 +436,15 @@ impl Gear {
         let distance = |a: &client_world::ActorSnapshot| {
             (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
         };
+        let max_hunt_range = if hungry || reserve || carried_food == 0 {
+            24.
+        } else {
+            14.
+        };
         let eligible = |a: &&client_world::ActorSnapshot| {
             prey(a)
                 && a.position.iter().all(|v| v.is_finite())
-                && distance(a) < 24.
+                && distance(a) < max_hunt_range
                 && (a.position[1] - feet[1]).abs() < 6.
                 && open_ground(stream, collisions, a.position)
         };
