@@ -34,7 +34,7 @@ impl super::Movement {
                     .ledger()
                     .negotiated_item_entry(s.item.network_id())
             })
-            .is_some_and(|entry| super::super::gear::health::safe_food(&entry.identifier));
+            .is_some_and(|entry| super::super::gear::health::edible_food(&entry.identifier));
         let held = requested
             && player
                 .facts

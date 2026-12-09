@@ -273,12 +273,27 @@ impl Movement {
             .then_some(gear.hunt_target)
             .flatten();
         let weapon = Self::weapon_slot(stream, player);
-        let assist = (self.retaliation.enabled
-            && playing
-            && input.is_some()
-            && (!(automatic && fleeing) || weapon.is_some()))
-        .then(|| self.nearby_threat(stream, &world, player, elapsed))
-        .flatten();
+        let assist = (self.retaliation.enabled && playing && input.is_some())
+            .then(|| self.nearby_threat(stream, &world, player, elapsed))
+            .flatten()
+            .filter(|(id, _)| {
+                if !(automatic && fleeing) || weapon.is_some() {
+                    return true;
+                }
+                // Even when unarmed and fleeing, shove back a non-creeper attacker blocking us up close.
+                stream.authority().actor(*id).is_some_and(|actor| {
+                    let creeper = matches!(
+                        &actor.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref() == "minecraft:creeper"
+                    );
+                    let eye = self.physics.render_eye_position().unwrap_or([0.; 3]);
+                    let dist = (actor.position[0] - eye[0])
+                        .hypot(actor.position[2] - eye[2])
+                        .hypot(actor.position[1] - eye[1]);
+                    !creeper && dist <= 2.6
+                })
+            });
         if self.assisted_target != assist.map(|(id, _)| id) {
             self.assisted_target = assist.map(|(id, _)| id);
             tracing::info!(target = ?self.assisted_target, "Automatic melee defense target");

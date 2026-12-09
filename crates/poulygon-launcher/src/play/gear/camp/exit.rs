@@ -67,7 +67,7 @@ impl Gear {
                 );
                 return true;
             };
-            self.place_owned(stream, collisions, player, p, &id, now);
+            self.place_owned(stream, collisions, player, p, feet, &id, now);
             return true;
         }
         if super::super::shelter::open_bit(stream, collisions, p) == Some(true) {

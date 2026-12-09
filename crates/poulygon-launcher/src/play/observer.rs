@@ -28,6 +28,7 @@ pub struct Observer {
     pub(super) escaping: bool,
     pub(super) engaging: bool,
     pub(super) in_melee: bool,
+    combat_target: Option<u64>,
     pub(super) retreat_goal: Option<[f32; 3]>,
     next_target: Duration,
     dimension: Option<i32>,
@@ -70,6 +71,7 @@ impl Observer {
             escaping: false,
             engaging: false,
             in_melee: false,
+            combat_target: None,
             retreat_goal: None,
             next_target: Duration::ZERO,
             dimension: None,
@@ -153,6 +155,7 @@ impl Observer {
         health: Option<f32>,
         armed: bool,
         attack_reach: f32,
+        retaliation_target: Option<u64>,
     ) {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
@@ -163,6 +166,7 @@ impl Observer {
             self.survival = Default::default();
         }
         self.in_melee = false;
+        self.combat_target = None;
         self.retreat_goal = None;
         self.response = None;
         self.excavation_safe = false;
@@ -174,23 +178,29 @@ impl Observer {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        let response = self
-            .survival
-            .update(stream, &world, feet, health, elapsed, armed);
+        let response = self.survival.update(
+            stream,
+            &world,
+            feet,
+            health,
+            elapsed,
+            armed,
+            retaliation_target,
+        );
         self.retreat_goal = response
             .as_ref()
             .filter(|r| r.engage.is_none())
             .map(|r| r.goal);
-        let close_combat = response
-            .as_ref()
-            .and_then(|r| r.engage)
+        self.combat_target = response.as_ref().and_then(|r| r.engage);
+        let close_combat = self
+            .combat_target
             .and_then(|id| stream.authority().actor(id))
             .and_then(|actor| actor.bounding_box())
             .is_some_and(|(min, max)| {
                 let squared: f32 = (0..3)
                     .map(|i| ((min[i] + max[i]) * 0.5 - eye[i]).powi(2))
                     .sum();
-                squared < (attack_reach - 0.35).max(0.0).powi(2)
+                squared < (attack_reach - 0.2).max(0.0).powi(2)
             });
         self.in_melee = close_combat;
         if self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed) {
@@ -198,7 +208,9 @@ impl Observer {
             self.waypoint = None;
         }
         self.escaping = response.is_some();
-        self.excavation_safe = self.survival.can_excavate(stream, &world, feet, elapsed);
+        self.excavation_safe =
+            self.survival
+                .can_excavate(stream, &world, feet, elapsed, retaliation_target);
         self.response = response;
     }
 
@@ -248,7 +260,58 @@ impl Observer {
         self.engaging = escape.as_ref().is_some_and(|r| r.engage.is_some());
         if close_combat && !in_water {
             self.navigation.clear_route();
-            self.status = "Survival: fighting hostile mob | O manual".into();
+            // Keep ideal melee spacing (~2.0-2.6 blocks) and gently strafe over verified ground.
+            if let Some(actor) = self
+                .combat_target
+                .and_then(|id| stream.authority().actor(id))
+            {
+                let dx = actor.position[0] - feet[0];
+                let dz = actor.position[2] - feet[2];
+                let dist = dx.hypot(dz);
+                if dist > 0.05 {
+                    let yaw = rotation[1].to_radians();
+                    let forward = [-yaw.sin(), yaw.cos()];
+                    let right = [yaw.cos(), yaw.sin()];
+                    let mut desired = [0.0_f32, 0.0_f32];
+                    if dist < 2.0 {
+                        let back = [feet[0] - forward[0] * 0.9, feet[2] - forward[1] * 0.9];
+                        if navigation::standing(&world, back[0], back[1], feet[1])
+                            .is_some_and(|p| (p[1] - feet[1]).abs() <= 0.6)
+                        {
+                            desired[1] = -0.8;
+                        }
+                    }
+                    let side = if (elapsed.as_millis() / 1200) % 2 == 0 {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    let strafe = [
+                        feet[0] + right[0] * side * 0.8,
+                        feet[2] + right[1] * side * 0.8,
+                    ];
+                    if navigation::standing(&world, strafe[0], strafe[1], feet[1])
+                        .is_some_and(|p| (p[1] - feet[1]).abs() <= 0.6)
+                    {
+                        desired[0] = side * 0.45;
+                    }
+                    input.movement = desired;
+                    input.buttons = MovementButtons {
+                        forward: desired[1] > 0.2,
+                        backward: desired[1] < -0.2,
+                        left: desired[0] < -0.2,
+                        right: desired[0] > 0.2,
+                    };
+                }
+                self.status = match actor.kind {
+                    protocol::ActorKind::Player { .. } => {
+                        "Survival: defending against attacker | O manual".into()
+                    }
+                    _ => "Survival: fighting hostile mob | O manual".into(),
+                };
+            } else {
+                self.status = "Survival: fighting hostile mob | O manual".into();
+            }
             return;
         }
         if in_water {

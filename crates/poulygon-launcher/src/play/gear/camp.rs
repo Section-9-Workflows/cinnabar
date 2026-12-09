@@ -2,6 +2,7 @@
 mod access;
 mod exit;
 mod garden;
+mod portal;
 mod stores;
 mod supplies;
 use super::{Gear, Objective, close, equip, items, select_tool, terrain};
@@ -19,6 +20,8 @@ pub struct Camp {
     pub rooms: usize,
     pub owned: Vec<([i32; 3], String)>,
     pub pending_place: Option<([i32; 3], String)>,
+    #[serde(skip)]
+    pub pending_since: Option<Duration>,
     pub stored: BTreeMap<String, u32>,
     pub storage_verified: Option<u64>,
     pub blocked: Option<String>,
@@ -60,6 +63,7 @@ impl Gear {
                         self.camp.owned.push((p, id.clone()));
                     }
                     self.camp.pending_place = None;
+                    self.camp.pending_since = None;
                     self.jobs.confirmed();
                     self.events.push(serde_json::json!({"kind":"construction_confirmed","position":p,"block":id}));
                 }
@@ -68,7 +72,16 @@ impl Gear {
                     self.note("Loading the last placement to verify it");
                     return true;
                 }
-                _ => {}
+                _ => {
+                    if self
+                        .camp
+                        .pending_since
+                        .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(6))
+                    {
+                        self.camp.pending_place = None;
+                        self.camp.pending_since = None;
+                    }
+                }
             }
         }
         if now < self.camp.next_action {
@@ -111,43 +124,53 @@ impl Gear {
             "Expand the verified home without opening its enclosure",
         );
         if self.camp.rooms == 0 {
-            if !self.plan_room(stream, collisions, 0) {
-                return true;
+            if !self.plan_room(stream, collisions, 0, now) {
+                return self.shelter.is_some();
             }
             if self.excavate_room(stream, collisions, player) {
                 return true;
             }
             self.camp.rooms = 1;
         }
-        let inner = self.shelter.as_ref().unwrap().cell(2, 0, 0);
-        if !terrain::identifier(stream, collisions, inner).is_some_and(super::door) {
-            let id = items(player)
-                .find(|(_, id, _)| super::door(id))
-                .map(|(_, id, _)| id.to_owned());
-            let Some(id) = id else {
-                self.ensure_supply(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    now,
-                    "minecraft:oak_door",
-                    1,
-                    &mut Vec::new(),
-                );
+        let (d_min, d_max, a_min, a_max, _h) = self
+            .shelter
+            .as_ref()
+            .and_then(|s| s.room_bounds())
+            .unwrap_or((4, 8, -2, 2, 3));
+        if d_min >= 3 {
+            let inner = self.shelter.as_ref().unwrap().cell(2, 0, 0);
+            if !terrain::identifier(stream, collisions, inner).is_some_and(super::door) {
+                let id = items(player)
+                    .find(|(_, id, _)| super::door(id))
+                    .map(|(_, id, _)| id.to_owned());
+                let Some(id) = id else {
+                    self.ensure_supply(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "minecraft:oak_door",
+                        1,
+                        &mut Vec::new(),
+                    );
+                    return true;
+                };
+                self.place_owned(stream, collisions, player, inner, feet, &id, now);
                 return true;
-            };
-            self.place_owned(stream, collisions, player, inner, &id, now);
-            return true;
+            }
         }
         let site = self.shelter.as_ref().unwrap();
-        // Leave a central aisle clear between the vestibule and the room.
+        // Adapt fixture coordinates to whichever sanctuary footprint fit the hillside,
+        // leaving a clear central aisle from the entrance into the chamber.
+        let d_mid = (d_min + 1).min(d_max);
+        let d_far = (d_min + 2).min(d_max);
         let fixtures = [
-            (site.cell(4, 0, -2), "minecraft:crafting_table"),
-            (site.cell(5, 0, -2), "minecraft:chest"),
-            (site.cell(6, 0, -2), "minecraft:furnace"),
-            (site.cell(5, 0, 2), "minecraft:torch"),
-            (site.cell(7, 0, 2), "minecraft:torch"),
+            (site.cell(d_min, 0, a_min), "minecraft:crafting_table"),
+            (site.cell(d_mid, 0, a_min), "minecraft:chest"),
+            (site.cell(d_far, 0, a_min), "minecraft:furnace"),
+            (site.cell(d_min, 0, a_max), "minecraft:torch"),
+            (site.cell(d_max, 0, a_max), "minecraft:torch"),
         ];
         for (p, id) in fixtures {
             if self
@@ -178,15 +201,43 @@ impl Gear {
             ) {
                 return true;
             }
-            self.place_owned(stream, collisions, player, p, id, now);
+            self.place_owned(stream, collisions, player, p, feet, id, now);
+            return true;
+        }
+        if self.build_portal(stream, collisions, player, feet, now) {
             return true;
         }
         if self.manage_stores(stream, collisions, player, feet, now) {
             return true;
         }
+        // Upgrade wooden sword & pickaxe to stone once cobblestone is available.
+        let cobble = super::count(player, |id| id == "minecraft:cobblestone")
+            + self.camp.stored.get("minecraft:cobblestone").copied().unwrap_or(0);
+        if cobble >= 3 {
+            for tool in ["minecraft:stone_sword", "minecraft:stone_pickaxe"] {
+                if super::count(player, |id| id == tool) == 0 {
+                    self.pursue(
+                        Objective::ImproveTools,
+                        "Upgrade to stone weapon and pickaxe for stronger defense and mining",
+                    );
+                    if !self.ensure_supply(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        tool,
+                        1,
+                        &mut Vec::new(),
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
         for item in [
-            "minecraft:wooden_sword",
-            "minecraft:wooden_pickaxe",
+            "minecraft:stone_sword",
+            "minecraft:stone_pickaxe",
             "minecraft:wooden_axe",
         ] {
             if self.camp.stored.get(item).copied().unwrap_or(0) == 0 {
@@ -260,7 +311,7 @@ impl Gear {
         }
         if self.camp.rooms < 3 {
             let room = self.camp.rooms;
-            if !self.plan_room(stream, collisions, room) {
+            if !self.plan_room(stream, collisions, room, now) {
                 return true;
             }
             if self.excavate_room(stream, collisions, player) {
@@ -282,45 +333,107 @@ impl Gear {
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         index: usize,
+        now: Duration,
     ) -> bool {
         let site = self.shelter.as_mut().unwrap();
         if site.rooms_planned > index {
             return true;
         }
-        let mut cells = site.cavity.clone();
-        let offset = match index {
-            0 => 0,
-            1 => -7,
-            _ => 7,
+        let candidates: Vec<(i32, i32, i32, i32, i32)> = if index == 0 {
+            // Try progressively smaller and laterally shifted sanctuary footprints so real hills
+            // expand into a vaulted hall, timber chamber, or cozy alcove instead of deadlocking.
+            vec![
+                (4, 8, -2, 2, 3),
+                (4, 8, -3, 1, 3),
+                (4, 8, -1, 3, 3),
+                (4, 8, -4, 0, 3),
+                (4, 8, 0, 4, 3),
+                (3, 6, -1, 1, 3),
+                (3, 6, -2, 0, 3),
+                (3, 6, 0, 2, 3),
+                (3, 5, -1, 1, 3),
+                (3, 5, -2, 0, 3),
+                (3, 5, 0, 2, 3),
+                (2, 4, -1, 1, 2),
+                (2, 4, -2, 0, 2),
+                (2, 4, 0, 2, 2),
+            ]
+        } else {
+            let offset = if index == 1 { -7 } else { 7 };
+            vec![
+                (4, 8, -2 + offset, 2 + offset, 3),
+                (3, 6, -1 + offset, 1 + offset, 3),
+            ]
         };
-        for d in 2..=3 {
-            for h in 0..2 {
-                cells.push(site.cell(d, h, 0));
-            }
-        }
-        if index > 0 {
-            for a in offset.min(0)..=offset.max(0) {
+        let mut chosen = None;
+        for (d_start, d_end, a_min, a_max, height) in candidates {
+            let mut cells = site.cavity.clone();
+            // Entry corridor connecting mouth/vestibule to chamber depth.
+            for d in 2..d_start {
                 for h in 0..2 {
-                    cells.push(site.cell(6, h, a));
+                    cells.push(site.cell(d, h, 0));
                 }
             }
-        }
-        for d in 4..=8 {
-            for a in -2..=2 {
-                for h in 0..3 {
-                    cells.push(site.cell(d, h, a + offset));
+            // Side wing corridor for additional rooms.
+            if index > 0 {
+                let target_a = (a_min + a_max) / 2;
+                let link_d = (d_start + d_end) / 2;
+                for a in target_a.min(0)..=target_a.max(0) {
+                    for h in 0..2 {
+                        cells.push(site.cell(link_d, h, a));
+                    }
                 }
             }
+            for d in d_start..=d_end {
+                for a in a_min..=a_max {
+                    for h in 0..height {
+                        cells.push(site.cell(d, h, a));
+                    }
+                }
+            }
+            // If shifted laterally so across=0 isn't inside [a_min..=a_max], connect d_start across to 0.
+            if index == 0 && !(a_min..=a_max).contains(&0) {
+                let near_a = if a_min > 0 { a_min } else { a_max };
+                for a in near_a.min(0)..=near_a.max(0) {
+                    for h in 0..2 {
+                        cells.push(site.cell(d_start, h, a));
+                    }
+                }
+            }
+            cells.sort();
+            cells.dedup();
+            if site.safe_cavity(stream, collisions, &cells) {
+                chosen = Some(cells);
+                break;
+            }
         }
-        cells.sort();
-        cells.dedup();
-        if !site.safe_cavity(stream, collisions, &cells) {
+        let Some(cells) = chosen else {
+            // If a bare 1x2 starter refuge has no room at all and no placed furnishings yet,
+            // relocate to a better expandable surface hillside instead of staying stuck forever.
+            if index == 0 && self.camp.owned.is_empty() {
+                let mouth = site.mouth;
+                let dimension = site.dimension;
+                self.events.push(serde_json::json!({
+                    "kind": "shelter_relocating",
+                    "dimension": dimension,
+                    "mouth": mouth,
+                    "reason": "Legacy refuge cannot fit an interior chamber; seeking an expandable hillside"
+                }));
+                self.rejected
+                    .push((mouth, now + Duration::from_secs(1800)));
+                self.shelter = None;
+                self.shelter_search = now;
+                self.camp.blocked = None;
+                self.camp.blocked_at = None;
+                self.note("Relocating from cramped hole to an expandable sanctuary hillside");
+                return false;
+            }
             let reason = "Home expansion blocked: surrounding terrain is unknown, exposed or contains a structure";
             self.jobs.block(reason);
             self.camp.blocked = Some(reason.into());
             self.note(reason);
             return false;
-        }
+        };
         site.cavity = cells;
         site.rooms_planned = index + 1;
         self.events.push(
@@ -380,12 +493,13 @@ impl Gear {
         false
     }
 
-    fn place_owned(
+    pub(super) fn place_owned(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
         p: [i32; 3],
+        feet: [f32; 3],
         id: &str,
         now: Duration,
     ) {
@@ -407,9 +521,21 @@ impl Gear {
             return;
         }
         let ground = [p[0], p[1] - 1, p[2]];
-        self.goal = Some(ground.map(|v| v as f32 + 0.5));
+        // Stand beside `p` rather than on top of it so the player's hitbox never blocks solid placement.
+        let stand = terrain::stand_beside(stream, collisions, p, feet)
+            .unwrap_or_else(|| [p[0] as f32 + 1.5, p[1] as f32, p[2] as f32 + 0.5]);
+        let horizontal = (feet[0] - (p[0] as f32 + 0.5)).hypot(feet[2] - (p[2] as f32 + 0.5));
+        self.goal = Some(stand);
+        if horizontal < 0.95 || horizontal > 3.5 {
+            self.note(&format!(
+                "Stepping into position to place {}",
+                id.trim_start_matches("minecraft:")
+            ));
+            return;
+        }
         self.use_block = Some((ground, true));
         self.camp.pending_place = Some((p, id.into()));
+        self.camp.pending_since = Some(now);
         self.camp.next_action = now + Duration::from_millis(300);
         self.note(&format!(
             "Placing {} in the home",
@@ -427,7 +553,9 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        let p = self.shelter.as_ref().unwrap().cell(7, 0, 0);
+        let site = self.shelter.as_ref().unwrap();
+        let (_, d_max, a_min, a_max, _) = site.room_bounds().unwrap_or((4, 8, -2, 2, 3));
+        let p = site.cell((d_max - 1).max(2), 0, (a_min + a_max) / 2);
         if terrain::identifier(stream, collisions, p) != Some("minecraft:bed") {
             if !self.ensure_supply(
                 stream,
@@ -441,7 +569,7 @@ impl Gear {
             ) {
                 return false;
             }
-            self.place_owned(stream, collisions, player, p, "minecraft:bed", now);
+            self.place_owned(stream, collisions, player, p, feet, "minecraft:bed", now);
             return false;
         }
         if stream.authority().personal_spawn().is_some_and(|(d, q)| {

@@ -25,6 +25,7 @@ pub struct Gear {
     salvage: salvage::Salvage,
     pub enabled: bool,
     pub health_recovery: bool,
+    pub(super) health_fraction: Option<f32>,
     pub eating: bool,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
@@ -226,10 +227,14 @@ impl Gear {
         let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
         if (escaping || self.health_recovery || self.jobs.recovering_losses())
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
-            && self.refuge_near(feet)
+            && (if escaping {
+                self.refuge_immediate(feet)
+            } else {
+                self.refuge_near(feet)
+            })
             && self.can_secure_refuge(stream, collisions, player)
         {
-            if self.sheltered() && self.nourish(stream, player, now) {
+            if self.sheltered() && self.nourish(stream, player, now, false) {
                 return;
             }
             self.pursue(
@@ -241,7 +246,8 @@ impl Gear {
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
-        if !escaping && self.nourish(stream, player, now) {
+        // Allow eating carried food even while escaping threats so health regeneration & sprint stay online.
+        if self.nourish(stream, player, now, escaping) {
             return;
         }
         // A nearby refuge is useful progress even when open ground is unreachable.

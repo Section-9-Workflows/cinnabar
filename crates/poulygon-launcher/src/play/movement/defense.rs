@@ -19,10 +19,23 @@ impl super::Movement {
                 if !name.starts_with("minecraft:") {
                     return None;
                 }
-                let rank = if name.ends_with("_sword") {
+                let material = if name.starts_with("minecraft:netherite_") {
                     0
-                } else if name.ends_with("_axe") {
+                } else if name.starts_with("minecraft:diamond_") {
                     1
+                } else if name.starts_with("minecraft:iron_") {
+                    2
+                } else if name.starts_with("minecraft:stone_") {
+                    3
+                } else if name.starts_with("minecraft:golden_") {
+                    4
+                } else {
+                    5
+                };
+                let rank = if name.ends_with("_sword") {
+                    material
+                } else if name.ends_with("_axe") {
+                    10 + material
                 } else {
                     return None;
                 };
@@ -227,7 +240,7 @@ impl super::Movement {
             });
             self.attack_sounds
                 .push(attack_sound(attacker, target_is_mob));
-            self.attack_after = now + Duration::from_millis(600);
+            self.attack_after = now + Duration::from_millis(450);
             tracing::info!(target = ?actor.map(|a| a.runtime_id), manual = manual.is_some(),
                 "Melee admitted; damage remains server-authoritative");
         }

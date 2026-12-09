@@ -86,7 +86,7 @@ impl Shelter {
                         continue;
                     }
                     if !terrain::identifier(stream, collisions, self.cell(depth, height, across))
-                        .is_some_and(terrain::natural_solid)
+                        .is_some_and(terrain::shelter_shell_solid)
                     {
                         return false;
                     }
@@ -103,6 +103,80 @@ impl Shelter {
             .any(|q| {
                 (p[0] - q[0]).abs() <= 2 && (p[1] - q[1]).abs() <= 3 && (p[2] - q[2]).abs() <= 2
             })
+    }
+
+    /// Project world cell `p` back into `(depth, height, across)` coordinates relative to mouth.
+    pub(super) fn local_coords(&self, p: [i32; 3]) -> (i32, i32, i32) {
+        let dx = p[0] - self.mouth[0];
+        let dy = p[1] - self.mouth[1];
+        let dz = p[2] - self.mouth[2];
+        let depth = dx * self.inward[0] + dz * self.inward[1];
+        let across = -dx * self.inward[1] + dz * self.inward[0];
+        (depth, dy, across)
+    }
+
+    /// Bounding `(d_min, d_max, a_min, a_max, max_height)` of the planned main chamber, if any.
+    pub(super) fn room_bounds(&self) -> Option<(i32, i32, i32, i32, i32)> {
+        let mut d_min = i32::MAX;
+        let mut d_max = i32::MIN;
+        let mut a_min = i32::MAX;
+        let mut a_max = i32::MIN;
+        let mut h_max = 0;
+        let mut found = false;
+        for &p in &self.cavity {
+            let (d, h, a) = self.local_coords(p);
+            if d >= 2 {
+                // Only count cells inside the wider room (not the narrow entry neck if room starts deeper).
+                d_min = d_min.min(d);
+                d_max = d_max.max(d);
+                a_min = a_min.min(a);
+                a_max = a_max.max(a);
+                h_max = h_max.max(h);
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+        // Refine d_min to where the room reaches full width (`a_min..=a_max`).
+        let wide_d_min = self
+            .cavity
+            .iter()
+            .map(|&p| self.local_coords(p))
+            .filter(|&(_, h, a)| h == 0 && (a == a_min || a == a_max) && a_max > a_min)
+            .map(|(d, _, _)| d)
+            .min()
+            .unwrap_or(d_min);
+        Some((wide_d_min, d_max, a_min, a_max, h_max + 1))
+    }
+
+    /// Check whether this hillside mouth can accommodate at least a compact 3x3x2 sanctuary chamber.
+    pub(super) fn has_expansion_room(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        for (d_start, d_end, a_half, h_end) in [(3, 5, 1, 3), (2, 4, 1, 2)] {
+            for offset in [0, -1, 1] {
+                let mut cells = Vec::new();
+                for d in 2..d_start {
+                    for h in 0..2 {
+                        cells.push(self.cell(d, h, 0));
+                    }
+                }
+                for d in d_start..=d_end {
+                    for a in -a_half..=a_half {
+                        for h in 0..h_end {
+                            cells.push(self.cell(d, h, a + offset));
+                        }
+                    }
+                }
+                if self.safe_cavity(stream, collisions, &cells) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn safe_cavity(
@@ -135,7 +209,9 @@ impl Shelter {
                 if cavity.contains(&q) || openings.contains(&q) {
                     continue;
                 }
-                if !terrain::identifier(stream, collisions, q).is_some_and(terrain::natural_solid) {
+                if !terrain::identifier(stream, collisions, q)
+                    .is_some_and(terrain::shelter_shell_solid)
+                {
                     return false;
                 }
             }
@@ -240,29 +316,24 @@ impl Shelter {
                             continue;
                         }
                         approaches += 1;
-                        // Avoid excavation beside structures, including a buried wall beyond the chosen room.
+                        // Avoid excavation beside player-built structures, while allowing natural biomes.
                         let natural = (-3..=4).all(|d| {
                             (-3..=3).all(|a| {
                                 (-1..=4).all(|h| {
                                     terrain::identifier(stream, collisions, site.cell(d, h, a))
-                                        .is_some_and(|id| {
-                                            terrain::natural_solid(id)
-                                                || id == "minecraft:air"
-                                                || id.ends_with("_leaves")
-                                                || id.ends_with("_log")
-                                                || matches!(
-                                                    id,
-                                                    "minecraft:short_grass"
-                                                        | "minecraft:tallgrass"
-                                                        | "minecraft:tall_grass"
-                                                        | "minecraft:fern"
-                                                        | "minecraft:leaf_litter"
-                                                )
-                                        })
+                                        .is_some_and(|id| !terrain::is_constructed(id))
                                 })
                             })
                         });
-                        let score = score + excavation as f32 * 4.;
+                        // Strongly prefer hillsides that can expand into a real sanctuary chamber
+                        // and sit near surface level rather than deep underground pits.
+                        let expandable_bonus = if site.has_expansion_room(stream, collisions) {
+                            -120.0
+                        } else {
+                            0.0
+                        };
+                        let surface_bonus = if mouth[1] >= 60 { -30.0 } else { 0.0 };
+                        let score = score + excavation as f32 * 4. + expandable_bonus + surface_bonus;
                         if natural && score < best_score {
                             best_score = score;
                             best = Some(site);
@@ -304,11 +375,19 @@ impl Gear {
         }
     }
 
-    pub(super) fn refuge_near(&self, feet: [f32; 3]) -> bool {
+    pub(super) fn refuge_immediate(&self, feet: [f32; 3]) -> bool {
         self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
             (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 8.
                 && (feet[1] - center[1]).abs() <= 2.
+        })
+    }
+
+    pub(super) fn refuge_near(&self, feet: [f32; 3]) -> bool {
+        self.shelter.as_ref().is_some_and(|site| {
+            let center = site.center();
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 28.
+                && (feet[1] - center[1]).abs() <= 16.
         })
     }
 

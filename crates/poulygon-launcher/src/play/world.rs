@@ -327,6 +327,10 @@ pub fn run(
                         .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
                 );
                 if game.observer.enabled && alive {
+                    let retaliation_target = game
+                        .movement
+                        .retaliation
+                        .active_target(started.elapsed());
                     game.observer.assess_survival(
                         &game.stream,
                         &resources.collisions,
@@ -338,13 +342,13 @@ pub fn run(
                             .health()
                             .map(|h| f32::from(h.current()) / f32::from(h.scale())),
                         game.movement.retaliation.enabled
-                            && !game.gear.health_recovery
                             && super::movement::Movement::weapon_slot(&game.stream, &game.player)
                                 .is_some(),
                         game.player.facts.game_mode_capabilities().map_or(
                             client_world::game_mode_capabilities::SURVIVAL_ATTACK_REACH,
                             |caps| caps.attack_reach,
                         ) as f32,
+                        retaliation_target,
                     );
                 }
                 game.gear.update(

@@ -55,6 +55,15 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
                 | "minecraft:zombie_villager"
                 | "minecraft:silverfish"
                 | "minecraft:endermite"
+                | "minecraft:slime"
+                | "minecraft:magma_cube"
+                | "minecraft:breeze"
+                | "minecraft:creaking"
+                | "minecraft:guardian"
+                | "minecraft:elder_guardian"
+                | "minecraft:warden"
+                | "minecraft:ghast"
+                | "minecraft:shulker"
         )
 }
 
@@ -198,10 +207,11 @@ impl Survival {
         world: &sim::PaletteWorld<'_>,
         feet: [f32; 3],
         now: Duration,
+        retaliation_target: Option<u64>,
     ) -> bool {
         now >= self.hurt_until
             && !stream.authority().remote_actors().any(|actor| {
-                hostile(actor)
+                (hostile(actor) || retaliation_target == Some(actor.runtime_id))
                     && exposed(world, feet, actor)
                     && (actor.position[1] - feet[1]).abs() < 16.
                     && (actor.position[0] - feet[0]).hypot(actor.position[2] - feet[2])
@@ -217,6 +227,7 @@ impl Survival {
         health: Option<f32>,
         now: Duration,
         armed: bool,
+        retaliation_target: Option<u64>,
     ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
         self.health = health;
@@ -233,35 +244,60 @@ impl Survival {
             tracing::warn!(
                 ?health,
                 armed,
+                ?retaliation_target,
                 "Observer took damage; assessing combat response"
             );
         }
-        let threat = stream
+        let is_threat = |a: &client_world::ActorSnapshot| {
+            !a.life().dead && (hostile(a) || retaliation_target == Some(a.runtime_id))
+        };
+        let nearby_threats: Vec<_> = stream
             .authority()
             .remote_actors()
-            .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
-            .filter(|a| (a.position[1] - feet[1]).abs() < if ranged(a) { 16.0 } else { 5.0 })
+            .filter(|a| is_threat(a) && a.position.iter().all(|v| v.is_finite()))
+            .filter(|a| {
+                let y_limit = if ranged(a) || retaliation_target == Some(a.runtime_id) {
+                    16.0
+                } else {
+                    5.0
+                };
+                (a.position[1] - feet[1]).abs() < y_limit
+            })
             .filter(|actor| exposed(world, feet, actor))
             .map(|a| (a, (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])))
             .filter(|(a, d)| {
-                *d < if ranged(a) || self.retreat_origin.is_some() {
+                *d < if retaliation_target == Some(a.runtime_id) {
+                    20.0
+                } else if ranged(a) || self.retreat_origin.is_some() {
                     32.0
                 } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
                     16.0
                 } else {
-                    8.0
+                    10.0
                 }
             })
-            .min_by(|(a, da), (b, db)| {
-                let score = |id, distance| {
-                    if self.threat == Some(id) {
-                        distance * 0.75
-                    } else {
-                        distance
-                    }
-                };
-                score(a.runtime_id, *da).total_cmp(&score(b.runtime_id, *db))
-            });
+            .collect();
+        let close_count = nearby_threats.iter().filter(|(_, d)| *d < 7.5).count();
+        let creeper_close = nearby_threats.iter().any(|(a, d)| {
+            *d < 8.0
+                && matches!(
+                    &a.kind,
+                    protocol::ActorKind::Entity { identifier }
+                        if identifier.as_ref() == "minecraft:creeper"
+                )
+        });
+        let threat = nearby_threats.into_iter().min_by(|(a, da), (b, db)| {
+            let score = |actor: &client_world::ActorSnapshot, distance: f32| {
+                let mut s = distance;
+                if retaliation_target == Some(actor.runtime_id) {
+                    s *= 0.5;
+                } else if self.threat == Some(actor.runtime_id) {
+                    s *= 0.75;
+                }
+                s
+            };
+            score(a, *da).total_cmp(&score(b, *db))
+        });
         let Some((actor, distance)) = threat else {
             if let Some(origin) = self.retreat_origin {
                 let clear_since = *self.clear_since.get_or_insert(now);
@@ -301,16 +337,33 @@ impl Survival {
         self.clear_since = None;
         let creeper = matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
             if identifier.as_ref() == "minecraft:creeper");
-        let close_attacker = distance < 4. && (now < self.hurt_until || !ranged(actor));
-        if armed && !creeper && health.is_some_and(|h| h >= 10.) && close_attacker {
+        let is_retaliation = retaliation_target == Some(actor.runtime_id);
+        let hp = health.unwrap_or(0.);
+        let can_engage = armed
+            && !creeper
+            && !creeper_close
+            && close_count <= 2
+            && if is_retaliation {
+                hp >= 8. && distance < 10.
+            } else if ranged(actor) {
+                hp >= 12. && close_count <= 1 && distance < 11.
+            } else {
+                hp >= 8. && distance < 7.5
+            };
+        if can_engage {
             let changed = !self.engaging || self.threat != Some(actor.runtime_id);
             self.engaging = true;
             self.retreat_origin = None;
             self.threat = Some(actor.runtime_id);
             self.goal = Some(actor.position);
             if changed {
-                tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance,
-                    "Observer engaging hostile with equipped weapon available");
+                tracing::info!(
+                    actor = actor.runtime_id,
+                    kind = ?actor.kind,
+                    distance,
+                    retaliation = is_retaliation,
+                    "Observer engaging threat with equipped weapon available"
+                );
             }
             return Some(Response {
                 goal: actor.position,

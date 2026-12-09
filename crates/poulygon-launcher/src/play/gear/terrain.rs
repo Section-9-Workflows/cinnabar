@@ -10,11 +10,156 @@ pub(super) fn natural_solid(id: &str) -> bool {
                 | "minecraft:grass_block"
                 | "minecraft:grass"
                 | "minecraft:coarse_dirt"
+                | "minecraft:podzol"
+                | "minecraft:rooted_dirt"
                 | "minecraft:stone"
                 | "minecraft:granite"
                 | "minecraft:diorite"
                 | "minecraft:andesite"
+                | "minecraft:deepslate"
+                | "minecraft:tuff"
+                | "minecraft:calcite"
+                | "minecraft:sandstone"
+                | "minecraft:red_sandstone"
         )
+}
+
+/// Structural blocks placed by our own shelter builder that may form valid enclosure walls.
+pub(super) fn shelter_shell_solid(id: &str) -> bool {
+    natural_solid(id)
+        || super::planks(id)
+        || super::log(id)
+        || matches!(
+            id,
+            "minecraft:cobblestone" | "minecraft:cobbled_deepslate" | "minecraft:stonebrick"
+        )
+}
+
+/// Blocks that indicate a player-built pen, house, or farm to leave undisturbed.
+pub(super) fn is_constructed(id: &str) -> bool {
+    super::planks(id)
+        || super::door(id)
+        || id.ends_with("_fence")
+        || id.ends_with("_fence_gate")
+        || id.ends_with("_wall")
+        || id.ends_with("_trapdoor")
+        || id.ends_with("_stairs")
+        || id.ends_with("_slab")
+        || id.ends_with("_bricks")
+        || id.ends_with("_glass")
+        || id.ends_with("_glass_pane")
+        || id.ends_with("_bed")
+        || id.ends_with("_wool")
+        || id.ends_with("_carpet")
+        || id.ends_with("_concrete")
+        || id.ends_with("_terracotta")
+        || id.ends_with("_sign")
+        || id.ends_with("_hanging_sign")
+        || matches!(
+            id,
+            "minecraft:fence"
+                | "minecraft:fence_gate"
+                | "minecraft:cobblestone"
+                | "minecraft:stonebrick"
+                | "minecraft:brick_block"
+                | "minecraft:glass"
+                | "minecraft:glass_pane"
+                | "minecraft:bed"
+                | "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:ender_chest"
+                | "minecraft:barrel"
+                | "minecraft:furnace"
+                | "minecraft:lit_furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:crafting_table"
+                | "minecraft:bookshelf"
+                | "minecraft:iron_bars"
+                | "minecraft:lantern"
+                | "minecraft:soul_lantern"
+                | "minecraft:torch"
+                | "minecraft:farmland"
+                | "minecraft:hay_block"
+                | "minecraft:anvil"
+                | "minecraft:enchanting_table"
+                | "minecraft:brewing_stand"
+                | "minecraft:beacon"
+                | "minecraft:shulker_box"
+        )
+}
+
+/// Choose a clear walkable standing spot adjacent to `target` (never overlapping `target`'s cell)
+/// with line-of-sight to the top face of `[target[0], target[1] - 1, target[2]]`.
+pub(super) fn stand_beside(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let ground = [target[0], target[1] - 1, target[2]];
+    let aim = top_face(&world, ground);
+    let mut best: Option<([f32; 3], f32)> = None;
+    for dx in -2_i32..=2 {
+        for dz in -2_i32..=2 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let cx = target[0] as f32 + dx as f32 + 0.5;
+            let cz = target[2] as f32 + dz as f32 + 0.5;
+            let Some(stand) = super::super::observer::navigation::standing(
+                &world,
+                cx,
+                cz,
+                target[1] as f32,
+            ) else {
+                continue;
+            };
+            if (stand[1] - target[1] as f32).abs() > 1.2 {
+                continue;
+            }
+            let gap = (stand[0] - (target[0] as f32 + 0.5))
+                .hypot(stand[2] - (target[2] as f32 + 0.5));
+            if !(1.1..=3.2).contains(&gap) {
+                continue;
+            }
+            if let Some(aim_pos) = aim {
+                let eye = sim::Vec3::new(
+                    stand[0].into(),
+                    f64::from(stand[1]) + 1.62,
+                    stand[2].into(),
+                );
+                let aim_vec = sim::Vec3::new(
+                    aim_pos[0].into(),
+                    aim_pos[1].into(),
+                    aim_pos[2].into(),
+                );
+                let delta = aim_vec - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist > f64::from(super::INTERACTION_DISTANCE) || dist < 0.01 {
+                    continue;
+                }
+                let ok = world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == ground && hit.face == 1);
+                if !ok {
+                    continue;
+                }
+            }
+            let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2]) + (gap - 1.6).abs();
+            if best.is_none_or(|(_, b)| cost < b) {
+                best = Some((stand, cost));
+            }
+        }
+    }
+    best.map(|(p, _)| p)
 }
 
 pub fn identifier<'a>(

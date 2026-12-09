@@ -1,20 +1,26 @@
 //! Food and recovery priorities use authoritative health, hunger and inventory.
-use super::{Gear, close, equip, items, terrain};
+use super::{Gear, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
-/// Conservative automatic-food policy; unfamiliar foods and effects need explicit support.
+/// Conservative automatic-food policy; unfamiliar foods and harmful effects stay excluded.
 pub(crate) fn safe_food(id: &str) -> bool {
     matches!(
         id,
         "minecraft:beef"
             | "minecraft:porkchop"
             | "minecraft:mutton"
+            | "minecraft:rabbit"
+            | "minecraft:cod"
+            | "minecraft:salmon"
             | "minecraft:apple"
+            | "minecraft:golden_apple"
+            | "minecraft:enchanted_golden_apple"
             | "minecraft:bread"
             | "minecraft:carrot"
+            | "minecraft:potato"
             | "minecraft:baked_potato"
             | "minecraft:beetroot"
             | "minecraft:melon_slice"
@@ -34,7 +40,18 @@ pub(crate) fn safe_food(id: &str) -> bool {
             | "minecraft:mushroom_stew"
             | "minecraft:rabbit_stew"
             | "minecraft:beetroot_soup"
+            | "minecraft:honey_bottle"
     )
+}
+
+/// Last-resort foods used only during acute starvation when no safe food is carried.
+pub(crate) fn emergency_food(id: &str) -> bool {
+    matches!(id, "minecraft:rotten_flesh" | "minecraft:chicken")
+}
+
+/// Any food item that the eating controller is permitted to consume when requested.
+pub(crate) fn edible_food(id: &str) -> bool {
+    safe_food(id) || emergency_food(id)
 }
 
 /// Reserve targets exclude raw meat even when it is safe to eat in an emergency.
@@ -42,8 +59,47 @@ pub(crate) fn reserve_food(id: &str) -> bool {
     safe_food(id)
         && !matches!(
             id,
-            "minecraft:beef" | "minecraft:porkchop" | "minecraft:mutton"
+            "minecraft:beef"
+                | "minecraft:porkchop"
+                | "minecraft:mutton"
+                | "minecraft:rabbit"
+                | "minecraft:cod"
+                | "minecraft:salmon"
         )
+}
+
+/// Approximate hunger restoration (half-shanks, 0..=20) for choosing the best item to eat.
+fn nutrition(id: &str) -> u32 {
+    match id {
+        "minecraft:rabbit_stew" => 10,
+        "minecraft:cooked_beef" | "minecraft:cooked_porkchop" | "minecraft:pumpkin_pie" => 8,
+        "minecraft:cooked_mutton"
+        | "minecraft:cooked_salmon"
+        | "minecraft:golden_carrot"
+        | "minecraft:cooked_chicken"
+        | "minecraft:mushroom_stew"
+        | "minecraft:beetroot_soup"
+        | "minecraft:honey_bottle" => 6,
+        "minecraft:bread"
+        | "minecraft:baked_potato"
+        | "minecraft:cooked_cod"
+        | "minecraft:cooked_rabbit" => 5,
+        "minecraft:apple" | "minecraft:golden_apple" | "minecraft:enchanted_golden_apple" => 4,
+        "minecraft:carrot"
+        | "minecraft:beef"
+        | "minecraft:porkchop"
+        | "minecraft:rabbit"
+        | "minecraft:rotten_flesh" => 3,
+        "minecraft:mutton"
+        | "minecraft:cod"
+        | "minecraft:salmon"
+        | "minecraft:melon_slice"
+        | "minecraft:sweet_berries"
+        | "minecraft:glow_berries"
+        | "minecraft:cookie"
+        | "minecraft:chicken" => 2,
+        _ => 1,
+    }
 }
 
 /// Only unnamed adult food animals are eligible for automatic hunting.
@@ -52,10 +108,31 @@ pub(crate) fn prey(actor: &client_world::ActorSnapshot) -> bool {
         && !actor.is_baby()
         && !actor.life().dead
         && !actor.is_named()
-        && matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
-            if matches!(identifier.as_ref(), "minecraft:sheep" | "minecraft:cow" | "minecraft:pig"))
+        && matches!(
+            &actor.kind,
+            protocol::ActorKind::Entity { identifier }
+                if matches!(
+                    identifier.as_ref(),
+                    "minecraft:sheep"
+                        | "minecraft:cow"
+                        | "minecraft:pig"
+                        | "minecraft:chicken"
+                        | "minecraft:rabbit"
+                )
+        )
 }
 
+fn prey_priority(actor: &client_world::ActorSnapshot) -> u8 {
+    match &actor.kind {
+        protocol::ActorKind::Entity { identifier } => match identifier.as_ref() {
+            "minecraft:cow" | "minecraft:pig" | "minecraft:sheep" => 0,
+            _ => 1,
+        },
+        _ => 2,
+    }
+}
+
+/// Ensure no player-built pen, fence, or structure surrounds the animal.
 fn open_ground(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -66,28 +143,13 @@ fn open_ground(
         (-2..=2).all(|z| {
             (0..=2).all(|y| {
                 terrain::identifier(stream, collisions, [base[0] + x, base[1] + y, base[2] + z])
-                    .is_some_and(|id| {
-                        id.ends_with("_leaves")
-                            || id.ends_with("_log")
-                            || matches!(
-                                id,
-                                "minecraft:air"
-                                    | "minecraft:dirt"
-                                    | "minecraft:grass_block"
-                                    | "minecraft:grass"
-                                    | "minecraft:short_grass"
-                                    | "minecraft:tallgrass"
-                                    | "minecraft:tall_grass"
-                                    | "minecraft:fern"
-                                    | "minecraft:leaf_litter"
-                                    | "minecraft:stone"
-                            )
-                    })
+                    .is_some_and(|id| !terrain::is_constructed(id))
             })
         })
     })
 }
 
+/// Natural wild food blocks: returns `Some(use_right_click)` (true = right-click berries, false = mine melon).
 fn source(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -103,6 +165,7 @@ fn source(
             let age = state.get("growth")?;
             (age.get("value").unwrap_or(age).as_i64()? >= 2).then_some(true)
         }
+        "minecraft:melon_block" => Some(false),
         _ => None,
     }
 }
@@ -112,11 +175,12 @@ impl Gear {
         let Some(health) = health.filter(|v| v.is_finite()) else {
             return;
         };
+        self.health_fraction = Some(health);
         let previous = self.health_recovery;
-        if health <= 0.5 && health > 0. {
+        if health <= 0.65 && health > 0. {
             self.health_recovery = true;
         }
-        if health >= 0.8 || health <= 0. {
+        if health >= 0.9 || health <= 0. {
             self.health_recovery = false;
         }
         if previous != self.health_recovery {
@@ -130,38 +194,81 @@ impl Gear {
         }
     }
 
-    /// Eat before optional work and rest only when the food bar permits regeneration.
+    /// Eat carried food proactively to stay above regeneration and sprint thresholds,
+    /// including while retreating from threats.
     pub(super) fn nourish(
         &mut self,
         stream: &WorldStream,
         player: &mut PlayerState,
         now: Duration,
+        escaping: bool,
     ) -> bool {
         let Some(hunger) = player.facts.hunger() else {
             return false;
         };
-        let full = hunger.current() >= hunger.maximum();
-        let regenerating = u32::from(hunger.current()) * 10 >= u32::from(hunger.maximum()) * 9;
-        if !full {
-            let food = items(player)
-                .find(|(slot, id, _)| {
-                    safe_food(id)
-                        && player
-                            .inventory
-                            .ledger()
-                            .backing_stack(*slot)
-                            .is_some_and(|stack| {
-                                let profile = stream.authority().item_use_profile(stack.network_id);
-                                profile.consumption == assets::item_use::ItemConsumption::Eat
-                                    && gameplay::item_use::classify(profile, false, 0).is_some()
-                            })
-                })
-                .map(|(slot, id, _)| (slot, id.to_owned()));
+        let cur = u32::from(hunger.current());
+        let max = u32::from(hunger.maximum()).max(1);
+        let full = cur >= max;
+        let regenerating = cur * 10 >= max * 9;
+        let hp = self.health_fraction.unwrap_or(1.0);
+        // Scale hunger deficit to standard 0..20 Bedrock food points.
+        let deficit = ((max.saturating_sub(cur)) * 20) / max;
+        let urgent_eat = hp <= 0.75 || cur * 10 <= max * 7;
+        let wants_eat = !full
+            && (if escaping {
+                urgent_eat
+            } else {
+                urgent_eat
+                    || (hp < 0.92 && !full)
+                    || (deficit >= 2 && super::count(player, safe_food) >= 4)
+            });
+        if wants_eat {
+            let starving = cur * 10 <= max * 3 || (hp <= 0.35 && !regenerating);
+            let pick = |predicate: fn(&str) -> bool| {
+                items(player)
+                    .filter(|(slot, id, _)| {
+                        predicate(id)
+                            && player
+                                .inventory
+                                .ledger()
+                                .backing_stack(*slot)
+                                .is_some_and(|stack| {
+                                    let profile =
+                                        stream.authority().item_use_profile(stack.network_id);
+                                    profile.consumption == assets::item_use::ItemConsumption::Eat
+                                        && gameplay::item_use::classify(profile, false, 0).is_some()
+                                })
+                    })
+                    .min_by_key(|(_, id, _)| {
+                        let golden = matches!(
+                            *id,
+                            "minecraft:golden_apple" | "minecraft:enchanted_golden_apple"
+                        );
+                        if golden {
+                            // Save golden apples for genuine danger (<= 40% HP).
+                            return if hp <= 0.4 { (0, 0) } else { (4, 0) };
+                        }
+                        let val = nutrition(id);
+                        let raw_penalty = u32::from(!reserve_food(id));
+                        if deficit >= 6 {
+                            // Hungry: prefer high-nutrition cooked food first.
+                            (1 + raw_penalty, 20u32.saturating_sub(val))
+                        } else {
+                            // Topping off: prefer a food whose nutrition closely matches deficit without waste.
+                            let waste = val.saturating_sub(deficit);
+                            (1 + raw_penalty, waste * 2 + deficit.saturating_sub(val))
+                        }
+                    })
+                    .map(|(slot, id, _)| (slot, id.to_owned()))
+            };
+            let food = pick(safe_food).or_else(|| starving.then(|| pick(emergency_food)).flatten());
             if let Some((slot, id)) = food {
-                self.pursue(
-                    super::Objective::RecoverHealth,
-                    "Eat carried food before optional work",
-                );
+                if !escaping {
+                    self.pursue(
+                        super::Objective::RecoverHealth,
+                        "Eat carried food to stay healthy and keep regeneration active",
+                    );
+                }
                 close(player);
                 if player.inventory.ledger().pending_request_count() != 0
                     || player.inventory.ledger().window_kind().is_some()
@@ -196,7 +303,7 @@ impl Gear {
                 return true;
             }
         }
-        if self.health_recovery && regenerating {
+        if !escaping && self.health_recovery && regenerating {
             self.pursue(
                 super::Objective::RecoverHealth,
                 "Hunger permits health regeneration; avoid more exposure",
@@ -219,9 +326,13 @@ impl Gear {
         reserve: bool,
     ) -> bool {
         let hungry = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 10
-                < u32::from(h.maximum()) * if self.health_recovery { 6 } else { 4 }
+            let cur = u32::from(h.current());
+            let max = u32::from(h.maximum()).max(1);
+            cur * 10 <= max * if self.health_recovery { 9 } else { 7 }
         });
+        let carried_food = super::count(player, safe_food);
+        let armed = super::count(player, super::sword) > 0;
+        let low_buffer = armed && carried_food < 4;
         let stored = self
             .camp
             .stored
@@ -229,9 +340,8 @@ impl Gear {
             .filter(|(id, _)| reserve_food(id))
             .map(|(_, n)| *n)
             .sum::<u32>();
-        let needs_reserve =
-            reserve && super::count(player, safe_food) < 8 + 16u32.saturating_sub(stored);
-        if !hungry && !needs_reserve {
+        let needs_reserve = reserve && carried_food < 8 + 16u32.saturating_sub(stored);
+        if !hungry && !low_buffer && !needs_reserve {
             return false;
         }
         let objective = if hungry {
@@ -241,6 +351,23 @@ impl Gear {
         };
         close(player);
         self.rejected.retain(|(_, until)| *until > now);
+        // Always scan dropped food items immediately so hunted meat and oak apples are never left behind.
+        let mut drops = Vec::new();
+        stream.authority().dropped_items_into(0., &mut drops);
+        if let Some(drop) = drops
+            .iter()
+            .filter(|d| {
+                d.item.identifier.as_deref().is_some_and(safe_food)
+                    && (d.position[1] - feet[1]).abs() < 4.
+                    && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
+            })
+            .min_by(|a, b| {
+                let distance = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
+                distance(a.position).total_cmp(&distance(b.position))
+            })
+        {
+            self.pickup = Some((drop.position, now + Duration::from_secs(5)));
+        }
         if let Some(target) = self.food_target {
             if source(stream, collisions, target).is_none() {
                 self.food_target = None;
@@ -257,83 +384,50 @@ impl Gear {
                 }
             }
         }
-        if now >= self.food_search {
+        if now >= self.food_search && self.pickup.is_none() && self.food_target.is_none() {
             self.food_search = now + Duration::from_secs(2);
-            let mut drops = Vec::new();
-            stream.authority().dropped_items_into(0., &mut drops);
-            if let Some(drop) = drops
-                .iter()
-                .filter(|d| {
-                    d.item.identifier.as_deref().is_some_and(safe_food)
-                        && (d.position[1] - feet[1]).abs() < 3.
-                        && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 12.
-                })
-                .min_by(|a, b| {
-                    let distance = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
-                    distance(a.position).total_cmp(&distance(b.position))
-                })
-            {
-                self.pickup = Some((drop.position, now + Duration::from_secs(4)));
-            }
-            if self.pickup.is_none() && self.food_target.is_none() {
-                let base = feet.map(|v| v.floor() as i32);
-                let mut best = None;
-                let mut score = i32::MAX;
-                for x in -10i32..=10 {
-                    for z in -10i32..=10 {
-                        for y in -1i32..=3 {
-                            let p = [base[0] + x, base[1] + y, base[2] + z];
-                            let Some(berries) = source(stream, collisions, p) else {
-                                continue;
-                            };
-                            let cost = x * x + z * z + 4 * y * y + if berries { 0 } else { 100 };
-                            if cost >= score || self.rejected.iter().any(|(point, _)| *point == p) {
-                                continue;
-                            }
-                            // Avoid harvesting beside buildings or unknown terrain.
-                            let natural =
-                                (-1..=1).all(|dx| {
-                                    (-1..=1).all(|dz| {
-                                        (0..=1).all(|dy| {
-                                            terrain::identifier(
-                                                stream,
-                                                collisions,
-                                                [p[0] + dx, p[1] + dy, p[2] + dz],
-                                            )
-                                            .is_some_and(|id| {
-                                                id == "minecraft:air"
-                                                    || id.ends_with("_leaves")
-                                                    || id.ends_with("_log")
-                                                    || matches!(
-                                                        id,
-                                                        "minecraft:dirt"
-                                                            | "minecraft:grass_block"
-                                                            | "minecraft:grass"
-                                                            | "minecraft:short_grass"
-                                                            | "minecraft:fern"
-                                                            | "minecraft:leaf_litter"
-                                                            | "minecraft:sweet_berry_bush"
-                                                    )
-                                            })
-                                        })
-                                    })
-                                });
-                            if natural {
-                                best = Some(p);
-                                score = cost;
-                            }
+            let base = feet.map(|v| v.floor() as i32);
+            let mut best = None;
+            let mut score = i32::MAX;
+            for x in -16i32..=16 {
+                for z in -16i32..=16 {
+                    for y in -2i32..=3 {
+                        let p = [base[0] + x, base[1] + y, base[2] + z];
+                        let Some(berries) = source(stream, collisions, p) else {
+                            continue;
+                        };
+                        let cost = x * x + z * z + 4 * y * y + if berries { 0 } else { 16 };
+                        if cost >= score || self.rejected.iter().any(|(point, _)| *point == p) {
+                            continue;
+                        }
+                        // Avoid harvesting beside player-built structures or unknown terrain.
+                        let natural = (-1..=1).all(|dx| {
+                            (-1..=1).all(|dz| {
+                                (0..=1).all(|dy| {
+                                    terrain::identifier(
+                                        stream,
+                                        collisions,
+                                        [p[0] + dx, p[1] + dy, p[2] + dz],
+                                    )
+                                    .is_some_and(|id| !terrain::is_constructed(id))
+                                })
+                            })
+                        });
+                        if natural {
+                            best = Some(p);
+                            score = cost;
                         }
                     }
                 }
-                self.food_target = best;
-                self.best_distance = f32::INFINITY;
-                self.last_progress = now;
             }
+            self.food_target = best;
+            self.best_distance = f32::INFINITY;
+            self.last_progress = now;
         }
         if let Some((point, until)) = self.pickup {
             if now < until {
                 self.goal = Some(point);
-                self.pursue(objective, "Collect an observed food source");
+                self.pursue(objective, "Collect an observed food drop");
                 self.note("Recovery: collecting nearby food");
                 return true;
             }
@@ -345,8 +439,8 @@ impl Gear {
         let eligible = |a: &&client_world::ActorSnapshot| {
             prey(a)
                 && a.position.iter().all(|v| v.is_finite())
-                && distance(a) < 12.
-                && (a.position[1] - feet[1]).abs() < 4.
+                && distance(a) < 24.
+                && (a.position[1] - feet[1]).abs() < 6.
                 && open_ground(stream, collisions, a.position)
         };
         let animal = self
@@ -358,26 +452,45 @@ impl Gear {
                     .authority()
                     .remote_actors()
                     .filter(|a| eligible(a))
-                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                    .min_by(|a, b| {
+                        let score = |x: &client_world::ActorSnapshot| {
+                            distance(x) + f32::from(prey_priority(x)) * 8.0
+                        };
+                        score(a).total_cmp(&score(b))
+                    })
             });
         self.food_animal = animal.map(|a| a.runtime_id);
         if let Some(animal) = animal {
             self.hunt_target = Some(animal.runtime_id);
             self.food_target = None;
             self.goal = Some(animal.position);
-            self.pursue(objective, "Hunt an accessible food animal");
+            if super::count(player, super::sword) > 0 {
+                select_tool(player, "_sword");
+            } else {
+                select_tool(player, "_axe");
+            }
+            self.pursue(objective, "Hunt an accessible wild food animal");
             self.note("Recovery: hunting a food animal");
             return true;
         }
         if let Some(target) = self.food_target {
-            self.goal = Some(target.map(|v| v as f32 + 0.5));
-            self.use_block = Some((target, false));
-            self.pursue(objective, "Harvest observed ripe berries");
-            self.note("Recovery: harvesting ripe berries");
-        } else {
-            // No observed food source: continue useful work instead of punching leaves indefinitely.
-            return false;
+            if let Some(use_right_click) = source(stream, collisions, target) {
+                self.goal = Some(target.map(|v| v as f32 + 0.5));
+                if use_right_click {
+                    self.use_block = Some((target, false));
+                    self.pursue(objective, "Harvest observed ripe berries");
+                    self.note("Recovery: harvesting ripe berries");
+                } else {
+                    select_tool(player, "_axe");
+                    self.mine = Some(target);
+                    self.mine_exact = true;
+                    self.pursue(objective, "Harvest observed wild melon");
+                    self.note("Recovery: harvesting wild melon");
+                }
+                return true;
+            }
         }
-        true
+        // No observed food source: continue useful work instead of stalling.
+        false
     }
 }

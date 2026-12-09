@@ -1,5 +1,13 @@
-//! Short-lived defensive permission from nearby attack cues and local damage.
+//! Defensive permission from nearby attack cues and local damage.
+//! Players and neutral actors are never targeted proactively; retaliation arms
+//! only after correlated damage from that attacker.
 use std::time::Duration;
+
+const SWING_WINDOW: Duration = Duration::from_millis(1200);
+const HURT_WINDOW: Duration = Duration::from_millis(600);
+const RETALIATION_DURATION: Duration = Duration::from_secs(15);
+const DISENGAGE_DISTANCE: f32 = 20.0;
+const DISENGAGE_GRACE: Duration = Duration::from_secs(6);
 
 pub struct Retaliation {
     pub enabled: bool,
@@ -9,6 +17,7 @@ pub struct Retaliation {
     swings: Vec<(u64, u64, Duration)>,
     hurt_at: Option<Duration>,
     target: Option<(u64, u64, u64, Duration)>,
+    far_since: Option<Duration>,
 }
 
 impl Default for Retaliation {
@@ -21,8 +30,24 @@ impl Default for Retaliation {
             swings: Vec::new(),
             hurt_at: None,
             target: None,
+            far_since: None,
         }
     }
+}
+
+fn is_projectile(actor: &client_world::ActorSnapshot) -> bool {
+    matches!(
+        &actor.kind,
+        protocol::ActorKind::Entity { identifier }
+            if matches!(
+                identifier.as_ref(),
+                "minecraft:arrow"
+                    | "minecraft:thrown_trident"
+                    | "minecraft:snowball"
+                    | "minecraft:egg"
+                    | "minecraft:wind_charge_projectile"
+            )
+    )
 }
 
 impl Retaliation {
@@ -31,6 +56,14 @@ impl Retaliation {
             enabled: self.enabled,
             ..Self::default()
         };
+    }
+
+    pub fn active_target(&self, now: Duration) -> Option<u64> {
+        self.enabled
+            .then_some(self.target)
+            .flatten()
+            .filter(|&(_, _, _, until)| now < until)
+            .map(|(id, _, _, _)| id)
     }
 
     pub fn permits(&self, actor: &client_world::ActorSnapshot, now: Duration) -> bool {
@@ -66,7 +99,7 @@ impl Retaliation {
             self.hurt_revision = self.hurt_revision.max(event.revision);
         }
         self.swings
-            .retain(|&(_, _, at)| now.saturating_sub(at) < Duration::from_millis(800));
+            .retain(|&(_, _, at)| now.saturating_sub(at) < SWING_WINDOW);
         for actor in authority.remote_actors() {
             if authority
                 .actor_action_history(actor.runtime_id)
@@ -87,14 +120,37 @@ impl Retaliation {
         if !active || !self.enabled {
             self.target = None;
             self.hurt_at = None;
+            self.far_since = None;
             self.swings.clear();
             return;
         }
-        if self
-            .target
-            .is_some_and(|(id, _, _, _)| authority.actor(id).is_none_or(|a| !self.permits(a, now)))
-        {
-            self.target = None;
+        if let Some((id, spawn, life, until)) = self.target {
+            let valid = authority.actor(id).filter(|a| self.permits(a, now));
+            if let Some(actor) = valid {
+                let dist = (actor.position[0] - eye[0])
+                    .hypot(actor.position[2] - eye[2])
+                    .hypot(actor.position[1] - eye[1]);
+                if dist > DISENGAGE_DISTANCE {
+                    let far = *self.far_since.get_or_insert(now);
+                    if now.saturating_sub(far) >= DISENGAGE_GRACE {
+                        self.target = None;
+                        self.far_since = None;
+                    }
+                } else {
+                    self.far_since = None;
+                    // Refresh timer if the already-confirmed attacker keeps pressing or hurting us.
+                    let swung = self
+                        .swings
+                        .iter()
+                        .any(|&(sid, sspawn, _)| sid == id && sspawn == spawn);
+                    if (hurt && dist <= 10.0) || (swung && dist <= 6.0) {
+                        self.target = Some((id, spawn, life, until.max(now + RETALIATION_DURATION)));
+                    }
+                }
+            } else {
+                self.target = None;
+                self.far_since = None;
+            }
         }
         if hurt {
             self.hurt_at = Some(now);
@@ -105,12 +161,23 @@ impl Retaliation {
         }
         if !self
             .hurt_at
-            .is_some_and(|at| now.saturating_sub(at) < Duration::from_millis(400))
+            .is_some_and(|at| now.saturating_sub(at) < HURT_WINDOW)
         {
             self.hurt_at = None;
             return;
         }
-        let mut candidates = authority.remote_actors().filter(|actor| {
+        let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
+        let has_los = |source: [f32; 3], aim: [f32; 3], distance: f32| {
+            matches!(
+                world.block_interaction_ray_current(
+                    vector(source),
+                    vector(aim.map(|v| v / distance)),
+                    f64::from(distance)
+                ),
+                Ok(None)
+            )
+        };
+        let mut melee_candidates = authority.remote_actors().filter(|actor| {
             if actor.life().dead
                 || !matches!(
                     actor.kind,
@@ -130,11 +197,11 @@ impl Retaliation {
             let aim: [f32; 3] = std::array::from_fn(|i| eye[i] - source[i]);
             let distance = aim.iter().map(|v| v * v).sum::<f32>().sqrt();
             let horizontal = aim[0].hypot(aim[2]);
-            if !distance.is_finite() || distance > 4.0 || distance < 0.01 || horizontal < 0.01 {
+            if !distance.is_finite() || distance > 5.5 || distance < 0.01 || horizontal < 0.01 {
                 return false;
             }
             let yaw = actor.head_yaw.to_radians();
-            if (-yaw.sin() * aim[0] + yaw.cos() * aim[2]) / horizontal < 0.65 {
+            if (-yaw.sin() * aim[0] + yaw.cos() * aim[2]) / horizontal < 0.35 {
                 return false;
             }
             let swing = self
@@ -146,32 +213,77 @@ impl Retaliation {
             if !swing && !targeted {
                 return false;
             }
-            let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
-            matches!(
-                world.block_interaction_ray_current(
-                    vector(source),
-                    vector(aim.map(|v| v / distance)),
-                    f64::from(distance)
-                ),
-                Ok(None)
-            )
+            has_los(source, aim, distance)
         });
-        let Some(actor) = candidates.next() else {
+        let matched = match (melee_candidates.next(), melee_candidates.next()) {
+            (Some(actor), None) => Some(actor),
+            (Some(_), Some(_)) => return,
+            (None, _) => {
+                // Check for unambiguous ranged attack by a player when a projectile is right beside us.
+                let nearby_projectile = authority.remote_actors().any(|a| {
+                    is_projectile(a)
+                        && a.position.iter().all(|v| v.is_finite())
+                        && (a.position[0] - eye[0])
+                            .hypot(a.position[2] - eye[2])
+                            .hypot(a.position[1] - eye[1])
+                            <= 3.5
+                });
+                if !nearby_projectile {
+                    return;
+                }
+                let mut ranged_candidates = authority.remote_actors().filter(|actor| {
+                    if actor.life().dead
+                        || !matches!(actor.kind, protocol::ActorKind::Player { .. })
+                    {
+                        return false;
+                    }
+                    let Some((min, max)) = actor.bounding_box() else {
+                        return false;
+                    };
+                    let source = [
+                        actor.position[0],
+                        max[1] - (max[1] - min[1]) * 0.1,
+                        actor.position[2],
+                    ];
+                    let aim: [f32; 3] = std::array::from_fn(|i| eye[i] - source[i]);
+                    let distance = aim.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    let horizontal = aim[0].hypot(aim[2]);
+                    if !distance.is_finite()
+                        || distance > 24.0
+                        || distance < 1.0
+                        || horizontal < 0.01
+                    {
+                        return false;
+                    }
+                    let yaw = actor.head_yaw.to_radians();
+                    if (-yaw.sin() * aim[0] + yaw.cos() * aim[2]) / horizontal < 0.75 {
+                        return false;
+                    }
+                    has_los(source, aim, distance)
+                });
+                match (ranged_candidates.next(), ranged_candidates.next()) {
+                    (Some(actor), None) => Some(actor),
+                    _ => None,
+                }
+            }
+        };
+        let Some(actor) = matched else {
             return;
         };
-        if candidates.next().is_some() {
-            return;
-        }
         // shortcut: hurt has no attacker ID; replace swing/aim correlation when the server supplies one.
         self.target = Some((
             actor.runtime_id,
             actor.spawn_revision,
             actor.life().life,
-            now + Duration::from_secs(2),
+            now + RETALIATION_DURATION,
         ));
+        self.far_since = None;
         self.hurt_at = None;
         self.swings.retain(|&(id, _, _)| id != actor.runtime_id);
-        tracing::warn!(target = actor.runtime_id, kind = ?actor.kind,
-            "Defensive retaliation armed by correlated damage and attack cue; attribution is approximate");
+        tracing::warn!(
+            target = actor.runtime_id,
+            kind = ?actor.kind,
+            "Defensive retaliation armed by correlated damage and attack cue; attribution is approximate"
+        );
     }
 }
