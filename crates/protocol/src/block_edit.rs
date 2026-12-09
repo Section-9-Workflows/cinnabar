@@ -1,8 +1,8 @@
 //! Outbound packets for block-side requests: sign and command block edits and map image requests.
 
-use bedrock_protocol_1_26_60::packets::{BlockActorData, CommandBlockUpdate, MapInfoRequest};
-use bedrock_protocol_1_26_60::types::{ActorUniqueID, BlockPos, CommandBlockUpdateData};
-use bedrock_protocol_1_26_60::wire;
+use bedrock_protocol_1_26_70::packets::{BlockActorData, CommandBlockUpdate, MapInfoRequest};
+use bedrock_protocol_1_26_70::types::{ActorUniqueID, BlockPos, CommandBlockUpdateData};
+use bedrock_protocol_1_26_70::wire;
 use bytes::Bytes;
 
 use crate::Packet;
@@ -59,6 +59,7 @@ pub fn command_block_update_packet(fields: &CommandBlockFields) -> Packet {
         track_output: fields.track_output,
         tick_delay: wire::I32LE(fields.tick_delay),
         execute_on_first_tick: fields.execute_on_first_tick,
+        last_output_is_raw_message: false,
     })
 }
 
@@ -98,7 +99,7 @@ mod tests {
             tick_delay: 20,
             execute_on_first_tick: true,
         });
-        let bedrock_protocol_1_26_60::packets::Packet::CommandBlockUpdate(update) = *packet.data
+        let bedrock_protocol_1_26_70::packets::Packet::CommandBlockUpdate(update) = *packet.data
         else {
             panic!("expected a command block update");
         };

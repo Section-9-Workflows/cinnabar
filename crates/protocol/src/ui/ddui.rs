@@ -11,14 +11,14 @@ mod value;
 
 use std::sync::Arc;
 
-use bedrock_protocol_1_26_60::packets::{
+use bedrock_protocol_1_26_70::packets::{
     ClientboundDataDrivenUICloseScreen, ClientboundDataDrivenUIShowScreen, ClientboundDataStore,
     ServerboundDataDrivenScreenClosed, ServerboundDataStore,
 };
-use bedrock_protocol_1_26_60::types::{
+use bedrock_protocol_1_26_70::types::{
     BedrockDDUI, BedrockDDUIDataStoreUpdate, BedrockDDUIDataStoreUpdateData,
 };
-use bedrock_protocol_1_26_60::wire;
+use bedrock_protocol_1_26_70::wire;
 
 pub use scripted::{
     CLOSE_BUTTON_CLICKS, ControlKind, CustomFormView, DropdownItem, FormControl, MessageBoxView,
@@ -134,12 +134,13 @@ pub fn data_store_update_packet(update: &DataStoreUpdate) -> crate::Packet {
     };
     crate::Packet::new(ServerboundDataStore {
         update: BedrockDDUIDataStoreUpdate {
-            data_store_name: update.store.as_ref().into(),
-            property: update.property.as_ref().into(),
-            path: update.path.as_ref().into(),
+            variable_name: if update.path.is_empty() {
+                update.property.as_ref().into()
+            } else {
+                update.path.as_ref().into()
+            },
             data,
-            property_update_count: wire::U32LE(update.property_update_count),
-            path_update_count: wire::U32LE(update.path_update_count),
+            update_count: wire::U32LE(update.property_update_count),
         },
     })
 }
@@ -149,33 +150,40 @@ pub(crate) fn normalize_data_store(packet: ClientboundDataStore) -> UiEvent {
         .updates
         .into_iter()
         .map(|change| match change {
-            BedrockDDUI::DataStoreUpdate(update) => DataStoreChange::Update(DataStoreUpdate {
-                store: text(update.data_store_name),
-                property: text(update.property),
-                path: text(update.path),
-                value: match update.data {
-                    BedrockDDUIDataStoreUpdateData::Double(value) => DataPrimitive::Number(value.0),
-                    BedrockDDUIDataStoreUpdateData::Bool(value) => DataPrimitive::Bool(value),
-                    BedrockDDUIDataStoreUpdateData::String(value) => {
-                        DataPrimitive::String(text(value))
-                    }
-                },
-                property_update_count: update.property_update_count.0,
-                path_update_count: update.path_update_count.0,
-            }),
+            BedrockDDUI::DataStoreUpdate(update) => {
+                let variable_name = text(update.variable_name);
+                DataStoreChange::Update(DataStoreUpdate {
+                    store: Arc::clone(&variable_name),
+                    property: Arc::clone(&variable_name),
+                    path: variable_name,
+                    value: match update.data {
+                        BedrockDDUIDataStoreUpdateData::Double(value) => {
+                            DataPrimitive::Number(value.0)
+                        }
+                        BedrockDDUIDataStoreUpdateData::Bool(value) => DataPrimitive::Bool(value),
+                        BedrockDDUIDataStoreUpdateData::String(value) => {
+                            DataPrimitive::String(text(value))
+                        }
+                    },
+                    property_update_count: update.update_count.0,
+                    path_update_count: update.update_count.0,
+                })
+            }
             BedrockDDUI::DataStoreChange {
-                data_store_name,
-                property,
+                variable_name,
                 update_count,
-                the_new_property_value,
-            } => DataStoreChange::Replace {
-                store: text(data_store_name),
-                property: text(property),
-                update_count: update_count.0,
-                value: from_wire(the_new_property_value),
-            },
-            BedrockDDUI::DataStoreRemoval { data_store_name } => DataStoreChange::Remove {
-                store: text(data_store_name),
+                the_new_variable_value,
+            } => {
+                let variable_name = text(variable_name);
+                DataStoreChange::Replace {
+                    store: Arc::clone(&variable_name),
+                    property: variable_name,
+                    update_count: update_count.0,
+                    value: from_wire(the_new_variable_value),
+                }
+            }
+            BedrockDDUI::DataStoreRemoval { variable_name } => DataStoreChange::Remove {
+                store: text(variable_name),
             },
         })
         .collect();

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bedrock_protocol_1_26_60::types::DynamicValue;
-use bedrock_protocol_1_26_60::wire;
+use bedrock_protocol_1_26_70::types::BedrockDDUIDataStoreChangeTheNewVariableValue;
+use bedrock_protocol_1_26_70::wire;
 use thiserror::Error;
 
 /// One data store property value: a JSON-like tree carried as a wire `DynamicValue`.
@@ -223,20 +223,13 @@ pub(super) fn text(value: wire::Str) -> Arc<str> {
     value.to_string_lossy().into()
 }
 
-pub(super) fn from_wire(value: DynamicValue) -> DataValue {
+pub(super) fn from_wire(value: BedrockDDUIDataStoreChangeTheNewVariableValue) -> DataValue {
     match value {
-        DynamicValue::None => DataValue::None,
-        DynamicValue::Bool(value) => DataValue::Bool(value),
-        DynamicValue::Int64(value) => DataValue::Int(value.0),
-        DynamicValue::Double(value) => DataValue::Number(value.0),
-        DynamicValue::String(value) => DataValue::String(text(value)),
-        DynamicValue::List(items) => DataValue::List(items.into_iter().map(from_wire).collect()),
-        DynamicValue::Map(entries) => DataValue::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (text(key), from_wire(value)))
-                .collect(),
-        ),
+        BedrockDDUIDataStoreChangeTheNewVariableValue::Double(value) => DataValue::Number(value.0),
+        BedrockDDUIDataStoreChangeTheNewVariableValue::Bool(value) => DataValue::Bool(value),
+        BedrockDDUIDataStoreChangeTheNewVariableValue::String(value) => {
+            DataValue::String(text(value))
+        }
     }
 }
 
