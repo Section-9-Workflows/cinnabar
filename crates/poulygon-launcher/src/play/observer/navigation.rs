@@ -8,7 +8,7 @@ use std::{
 
 type Cell = [i32; 3];
 pub(super) const RADIUS: i32 = 16;
-pub(super) const MAX_DROP: f32 = 3.;
+pub(super) const MAX_DROP: f32 = 2.;
 const MAX_NODES: usize = 2048;
 const MEMORY_CELLS: usize = 8192;
 
@@ -486,12 +486,17 @@ impl Navigator {
                 let cost = cost
                     + 10
                     + u32::from(jump) * 8
-                    // Prefer level or one-block drops; two- and three-block drops deal zero
-                    // fall damage in Bedrock but cost more so gentler paths win when available.
-                    + if drop > 2.0 {
-                        24
-                    } else if drop > 1.0 {
-                        (drop * 4.).ceil() as u32
+                    // Prefer level or one-block drops, and strongly discourage descending
+                    // deeper into sub-surface caves/ravines (Y < 62).
+                    + if drop > 1.0 {
+                        (drop * 6.).ceil() as u32
+                    } else {
+                        0
+                    }
+                    + if next[1] < 62.0 && next[1] < point[1] - 0.1 {
+                        60
+                    } else if point[1] < 60.0 && next[1] <= point[1] + 0.1 {
+                        15
                     } else {
                         0
                     }

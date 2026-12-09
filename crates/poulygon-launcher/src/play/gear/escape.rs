@@ -288,6 +288,7 @@ impl Gear {
         let gap = destination::distance(feet, goal);
         let escaped_origin = !escape.fixed
             && !on_tree
+            && (escape.origin[1] >= 62.0 || feet[1] >= 62.0)
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
             && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {

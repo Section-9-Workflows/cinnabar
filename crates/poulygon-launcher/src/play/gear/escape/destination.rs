@@ -114,8 +114,14 @@ impl Search {
             while let Some(&point) = self.walking.get(self.cursor) {
                 self.cursor += 1;
                 let range = (point[0] - anchor[0] as f32).hypot(point[2] - anchor[2] as f32);
+                let surface_bias = if feet[1] < 62.0 {
+                    if point[1] >= 62.0 { -25. } else { 30. }
+                } else {
+                    0.
+                };
                 let score = -range
-                    + (feet[1] - point[1]).max(0.) * 2.
+                    + surface_bias
+                    + (feet[1] - point[1]).max(0.) * 3.
                     + preferred.map_or(0., |g| distance(g, point) * 0.2);
                 if self.best.is_none_or(|(_, best)| score < best) && eligible(point) {
                     self.best = Some((point, score));
@@ -175,7 +181,13 @@ impl Search {
                         continue;
                     }
                 }
-                let score = distance(feet, p) + preferred.map_or(0., |g| distance(g, p) * 0.2);
+                let surface_bias = if feet[1] < 62.0 {
+                    if p[1] >= 62.0 { -30. } else { 40. }
+                } else {
+                    0.
+                };
+                let score =
+                    distance(feet, p) + surface_bias + preferred.map_or(0., |g| distance(g, p) * 0.2);
                 if self.best.is_some_and(|(_, best)| score >= best) || !eligible(p) {
                     continue;
                 }

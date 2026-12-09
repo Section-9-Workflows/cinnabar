@@ -153,9 +153,28 @@ fn retreat(
             if separation >= length - 0.5 {
                 let clearance = safety(point);
                 if clearance + 0.5 >= initial_safety {
-                    // A little extra separation is not worth dropping into another trap.
+                    // Prefer escaping upward into daylight and never herd the player down into caves/ravines.
+                    let sky = stream
+                        .solved_light_at([point[0], point[1] + 1.0, point[2]])
+                        .map_or(0, |(_, s)| s);
+                    let sky_bias = if sky == 15 {
+                        10.
+                    } else if sky < 12 {
+                        -12.
+                    } else {
+                        0.
+                    };
+                    let climb_bonus = if feet[1] < 64.0 {
+                        (point[1] - feet[1]).max(0.) * 8.
+                    } else {
+                        (point[1] - feet[1]).max(0.) * 2.
+                    };
+                    let cave_penalty = (62.0 - point[1]).max(0.) * 3.;
                     let score = clearance - initial_safety + f32::from(steps) * 0.25
-                        - (feet[1] - point[1]).max(0.) * 2.
+                        + sky_bias
+                        + climb_bonus
+                        - cave_penalty
+                        - (feet[1] - point[1]).max(0.) * 8.
                         - if reversible { 0. } else { 12. };
                     if best.is_none_or(|(_, previous)| score > previous) {
                         best = Some((point, score));
@@ -175,6 +194,10 @@ fn retreat(
             ) else {
                 continue;
             };
+            // Never leap off a drop deeper into a sub-surface ravine while fleeing.
+            if next[1] < 62.0 && point[1] - next[1] > 1.05 {
+                continue;
+            }
             if super::navigation::passage(world, point, next).is_none() {
                 continue;
             }
@@ -344,12 +367,14 @@ impl Survival {
         let creeper = matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
             if identifier.as_ref() == "minecraft:creeper");
         let is_retaliation = retaliation_target == Some(actor.runtime_id);
+        let is_player_attacker =
+            is_retaliation && matches!(actor.kind, protocol::ActorKind::Player { .. });
         let hp = health.unwrap_or(0.);
         let can_engage = armed
             && !creeper
             && !creeper_close
             && close_count <= 2
-            && if is_retaliation {
+            && if is_player_attacker {
                 hp >= 8. && distance < 10.
             } else if ranged(actor) {
                 hp >= 12. && close_count <= 1 && distance < 11.
