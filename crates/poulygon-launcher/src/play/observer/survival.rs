@@ -50,6 +50,9 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
                 | "minecraft:hoglin"
                 | "minecraft:zoglin"
                 | "minecraft:piglin_brute"
+                | "minecraft:spider"
+                | "minecraft:cave_spider"
+                | "minecraft:zombie_villager"
                 | "minecraft:silverfish"
                 | "minecraft:endermite"
         )
@@ -87,6 +90,7 @@ fn exposed(
 
 /// Prefer a checked local exit before committing the navigator to a distant heading.
 fn retreat(
+    stream: &chunk_pipeline::WorldStream,
     world: &sim::PaletteWorld<'_>,
     feet: [f32; 3],
     actor: &client_world::ActorSnapshot,
@@ -98,71 +102,113 @@ fn retreat(
     } else {
         [1., 0.]
     };
+    let threats: Vec<_> = stream
+        .authority()
+        .remote_actors()
+        .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
+        .filter(|a| {
+            (a.position[1] - feet[1]).abs() < 16.
+                && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 32.
+        })
+        .filter(|a| exposed(world, feet, a))
+        .collect();
+    let safety = |point: [f32; 3]| {
+        threats
+            .iter()
+            .map(|a| {
+                let gap = (point[0] - a.position[0]).hypot(point[2] - a.position[2]);
+                gap + if ranged(a) && !exposed(world, point, a) {
+                    12.
+                } else {
+                    0.
+                }
+            })
+            .min_by(f32::total_cmp)
+            .unwrap_or(32.)
+    };
+    let initial_safety = safety(feet);
     let mut best = None;
-    for (x, z) in [
-        (1, 0),
-        (-1, 0),
-        (0, 1),
-        (0, -1),
-        (1, 1),
-        (-1, 1),
-        (1, -1),
-        (-1, -1),
-    ] {
-        let mut point = feet;
-        let mut steps = 0;
-        for _ in 0..4 {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(feet, 0_u8, true)]);
+    let key = |p: [f32; 3]| {
+        [
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        ]
+    };
+    seen.insert(key(feet));
+    while let Some((point, steps, reversible)) = queue.pop_front() {
+        if steps > 0 {
+            let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
+            if separation >= length - 0.5 {
+                let clearance = safety(point);
+                if clearance + 0.5 >= initial_safety {
+                    // A little extra separation is not worth dropping into another trap.
+                    let score = clearance - initial_safety + f32::from(steps) * 0.25
+                        - (feet[1] - point[1]).max(0.) * 2.
+                        - if reversible { 0. } else { 12. };
+                    if best.is_none_or(|(_, previous)| score > previous) {
+                        best = Some((point, score));
+                    }
+                }
+            }
+        }
+        if steps >= 6 || seen.len() >= 128 {
+            continue;
+        }
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let Some(next) = super::navigation::standing(
                 world,
                 point[0] + x as f32,
                 point[2] + z as f32,
                 point[1],
             ) else {
-                break;
+                continue;
             };
             if super::navigation::passage(world, point, next).is_none() {
-                break;
+                continue;
             }
-            point = next;
-            steps += 1;
-        }
-        if steps == 0 {
-            continue;
-        }
-        let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
-        if separation < length - 0.5 {
-            continue;
-        }
-        let cover = ranged(actor) && !exposed(world, point, actor);
-        let score = separation - length + steps as f32 * 2. + if cover { 12. } else { 0. };
-        if best.is_none_or(|(_, previous)| score > previous) {
-            best = Some((point, score));
+            if seen.insert(key(next)) {
+                queue.push_back((
+                    next,
+                    steps + 1,
+                    reversible && super::navigation::passage(world, next, point).is_some(),
+                ));
+            }
         }
     }
     if let Some((point, _)) = best {
-        let dx = point[0] - feet[0];
-        let dz = point[2] - feet[2];
-        let length = dx.hypot(dz).max(0.1);
-        // Keep a useful local cover point; the next response extends the retreat from there.
-        if ranged(actor) && !exposed(world, point, actor) {
-            return point;
-        }
-        [
-            feet[0] + dx / length * 48.,
-            point[1],
-            feet[2] + dz / length * 48.,
-        ]
+        // Replan from this checked landing instead of projecting beyond verified terrain.
+        point
     } else {
         // No walkable exit: terrain recovery can cut along this heading.
         [
-            feet[0] + direction[0] * 48.,
+            feet[0] + direction[0] * super::navigation::RADIUS as f32,
             feet[1],
-            feet[2] + direction[1] * 48.,
+            feet[2] + direction[1] * super::navigation::RADIUS as f32,
         ]
     }
 }
 
 impl Survival {
+    pub fn can_excavate(
+        &self,
+        stream: &chunk_pipeline::WorldStream,
+        world: &sim::PaletteWorld<'_>,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        now >= self.hurt_until
+            && !stream.authority().remote_actors().any(|actor| {
+                hostile(actor)
+                    && exposed(world, feet, actor)
+                    && (actor.position[1] - feet[1]).abs() < 16.
+                    && (actor.position[0] - feet[0]).hypot(actor.position[2] - feet[2])
+                        < if ranged(actor) { 24. } else { 8. }
+            })
+    }
+
     pub fn update(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
@@ -230,9 +276,9 @@ impl Survival {
                         let dz = goal[2] - origin[2];
                         let length = dx.hypot(dz).max(0.1);
                         goal = [
-                            feet[0] + dx / length * 48.0,
+                            feet[0] + dx / length * super::navigation::RADIUS as f32,
                             feet[1],
-                            feet[2] + dz / length * 48.0,
+                            feet[2] + dz / length * super::navigation::RADIUS as f32,
                         ];
                         self.goal = Some(goal);
                     }
@@ -291,7 +337,7 @@ impl Survival {
             || ((!useful_goal || stalled)
                 && now.saturating_sub(self.goal_at) >= Duration::from_secs(2));
         if changed {
-            self.goal = Some(retreat(world, feet, actor));
+            self.goal = Some(retreat(stream, world, feet, actor));
             self.goal_at = now;
             self.progress = Some((feet, now));
             self.retreat_origin.get_or_insert(feet);

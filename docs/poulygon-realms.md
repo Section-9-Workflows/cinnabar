@@ -57,7 +57,7 @@ changes only after the server publishes the result.
 G toggles starter-equipment gathering and automatic travel. It looks for tree
 trunks near leaves, mines wood, collects drops, and uses the native recipe and
 inventory paths to make planks, sticks, a crafting table and a wooden sword,
-then a wooden door and a refuge. Extra tools no longer delay shelter work.
+then a wooden pickaxe, a wooden door and a refuge. The pickaxe precedes stone excavation; other tools wait until shelter is usable.
 Craft output is checked against settled inventory; server rejection is recorded
 and the recipe is reconsidered after reopening the inventory. Unanswered requests
 are not replayed.
@@ -75,7 +75,12 @@ respawn registration is recorded only after the server sends a personal spawn co
 Full-auto searches for supplies and shelter instead of following nearby players.
 Observer-only mode retains player following.
 Once the chamber is usable and a door is available, threats or low health
-prioritize entering and closing it. Immediate melee defense remains active.
+prioritize entering and closing it. Returning to a closed refuge approaches the
+outside landing first so navigation is not blocked by the closed door before it
+is within reach to open. A ready refuge with an open door is a standing priority:
+full-auto returns to it even without a visible threat, and when the walking route
+is blocked it excavates toward the refuge centre rather than searching for open
+ground. Immediate melee defense remains active.
 If equipment is lost, gathering resumes. O suspends automatic work for manual
 control; pressing O again restores the previous full-auto setting. Right-click
 uses a wooden door under the crosshair. Shelter coordinates are
@@ -89,7 +94,9 @@ Chest operations use only recorded owned containers, wait for inventory confirma
 and reserve carried supplies before depositing extras. Food targets are eight
 prepared portions carried and sixteen stored. Missing resources remain named
 blockages; the client does not invent ingredients or successful placements.
-These stages are implemented but still require a complete live construction run.
+A blocked home stage yields to food, tools and rest and is retried after a short
+cooldown without discarding the recorded home state. These stages are implemented
+but still require a complete live construction run.
 
 Walking records directed passages, including independently checked return paths.
 Repeated edges without approaching the destination are excluded after three cycles;
@@ -115,7 +122,7 @@ recovery route. Escape targets require loaded natural footing, solved skylight,
 clear headroom and two checked walking exits. Recovery finishes at that target,
 not after an arbitrary distance travelled. Unproductive destinations are avoided
 while another is sought. Incidental clearance does not reset objective progress;
-planned shelter excavation and reaching verified open ground do.
+planned shelter excavation does. Escape success is recorded separately and does not reset material progress.
 Repeated deaths temporarily prioritize refuge and safer supplies
 instead of another recovery trip to the death site. Full-auto continues running;
 neither a blocked job nor repeated deaths disconnects the client or disables
@@ -145,8 +152,10 @@ Gathering requires a visible block within reach. It remembers trees that make
 no approach or harvest progress and chooses another. Repeated visits without
 new ground trigger a committed terrain escape. Gathering stays paused until the
 player moves out of the trapped area; climbing one step does not end recovery.
-Recovery routes take priority over hostile-avoidance destinations until the
-player gets clear. Automatic defense remains active during recovery.
+Threats are assessed before work selection. Retreat takes priority over terrain recovery,
+except for a checked soft-block escape cut or closing an available refuge. Recent
+damage and nearby exposed threats prevent stopping to excavate. Automatic defense
+remains active during recovery.
 Mining can aim directly overhead to clear jump headroom.
 Leaf litter is allowed around escape steps and can be cleared for headroom;
 the step itself must still have solid natural support.
@@ -159,8 +168,8 @@ every direction; each cut must avoid opening adjacent or overhead fluid and
 stay away from constructed or unknown blocks. Safe walking steps do not inherit
 a digging prohibition from unrelated nearby blocks. Recovery ranks steps by distance to the selected destination and previous visits;
 canopy recovery retains its checked descents.
-When retreat is trapped, slow stone
-excavation remains available without a pickaxe; normal mining timing applies.
+Recovery during retreat can clear soft natural cover when there is time to do so.
+Slow stone excavation waits until the threat has cleared; normal mining timing applies.
 Walking gets a fresh stall timer after the passage is cleared. Floor checks
 ignore tiny rounded wall contacts, matching the collision checks.
 Server relocation clears old routes and targets. Defense keeps a valid nearby target and preserves the
@@ -175,7 +184,7 @@ This response takes aim priority even in manual mode, repeats normal melee
 strikes within reach, and expires two seconds after the last matched attack.
 In automatic travel, a ready sword or axe also enables approaching nearby known
 hostile mobs and pausing gathering to fight. Creepers retain avoidance. Without a
-weapon, retreat aims 48 blocks away. It ends after nearby threats have been out of
+weapon, retreat advances in segments within the local navigation radius. It ends after nearby threats have been out of
 sight for eight seconds and no damage has arrived for twelve seconds. A minimum
 travel distance no longer keeps the character fleeing behind safe cover.
 It changes direction when the route points toward a threat,
@@ -208,6 +217,10 @@ footprint, including narrow contact at a block edge.
 Live validation reached ground and resumed gathering, but health fell near the
 final descent. The damage source remains unconfirmed; damage-free descent is
 not yet verified.
+Route planning now prefers level or one-block descents and charges a higher cost
+for two-block drops. Walking toward a descent slows down and does not sprint, so
+stepping off a ledge stays deliberate. Escape excavation avoids two-block drops
+while health is low, allowing level and one-block descents instead.
 Water still uses the swimming controller and does not enable excavation.
 Automatic gathering enters health recovery at four hearts and stays in it until
 health reaches eight hearts. It eats supported safe food through the shared
@@ -406,3 +419,34 @@ The [Windows guide](../tools/poulygon/windows/README.md) covers build prerequisi
 controls and supervision. Before changing autonomy, inspect its callers in the play
 loop and progress recorder. A successful request is distinct from a server-confirmed
 inventory, terrain or construction result.
+
+
+### Starter-work sequencing
+
+The persisted starter stage gathers a local material batch, crafts the missing
+weapon, pickaxe and door, then closes the refuge. Confirmed carried equipment
+reduces the remaining requirement. Threat interruptions preserve this stage;
+losing supplies recalculates its deficit. A remembered workbench is reused only
+when verified in the local work area. Otherwise the batch includes a new table.
+A prepared refuge can be closed as soon as a door is available.
+
+Foraging targets observed food drops, eligible animals and ripe berries. Without
+an observed source it yields to equipment work instead of repeatedly punching
+leaves. Hunger and escape success are recorded separately from material gains.
+These changes require live acceptance for sustained supplies and completed shelter.
+
+Recovery destinations must be at least six horizontal blocks away and outside the recently explored cells. Completed escape destinations remain excluded for ten minutes, so walking around the same sky-lit pit does not repeatedly qualify as a new exit. Excavation toward a higher destination preserves elevation instead of digging down. Local navigation can use a one-block detour to leave a niche. Recovery first searches connected walking terrain within the local navigation window, checking passage in both directions. It prefers outward progress without losing elevation. If no eligible walking destination exists, the loaded-terrain scan still supplies an excavation target; that fallback does not prove a complete surface route. Searches run in short slices so movement and rendering continue. Retreat scoring also penalizes drops and paths without a return passage. A committed terrain exit takes priority over returning to the previous refuge; an already sheltered player can still secure the door. Craft results are reconciled before shelter selection so a finished craft cannot leave the progress watchdog waiting indefinitely.
+
+Recorded deaths influence route planning for fifteen minutes. Tree selection excludes an eight-block radius around those recent deaths; live hostile detection remains independent of that history. This prevents old, overlapping death locations from excluding most supplies near spawn.
+
+Navigation treats failed movement attempts and previously oscillating edges as route costs, rather than deleting collision-checked exits. Position corrections discard the stale route without blacklisting its waypoint. Physical passage checks remain mandatory. Live validation must distinguish fewer empty plans from actual resource progress.
+
+The starter batch now equips a sword before accumulating pickaxe and door materials. The previous combined batch kept an unarmed player gathering after it already had enough wood for a crafting table, sticks and sword. Navigation preserves the final destination when choosing remembered intermediate waypoints.
+
+Retreat candidates account for the closest exposed hostile at each checked landing, including cover from ranged enemies. A usable local landing remains the movement goal instead of extending the heading past verified terrain. The retreat search now explores a bounded local walking neighbourhood instead of only straight lines. Spiders, cave spiders and zombie villagers are treated as hostile. Torch construction falls back to charcoal from the owned furnace when coal ore is unavailable. Live multi-attacker survival remains the validation gate.
+
+Confirmed wood collections supply a remembered travel area when no local tree is available. The hint survives respawn, remains dimension-specific, and yields to live threats and collision checks. Arrival resumes local tree search; an unproductive trip drops the active hint. Legacy progress can seed the hint from its recorded log excavations.
+
+A respawn starts a fresh three-minute work attempt before the material-stall watchdog can intervene. It does not count as material progress. Routine recovery requires each walking step to have a return passage, while immediate threat evasion may use a one-way retreat. Material stalls also reconsider moving recovery attempts. A loaded unfinished shelter without a door can be removed as the active target after an unproductive approach; its excavation remains recorded and intact. Completed refuges are retained. The builder may then select a local site. Emergency refuge entry requires an entrance within eight horizontal blocks and two vertical blocks. An unarmed player rebuilds equipment before attempting a distant return.
+
+Progress snapshots and event records use buffered JSON writes. Snapshot replacement remains atomic and retains its durability flush. Frame-stage timings report every five seconds so persistence stalls can be distinguished from navigation and rendering cost.

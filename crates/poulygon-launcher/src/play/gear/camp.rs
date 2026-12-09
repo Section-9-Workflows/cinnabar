@@ -22,6 +22,8 @@ pub struct Camp {
     pub stored: BTreeMap<String, u32>,
     pub storage_verified: Option<u64>,
     pub blocked: Option<String>,
+    #[serde(skip)]
+    pub blocked_at: Option<Duration>,
     pub bed_registered: bool,
     pub second_exit_ready: bool,
     #[serde(skip)]
@@ -72,10 +74,37 @@ impl Gear {
         if now < self.camp.next_action {
             return true;
         }
-        if let Some(reason) = self.camp.blocked.clone() {
-            self.jobs.block(&reason);
-            self.note(&reason);
-            return true;
+        let home_blocked = self.camp.blocked.clone().or_else(|| {
+            self.jobs
+                .active
+                .as_ref()
+                .filter(|job| job.objective == "build_home" && job.state == "blocked")
+                .map(|job| job.reason.clone())
+        });
+        if let Some(reason) = home_blocked {
+            let newly_blocked = self.camp.blocked.is_none() || self.camp.blocked_at.is_none();
+            self.camp.blocked = Some(reason.clone());
+            self.camp.blocked_at.get_or_insert(now);
+            if newly_blocked {
+                self.events
+                    .push(serde_json::json!({"kind":"home_blocked","reason":reason}));
+            }
+            if now.saturating_sub(self.camp.blocked_at.unwrap_or(now))
+                < Duration::from_secs(180)
+            {
+                self.note(&reason);
+                // Defer to food, tools or rest instead of parking the player.
+                return false;
+            }
+            self.camp.blocked = None;
+            self.camp.blocked_at = None;
+            if let Some(job) = &mut self.jobs.active {
+                if job.objective == "build_home" && job.state == "blocked" {
+                    job.state = "active".into();
+                }
+            }
+            self.events
+                .push(serde_json::json!({"kind":"home_replan","reason":reason}));
         }
         self.pursue(
             Objective::BuildHome,

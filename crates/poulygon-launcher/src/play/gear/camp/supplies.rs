@@ -81,6 +81,21 @@ impl Gear {
             self.jobs.block("No safe grass source for seeds observed");
             return false;
         }
+        if wanted == "minecraft:torch"
+            && super::super::count(player, |id| {
+                id == "minecraft:coal" || id == "minecraft:charcoal"
+            }) == 0
+            && self
+                .camp
+                .owned
+                .iter()
+                .any(|(_, id)| id == "minecraft:furnace")
+            && self.cook_food(stream, collisions, player, now)
+        {
+            // A torch recipe needs coal or charcoal; the owned furnace can make
+            // charcoal from wood when no coal ore is nearby.
+            return false;
+        }
         // Open the full workbench catalog before deciding that an ingredient has no recipe.
         let raw = matches!(
             wanted,

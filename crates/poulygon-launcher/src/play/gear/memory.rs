@@ -3,6 +3,22 @@ use serde_json::Value;
 use std::time::Duration;
 
 impl Gear {
+    pub fn remember_wood(&mut self, value: &Value) {
+        if let (Some(dimension), Ok(position)) = (
+            value["dimension"].as_i64(),
+            serde_json::from_value::<[f32; 3]>(value["position"].clone()),
+        ) {
+            if let Ok(dimension) = i32::try_from(dimension) {
+                if position
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() < 30_000_000.)
+                {
+                    self.wood_site = Some((dimension, position));
+                }
+            }
+        }
+    }
+
     pub fn restore_table(&mut self, value: &Value) {
         // Only the matching dimension may reuse this coordinate.
         if let (Ok(position), Some(dimension)) = (
@@ -45,7 +61,7 @@ impl Gear {
     pub fn avoid_danger(&mut self, danger: &[([f32; 3], u32)], now: Duration) {
         if let Some(tree) = self.tree {
             if danger.iter().any(|(p, _)| {
-                (p[0] - tree[0] as f32).hypot(p[2] - tree[2] as f32) < 12.
+                (p[0] - tree[0] as f32).hypot(p[2] - tree[2] as f32) < 8.
                     && (p[1] - tree[1] as f32).abs() < 8.
             }) {
                 self.rejected.push((tree, now + Duration::from_secs(120)));
@@ -58,12 +74,23 @@ impl Gear {
         }
     }
 
-    pub fn abandon_unproductive_site(&mut self, now: Duration) {
+    pub fn abandon_unproductive_site(
+        &mut self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        now: Duration,
+    ) {
+        self.reconsider_unfinished_refuge(stream, collisions, now);
+        self.wood_site = None;
         if let Some(tree) = self.tree.take() {
             self.rejected.push((tree, now + Duration::from_secs(300)));
         }
         // Preserve the base; only discard the unsuccessful local approach.
         self.recovery.reconsider(now);
+        if self.status.starts_with("Returning to") && self.status.contains("crafting table") {
+            self.table = None;
+            self.table_dimension = None;
+        }
         self.goal = None;
         self.mine = None;
         self.use_block = None;

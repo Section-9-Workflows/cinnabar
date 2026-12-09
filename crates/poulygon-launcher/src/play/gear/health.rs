@@ -94,7 +94,6 @@ fn source(
     p: [i32; 3],
 ) -> Option<bool> {
     match terrain::identifier(stream, collisions, p)? {
-        "minecraft:oak_leaves" | "minecraft:dark_oak_leaves" => Some(false),
         "minecraft:sweet_berry_bush" => {
             let id = terrain::runtime_id(stream, p)?;
             let state: serde_json::Value = serde_json::from_str(
@@ -221,7 +220,7 @@ impl Gear {
     ) -> bool {
         let hungry = player.facts.hunger().is_some_and(|h| {
             u32::from(h.current()) * 10
-                < u32::from(h.maximum()) * if self.health_recovery { 9 } else { 7 }
+                < u32::from(h.maximum()) * if self.health_recovery { 6 } else { 4 }
         });
         let stored = self
             .camp
@@ -235,17 +234,11 @@ impl Gear {
         if !hungry && !needs_reserve {
             return false;
         }
-        if hungry {
-            self.pursue(
-                super::Objective::RecoverHealth,
-                "Food is needed before equipment work",
-            );
+        let objective = if hungry {
+            super::Objective::RecoverHealth
         } else {
-            self.pursue(
-                super::Objective::StockFood,
-                "Stock three safe food items near the established refuge",
-            );
-        }
+            super::Objective::StockFood
+        };
         close(player);
         self.rejected.retain(|(_, until)| *until > now);
         if let Some(target) = self.food_target {
@@ -264,7 +257,7 @@ impl Gear {
                 }
             }
         }
-        if now >= self.food_search && self.food_target.is_none() {
+        if now >= self.food_search {
             self.food_search = now + Duration::from_secs(2);
             let mut drops = Vec::new();
             stream.authority().dropped_items_into(0., &mut drops);
@@ -282,7 +275,7 @@ impl Gear {
             {
                 self.pickup = Some((drop.position, now + Duration::from_secs(4)));
             }
-            if self.pickup.is_none() {
+            if self.pickup.is_none() && self.food_target.is_none() {
                 let base = feet.map(|v| v.floor() as i32);
                 let mut best = None;
                 let mut score = i32::MAX;
@@ -340,6 +333,7 @@ impl Gear {
         if let Some((point, until)) = self.pickup {
             if now < until {
                 self.goal = Some(point);
+                self.pursue(objective, "Collect an observed food source");
                 self.note("Recovery: collecting nearby food");
                 return true;
             }
@@ -371,43 +365,18 @@ impl Gear {
             self.hunt_target = Some(animal.runtime_id);
             self.food_target = None;
             self.goal = Some(animal.position);
+            self.pursue(objective, "Hunt an accessible food animal");
             self.note("Recovery: hunting a food animal");
             return true;
         }
         if let Some(target) = self.food_target {
             self.goal = Some(target.map(|v| v as f32 + 0.5));
-            if source(stream, collisions, target) == Some(true) {
-                self.use_block = Some((target, false));
-                self.note("Recovery: harvesting ripe berries");
-            } else {
-                // Bare hands preserve apple drops; shears and Silk Touch do not.
-                if let Some(slot) = (0..protocol::HOTBAR_SLOT_COUNT)
-                    .find(|slot| player.inventory.ledger().backing_stack(*slot).is_none())
-                {
-                    equip(player, slot);
-                    self.mine = Some(target);
-                    self.note("Recovery: searching oak leaves for apples");
-                } else {
-                    if let Some(empty) = (protocol::HOTBAR_SLOT_COUNT
-                        ..protocol::PLAYER_INVENTORY_SLOTS)
-                        .find(|slot| player.inventory.ledger().backing_stack(*slot).is_none())
-                    {
-                        if let Err(error) =
-                            player.inventory_commands().begin_windowless_hotbar_swap(
-                                inventory::inventory_ledger::InventoryTarget::Player(empty),
-                                0,
-                            )
-                        {
-                            tracing::warn!(?error, "Cannot reserve empty hand for foraging");
-                        }
-                        self.note("Recovery: moving a hotbar item into the backpack");
-                    } else {
-                        self.note("Recovery: inventory full; supplies must be deposited");
-                    }
-                }
-            }
+            self.use_block = Some((target, false));
+            self.pursue(objective, "Harvest observed ripe berries");
+            self.note("Recovery: harvesting ripe berries");
         } else {
-            self.note("Exploring for safe food before gathering equipment");
+            // No observed food source: continue useful work instead of punching leaves indefinitely.
+            return false;
         }
         true
     }

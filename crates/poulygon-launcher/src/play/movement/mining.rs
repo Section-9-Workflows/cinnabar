@@ -101,7 +101,7 @@ impl super::Movement {
                 haste_amplifier: effects.haste,
                 conduit_power_amplifier: effects.conduit_power,
                 mining_fatigue_amplifier: effects.mining_fatigue,
-                on_ground: true,
+                on_ground: self.physics.state().is_some_and(|s| s.on_ground),
                 flying: exempt_from_airborne_penalty(Some(self.physics.mode())),
                 riding: player.facts.mount_unique_id().is_some(),
                 eyes_in_water: eyes_in_water(world, origin),

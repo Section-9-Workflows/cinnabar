@@ -59,6 +59,7 @@ impl super::Gear {
 #[serde(default)]
 pub struct Jobs {
     pub active: Option<Job>,
+    pub starter: super::starter::Stage,
     #[serde(alias = "completed")]
     pub history: Vec<Job>,
     pub interruption: Option<String>,
@@ -101,10 +102,12 @@ impl Jobs {
             return;
         }
         self.interruption = None;
+        // A blocked home job may fall back to food, tools and rest; the recorded
+        // home state is retained and the job can be retried after a cooldown.
         if self
             .active
             .as_ref()
-            .is_some_and(|j| j.objective == "build_home")
+            .is_some_and(|j| j.objective == "build_home" && j.state != "blocked")
             && matches!(
                 objective,
                 Objective::CookFood

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -109,9 +109,10 @@ impl Progress {
 
     fn event(&mut self, mut event: Value) -> Result<()> {
         event["time"] = json!(stamp());
-        serde_json::to_writer(&mut self.journal, &event)?;
-        self.journal.write_all(b"\n")?;
-        self.journal.flush()?;
+        let mut writer = BufWriter::new(&mut self.journal);
+        serde_json::to_writer(&mut writer, &event)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
         Ok(())
     }
 
@@ -125,6 +126,21 @@ impl Progress {
         gear.restore_site(&self.data["site"]);
         gear.restore_table(&self.data["crafting_table"]);
         gear.remember_loss(&self.data["last_loss"]);
+        if self.data["wood_site"].is_object() {
+            gear.remember_wood(&self.data["wood_site"]);
+        } else if let Some(site) = self.data["excavations"]
+            .as_object()
+            .into_iter()
+            .flat_map(|v| v.values())
+            .filter(|v| {
+                v["previous_block"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with("_log"))
+            })
+            .max_by_key(|v| v["time"].as_u64())
+        {
+            gear.remember_wood(site);
+        }
     }
 
     pub fn restore_routes(&self, observer: &mut Observer) {
@@ -193,13 +209,12 @@ impl Progress {
         for event in std::mem::take(&mut gear.events) {
             if matches!(
                 event["kind"].as_str(),
-                Some(
-                    "construction_confirmed"
-                        | "stored_supplies_observed"
-                        | "recovery_destination_reached"
-                )
+                Some("construction_confirmed" | "stored_supplies_observed")
             ) {
                 self.gain(now);
+            }
+            if event["kind"] == "recovery_destination_reached" {
+                self.data["last_escape_success"] = json!(stamp());
             }
             if event["kind"] == "craft_output_observed" {
                 let output = event["output"].as_str().unwrap_or("unknown").to_owned();
@@ -245,7 +260,8 @@ impl Progress {
                     "inventory_before":self.data["inventory"]}))?;
             } else {
                 self.event(json!({"kind":"alive","dimension":dimension,"position":feet}))?;
-                // Respawning restores life, not material progress.
+                // Give this life a fresh work attempt without crediting respawn as progress.
+                self.next_reconsider = now + Duration::from_secs(180);
             }
             self.alive = Some(alive);
         }
@@ -301,6 +317,13 @@ impl Progress {
                         .iter()
                         .map(|(id, n)| n.saturating_sub(previous[id].as_u64().unwrap_or(0) as u32))
                         .sum();
+                    if counts.iter().any(|(id, n)| {
+                        id.ends_with("_log") && u64::from(*n) > previous[id].as_u64().unwrap_or(0)
+                    }) {
+                        self.data["wood_site"] =
+                            json!({"dimension":dimension,"position":feet,"time":stamp()});
+                        gear.remember_wood(&self.data["wood_site"]);
+                    }
                     if counts.iter().any(|(id, n)| {
                         n > &previous[id]
                             .as_u64()
@@ -362,7 +385,7 @@ impl Progress {
             .flat_map(|v| v.values())
             .filter(|v| {
                 v["dimension"] == dimension
-                    && stamp().saturating_sub(v["time"].as_u64().unwrap_or(0)) < 3600
+                    && stamp().saturating_sub(v["time"].as_u64().unwrap_or(0)) < 900
             })
             .filter_map(|v| {
                 Some((
@@ -394,8 +417,7 @@ impl Progress {
             && now.saturating_sub(self.last_gain) >= Duration::from_secs(180)
             && !observer.escaping
             && !observer.in_melee
-            && !gear.sheltered()
-            && !gear.recovery_advancing(now);
+            && !gear.sheltered();
         if stalled
             && now >= self.next_reconsider
             && observer.enabled
@@ -404,17 +426,17 @@ impl Progress {
         {
             gear.jobs
                 .block("No useful outcome for three minutes; approach needs review");
-            // A stalled route must not erase the selected home or construction work.
-            gear.abandon_unproductive_site(now);
+            // Retain recorded construction while reconsidering an unsuccessful approach.
+            gear.abandon_unproductive_site(stream, collisions, now);
             observer.replan();
-            self.event(json!({"kind":"strategy_changed","reason":"no retained inventory, craft, construction or recovery outcome for 180 seconds",
+            self.event(json!({"kind":"strategy_changed","reason":"no retained inventory, craft or construction outcome for 180 seconds",
                 "previous_phase":phase,"position":feet,"dimension":dimension}))?;
             self.credit("unproductive_attempts", 1.);
             self.next_reconsider = now + Duration::from_secs(180);
         }
         self.data["last_loss"] = gear.loss_snapshot().clone();
         self.data["current"] = json!({"time":stamp(),"position":feet,"dimension":dimension,
-            "alive":alive,"health":health,"phase":phase,"equipment":gear.status,
+            "alive":alive,"health":health,"hunger":player.facts.hunger().map(|h| (h.current(),h.maximum())),"phase":phase,"equipment":gear.status,
             "observer_enabled":observer.enabled,"equipment_enabled":gear.enabled,
             "navigation":observer.status,"inventory_settled":settled,
             "objective":gear.objective.id(),"objective_reason":gear.objective_reason,
@@ -462,8 +484,12 @@ impl Progress {
 
     fn save(&self) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer_pretty(&mut file, &self.data)?;
-        file.flush()?;
+        {
+            // JSON emits many small writes; keep them out of the filesystem hot path.
+            let mut writer = BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, &self.data)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(self.directory.join("current.json"))?;
         Ok(())

@@ -283,6 +283,35 @@ impl Shelter {
 }
 
 impl Gear {
+    pub(super) fn reconsider_unfinished_refuge(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        now: Duration,
+    ) {
+        let Some(site) = &self.shelter else {
+            return;
+        };
+        if site.loaded(stream, collisions) && !site.has_door(stream, collisions) {
+            self.events
+                .push(serde_json::json!({"kind":"shelter_approach_abandoned",
+                "dimension":site.dimension,"mouth":site.mouth,
+                "reason":"Unproductive approach; retain excavation and choose a local refuge"}));
+            self.rejected
+                .push((site.mouth, now + Duration::from_secs(300)));
+            self.shelter = None;
+            self.shelter_search = now;
+        }
+    }
+
+    pub(super) fn refuge_near(&self, feet: [f32; 3]) -> bool {
+        self.shelter.as_ref().is_some_and(|site| {
+            let center = site.center();
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 8.
+                && (feet[1] - center[1]).abs() <= 2.
+        })
+    }
+
     pub(super) fn can_secure_refuge(
         &self,
         stream: &WorldStream,
@@ -450,16 +479,32 @@ impl Gear {
             self.note("Excavating shelter; preserving floor and roof");
             return;
         }
-        self.goal = Some(center);
         if !inside {
             if has_door && site.door_open(stream, collisions) == Some(false) {
-                self.use_block = Some((site.mouth, false));
-                self.note("Opening shelter door to return inside");
+                // A closed door blocks navigation until the player is close
+                // enough to open it; approach the outside landing first.
+                let approach = site.cell(-1, 0, 0);
+                let approach = [
+                    approach[0] as f32 + 0.5,
+                    approach[1] as f32,
+                    approach[2] as f32 + 0.5,
+                ];
+                let far = (feet[0] - approach[0]).hypot(feet[2] - approach[2]) > 1.2
+                    || (feet[1] - approach[1]).abs() > 0.3;
+                self.goal = Some(approach);
+                if far {
+                    self.note("Approaching the shelter entrance before opening it");
+                } else {
+                    self.use_block = Some((site.mouth, false));
+                    self.note("Opening shelter door to return inside");
+                }
             } else {
+                self.goal = Some(center);
                 self.note("Moving into shelter before securing entrance");
             }
             return;
         }
+        self.goal = Some(center);
         // The interior cell leaves the doorway clear for the server's two-block door placement.
         if has_door {
             match site.door_open(stream, collisions) {

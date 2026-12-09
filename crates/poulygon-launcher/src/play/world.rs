@@ -1,3 +1,5 @@
+mod input;
+mod timing;
 use super::resources::Resources;
 use anyhow::{Context, Result, bail};
 use chunk_pipeline::WorldStream;
@@ -28,6 +30,7 @@ pub fn run(
 ) -> Result<()> {
     let mut audio = super::audio::Audio::open(&resources)?;
     let mut skin_report = None;
+    let mut timings = timing::Timings::new();
     let language = Arc::new(resources.carriers.language);
     let started = Instant::now();
     let mut game: Option<Game> = None;
@@ -38,6 +41,7 @@ pub fn run(
     let mut report = started;
     let mut omitted_effects = [0_u64; 4];
     while !stopped.load(Ordering::Acquire) {
+        timings.begin();
         core.check_running()?;
         let now = Instant::now();
         let delta = now.duration_since(previous);
@@ -269,6 +273,7 @@ pub fn run(
             )? {
                 game.ingress(network, event)?;
             }
+            timings.mark("ingress");
             game.stream.poll(game.position, 2);
             if let Some(error) = game.stream.take_fatal_error() {
                 return Err(error.into());
@@ -287,6 +292,7 @@ pub fn run(
                 }
             }
             game.console_input(network, started.elapsed().as_millis() as u64)?;
+            timings.mark("input_and_stream");
             game.progress.update(
                 &game.stream,
                 &resources.collisions,
@@ -301,6 +307,7 @@ pub fn run(
                     .map(|h| f32::from(h.current()) / f32::from(h.scale())),
                 started.elapsed(),
             );
+            timings.mark("progress");
             if game.life.update(
                 &game.ui,
                 game.stream.local_player_runtime_id(),
@@ -319,6 +326,27 @@ pub fn run(
                         .health()
                         .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
                 );
+                if game.observer.enabled && alive {
+                    game.observer.assess_survival(
+                        &game.stream,
+                        &resources.collisions,
+                        game.position,
+                        game.movement.feet(),
+                        started.elapsed(),
+                        game.ui
+                            .hud()
+                            .health()
+                            .map(|h| f32::from(h.current()) / f32::from(h.scale())),
+                        game.movement.retaliation.enabled
+                            && !game.gear.health_recovery
+                            && super::movement::Movement::weapon_slot(&game.stream, &game.player)
+                                .is_some(),
+                        game.player.facts.game_mode_capabilities().map_or(
+                            client_world::game_mode_capabilities::SURVIVAL_ATTACK_REACH,
+                            |caps| caps.attack_reach,
+                        ) as f32,
+                    );
+                }
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
@@ -328,6 +356,7 @@ pub fn run(
                     game.movement.in_water(),
                     alive,
                     game.observer.escaping,
+                    game.observer.excavation_safe,
                     game.observer.retreat_goal,
                     game.observer.in_melee,
                     game.observer.route_blocked(),
@@ -345,6 +374,7 @@ pub fn run(
                     game.gear.mine.or(game.gear.use_block.map(|(p, _)| p)),
                     game.gear.recovering(),
                     game.gear.descending(),
+                    game.gear.emergency_work(),
                 );
             }
 
@@ -359,26 +389,14 @@ pub fn run(
                         game.rotation,
                         started.elapsed(),
                         delta,
-                        game.ui
-                            .hud()
-                            .health()
-                            .map(|h| f32::from(h.current()) / f32::from(h.scale())),
                         game.movement.in_water(),
-                        game.movement.retaliation.enabled
-                            && !game.gear.health_recovery
-                            && super::movement::Movement::weapon_slot(&game.stream, &game.player)
-                                .is_some(),
-                        game.player.facts.game_mode_capabilities().map_or(
-                            client_world::game_mode_capabilities::SURVIVAL_ATTACK_REACH,
-                            |caps| caps.attack_reach,
-                        ) as f32,
                     );
                 }
             }
             if game.playing
                 && alive
                 && !game.ui.chat_focused()
-                && (!game.observer.escaping || game.gear.recovering())
+                && (!game.observer.escaping || game.gear.emergency_work())
                 && !game.observer.engaging
                 && let Some(input) = &mut game.input
             {
@@ -414,6 +432,7 @@ pub fn run(
                         .queue_local_hotbar_selection(slot, mode);
                 }
             }
+            timings.mark("autonomy");
             let previous_tick = game.movement.ticker.completed_tick();
             game.progress.watch_mining(
                 &game.stream,
@@ -444,6 +463,7 @@ pub fn run(
             )?;
             if game.movement.relocated {
                 game.observer = super::observer::Observer::new(game.observer.enabled);
+                game.progress.restore_routes(&mut game.observer);
             }
             match client_ui::ui_runtime::flush_inventory_send(
                 &mut game.player,
@@ -464,6 +484,7 @@ pub fn run(
             // Unsupported presentation events still own admission credit until consumed.
             game.environment
                 .advance(delta, started.elapsed().as_secs_f64());
+            timings.mark("movement");
             audio.frame(
                 &mut game.stream,
                 &resources.collisions,
@@ -474,6 +495,7 @@ pub fn run(
                 &game.environment.rain_ticks,
                 &game.player,
             );
+            timings.mark("audio");
             omitted_effects[1] += game.stream.take_committed_particles().len() as u64;
             omitted_effects[2] += game.stream.take_committed_camera().len() as u64;
             while game.stream.pop_primitive_shapes().is_some() {
@@ -551,9 +573,11 @@ pub fn run(
                     .apply(change, &game.stream)
                     .map_err(|(error, _)| error)?;
             }
+            timings.mark("mesh_and_reports");
             if !game.draw()? {
                 return Ok(());
             }
+            timings.mark("draw");
             if !game.playing
                 && game.display.is_some()
                 && game.stream.dimension_transfer_presentable(game.position)
@@ -566,6 +590,8 @@ pub fn run(
         }
         network.advance_simulation(delta);
         network.flush_frame();
+        timings.mark("network_flush");
+        timings.report();
         std::thread::sleep(Duration::from_millis(8));
     }
     Ok(())
@@ -692,140 +718,6 @@ impl Game {
                     anyhow::ensure!(!closed, "The terrain request channel closed");
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn console_input(&mut self, network: &NetworkHandle<()>, millis: u64) -> Result<()> {
-        let Some(display) = self.display.as_mut() else {
-            return Ok(());
-        };
-        if self
-            .input
-            .as_ref()
-            .is_some_and(|input| input.escape_pressed)
-            && self.ui.chat_focused()
-        {
-            self.ui.close_chat();
-        }
-        let mut bytes = [0_u8; 256];
-        loop {
-            let count = display.read_input(&mut bytes).map_err(anyhow::Error::msg)?;
-            if count == 0 {
-                break;
-            }
-            for &byte in &bytes[..count] {
-                if self.escape_sequence == 2 {
-                    if (b'@'..=b'~').contains(&byte) {
-                        self.escape_sequence = 0;
-                        if self.ui.chat_focused() {
-                            match byte {
-                                b'D' => self.ui.move_chat_cursor_left(),
-                                b'C' => self.ui.move_chat_cursor_right(),
-                                _ => {}
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if self.escape_sequence == 1 {
-                    self.escape_sequence = 0;
-                    if byte == b'[' || byte == b'O' {
-                        self.escape_sequence = 2;
-                        continue;
-                    }
-                }
-                if byte == 27 {
-                    self.escape_sequence = 1;
-                    self.text_bytes.clear();
-                    continue;
-                }
-                if !self.ui.chat_focused() {
-                    if byte == b'g' || byte == b'G' {
-                        self.gear.toggle(&mut self.player);
-                        self.observer.enabled = self.gear.enabled;
-                        self.resume_survival = self.gear.enabled;
-                    }
-                    if byte == b'b' || byte == b'B' {
-                        self.movement.retaliation.enabled = !self.movement.retaliation.enabled;
-                        self.movement.retaliation.clear();
-                        tracing::info!(
-                            enabled = self.movement.retaliation.enabled,
-                            "Automatic defense toggled"
-                        );
-                    }
-                    if byte == b'o' || byte == b'O' {
-                        let enabled = !self.observer.enabled;
-                        if !enabled {
-                            self.resume_survival = self.gear.enabled;
-                            if self.gear.enabled {
-                                self.gear.toggle(&mut self.player);
-                            }
-                        } else if self.resume_survival && !self.gear.enabled {
-                            self.gear.toggle(&mut self.player);
-                        }
-                        self.observer = super::observer::Observer::new(enabled);
-                        self.progress.restore_routes(&mut self.observer);
-                        tracing::info!(enabled = self.observer.enabled, "Observer toggled");
-                    }
-                    if (byte == b'r' || byte == b'R') && self.life.dead() {
-                        self.life.manual_respawn = true;
-                    }
-                    if byte == b't' || byte == b'T' || byte == b'/' {
-                        self.ui.open_chat(&mut self.player);
-                        if byte == b'/' {
-                            let _ = self.ui.insert_chat_text("/");
-                        }
-                    }
-                    continue;
-                }
-                match byte {
-                    b'\r' | b'\n' => {
-                        if !self.ui.chat_editor().as_str().trim().is_empty() {
-                            match self.ui.queue_chat_send(millis) {
-                                Ok(_) => {
-                                    self.ui.close_chat();
-                                    self.text_error.clear();
-                                }
-                                Err(e) => self.text_error = format!("Chat not sent: {e:?}"),
-                            }
-                        } else {
-                            self.ui.close_chat();
-                        }
-                    }
-                    8 | 127 => {
-                        self.ui.backspace_chat_text();
-                        self.text_bytes.clear();
-                    }
-                    0..=31 => {}
-                    _ => {
-                        self.text_bytes.push(byte);
-                        match std::str::from_utf8(&self.text_bytes) {
-                            Ok(text) => {
-                                if let Err(e) = self.ui.insert_chat_text(text) {
-                                    self.text_error = format!("Chat: {e:?}");
-                                }
-                                self.text_bytes.clear();
-                            }
-                            Err(e) if e.error_len().is_some() => self.text_bytes.clear(),
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-        match client_ui::ui_runtime::flush_chat_sends(
-            &mut self.ui,
-            client_runtime::ingress::OUTBOUND_SEND_BUDGET_PER_FRAME,
-            |session, sequence, transfer, packet| {
-                network.send_chat_packet(session, sequence, transfer, packet)
-            },
-        ) {
-            Ok(_)
-            | Err(client_ui::ui_runtime::ChatFlushError::Transport(
-                client_session::PacketSendError::Full(_),
-            )) => {}
-            Err(error) => anyhow::bail!("Chat delivery stopped: {error:?}"),
         }
         Ok(())
     }

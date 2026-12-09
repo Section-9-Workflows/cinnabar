@@ -5,6 +5,7 @@ mod escape;
 pub(super) mod health;
 mod memory;
 mod salvage;
+mod starter;
 pub(super) mod strategy;
 use strategy::Objective;
 mod shelter;
@@ -35,12 +36,14 @@ pub struct Gear {
     securing_refuge: bool,
     recovery: escape::Recovery,
     digging: bool,
+    excavation_safe: bool,
     placing_table: bool,
     pub mine: Option<[i32; 3]>,
     pub mine_exact: bool,
     pub use_block: Option<([i32; 3], bool)>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
+    wood_site: Option<(i32, [f32; 3])>,
     rejected: Vec<([i32; 3], Duration)>,
     best_distance: f32,
     last_progress: Duration,
@@ -108,6 +111,7 @@ impl Gear {
             shelter,
             table,
             table_dimension,
+            wood_site: self.wood_site,
             salvage,
             events,
             ..Default::default()
@@ -135,6 +139,7 @@ impl Gear {
             shelter,
             table,
             table_dimension,
+            wood_site: self.wood_site,
             salvage,
             events,
             ..Default::default()
@@ -177,11 +182,13 @@ impl Gear {
         in_water: bool,
         alive: bool,
         escaping: bool,
+        excavation_safe: bool,
         retreat_goal: Option<[f32; 3]>,
         fighting: bool,
         route_blocked: bool,
         prefer_refuge: bool,
     ) {
+        self.excavation_safe = excavation_safe;
         let travelling_to_work = self.goal.is_some() && !self.digging;
         self.mine = None;
         self.mine_exact = false;
@@ -215,7 +222,11 @@ impl Gear {
             self.note("Fighting before gathering");
             return;
         }
+        // Reconcile completed crafts before a higher-priority job can keep bypassing them.
+        let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
         if (escaping || self.health_recovery || self.jobs.recovering_losses())
+            && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
+            && self.refuge_near(feet)
             && self.can_secure_refuge(stream, collisions, player)
         {
             if self.sheltered() && self.nourish(stream, player, now) {
@@ -225,30 +236,73 @@ impl Gear {
                 Objective::SecureShelter,
                 "Close the available refuge before further exposure",
             );
-            let destination = self.shelter.as_ref().unwrap().center();
-            let approaching = (feet[0] - destination[0]).hypot(feet[2] - destination[2]) > 0.65
-                || (feet[1] - destination[1]).abs() > 0.3;
             close(player);
-            if approaching
-                && self.recover_ground(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    now,
-                    route_blocked,
-                    true,
-                    Some(destination),
-                )
-            {
-                return;
-            }
             self.securing_refuge = true;
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
         if !escaping && self.nourish(stream, player, now) {
             return;
+        }
+        // A nearby refuge is useful progress even when open ground is unreachable.
+        if !escaping
+            && count(player, sword) > 0
+            && count(player, |id| id.ends_with("_pickaxe")) > 0
+            && count(player, door) > 0
+            && !self.refuge_ready(stream, collisions)
+            && self.waiting_craft.is_none()
+            && player.inventory.ledger().pending_request_count() == 0
+        {
+            self.pursue(
+                Objective::SecureShelter,
+                "Build a local refuge with the available supplies",
+            );
+            close(player);
+            self.build_shelter(stream, collisions, player, feet, now);
+            if self.shelter.is_some() {
+                return;
+            }
+        }
+        // Finish a committed exit before reconsidering the previous refuge.
+        if !escaping
+            && !self.recovery.leaving_site()
+            && self.refuge_ready(stream, collisions)
+            && (self.refuge_near(feet)
+                || (count(player, sword) > 0 && count(player, |id| id.ends_with("_pickaxe")) > 0))
+            && !self.sheltered()
+        {
+            let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
+            if route_blocked && !has_pickaxe {
+                // Excavation toward the refuge needs a pickaxe. Let the
+                // ordinary work-route recovery cut toward open ground first;
+                // gathering resumes once movement is possible.
+                self.clear_fixed_recovery();
+            } else {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Return to the prepared refuge before further work",
+                );
+                close(player);
+                self.securing_refuge = true;
+                let destination = self.shelter.as_ref().unwrap().center();
+                if route_blocked
+                    && self.recover_ground(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        true,
+                        true,
+                        None,
+                        Some(destination),
+                    )
+                {
+                    return;
+                }
+                self.build_shelter(stream, collisions, player, feet, now);
+                return;
+            }
         }
         let travelling = travelling_to_work
             || self.tree.is_some()
@@ -267,6 +321,7 @@ impl Gear {
                 route_blocked,
                 travelling,
                 retreat_goal,
+                None,
             )
         {
             self.pursue(Objective::Escape, "The work route needs a terrain exit");
@@ -290,7 +345,7 @@ impl Gear {
             self.note("Waiting for server inventory confirmation");
             return;
         }
-        if self.settle_craft(player, stream.local_player_runtime_id(), now) {
+        if settling_craft {
             return;
         }
         if !self.jobs.recovering_losses() && self.recover_supplies(stream, player, feet, now) {
@@ -338,6 +393,7 @@ impl Gear {
                 }
             }
         }
+        self.local_table(stream, collisions, feet, now);
         let stock = [
             count(player, log),
             count(player, planks),
@@ -372,7 +428,7 @@ impl Gear {
             self.note("Keeping a sword ready in the hotbar");
             return;
         }
-        let refuge = self.refuge_ready(stream, collisions);
+        let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
         if refuge && (prefer_refuge || self.health_recovery || self.jobs.recovering_losses()) {
             self.pursue(
                 Objective::Rest,
@@ -391,12 +447,30 @@ impl Gear {
         if refuge && self.forage(stream, collisions, player, feet, now, true) {
             return;
         }
+        if !refuge && self.refuge_near(feet) && self.can_secure_refuge(stream, collisions, player) {
+            self.pursue(
+                Objective::SecureShelter,
+                "Close the prepared refuge with the available door",
+            );
+            close(player);
+            self.build_shelter(stream, collisions, player, feet, now);
+            return;
+        }
+        if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
+            return;
+        }
         let wanted = if count(player, sword) == 0 {
             self.pursue(
                 Objective::EquipWeapon,
                 "Keep a weapon before extending the camp",
             );
             "minecraft:wooden_sword"
+        } else if count(player, |id| id.ends_with("_pickaxe")) == 0 {
+            self.pursue(
+                Objective::ImproveTools,
+                "Prepare a pickaxe before stone excavation",
+            );
+            "minecraft:wooden_pickaxe"
         } else if count(player, door) == 0
             && !self
                 .shelter
@@ -414,12 +488,6 @@ impl Gear {
         } else if refuge && count(player, |id| id.ends_with("_shovel")) == 0 {
             self.pursue(Objective::ImproveTools, "Keep a tool for soil excavation");
             "minecraft:wooden_shovel"
-        } else if refuge && count(player, |id| id.ends_with("_pickaxe")) == 0 {
-            self.pursue(
-                Objective::ImproveTools,
-                "Keep a tool for stone and future upgrades",
-            );
-            "minecraft:wooden_pickaxe"
         } else {
             if refuge {
                 self.pursue(
@@ -454,7 +522,7 @@ impl Gear {
         };
         let sticks = count(player, |id| id == "minecraft:stick");
         let tables = count(player, |id| id == "minecraft:crafting_table");
-        // Preserve the minimal first-sword route; stock a reserve only after there is a weapon.
+        // Recipe settlement consumes the supplies reserved by the starter stage.
         let need_sticks = if wanted == "door" {
             0
         } else if wanted == "minecraft:wooden_sword" {
@@ -675,7 +743,7 @@ impl Gear {
                     .iter()
                     .filter(|d| {
                         d.item.identifier.as_deref().is_some_and(log)
-                            && (d.position[0] - point[0]).hypot(d.position[2] - point[2]) < 3.
+                            && (d.position[0] - point[0]).hypot(d.position[2] - point[2]) < 6.
                             && (d.position[1] - point[1]).abs() < 16.
                     })
                     .min_by(|a, b| {
@@ -688,7 +756,7 @@ impl Gear {
                     return;
                 }
                 // Give the server time to announce the drop after removing its block.
-                if until.saturating_sub(now) > Duration::from_secs(17) {
+                if until.saturating_sub(now) > Duration::from_secs(15) {
                     self.goal = Some(point);
                     self.note("Waiting for the harvested wood drop");
                     return;
@@ -717,6 +785,16 @@ impl Gear {
                 "Approaching a nearby tree"
             });
         } else {
+            if let Some((dimension, site)) = self.wood_site {
+                if dimension == stream.current_dimension()
+                    && (site[0] - feet[0]).hypot(site[2] - feet[2]) > 6.
+                {
+                    self.goal = Some(site);
+                    self.note("Travelling toward a confirmed wood collection area");
+                    return;
+                }
+                self.wood_site = None;
+            }
             self.note("Exploring for a reachable tree");
         }
     }

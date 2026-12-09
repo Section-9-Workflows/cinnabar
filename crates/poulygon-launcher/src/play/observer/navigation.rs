@@ -7,7 +7,7 @@ use std::{
 };
 
 type Cell = [i32; 3];
-const RADIUS: i32 = 16;
+pub(super) const RADIUS: i32 = 16;
 pub(super) const MAX_DROP: f32 = 2.;
 const MAX_NODES: usize = 2048;
 const MEMORY_CELLS: usize = 8192;
@@ -322,7 +322,6 @@ impl Navigator {
         if !self.route.is_empty() || now < self.retry_at {
             return;
         }
-        let goal = goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g));
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
             let Some(start) = standing(world, feet[0], feet[2], feet[1]) else {
@@ -351,7 +350,12 @@ impl Navigator {
                 return;
             }
             self.destination = goal;
-            let mut search = Search::new(start, goal, interaction, yaw);
+            // Keep the requested destination stable while following a remembered intermediate step.
+            let local_goal = goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g));
+            if local_goal != goal {
+                tracing::info!(requested = ?goal, waypoint = ?local_goal, "Following remembered route step");
+            }
+            let mut search = Search::new(start, local_goal, interaction, yaw);
             // Grid jumps need a centred launch point inside the cleared headroom.
             if let Some(center) = standing(
                 world,
@@ -417,7 +421,7 @@ impl Navigator {
                         .filter(|(p, _)| (p[1] - point[1]).abs() < 8.)
                         .map(|(p, n)| (16. - horizontal(*p, point)).max(0.) * (*n as f32))
                         .sum::<f32>();
-                if range >= 2. && exploration > search.detour_score {
+                if range >= 0.8 && exploration > search.detour_score {
                     search.detour = index;
                     search.detour_score = exploration;
                 }
@@ -457,15 +461,13 @@ impl Navigator {
                     continue;
                 }
                 let key = cell(next);
-                if self.blocked.contains_key(&key) || self.routes_memory.forbidden(point, next) {
-                    continue;
-                }
                 if self.require_return && passage(world, next, point).is_none() {
                     continue;
                 }
                 let Some(jump) = passage(world, point, next) else {
                     continue;
                 };
+                let drop = (point[1] - next[1]).max(0.);
                 let visits = self.visits.get(&key).map_or(0, |(n, _)| (*n).min(10));
                 let hazard = self
                     .danger
@@ -476,8 +478,14 @@ impl Navigator {
                 let cost = cost
                     + 10
                     + u32::from(jump) * 8
+                    // Prefer level or one-block drops; a two-block descent is
+                    // still legal but costs enough to choose a shallower path.
+                    + if drop > 1.0 { (drop * 4.).ceil() as u32 } else { 0 }
                     + if goal.is_none() { visits * 4 } else { 0 }
-                    + hazard;
+                    + hazard
+                    // Failed attempts prefer a detour, but do not erase a physically valid exit.
+                    + if self.blocked.contains_key(&key) { 80 } else { 0 }
+                    + if self.routes_memory.forbidden(point, next) { 120 } else { 0 };
                 if search
                     .seen
                     .get(&key)

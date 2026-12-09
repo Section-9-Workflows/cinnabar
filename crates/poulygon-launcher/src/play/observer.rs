@@ -22,6 +22,9 @@ pub struct Observer {
     work_target: Option<[i32; 3]>,
     recovering: bool,
     survival: survival::Survival,
+    response: Option<survival::Response>,
+    pub excavation_safe: bool,
+    recovery_action: bool,
     pub(super) escaping: bool,
     pub(super) engaging: bool,
     pub(super) in_melee: bool,
@@ -61,6 +64,9 @@ impl Observer {
             work_target: None,
             recovering: false,
             survival: Default::default(),
+            response: None,
+            excavation_safe: false,
+            recovery_action: false,
             escaping: false,
             engaging: false,
             in_melee: false,
@@ -96,8 +102,10 @@ impl Observer {
         target: Option<[i32; 3]>,
         recovering: bool,
         descending: bool,
+        recovery_action: bool,
     ) {
         self.working = working;
+        self.recovery_action = recovery_action;
         let recovering = recovering && goal.is_some();
         if self.recovering != recovering {
             tracing::info!(
@@ -122,40 +130,30 @@ impl Observer {
         self.work_target = target;
         self.recovering = recovering;
         self.navigation.descend_only = descending;
-        self.navigation.require_return = working && !recovering;
+        // Routine recovery must preserve an exit; immediate threats may require a one-way retreat.
+        let require_return = working && !self.escaping;
+        if self.navigation.require_return != require_return {
+            self.navigation.clear_route();
+            self.waypoint = None;
+        }
+        self.navigation.require_return = require_return;
         if descending {
             self.jump_until = Duration::ZERO;
         }
     }
 
-    pub fn update(
+    /// Refresh survival decisions before work chooses its actions for this frame.
+    pub fn assess_survival(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
-        input: &mut Input,
         eye: [f32; 3],
         feet: Option<[f32; 3]>,
-        rotation: [f32; 2],
         elapsed: Duration,
-        delta: Duration,
         health: Option<f32>,
-        in_water: bool,
         armed: bool,
         attack_reach: f32,
     ) {
-        self.in_melee = false;
-        self.retreat_goal = None;
-        input.movement = [0.; 2];
-        input.look = [0.; 2];
-        input.buttons = MovementButtons::default();
-        input.sprint = ActionPhase::default();
-        input.sneak = ActionPhase::default();
-        let was_jumping = self.jumping;
-        self.jumping = false;
-        input.jump = ActionPhase {
-            released: was_jumping,
-            ..Default::default()
-        };
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
@@ -164,14 +162,11 @@ impl Observer {
             self.navigation.routes_memory = routes;
             self.survival = Default::default();
         }
-        if elapsed.saturating_sub(self.last_update) > Duration::from_secs(1) {
-            self.navigation.clear_route();
-            self.waypoint = None;
-            self.stalled = Duration::ZERO;
-        }
-        self.last_update = elapsed;
+        self.in_melee = false;
+        self.retreat_goal = None;
+        self.response = None;
+        self.excavation_safe = false;
         let Some(feet) = feet.filter(|p| p.iter().all(|v| v.is_finite())) else {
-            self.status = "Explorer: waiting for player position | O manual".into();
             return;
         };
         let world = sim::PaletteWorld::for_movement(
@@ -198,15 +193,57 @@ impl Observer {
                 squared < (attack_reach - 0.35).max(0.0).powi(2)
             });
         self.in_melee = close_combat;
-        // Finish an escape step unless a weapon can already reach the attacker.
-        let response_allowed = !self.recovering || close_combat;
-        if response_allowed
-            && (self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed))
-        {
+        if self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed) {
             self.navigation.clear_route();
             self.waypoint = None;
         }
         self.escaping = response.is_some();
+        self.excavation_safe = self.survival.can_excavate(stream, &world, feet, elapsed);
+        self.response = response;
+    }
+
+    pub fn update(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        input: &mut Input,
+        eye: [f32; 3],
+        feet: Option<[f32; 3]>,
+        rotation: [f32; 2],
+        elapsed: Duration,
+        delta: Duration,
+        in_water: bool,
+    ) {
+        input.movement = [0.; 2];
+        input.look = [0.; 2];
+        input.buttons = MovementButtons::default();
+        input.sprint = ActionPhase::default();
+        input.sneak = ActionPhase::default();
+        let was_jumping = self.jumping;
+        self.jumping = false;
+        input.jump = ActionPhase {
+            released: was_jumping,
+            ..Default::default()
+        };
+        if elapsed.saturating_sub(self.last_update) > Duration::from_secs(1) {
+            self.navigation.clear_route();
+            self.waypoint = None;
+            self.stalled = Duration::ZERO;
+        }
+        self.last_update = elapsed;
+        let Some(feet) = feet.filter(|p| p.iter().all(|v| v.is_finite())) else {
+            self.status = "Explorer: waiting for player position | O manual".into();
+            return;
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let close_combat = self.in_melee;
+        let response = self.response.take();
+        // Only a checked emergency cut or refuge closure can interrupt retreat.
+        let response_allowed = !self.recovering || !self.recovery_action || close_combat;
         let escape = response.filter(|_| response_allowed);
         self.engaging = escape.as_ref().is_some_and(|r| r.engage.is_some());
         if close_combat && !in_water {
@@ -349,7 +386,10 @@ impl Observer {
             self.stalled = Duration::ZERO;
         }
         if distance > 2.5 {
-            self.block_route(elapsed);
+            // Relocation invalidates the route, not the terrain at its old waypoint.
+            self.navigation.clear_route();
+            self.waypoint = None;
+            self.stalled = Duration::ZERO;
             self.status = "Explorer: recovering route after position change | O manual".into();
             return;
         }
@@ -361,6 +401,7 @@ impl Observer {
         if facing || fleeing || self.work_target.is_none() {
             let airborne_jump = elapsed < self.jump_until;
             let passage = navigation::passage(&world, feet, next);
+            let descending = next[1] < feet[1] - 0.1;
             let descending_step = vertical_motion
                 && feet[1] >= next[1] - 0.1
                 && feet[1] <= next[1] + navigation::MAX_DROP + 0.5;
@@ -389,6 +430,8 @@ impl Observer {
             });
             let speed = if through {
                 1.
+            } else if descending {
+                0.3
             } else {
                 (distance * 2.).clamp(0.3, 1.)
             };
@@ -406,7 +449,7 @@ impl Observer {
                 forward: input.movement[1] > 0.1,
                 backward: input.movement[1] < -0.1,
             };
-            input.sprint.held = fleeing;
+            input.sprint.held = fleeing && !descending;
             action = if self.jumping { "jumping" } else { "walking" };
         }
         if self.stalled >= Duration::from_secs(3) {
