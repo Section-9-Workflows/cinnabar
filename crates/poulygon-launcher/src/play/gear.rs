@@ -212,10 +212,13 @@ impl Gear {
         }
         if in_water {
             self.pursue(Objective::Escape, "Reach dry ground before work");
+            self.last_progress = now;
+            self.recovery.note_water(feet);
             close(player);
             self.note("Swimming to shore before gathering");
             return;
         }
+        self.recovery.check_swim_escape(feet, now);
         if fighting {
             self.pursue(Objective::Defend, "An immediate attacker interrupts work");
             close(player);
@@ -739,7 +742,7 @@ impl Gear {
                         self.recovery.requested = true;
                     }
                     // Move beyond this bank or cliff before choosing another nearby trunk.
-                    self.next_search = now + Duration::from_secs(20);
+                    self.next_search = now + Duration::from_secs(8);
                 }
             }
         }

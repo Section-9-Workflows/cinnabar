@@ -145,22 +145,36 @@ impl Search {
                 }
             }
             self.walked = true;
-            if let Some((point, _)) = self.best.take() {
-                tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), "Recovery chose connected walking terrain");
-                *self = Self {
-                    retry: now + Duration::from_secs(3),
-                    ..Self::default()
-                };
-                return Some(point);
+            // A tiny isolated island (<180 cells) needs an exit OFF the island, not another cell on it.
+            if self.walking.len() >= 180 {
+                if let Some((point, _)) = self.best.take() {
+                    tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), "Recovery chose connected walking terrain");
+                    *self = Self {
+                        retry: now + Duration::from_secs(3),
+                        ..Self::default()
+                    };
+                    return Some(point);
+                }
+            } else {
+                self.best = None;
             }
         }
         // Search a loaded neighbourhood over several frames, without blocking movement ticks.
+        let small_island = self.walking.len() < 180;
         while self.column < 65 * 65 {
             let x = anchor[0] + (self.column % 65) as i32 - 32;
             let z = anchor[2] + (self.column / 65) as i32 - 32;
             self.column += 1;
             for y in anchor[1] - 16..=anchor[1] + 48 {
                 let p = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+                if small_island {
+                    let key = [x, (p[1] * 16.).round() as i32, z];
+                    if self.seen.contains(&key)
+                        || (feet[0] - p[0]).hypot(feet[2] - p[2]) < 10.
+                    {
+                        continue;
+                    }
+                }
                 let score = distance(feet, p) + preferred.map_or(0., |g| distance(g, p) * 0.2);
                 if self.best.is_some_and(|(_, best)| score >= best) || !eligible(p) {
                     continue;

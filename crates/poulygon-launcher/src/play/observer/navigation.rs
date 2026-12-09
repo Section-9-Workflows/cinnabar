@@ -246,6 +246,9 @@ pub struct Navigator {
     pub require_return: bool,
     pub route: VecDeque<[f32; 3]>,
     pub destination: Option<[f32; 3]>,
+    pub pending_crossing: Option<super::swim::WaterCrossing>,
+    avoid_shores: Vec<([f32; 3], Duration)>,
+    next_crossing_search: Duration,
     search: Option<Search>,
     visits: HashMap<Cell, (u32, Duration)>,
     blocked: HashMap<Cell, Duration>,
@@ -264,6 +267,9 @@ impl Navigator {
         self.search = None;
         self.destination = None;
         self.retry_at = Duration::ZERO;
+    }
+    pub fn avoid_shore(&mut self, shore: [f32; 3], until: Duration) {
+        self.avoid_shores.push((shore, until));
     }
     pub fn visit(&mut self, feet: [f32; 3], now: Duration) {
         if let Some(previous) = self.previous {
@@ -382,6 +388,7 @@ impl Navigator {
         let search = self.search.as_mut().unwrap();
         let clock = Instant::now();
         let mut finished = false;
+        let mut reached_goal = false;
         // A slice bounds CPU work, not travel distance; later frames continue the same search.
         for _ in 0..24 {
             let Some(Reverse((_, index))) = search.open.pop() else {
@@ -405,6 +412,7 @@ impl Navigator {
             };
             if reached {
                 search.best = index;
+                reached_goal = true;
                 finished = true;
                 break;
             }
@@ -518,6 +526,39 @@ impl Navigator {
             let detour = search.best == 0 && search.detour != 0;
             if detour {
                 search.best = search.detour;
+            }
+            let exhausted = search.open.is_empty();
+            let best_point = search.nodes[search.best].point;
+            let trapped_island = exhausted
+                && !reached_goal
+                && !self.descend_only
+                && (search.expanded < 180
+                    || search
+                        .goal
+                        .is_some_and(|g| horizontal(best_point, g) > 5.0));
+            if trapped_island && self.pending_crossing.is_none() && now >= self.next_crossing_search
+            {
+                self.next_crossing_search = now + Duration::from_secs(3);
+                self.avoid_shores.retain(|(_, until)| *until > now);
+                let points: Vec<[f32; 3]> = search.nodes.iter().map(|n| n.point).collect();
+                if let Some(crossing) = super::swim::find_water_crossing(
+                    world,
+                    &points,
+                    &search.seen,
+                    feet,
+                    search.goal,
+                    &self.avoid_shores,
+                    now,
+                ) {
+                    tracing::info!(
+                        expanded = search.expanded,
+                        launch = ?crossing.launch,
+                        water = ?crossing.water_step,
+                        shore = ?crossing.shore,
+                        "Observer planned water crossing off trapped shore"
+                    );
+                    self.pending_crossing = Some(crossing);
+                }
             }
             self.route = search.route();
             tracing::info!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");

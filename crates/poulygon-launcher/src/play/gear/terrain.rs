@@ -196,7 +196,7 @@ pub fn tree(
             if best.is_some_and(|(_, s)| h2 >= s) {
                 continue;
             }
-            for y in -10_i32..=16 {
+            for y in -12_i32..=20 {
                 let score = h2 + y * y * 4;
                 if best.is_some_and(|(_, s)| score >= s) {
                     continue;
@@ -304,7 +304,19 @@ pub fn placement(
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
         let destination = [base[0] + dx, base[1], base[2] + dz];
         let ground = [destination[0], destination[1] - 1, destination[2]];
-        if world.is_air(destination) != Ok(true) {
+        let replaceable = world.is_air(destination) == Ok(true)
+            || identifier(stream, collisions, destination).is_some_and(|id| {
+                matches!(
+                    id,
+                    "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:leaf_litter"
+                        | "minecraft:deadbush"
+                        | "minecraft:snow_layer"
+                )
+            });
+        if !replaceable {
             continue;
         }
         let Ok(sample) = world.block_physics(ground) else {

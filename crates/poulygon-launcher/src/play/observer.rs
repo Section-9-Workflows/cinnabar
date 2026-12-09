@@ -17,6 +17,7 @@ pub struct Observer {
     working: bool,
     swim: swim::Swim,
     swimming: bool,
+    crossing: Option<swim::WaterCrossing>,
     pub status: String,
     pub target: Option<i64>,
     work_target: Option<[i32; 3]>,
@@ -60,6 +61,7 @@ impl Observer {
             working: false,
             swim: Default::default(),
             swimming: false,
+            crossing: None,
             status: String::new(),
             target: None,
             work_target: None,
@@ -120,10 +122,11 @@ impl Observer {
             (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[2] - b[2]) > 1. || (a[1] - b[1]).abs() > 1.,
             (a, b) => a != b,
         };
-        if changed
-            || self.work_target != target
-            || self.recovering != recovering
-            || self.navigation.descend_only != descending
+        if self.crossing.is_none()
+            && (changed
+                || self.work_target != target
+                || self.recovering != recovering
+                || self.navigation.descend_only != descending)
         {
             self.navigation.clear_route();
             self.waypoint = None;
@@ -160,6 +163,7 @@ impl Observer {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
+            self.crossing = None;
             let routes = std::mem::take(&mut self.navigation.routes_memory);
             self.navigation = Default::default();
             self.navigation.routes_memory = routes;
@@ -320,15 +324,95 @@ impl Observer {
                 self.swim = Default::default();
             }
             self.swimming = true;
+            if let Some(c) = &mut self.crossing {
+                c.entered_water = true;
+                if elapsed.saturating_sub(c.started_at) > Duration::from_secs(50) {
+                    let shore = c.shore;
+                    self.crossing = None;
+                    self.navigation
+                        .avoid_shore(shore, elapsed + Duration::from_secs(90));
+                }
+            }
             self.status = self
                 .swim
-                .update(&world, feet, eye, rotation, input, elapsed, delta)
+                .update(
+                    &world,
+                    feet,
+                    eye,
+                    rotation,
+                    input,
+                    elapsed,
+                    delta,
+                    self.crossing.as_ref(),
+                )
                 .into();
             return;
         }
         if self.swimming {
             self.navigation.clear_route();
             self.swimming = false;
+            if let Some(c) = self.crossing {
+                let away = (feet[0] - c.avoid_origin[0]).hypot(feet[2] - c.avoid_origin[2]);
+                if away >= 6.5 {
+                    tracing::info!(?feet, shore = ?c.shore, away, "Observer completed water crossing onto new shore");
+                    self.crossing = None;
+                } else if c.entered_water {
+                    tracing::info!(?feet, shore = ?c.shore, away, "Observer climbed back onto departure shore; retrying another crossing");
+                    self.crossing = None;
+                    self.navigation
+                        .avoid_shore(c.shore, elapsed + Duration::from_secs(90));
+                }
+            }
+        }
+        if self.engaging || self.navigation.descend_only {
+            self.crossing = None;
+            self.navigation.pending_crossing = None;
+        } else if self.crossing.is_none() {
+            if let Some(c) = self.navigation.pending_crossing.take() {
+                self.crossing = Some(c);
+                self.navigation.clear_route();
+                self.waypoint = None;
+            }
+        }
+        if let Some(c) = self.crossing {
+            if elapsed.saturating_sub(c.started_at) > Duration::from_secs(20) {
+                tracing::info!(launch = ?c.launch, shore = ?c.shore, "Water crossing launch timed out; choosing another shore");
+                self.crossing = None;
+                self.navigation
+                    .avoid_shore(c.shore, elapsed + Duration::from_secs(90));
+                self.navigation.clear_route();
+                self.waypoint = None;
+            } else if (feet[0] - c.launch[0]).hypot(feet[2] - c.launch[2]) < 0.55
+                && (feet[1] - c.launch[1]).abs() < 1.0
+            {
+                // At the checked shoreline launch: step directly into open water toward the opposite shore.
+                steer(input, rotation, eye, [c.water_step[0], eye[1], c.water_step[2]], delta);
+                let yaw = (-(c.water_step[0] - feet[0]))
+                    .atan2(c.water_step[2] - feet[2])
+                    .to_degrees();
+                let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+                input.movement = [sin, cos];
+                input.buttons = MovementButtons {
+                    right: sin > 0.1,
+                    left: sin < -0.1,
+                    forward: cos > 0.1,
+                    backward: cos < -0.1,
+                };
+                if (c.water_step[1] > feet[1] + 0.05 || (elapsed.as_millis() / 900) % 2 == 0)
+                    && elapsed >= self.jump_again
+                {
+                    self.jump_until = elapsed + Duration::from_millis(450);
+                    self.jump_again = elapsed + Duration::from_millis(900);
+                }
+                self.jumping = elapsed < self.jump_until;
+                input.jump = ActionPhase {
+                    pressed: self.jumping && !was_jumping,
+                    held: self.jumping,
+                    released: !self.jumping && was_jumping,
+                };
+                self.status = "Explorer: stepping into water to cross to opposite shore | O manual".into();
+                return;
+            }
         }
         let vertical_motion = self
             .last_feet
@@ -362,9 +446,9 @@ impl Observer {
             self.next_target = elapsed + Duration::from_secs(40);
         }
         let target = players.iter().find(|a| Some(a.unique_id) == self.target);
-        let goal = escape
-            .as_ref()
-            .map(|e| e.goal)
+        let crossing_launch = self.crossing.map(|c| c.launch);
+        let goal = crossing_launch
+            .or_else(|| escape.as_ref().map(|e| e.goal))
             .or(self.work_goal)
             .or_else(|| target.map(|a| a.position));
         let name = target
@@ -382,7 +466,9 @@ impl Observer {
                 self.navigation.clear_route();
             }
         }
-        if let Some(goal) = goal.filter(|_| escape.is_none() && self.work_target.is_none()) {
+        if let Some(goal) =
+            goal.filter(|_| escape.is_none() && self.work_target.is_none() && crossing_launch.is_none())
+        {
             let distance = (goal[0] - eye[0]).hypot(goal[2] - eye[2]);
             let arrival = if self.recovering {
                 ARRIVAL_DISTANCE
@@ -417,7 +503,8 @@ impl Observer {
             &world,
             feet,
             goal,
-            self.work_target.filter(|_| escape.is_none()),
+            self.work_target
+                .filter(|_| escape.is_none() && crossing_launch.is_none()),
             rotation[1],
             elapsed,
         );

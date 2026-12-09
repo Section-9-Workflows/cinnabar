@@ -22,11 +22,35 @@ pub(super) struct Recovery {
     clearing: bool,
     search: destination::Search,
     rejected_destinations: Vec<([f32; 3], Duration)>,
+    water_entry: Option<[f32; 3]>,
 }
 
 impl Recovery {
     pub(super) fn leaving_site(&self) -> bool {
         self.requested || self.active.as_ref().is_some_and(|escape| !escape.fixed)
+    }
+
+    pub(super) fn note_water(&mut self, feet: [f32; 3]) {
+        self.water_entry.get_or_insert(feet);
+    }
+
+    pub(super) fn check_swim_escape(&mut self, feet: [f32; 3], now: Duration) {
+        let Some(entry) = self.water_entry.take() else {
+            return;
+        };
+        if (feet[0] - entry[0]).hypot(feet[2] - entry[2]) >= 6.5 {
+            if self.active.as_ref().is_some_and(|e| !e.fixed) {
+                tracing::info!(?feet, ?entry, "Swim reached a new shore; clearing terrain recovery");
+                self.active = None;
+                self.step = None;
+                self.clearing = false;
+                self.rejection = None;
+                self.visited.clear();
+                self.new_ground_at = now;
+                self.moved_at = now;
+                self.position = Some(feet);
+            }
+        }
     }
 
     pub(super) fn reconsider(&mut self, now: Duration) {
@@ -64,6 +88,28 @@ fn clearable(id: &str) -> bool {
     terrain::natural_solid(id)
         || matches!(id, "minecraft:leaf_litter" | "minecraft:vine")
         || (id.starts_with("minecraft:") && id.ends_with("_leaves"))
+}
+
+fn soft_clearable(id: &str) -> bool {
+    (id.starts_with("minecraft:") && id.ends_with("_leaves"))
+        || matches!(
+            id,
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:grass"
+                | "minecraft:coarse_dirt"
+                | "minecraft:podzol"
+                | "minecraft:rooted_dirt"
+                | "minecraft:sand"
+                | "minecraft:red_sand"
+                | "minecraft:gravel"
+                | "minecraft:clay"
+                | "minecraft:mud"
+                | "minecraft:snow"
+                | "minecraft:snow_layer"
+                | "minecraft:leaf_litter"
+                | "minecraft:vine"
+        )
 }
 
 impl Gear {
@@ -117,22 +163,18 @@ impl Gear {
         let on_tree = floor.is_some_and(tree_support);
         let canopy = on_tree || self.recovery.active.as_ref().is_some_and(|e| e.canopy);
         let support = |id: &str| terrain::natural_solid(id) || (canopy && tree_support(id));
-        // A trapped player can clear soft cover, but must not mine slowly under fire.
+        // A trapped player can clear soft cover, must not mine slowly under fire,
+        // and should never chew hard stone bare-handed unless boxed into a tiny pit.
         let excavation_safe = self.excavation_safe;
+        let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
+        let boxed_in = self.recovery.visited.len() <= 4 && route_blocked;
         let diggable = |id: &str| {
-            (clearable(id) || (canopy && tree_support(id)))
-                && (!evading
-                    || (excavation_safe
-                        && (id.ends_with("_leaves")
-                            || matches!(
-                                id,
-                                "minecraft:dirt"
-                                    | "minecraft:grass_block"
-                                    | "minecraft:grass"
-                                    | "minecraft:coarse_dirt"
-                                    | "minecraft:leaf_litter"
-                                    | "minecraft:vine"
-                            ))))
+            let material_ok = if has_pickaxe || boxed_in {
+                clearable(id) || (canopy && tree_support(id))
+            } else {
+                soft_clearable(id) || (canopy && tree_support(id))
+            };
+            material_ok && (!evading || (excavation_safe && soft_clearable(id)))
         };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
@@ -211,7 +253,7 @@ impl Gear {
         }
         if !escape.fixed
             && escape.destination.is_some()
-            && now.saturating_sub(escape.progress_at) > Duration::from_secs(90)
+            && now.saturating_sub(escape.progress_at) > Duration::from_secs(30)
         {
             let goal = escape.destination.take().unwrap();
             recovery
@@ -451,7 +493,7 @@ impl Gear {
                     rejections.push((rise, x, z, "uphill headroom not clearable"));
                     continue;
                 }
-                recovery.step = Some((step, now + Duration::from_secs(90), base));
+                recovery.step = Some((step, now + Duration::from_secs(25), base));
                 recovery.moved_at = now;
                 tracing::info!(
                     ?step,

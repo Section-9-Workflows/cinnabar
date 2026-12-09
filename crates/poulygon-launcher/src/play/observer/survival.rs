@@ -215,7 +215,7 @@ impl Survival {
                     && exposed(world, feet, actor)
                     && (actor.position[1] - feet[1]).abs() < 16.
                     && (actor.position[0] - feet[0]).hypot(actor.position[2] - feet[2])
-                        < if ranged(actor) { 24. } else { 8. }
+                        < if ranged(actor) { 18. } else { 8. }
             })
     }
 
@@ -269,7 +269,11 @@ impl Survival {
                 *d < if retaliation_target == Some(a.runtime_id) {
                     20.0
                 } else if ranged(a) {
-                    32.0
+                    if now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                        24.0
+                    } else {
+                        18.0
+                    }
                 } else if self.retreat_origin.is_some() {
                     16.0
                 } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
@@ -304,7 +308,7 @@ impl Survival {
             if let Some(origin) = self.retreat_origin {
                 let clear_since = *self.clear_since.get_or_insert(now);
                 let separation = (feet[0] - origin[0]).hypot(feet[2] - origin[2]);
-                if now.saturating_sub(clear_since) < Duration::from_secs(8) || now < self.hurt_until
+                if now.saturating_sub(clear_since) < Duration::from_secs(5) || now < self.hurt_until
                 {
                     // Require sustained cover and no recent damage before resuming supplies.
                     let mut goal = self.goal?;
@@ -350,7 +354,7 @@ impl Survival {
             } else if ranged(actor) {
                 hp >= 12. && close_count <= 1 && distance < 11.
             } else {
-                hp >= 8. && distance < 7.5
+                hp >= 8. && distance < 9.0
             };
         if can_engage {
             let changed = !self.engaging || self.threat != Some(actor.runtime_id);
