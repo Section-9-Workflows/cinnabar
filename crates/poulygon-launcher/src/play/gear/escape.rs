@@ -216,10 +216,10 @@ impl Gear {
             recovery.position = Some(feet);
             recovery.moved_at = now;
         }
-        let circling = now.saturating_sub(recovery.new_ground_at)
-            >= Duration::from_secs(if evading { 6 } else { 30 });
+        let circling = !evading
+            && now.saturating_sub(recovery.new_ground_at) >= Duration::from_secs(30);
         let stalled = now.saturating_sub(recovery.moved_at)
-            >= Duration::from_secs(if evading { 3 } else { 12 });
+            >= Duration::from_secs(if evading { 4 } else { 12 });
         let stationary = stalled && (route_blocked || evading);
         if recovery.active.is_none() && (circling || stationary || recovery.requested) {
             recovery.requested = false;
@@ -232,8 +232,10 @@ impl Gear {
                 progress_at: now,
                 canopy,
             });
-            if let Some(tree) = self.tree.take() {
-                self.rejected.push((tree, now + Duration::from_secs(120)));
+            if !evading {
+                if let Some(tree) = self.tree.take() {
+                    self.rejected.push((tree, now + Duration::from_secs(120)));
+                }
             }
             self.pickup = None;
             tracing::info!(

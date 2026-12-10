@@ -163,7 +163,25 @@ impl Progress {
         if let Ok(camp) = serde_json::from_value(self.data["camp"].clone()) {
             gear.camp = camp;
         }
-        gear.restore_site(&self.data["site"]);
+        if self.data["site"].is_object() {
+            gear.restore_site(&self.data["site"]);
+        } else if let Some(best_shelter) = self.data["shelters"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|s| {
+                s["complete"] == true
+                    && s["mouth"][1].as_i64().is_some_and(|y| y >= 60)
+            })
+            .max_by_key(|s| {
+                let rooms = s["rooms_planned"].as_u64().unwrap_or(0);
+                let dist = s["mouth"][0].as_i64().unwrap_or(0).abs()
+                    + s["mouth"][2].as_i64().unwrap_or(0).abs();
+                (rooms, -dist)
+            })
+        {
+            gear.restore_site(best_shelter);
+        }
         gear.restore_table(&self.data["crafting_table"]);
         gear.remember_loss(&self.data["last_loss"]);
         if self.data["wood_site"].is_object() {

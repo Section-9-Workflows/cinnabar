@@ -293,14 +293,14 @@ impl Survival {
                     20.0
                 } else if ranged(a) {
                     if now < self.hurt_until || self.threat == Some(a.runtime_id) {
-                        24.0
+                        20.0
                     } else {
-                        18.0
+                        14.0
                     }
                 } else if self.retreat_origin.is_some() {
-                    16.0
+                    15.0
                 } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
-                    12.0
+                    10.0
                 } else {
                     9.0
                 }
