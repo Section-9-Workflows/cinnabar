@@ -133,7 +133,6 @@ impl Gear {
             if now.saturating_sub(self.camp.blocked_at.unwrap_or(now))
                 < Duration::from_secs(180)
             {
-                self.note(&reason);
                 // Defer to food, tools or rest instead of parking the player.
                 return false;
             }

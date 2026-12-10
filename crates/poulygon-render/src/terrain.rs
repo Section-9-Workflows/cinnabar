@@ -88,12 +88,12 @@ impl TerrainMesh {
                 let level = f32::from((s & 15).max((s >> 4) & 15)) / 15.0;
                 (0.08 + 0.92 * level) * (1.0 - 0.15 * f32::from((s >> 8) & 7).min(4.0))
             });
-            if !patterned
-                || material
-                    .patches
-                    .iter()
-                    .all(|color| *color == material.average)
-            {
+            // Only subdivide faces whose 2x2 texture quadrants have real visual contrast
+            // (grass sides, crafting tables, furnaces, ores, logs, doors) to preserve VBO budget.
+            let high_contrast = material.patches.iter().any(|patch| {
+                (0..3).any(|c| patch[c].abs_diff(material.average[c]) >= 18)
+            });
+            if !patterned || !high_contrast {
                 surfaces.append(
                     &mut result.quads,
                     points,
