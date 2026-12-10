@@ -169,8 +169,13 @@ impl Gear {
         // or after a prior escape attempt failed without a soft/water exit).
         let excavation_safe = self.excavation_safe;
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
+        let in_ravine = feet[1] < 57.0 && self.shelter.is_none();
         let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
-            || !self.recovery.rejected_destinations.is_empty();
+            || !self.recovery.rejected_destinations.is_empty()
+            || (in_ravine && excavation_safe);
+        if in_ravine && self.recovery.active.is_none() && !evading {
+            self.recovery.requested = true;
+        }
         let diggable = |id: &str| {
             let material_ok = if has_pickaxe || stone_locked {
                 clearable(id) || (canopy && tree_support(id))

@@ -41,16 +41,15 @@ impl Gear {
         if wanted.ends_with("_wool") || wanted == "minecraft:wool" {
             let sheep=stream.authority().remote_actors().filter(|a|super::super::health::prey(a))
                 .filter(|a|matches!(&a.kind,protocol::ActorKind::Entity {identifier} if identifier.as_ref()=="minecraft:sheep"))
-                .filter(|a|(a.position[0]-feet[0]).hypot(a.position[2]-feet[2])<16.)
+                .filter(|a|(a.position[0]-feet[0]).hypot(a.position[2]-feet[2])<32.)
                 .min_by(|a,b|((a.position[0]-feet[0]).hypot(a.position[2]-feet[2])).total_cmp(&((b.position[0]-feet[0]).hypot(b.position[2]-feet[2]))));
             if let Some(a) = sheep {
                 self.hunt_target = Some(a.runtime_id);
                 self.goal = Some(a.position);
+                if super::super::count(player, super::super::sword) > 0 {
+                    select_tool(player, "_sword");
+                }
                 self.note("Gathering wool and food from an unowned sheep");
-            } else {
-                self.jobs
-                    .block("No eligible sheep observed for bed materials");
-                self.note("Bed materials unavailable; retaining the home job");
             }
             return false;
         }

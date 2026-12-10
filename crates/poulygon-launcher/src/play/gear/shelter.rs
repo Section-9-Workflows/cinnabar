@@ -420,14 +420,14 @@ impl Gear {
     pub(super) fn refuge_near(&self, feet: [f32; 3]) -> bool {
         self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
-            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 28.
-                && (feet[1] - center[1]).abs() <= 8.
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 48.
+                && (feet[1] - center[1]).abs() <= 14.
         })
     }
 
-    /// Release a bare, unexpandable legacy refuge that sits far away or deep underground so
-    /// the player stops thrashing toward it and builds a proper surface sanctuary instead.
-    pub(super) fn release_cramped_legacy_refuge(&mut self, feet: [f32; 3], now: Duration) {
+    /// Release only deep underground bare legacy pits (Y < 54) so surface sanctuaries
+    /// are never discarded when the player walks away to gather or hits a temporary cooldown.
+    pub(super) fn release_cramped_legacy_refuge(&mut self, _feet: [f32; 3], now: Duration) {
         if self.camp.rooms > 0 || !self.camp.owned.is_empty() {
             return;
         }
@@ -435,17 +435,14 @@ impl Gear {
             return;
         };
         let center = site.center();
-        let deep_or_blocked = self.camp.blocked.is_some()
-            || (feet[1] - center[1]).abs() > 10.
-            || (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.;
-        if deep_or_blocked {
+        if center[1] < 54.0 {
             let mouth = site.mouth;
             let dimension = site.dimension;
             self.events.push(serde_json::json!({
                 "kind": "shelter_relocating",
                 "dimension": dimension,
                 "mouth": mouth,
-                "reason": "Releasing bare cramped/deep legacy refuge to build an expandable sanctuary"
+                "reason": "Releasing bare deep underground legacy pit to build a surface sanctuary"
             }));
             self.rejected
                 .push((mouth, now + Duration::from_secs(1800)));

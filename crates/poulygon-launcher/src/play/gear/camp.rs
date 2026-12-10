@@ -168,54 +168,43 @@ impl Gear {
         if d_min >= 3 {
             let inner = self.shelter.as_ref().unwrap().cell(2, 0, 0);
             if !terrain::identifier(stream, collisions, inner).is_some_and(super::door) {
-                let id = items(player)
+                let spare_door = items(player)
                     .find(|(_, id, _)| super::door(id))
                     .map(|(_, id, _)| id.to_owned());
-                let Some(id) = id else {
-                    self.ensure_supply(
-                        stream,
-                        collisions,
-                        player,
-                        feet,
-                        now,
-                        "minecraft:oak_door",
-                        1,
-                        &mut Vec::new(),
-                    );
+                if let Some(id) = spare_door {
+                    self.place_owned(stream, collisions, player, inner, feet, &id, now);
                     return true;
-                };
-                self.place_owned(stream, collisions, player, inner, feet, &id, now);
-                return true;
+                }
             }
         }
-        let site = self.shelter.as_ref().unwrap();
-        // Adapt fixture coordinates to whichever sanctuary footprint fit the hillside,
-        // leaving a clear central aisle from the entrance into the chamber.
-        let d_mid = (d_min + 1).min(d_max);
-        let d_far = (d_min + 2).min(d_max);
-        let fixtures = [
-            (site.cell(d_min, 0, a_min), "minecraft:crafting_table"),
-            (site.cell(d_mid, 0, a_min), "minecraft:chest"),
-            (site.cell(d_far, 0, a_min), "minecraft:furnace"),
-            (site.cell(d_min, 0, a_max), "minecraft:torch"),
-            (site.cell(d_max, 0, a_max), "minecraft:torch"),
-        ];
-        for (p, id) in fixtures {
-            if self
-                .camp
-                .owned
-                .iter()
-                .any(|(q, kind)| *q == p && kind == id)
-                && terrain::identifier(stream, collisions, p).is_some_and(|a| {
-                    a == id || (id == "minecraft:furnace" && a == "minecraft:lit_furnace")
-                })
-            {
-                if id == "minecraft:crafting_table" {
-                    self.table = Some(p);
-                    self.table_dimension = Some(stream.current_dimension());
-                }
-                continue;
-            }
+        let (table_pos, fixtures) = {
+            let site = self.shelter.as_ref().unwrap();
+            // Adapt fixture coordinates to whichever sanctuary footprint fit the hillside,
+            // leaving a clear central aisle from the entrance into the chamber.
+            let d_mid = (d_min + 1).min(d_max);
+            let d_far = (d_min + 2).min(d_max);
+            (
+                site.cell(d_min, 0, a_min),
+                [
+                    (site.cell(d_mid, 0, a_min), "minecraft:chest"),
+                    (site.cell(d_far, 0, a_min), "minecraft:furnace"),
+                    (site.cell(d_min, 0, a_max), "minecraft:torch"),
+                    (site.cell(d_max, 0, a_max), "minecraft:torch"),
+                ],
+            )
+        };
+        // Step 1: Install interior workbench first so all upgrades & furnishings craft indoors.
+        let table_ready = self
+            .camp
+            .owned
+            .iter()
+            .any(|(q, kind)| *q == table_pos && kind == "minecraft:crafting_table")
+            && terrain::identifier(stream, collisions, table_pos)
+                == Some("minecraft:crafting_table");
+        if table_ready {
+            self.table = Some(table_pos);
+            self.table_dimension = Some(stream.current_dimension());
+        } else {
             self.camp.stage = self.camp.owned.len();
             if !self.ensure_supply(
                 stream,
@@ -223,22 +212,24 @@ impl Gear {
                 player,
                 feet,
                 now,
-                id,
+                "minecraft:crafting_table",
                 1,
                 &mut Vec::new(),
             ) {
                 return true;
             }
-            self.place_owned(stream, collisions, player, p, feet, id, now);
+            self.place_owned(
+                stream,
+                collisions,
+                player,
+                table_pos,
+                feet,
+                "minecraft:crafting_table",
+                now,
+            );
             return true;
         }
-        if self.build_portal(stream, collisions, player, feet, now) {
-            return true;
-        }
-        if self.manage_stores(stream, collisions, player, feet, now) {
-            return true;
-        }
-        // Upgrade wooden sword & pickaxe to stone once cobblestone is available.
+        // Step 2: Immediately upgrade wooden sword & pickaxe to stone using cobblestone mined from Room 0.
         let cobble = super::count(player, |id| id == "minecraft:cobblestone")
             + self.camp.stored.get("minecraft:cobblestone").copied().unwrap_or(0);
         if cobble >= 3 {
@@ -262,6 +253,48 @@ impl Gear {
                     }
                 }
             }
+        }
+        for (p, id) in fixtures {
+            if self
+                .camp
+                .owned
+                .iter()
+                .any(|(q, kind)| *q == p && kind == id)
+                && terrain::identifier(stream, collisions, p).is_some_and(|a| {
+                    a == id || (id == "minecraft:furnace" && a == "minecraft:lit_furnace")
+                })
+            {
+                continue;
+            }
+            self.camp.stage = self.camp.owned.len();
+            if !self.ensure_supply(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                id,
+                1,
+                &mut Vec::new(),
+            ) {
+                return true;
+            }
+            self.place_owned(stream, collisions, player, p, feet, id, now);
+            return true;
+        }
+        // Step 3: Cook raw meat & deposit spare supplies in the chest so progress survives deaths.
+        if self.cook_food(stream, collisions, player, now) {
+            return true;
+        }
+        if self.manage_stores(stream, collisions, player, feet, now) {
+            return true;
+        }
+        // Step 4: Bind respawn point inside the sanctuary as soon as sheep/wool are observed.
+        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
+            return true;
+        }
+        if self.build_portal(stream, collisions, player, feet, now) {
+            return true;
         }
         for item in [
             "minecraft:stone_sword",
@@ -325,13 +358,7 @@ impl Gear {
             self.forage(stream, collisions, player, feet, now, true);
             return true;
         }
-        if !self.prepare_bed(stream, collisions, player, feet, now)
-            && !self
-                .jobs
-                .active
-                .as_ref()
-                .is_some_and(|j| j.state == "blocked")
-        {
+        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
             return true;
         }
         if self.tend_garden(stream, collisions, player, feet, now) {
@@ -368,28 +395,27 @@ impl Gear {
             return true;
         }
         let candidates: Vec<(i32, i32, i32, i32, i32)> = if index == 0 {
-            // Try progressively smaller and laterally shifted sanctuary footprints so real hills
-            // expand into a vaulted hall, timber chamber, or cozy alcove instead of deadlocking.
+            // Start Room 0 with a compact 3x3x3 starter sanctuary (~29 blocks: fits well within a
+            // single wooden pickaxe's durability and yields cobblestone for stone tools + furnace),
+            // then expand into 5x5x3 vaulted wings on Rooms 1 & 2.
             vec![
-                (4, 8, -2, 2, 3),
-                (4, 8, -3, 1, 3),
-                (4, 8, -1, 3, 3),
-                (4, 8, -4, 0, 3),
-                (4, 8, 0, 4, 3),
-                (3, 6, -1, 1, 3),
-                (3, 6, -2, 0, 3),
-                (3, 6, 0, 2, 3),
                 (3, 5, -1, 1, 3),
                 (3, 5, -2, 0, 3),
                 (3, 5, 0, 2, 3),
+                (3, 6, -1, 1, 3),
+                (3, 6, -2, 0, 3),
+                (3, 6, 0, 2, 3),
                 (2, 4, -1, 1, 2),
                 (2, 4, -2, 0, 2),
                 (2, 4, 0, 2, 2),
+                (4, 8, -2, 2, 3),
+                (4, 8, -3, 1, 3),
+                (4, 8, -1, 3, 3),
             ]
         } else {
-            let offset = if index == 1 { -7 } else { 7 };
+            let offset = if index == 1 { -5 } else { 5 };
             vec![
-                (4, 8, -2 + offset, 2 + offset, 3),
+                (3, 7, -2 + offset, 2 + offset, 3),
                 (3, 6, -1 + offset, 1 + offset, 3),
             ]
         };
@@ -499,7 +525,12 @@ impl Gear {
                     .filter(|id| terrain::natural_solid(id))
                     .map(|id| (*p, id))
             })
-            .min_by_key(|(p, _)| (p[0] - site.mouth[0]).abs() + (p[2] - site.mouth[2]).abs());
+            .min_by_key(|(p, _)| {
+                (
+                    (p[0] - site.mouth[0]).abs() + (p[2] - site.mouth[2]).abs(),
+                    (p[1] - site.mouth[1] - 1).abs(),
+                )
+            });
         if let Some((p, id)) = next {
             select_tool(
                 player,
@@ -573,6 +604,8 @@ impl Gear {
 }
 
 impl Gear {
+    /// Returns `true` when actively working on crafting/placing/registering the bed,
+    /// or `false` when already registered or no wool/sheep are currently available (skipping without blocking).
     fn prepare_bed(
         &mut self,
         stream: &WorldStream,
@@ -582,9 +615,19 @@ impl Gear {
         now: Duration,
     ) -> bool {
         let site = self.shelter.as_ref().unwrap();
-        let (_, d_max, a_min, a_max, _) = site.room_bounds().unwrap_or((4, 8, -2, 2, 3));
+        let (_, d_max, a_min, a_max, _) = site.room_bounds().unwrap_or((3, 5, -1, 1, 3));
         let p = site.cell((d_max - 1).max(2), 0, (a_min + a_max) / 2);
         if terrain::identifier(stream, collisions, p) != Some("minecraft:bed") {
+            let has_bed = super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
+            let has_wool = super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
+            let sheep_near = stream.authority().remote_actors().any(|a| {
+                super::health::prey(a)
+                    && matches!(&a.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")
+                    && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 32.
+            });
+            if !has_bed && !has_wool && !sheep_near {
+                return false;
+            }
             if !self.ensure_supply(
                 stream,
                 collisions,
@@ -595,10 +638,10 @@ impl Gear {
                 1,
                 &mut Vec::new(),
             ) {
-                return false;
+                return true;
             }
             self.place_owned(stream, collisions, player, p, feet, "minecraft:bed", now);
-            return false;
+            return true;
         }
         if stream.authority().personal_spawn().is_some_and(|(d, q)| {
             d == stream.current_dimension()
@@ -607,11 +650,11 @@ impl Gear {
                 && (q[2] - p[2]).abs() <= 1
         }) {
             self.camp.bed_registered = true;
-            return true;
+            return false;
         }
         self.goal = Some(p.map(|v| v as f32 + 0.5));
         self.use_block = Some((p, false));
         self.note("Registering the home bed; waiting for server spawn confirmation");
-        false
+        true
     }
 }

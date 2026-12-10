@@ -97,12 +97,11 @@ impl Progress {
                 .open(directory.join("events.jsonl"))?,
         );
         // Trim any legacy unbounded excavations/routes before starting.
+        let prev_total = data["total_clearances"].as_u64().unwrap_or(0);
+        let mut new_total = None;
         if let Some(excavations) = data["excavations"].as_object_mut() {
             if excavations.len() > MAX_EXCAVATIONS {
-                let total = data["total_clearances"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .max(excavations.len() as u64);
+                new_total = Some(prev_total.max(excavations.len() as u64));
                 let mut entries: Vec<(String, u64)> = excavations
                     .iter()
                     .map(|(k, v)| (k.clone(), v["time"].as_u64().unwrap_or(0)))
@@ -111,8 +110,10 @@ impl Progress {
                 for (old_key, _) in entries.into_iter().skip(MAX_EXCAVATIONS) {
                     excavations.remove(&old_key);
                 }
-                data["total_clearances"] = json!(total);
             }
+        }
+        if let Some(total) = new_total {
+            data["total_clearances"] = json!(total);
         }
         let (saver, rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let save_dir = directory;
