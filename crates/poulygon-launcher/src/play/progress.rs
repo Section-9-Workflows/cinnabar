@@ -444,6 +444,8 @@ impl Progress {
             observer.navigation.routes_memory.terrain_changed(p);
             if purpose.starts_with("Excavating shelter;")
                 || purpose.starts_with("Excavating planned home room;")
+                || purpose.starts_with("Clearing an escape passage")
+                || purpose.starts_with("Digging an escape passage")
             {
                 self.gain(now);
             }

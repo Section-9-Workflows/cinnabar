@@ -165,7 +165,7 @@ fn checked_passage(
             ),
             Vec3::new(
                 f64::from(from[0]) + 0.3,
-                f64::from(from[1]) + 3.05,
+                f64::from(from[1]) + 2.95,
                 f64::from(from[2]) + 0.3,
             ),
         );

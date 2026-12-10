@@ -270,6 +270,7 @@ impl Gear {
         }
         if !escape.fixed
             && escape.destination.is_some()
+            && recovery.step.is_none()
             && now.saturating_sub(escape.progress_at) > Duration::from_secs(30)
         {
             let goal = escape.destination.take().unwrap();
@@ -487,9 +488,7 @@ impl Gear {
                 }
                 // Nearby water does not block every exit; check what each cut would expose.
                 let cuts = (step[1] + 1..=top).map(|y| [step[0], y, step[2]]).chain(
-                    (2..=3)
-                        .filter(|_| rise == 0)
-                        .map(|y| [base[0], base[1] + y, base[2]]),
+                    (rise == 0).then_some([base[0], base[1] + 2, base[2]]),
                 );
                 if !cuts
                     .filter(|p| {
@@ -514,16 +513,15 @@ impl Gear {
                     continue;
                 }
                 if rise == 0
-                    && !(2..=3).all(|y| {
-                        terrain::identifier(stream, collisions, [base[0], base[1] + y, base[2]])
-                            .is_some_and(|id| diggable(id) || id == "minecraft:air")
-                    })
+                    && !terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
+                        .is_some_and(|id| diggable(id) || id == "minecraft:air")
                 {
                     rejections.push((rise, x, z, "uphill headroom not clearable"));
                     continue;
                 }
-                recovery.step = Some((step, now + Duration::from_secs(25), base));
+                recovery.step = Some((step, now + Duration::from_secs(45), base));
                 recovery.moved_at = now;
+                escape.progress_at = now;
                 tracing::info!(
                     ?step,
                     evading,
@@ -579,10 +577,7 @@ impl Gear {
         } else {
             step[1] + 2
         };
-        let headroom = [
-            uphill.then_some([approach[0], approach[1] + 2, approach[2]]),
-            uphill.then_some([approach[0], approach[1] + 3, approach[2]]),
-        ];
+        let headroom = [uphill.then_some([approach[0], approach[1] + 2, approach[2]])];
         for target in headroom
             .into_iter()
             .flatten()
@@ -622,6 +617,7 @@ impl Gear {
             );
             self.mine = Some(target);
             recovery.clearing = true;
+            escape.progress_at = now;
             self.mine_exact = true;
             self.goal = Some(target.map(|v| v as f32 + 0.5));
             self.note(if descending {
@@ -636,6 +632,10 @@ impl Gear {
         if recovery.clearing {
             recovery.clearing = false;
             recovery.moved_at = now;
+            escape.progress_at = now;
+            if let Some((_, until, _)) = &mut recovery.step {
+                *until = (*until).max(now + Duration::from_secs(12));
+            }
             tracing::info!(
                 ?step,
                 "Escape excavation finished; allowing time to walk the cleared passage"
