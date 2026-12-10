@@ -174,8 +174,10 @@ impl Gear {
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
         let in_ravine = feet[1] < 57.0 && self.shelter.is_none();
         let cornered_stalled = route_blocked
-            && now.saturating_sub(self.recovery.moved_at)
-                >= Duration::from_secs(if evading { 3 } else { 8 });
+            && (self.recovery.clearing
+                || self.recovery.step.is_some()
+                || now.saturating_sub(self.recovery.moved_at)
+                    >= Duration::from_secs(if evading { 3 } else { 8 }));
         self.recovery.trapped_stalled = cornered_stalled;
         let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
             || !self.recovery.rejected_destinations.is_empty()
