@@ -162,12 +162,15 @@ impl Gear {
         // or after a prior escape attempt failed without a soft/water exit).
         let excavation_safe = self.excavation_safe;
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
-        let in_ravine = feet[1] < 57.0
-            && !self.in_closed_refuge
-            && self
-                .shelter
-                .as_ref()
-                .is_none_or(|s| (s.mouth[1] as f32) >= 58.0);
+        let sky = stream
+            .solved_light_at([feet[0], feet[1] + 1.0, feet[2]])
+            .map_or(15, |(_, s)| s);
+        let in_ravine = !self.in_closed_refuge
+            && (feet[1] < 57.0 || (feet[1] < 64.0 && sky < 6))
+            && self.shelter.as_ref().is_none_or(|s| {
+                (s.mouth[1] as f32) < 58.0
+                    || (feet[0] - s.mouth[0] as f32).hypot(feet[2] - s.mouth[2] as f32) > 8.0
+            });
         let cornered_stalled = route_blocked
             && (self.recovery.clearing
                 || self.recovery.step.is_some()
@@ -211,8 +214,8 @@ impl Gear {
             recovery.position = Some(feet);
             recovery.moved_at = now;
         }
-        let circling = !evading
-            && now.saturating_sub(recovery.new_ground_at) >= Duration::from_secs(30);
+        let circling = now.saturating_sub(recovery.new_ground_at)
+            >= Duration::from_secs(if evading { 20 } else { 30 });
         let stalled = now.saturating_sub(recovery.moved_at)
             >= Duration::from_secs(if evading { 4 } else { 12 });
         let stationary = stalled && (route_blocked || evading);

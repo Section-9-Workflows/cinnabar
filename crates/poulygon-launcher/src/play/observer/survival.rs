@@ -11,6 +11,8 @@ pub struct Survival {
     goal: Option<[f32; 3]>,
     engaging: bool,
     retreat_origin: Option<[f32; 3]>,
+    retreat_started: Option<Duration>,
+    ignored_threats: Vec<(u64, Duration)>,
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
@@ -170,11 +172,22 @@ fn retreat(
                         (point[1] - feet[1]).max(0.) * 2.
                     };
                     let cave_penalty = (62.0 - point[1]).max(0.) * 3.;
+                    // Penalize cliff edges where stepping off would drop > 3 blocks.
+                    let cliff_edge = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(cx, cz)| {
+                        super::navigation::standing(
+                            world,
+                            point[0] + cx as f32,
+                            point[2] + cz as f32,
+                            point[1],
+                        )
+                        .is_none()
+                    });
                     let score = clearance - initial_safety + f32::from(steps) * 0.25
                         + sky_bias
                         + climb_bonus
                         - cave_penalty
                         - (feet[1] - point[1]).max(0.) * 8.
+                        - if cliff_edge { 14. } else { 0. }
                         - if reversible { 0. } else { 12. };
                     if best.is_none_or(|(_, previous)| score > previous) {
                         best = Some((point, score));
@@ -194,8 +207,8 @@ fn retreat(
             ) else {
                 continue;
             };
-            // Never leap off a drop deeper into a sub-surface ravine while fleeing.
-            if next[1] < 62.0 && point[1] - next[1] > 1.05 {
+            // Never leap off a steep drop while fleeing (prevents fatal cliff/ravine falls).
+            if point[1] - next[1] > 1.1 {
                 continue;
             }
             if super::navigation::passage(world, point, next).is_none() {
@@ -264,6 +277,10 @@ impl Survival {
         self.initialized = true;
         if hurt {
             self.hurt_until = now + Duration::from_secs(12);
+            self.ignored_threats.clear();
+            if self.retreat_origin.is_some() {
+                self.retreat_started = Some(now);
+            }
             tracing::warn!(
                 ?health,
                 armed,
@@ -271,6 +288,7 @@ impl Survival {
                 "Observer took damage; assessing combat response"
             );
         }
+        self.ignored_threats.retain(|(_, until)| *until > now);
         let is_threat = |a: &client_world::ActorSnapshot| {
             !a.life().dead && (hostile(a) || retaliation_target == Some(a.runtime_id))
         };
@@ -289,6 +307,14 @@ impl Survival {
             .filter(|actor| exposed(world, feet, actor))
             .map(|a| (a, (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])))
             .filter(|(a, d)| {
+                // Ignore a previously unreachable threat while it stays well beyond melee danger.
+                !self
+                    .ignored_threats
+                    .iter()
+                    .any(|(id, _)| *id == a.runtime_id)
+                    || *d < 6.0
+            })
+            .filter(|(a, d)| {
                 *d < if retaliation_target == Some(a.runtime_id) {
                     20.0
                 } else if ranged(a) {
@@ -298,7 +324,7 @@ impl Survival {
                         14.0
                     }
                 } else if self.retreat_origin.is_some() {
-                    15.0
+                    11.5
                 } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
                     10.0
                 } else {
@@ -359,6 +385,7 @@ impl Survival {
             self.goal = None;
             self.engaging = false;
             self.retreat_origin = None;
+            self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
             return None;
@@ -385,6 +412,7 @@ impl Survival {
             let changed = !self.engaging || self.threat != Some(actor.runtime_id);
             self.engaging = true;
             self.retreat_origin = None;
+            self.retreat_started = None;
             self.threat = Some(actor.runtime_id);
             self.goal = Some(actor.position);
             if changed {
@@ -401,6 +429,35 @@ impl Survival {
                 changed,
                 engage: self.threat,
             });
+        }
+        // Break dead-end cave/corridor retreat loops: if we have been retreating for >= 15s
+        // without taking any damage and the mob is stuck well outside strike range, ignore it
+        // temporarily so terrain escape or normal gathering can resume.
+        let stalemate_distance = if ranged(actor) { 13.0 } else { 8.5 };
+        if !is_retaliation
+            && !creeper
+            && now >= self.hurt_until
+            && distance >= stalemate_distance
+            && self
+                .retreat_started
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(15))
+        {
+            tracing::info!(
+                actor = actor.runtime_id,
+                kind = ?actor.kind,
+                distance,
+                "Observer ignoring unreachable distant threat after retreat stalemate"
+            );
+            self.ignored_threats
+                .push((actor.runtime_id, now + Duration::from_secs(45)));
+            self.threat = None;
+            self.goal = None;
+            self.engaging = false;
+            self.retreat_origin = None;
+            self.retreat_started = None;
+            self.clear_since = None;
+            self.progress = None;
+            return None;
         }
         let useful_goal = self.goal.is_some_and(|g| {
             let (dx, dz) = (g[0] - feet[0], g[2] - feet[2]);
@@ -425,6 +482,7 @@ impl Survival {
             self.goal_at = now;
             self.progress = Some((feet, now));
             self.retreat_origin.get_or_insert(feet);
+            self.retreat_started.get_or_insert(now);
             tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, armed,
                 goal = ?self.goal, ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
         }

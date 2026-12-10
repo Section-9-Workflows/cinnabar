@@ -311,6 +311,21 @@ impl Shelter {
                             last_block: None,
                             progress_at: now,
                         };
+                        // Keep shelters on sunlit surface hillsides instead of underground caves/ravines.
+                        if mouth[1] < 58 {
+                            continue;
+                        }
+                        let approach_cell = site.cell(-1, 1, 0);
+                        let approach_sky = stream
+                            .solved_light_at([
+                                approach_cell[0] as f32 + 0.5,
+                                approach_cell[1] as f32 + 0.5,
+                                approach_cell[2] as f32 + 0.5,
+                            ])
+                            .map_or(0, |(_, s)| s);
+                        if approach_sky < 10 {
+                            continue;
+                        }
                         // Reject buried interior rock in 2 lookups before scanning all 36 shell blocks.
                         if terrain::identifier(stream, collisions, site.cell(-1, 0, 0))
                             != Some("minecraft:air")
@@ -425,29 +440,30 @@ impl Gear {
         })
     }
 
-    /// Release only deep underground bare legacy pits (Y < 54) so surface sanctuaries
-    /// are never discarded when the player walks away to gather or hits a temporary cooldown.
+    /// Release bare underground legacy pits (Y < 58 with no placed camp fixtures)
+    /// so surface sanctuaries are never blocked by deep ravine holes.
     pub(super) fn release_cramped_legacy_refuge(&mut self, _feet: [f32; 3], now: Duration) {
-        if self.camp.rooms > 0 || !self.camp.owned.is_empty() {
+        if !self.camp.owned.is_empty() {
             return;
         }
         let Some(site) = self.shelter.as_ref() else {
             return;
         };
         let center = site.center();
-        if center[1] < 54.0 {
+        if center[1] < 58.0 {
             let mouth = site.mouth;
             let dimension = site.dimension;
             self.events.push(serde_json::json!({
                 "kind": "shelter_relocating",
                 "dimension": dimension,
                 "mouth": mouth,
-                "reason": "Releasing bare deep underground legacy pit to build a surface sanctuary"
+                "reason": "Releasing bare underground legacy pit to build a sunlit surface sanctuary"
             }));
             self.rejected
                 .push((mouth, now + Duration::from_secs(1800)));
             self.shelter = None;
             self.shelter_search = now;
+            self.camp.rooms = 0;
             self.camp.blocked = None;
             self.camp.blocked_at = None;
         }
