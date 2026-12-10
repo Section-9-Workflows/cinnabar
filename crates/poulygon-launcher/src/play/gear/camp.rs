@@ -238,15 +238,47 @@ impl Gear {
             );
             return true;
         }
-        // Step 2: Immediately upgrade wooden sword & pickaxe to stone using cobblestone mined from Room 0.
+        // Step 2: Upgrade weapon & tools to iron (when smelted) or stone using mined cobblestone.
+        let iron = super::count(player, |id| id == "minecraft:iron_ingot")
+            + self.camp.stored.get("minecraft:iron_ingot").copied().unwrap_or(0);
+        if iron >= 2 {
+            for (tool, req) in [("minecraft:iron_sword", 2), ("minecraft:iron_pickaxe", 3)] {
+                if iron >= req && super::count(player, |id| id == tool) == 0 {
+                    self.pursue(
+                        Objective::ImproveTools,
+                        "Forge iron weapon and pickaxe for stronger combat and mining",
+                    );
+                    if !self.ensure_supply(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        tool,
+                        1,
+                        &mut Vec::new(),
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
         let cobble = super::count(player, |id| id == "minecraft:cobblestone")
             + self.camp.stored.get("minecraft:cobblestone").copied().unwrap_or(0);
         if cobble >= 3 {
-            for tool in ["minecraft:stone_sword", "minecraft:stone_pickaxe"] {
-                if super::count(player, |id| id == tool) == 0 {
+            for tool in [
+                "minecraft:stone_sword",
+                "minecraft:stone_pickaxe",
+                "minecraft:stone_axe",
+            ] {
+                let already_better = (tool == "minecraft:stone_sword"
+                    && super::count(player, |id| id == "minecraft:iron_sword") > 0)
+                    || (tool == "minecraft:stone_pickaxe"
+                        && super::count(player, |id| id == "minecraft:iron_pickaxe") > 0);
+                if !already_better && super::count(player, |id| id == tool) == 0 {
                     self.pursue(
                         Objective::ImproveTools,
-                        "Upgrade to stone weapon and pickaxe for stronger defense and mining",
+                        "Upgrade to stone weapon and tools for stronger defense and gathering",
                     );
                     if !self.ensure_supply(
                         stream,

@@ -186,6 +186,7 @@ pub fn run(
                         observer,
                         gear,
                         players: super::players::Players::new(Arc::clone(&actors)),
+                        hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
                         playing: false,
                         frames_presented: 0,
@@ -612,6 +613,7 @@ struct Game {
     scene: TerrainScene,
     environment: super::environment::Environment,
     players: super::players::Players,
+    hand_palette: super::held::HandPalette,
     position: [f32; 3],
     waypoint: Option<super::waypoint::Waypoint>,
     rotation: [f32; 2],
@@ -870,12 +872,14 @@ impl Game {
             ));
         }
         if !self.life.dead() && !self.ui.chat_focused() {
+            let held_label = selected.map(&held_name);
             super::held::draw(
                 frame,
                 [display.width, display.height],
                 display.height as f32 - 20.,
                 self.movement.swing_progress(),
-                selected.is_some_and(|s| held_name(s).ends_with(" sword")),
+                held_label.as_deref(),
+                self.hand_palette,
             )?;
         }
         self.overlay.prepare(display.width, display.height, &hud)?;

@@ -433,7 +433,8 @@ impl Gear {
             );
         }
         let sword_slot = items(player)
-            .find(|(_, id, _)| sword(id))
+            .filter(|(_, id, _)| sword(id))
+            .max_by_key(|(_, id, _)| tool_tier(id))
             .map(|(slot, _, _)| slot);
         if let Some(slot) = sword_slot.filter(|slot| *slot >= protocol::HOTBAR_SLOT_COUNT) {
             equip(player, slot);
@@ -479,35 +480,25 @@ impl Gear {
         if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;
         }
+        let cobble = count(player, |id| id == "minecraft:cobblestone");
+        let iron = count(player, |id| id == "minecraft:iron_ingot");
         let wanted = if count(player, sword) == 0 {
-            self.pursue(
-                Objective::EquipWeapon,
-                "Keep a weapon before extending the camp",
-            );
-            "minecraft:wooden_sword"
+            self.pursue(Objective::EquipWeapon, "Keep a weapon before extending the camp");
+            if iron >= 2 { "minecraft:iron_sword" } else if cobble >= 2 { "minecraft:stone_sword" } else { "minecraft:wooden_sword" }
         } else if count(player, |id| id.ends_with("_pickaxe")) == 0 {
-            self.pursue(
-                Objective::ImproveTools,
-                "Prepare a pickaxe before stone excavation",
-            );
-            "minecraft:wooden_pickaxe"
+            self.pursue(Objective::ImproveTools, "Prepare a pickaxe before stone excavation");
+            if iron >= 3 { "minecraft:iron_pickaxe" } else if cobble >= 3 { "minecraft:stone_pickaxe" } else { "minecraft:wooden_pickaxe" }
         } else if count(player, door) == 0
-            && !self
-                .shelter
-                .as_ref()
-                .is_some_and(|s| s.has_door(stream, collisions))
+            && !self.shelter.as_ref().is_some_and(|s| s.has_door(stream, collisions))
         {
             self.pursue(Objective::SecureShelter, "A reusable refuge needs a door");
             "door"
         } else if refuge && count(player, |id| id.ends_with("_axe")) == 0 {
-            self.pursue(
-                Objective::ImproveTools,
-                "Food and shelter are available; reduce gathering time",
-            );
-            "minecraft:wooden_axe"
+            self.pursue(Objective::ImproveTools, "Food and shelter are available; reduce gathering time");
+            if cobble >= 3 { "minecraft:stone_axe" } else { "minecraft:wooden_axe" }
         } else if refuge && count(player, |id| id.ends_with("_shovel")) == 0 {
             self.pursue(Objective::ImproveTools, "Keep a tool for soil excavation");
-            "minecraft:wooden_shovel"
+            if cobble >= 1 { "minecraft:stone_shovel" } else { "minecraft:wooden_shovel" }
         } else {
             if refuge {
                 self.pursue(
@@ -545,32 +536,23 @@ impl Gear {
         // Recipe settlement consumes the supplies reserved by the starter stage.
         let need_sticks = if wanted == "door" {
             0
-        } else if wanted == "minecraft:wooden_sword" {
+        } else if wanted.ends_with("_sword") {
             1
         } else {
             2
         };
-        let need_boards = if wanted == "minecraft:wooden_sword" {
-            2 + if sticks < need_sticks { 2 } else { 0 }
-                + if tables == 0 && self.table.is_none() {
-                    4
-                } else {
-                    0
-                }
-        } else if wanted == "door" {
-            6 + if tables == 0 && self.table.is_none() {
-                4
-            } else {
-                0
-            }
+        let table_boards = if tables == 0 && self.table.is_none() { 4 } else { 0 };
+        let stick_boards = if sticks < need_sticks { 2 } else { 0 };
+        let head_boards = if wanted == "door" {
+            6
+        } else if wanted == "minecraft:wooden_sword" {
+            2
+        } else if wanted.starts_with("minecraft:wooden_") {
+            3
         } else {
-            3 + if sticks < need_sticks { 2 } else { 0 }
-                + if tables == 0 && self.table.is_none() {
-                    4
-                } else {
-                    0
-                }
+            0
         };
+        let need_boards = head_boards + stick_boards + table_boards;
         if logs == 0 && boards < need_boards {
             close(player);
             select_tool(player, "_axe");
@@ -827,9 +809,19 @@ impl Gear {
         }
     }
 }
+fn tool_tier(id: &str) -> u8 {
+    if id.contains("netherite_") { 6 }
+    else if id.contains("diamond_") { 5 }
+    else if id.contains("iron_") { 4 }
+    else if id.contains("stone_") { 3 }
+    else if id.contains("golden_") { 2 }
+    else { 1 }
+}
+
 fn select_tool(player: &mut PlayerState, suffix: &str) {
     let slot = items(player)
-        .find(|(_, id, _)| id.ends_with(suffix))
+        .filter(|(_, id, _)| id.ends_with(suffix))
+        .max_by_key(|(_, id, _)| tool_tier(id))
         .map(|(slot, _, _)| slot);
     if let Some(slot) = slot {
         equip(player, slot);

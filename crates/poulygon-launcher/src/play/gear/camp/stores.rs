@@ -252,6 +252,7 @@ impl Gear {
                             .is_some_and(|i| {
                                 super::super::health::safe_food(&i.identifier)
                                     || i.identifier.as_ref() == "minecraft:charcoal"
+                                    || i.identifier.as_ref() == "minecraft:iron_ingot"
                             })
                     })
                 })
