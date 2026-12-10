@@ -420,6 +420,7 @@ impl Gear {
                 score(ar, ax, az).total_cmp(&score(br, bx, bz))
             });
             let mut rejections: Vec<(i32, i32, i32, &'static str)> = Vec::new();
+            let mut clear_level_fallback: Option<[i32; 3]> = None;
             // On a ledge the level and uphill steps all lack a supporting
             // block; a checked downward step is then the only way off.
             let flat_supported = candidates.iter().any(|&(rise, x, z)| {
@@ -484,6 +485,18 @@ impl Gear {
                     continue;
                 }
                 if rise == -1 && !passage.iter().any(|id| id.is_some_and(diggable)) {
+                    if clear_level_fallback.is_none()
+                        && (step[1]..=base[1] + 1).all(|y| {
+                            world.block_physics([step[0], y, step[2]]).is_ok_and(|sample| {
+                                sample.layers.iter().all(|layer| {
+                                    layer.fluid_height_blocks <= 0.
+                                        && !layer.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                                })
+                            })
+                        })
+                    {
+                        clear_level_fallback = Some(step);
+                    }
                     rejections.push((rise, x, z, "level step has no diggable block"));
                     continue;
                 }
@@ -534,6 +547,17 @@ impl Gear {
                     "Cutting escape passage through natural terrain"
                 );
                 break;
+            }
+            if recovery.step.is_none() {
+                if let Some(step) = clear_level_fallback {
+                    recovery.step = Some((step, now + Duration::from_secs(12), base));
+                    recovery.moved_at = now;
+                    escape.progress_at = now;
+                    tracing::info!(
+                        ?step,
+                        "Stepping into adjacent open cell to unblock wall-edge stance"
+                    );
+                }
             }
             if recovery.step.is_none() {
                 let states: Vec<_> = [(0, 1), (1, 0), (0, -1), (-1, 0), (0, 0)]

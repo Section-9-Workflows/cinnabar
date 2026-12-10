@@ -98,6 +98,10 @@ impl Mobs {
             let Some(position) = actor.interpolated_position(1.) else {
                 continue;
             };
+            let dist_sq = (position[0] - eye[0]).powi(2)
+                + (position[1] - eye[1]).powi(2)
+                + (position[2] - eye[2]).powi(2);
+            let detailed = dist_sq <= 36.0 * 36.0;
             let mut total_quads = 0usize;
             if let Some((rig, catalog)) = rig.zip(catalog.as_ref()) {
                 let (sin, cos) = rig.body_yaw.to_radians().sin_cos();
@@ -125,7 +129,7 @@ impl Mobs {
                     let Some(mesh) = mesh_opt.as_ref() else {
                         continue;
                     };
-                    let texture = if !layer.pack {
+                    let texture = if detailed && !layer.pack {
                         self.actors
                             .texture_of_source(layer.source)
                             .and_then(|idx| self.actors.textures().get(idx as usize))

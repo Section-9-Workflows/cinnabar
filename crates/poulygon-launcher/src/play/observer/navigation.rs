@@ -330,7 +330,11 @@ impl Navigator {
         }
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
-            let Some(start) = standing(world, feet[0], feet[2], feet[1]) else {
+            let start = standing(world, feet[0], feet[2], feet[1]).or_else(|| {
+                standing(world, feet[0].floor() + 0.5, feet[2].floor() + 0.5, feet[1])
+                    .filter(|p| (p[1] - feet[1]).abs() < 0.2)
+            });
+            let Some(start) = start else {
                 let floor = [
                     feet[0].floor() as i32,
                     (feet[1] - 0.05).floor() as i32,
@@ -373,7 +377,6 @@ impl Navigator {
                 (p[1] - start[1]).abs() < 0.12
                     && horizontal(*p, start) > 0.05
                     && !self.blocked.contains_key(&cell(*p))
-                    && passage(world, start, *p).is_some()
             }) {
                 search.nodes.push(Node {
                     point: center,
