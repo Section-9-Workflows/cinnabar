@@ -80,6 +80,10 @@ struct Escape {
     best: f32,
     progress_at: Duration,
     canopy: bool,
+    staircasing: bool,
+    stair_dir: Option<(i32, i32)>,
+    best_y: f32,
+    climbed_at: Duration,
 }
 
 fn tree_support(id: &str) -> bool {
@@ -177,10 +181,16 @@ impl Gear {
                 || now.saturating_sub(self.recovery.moved_at)
                     >= Duration::from_secs(if evading { 3 } else { 8 }));
         self.recovery.trapped_stalled = cornered_stalled;
+        let active_staircasing = self
+            .recovery
+            .active
+            .as_ref()
+            .is_some_and(|e| e.staircasing);
         let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
             || !self.recovery.rejected_destinations.is_empty()
             || cornered_stalled
-            || (in_ravine && excavation_safe);
+            || (in_ravine && excavation_safe)
+            || (active_staircasing && excavation_safe);
         if in_ravine && self.recovery.active.is_none() && !evading {
             self.recovery.requested = true;
         }
@@ -229,6 +239,10 @@ impl Gear {
                 best: 0.,
                 progress_at: now,
                 canopy,
+                staircasing: false,
+                stair_dir: None,
+                best_y: feet[1],
+                climbed_at: now,
             });
             if !evading {
                 if let Some(tree) = self.tree.take() {
@@ -316,10 +330,17 @@ impl Gear {
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
             && gap <= destination::distance(escape.origin, goal) + 1.0
             && destination::usable(stream, collisions, feet);
+        let popped_to_surface = !escape.fixed
+            && !on_tree
+            && (escape.staircasing || escape.origin[1] < 60.0)
+            && feet[1] >= 62.0
+            && sky >= 12
+            && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
             escaped_origin
+                || popped_to_surface
                 || ((feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 1.2
                     && (feet[1] - goal[1]).abs() < 0.2
                     && destination::usable(stream, collisions, feet))
@@ -350,16 +371,30 @@ impl Gear {
             escape.best = gap;
             escape.progress_at = now;
         }
+        if feet[1] >= escape.best_y + 0.8 {
+            escape.best_y = feet[1];
+            escape.climbed_at = now;
+            escape.progress_at = now;
+        }
+        if in_ravine
+            && !escape.fixed
+            && !evading
+            && goal[1] > feet[1] + 1.5
+            && now.saturating_sub(escape.climbed_at) >= Duration::from_secs(6)
+        {
+            escape.staircasing = true;
+        }
         self.goal = Some(goal);
         let direction = [goal[0] - feet[0], goal[2] - feet[2]];
         let mut cleared = false;
-        if let Some((step, until, _)) = recovery.step {
+        if let Some((step, until, approach)) = recovery.step {
             let reached = (feet[0] - (step[0] as f32 + 0.5))
                 .hypot(feet[2] - (step[2] as f32 + 0.5))
                 < crate::play::observer::ARRIVAL_DISTANCE
                 && (feet[1] - (step[1] as f32 + 1.)).abs() < 0.1;
             let unreachable = route_blocked && stalled && !self.digging && !recovery.clearing;
             if now > until || reached || unreachable {
+                let climbed_uphill = reached && step[1] >= approach[1];
                 if !reached {
                     recovery
                         .failed_steps
@@ -369,18 +404,31 @@ impl Gear {
                         unreachable,
                         "Terrain escape step failed; choosing another route"
                     );
+                } else if climbed_uphill && goal[1] > feet[1] + 0.5 && sky < 12 {
+                    escape.staircasing = true;
+                    escape.stair_dir = Some((step[0] - approach[0], step[2] - approach[2]));
+                    escape.best_y = escape.best_y.max(feet[1]);
+                    escape.climbed_at = now;
+                    escape.progress_at = now;
                 }
                 recovery.step = None;
                 recovery.clearing = false;
                 recovery.moved_at = now;
-                recovery.retry_at = now + Duration::from_secs(1);
-                cleared = true;
+                if climbed_uphill && escape.staircasing && !evading {
+                    // Chain straight into the next uphill step so navigation never walks back down.
+                    recovery.retry_at = now;
+                } else {
+                    recovery.retry_at = now + Duration::from_secs(1);
+                    cleared = true;
+                }
             }
         }
         recovery.failed_steps.retain(|(_, until)| *until > now);
+        let continue_staircase =
+            escape.staircasing && !escape.fixed && goal[1] > feet[1] + 0.5 && sky < 12 && !evading;
         if recovery.step.is_none()
             && !cleared
-            && (route_blocked || circling || stalled)
+            && (route_blocked || circling || stalled || continue_staircase)
             && now >= recovery.retry_at
         {
             recovery.retry_at = now + Duration::from_millis(if evading { 500 } else { 2000 });
@@ -413,7 +461,19 @@ impl Gear {
             candidates.sort_by(|&(ar, ax, az), &(br, bx, bz)| {
                 let score = |rise: i32, x: i32, z: i32| {
                     let p = [base[0] + x, base[1] + rise + 1, base[2] + z];
+                    let stair_bonus = if continue_staircase {
+                        let up = if rise == 0 { -12. } else { 0. };
+                        let straight = if escape.stair_dir == Some((x, z)) {
+                            -4.
+                        } else {
+                            0.
+                        };
+                        up + straight
+                    } else {
+                        0.
+                    };
                     destination::distance([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5], goal)
+                        + stair_bonus
                         + if recovery.visited.contains(&p) {
                             3.
                         } else {
@@ -444,7 +504,8 @@ impl Gear {
                 // A route to a higher exit must not excavate deeper into the
                 // pit, unless this is a ledge or we are stalled in a tiny pocket.
                 let digs_deeper = goal[1] > feet[1] + 0.5 && landing[1] < feet[1];
-                let not_closer = destination::distance(landing, goal) > gap + 3.5;
+                let not_closer = !(continue_staircase && rise == 0)
+                    && destination::distance(landing, goal) > gap + 3.5;
                 let ledge_descent =
                     (!flat_supported || (feet[1] >= 60.0 && (stalled || circling))) && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {

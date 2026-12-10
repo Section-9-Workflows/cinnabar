@@ -45,7 +45,7 @@ impl Gear {
         player: &mut PlayerState,
         now: Duration,
     ) -> bool {
-        if self.camp.rooms > 0
+        if (self.camp.rooms > 0 && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty()))
             || !self.refuge_ready(stream, collisions)
             || super::count(player, |id| id.ends_with("_pickaxe")) == 0
             || self.camp.blocked.is_some()
@@ -150,7 +150,10 @@ impl Gear {
             Objective::BuildHome,
             "Expand the verified home without opening its enclosure",
         );
-        if self.camp.rooms == 0 {
+        let needs_room = self.camp.rooms == 0
+            || self.shelter.as_ref().is_some_and(|s| s.cavity.is_empty());
+        if needs_room {
+            self.camp.rooms = 0;
             if !self.plan_room(stream, collisions, 0, now) {
                 return self.shelter.is_some();
             }
