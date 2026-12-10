@@ -554,6 +554,7 @@ impl Gear {
             }
         }
         let Some(site) = &mut self.shelter else {
+            super::close(player);
             select_tool(player, "_sword");
             self.note("Exploring for a safe hillside shelter");
             return;
@@ -619,6 +620,7 @@ impl Gear {
                 self.note("Shelter excavation stalled; G pauses or resumes");
                 return;
             }
+            super::close(player);
             select_tool(
                 player,
                 if id.is_some_and(soil) {
@@ -634,6 +636,7 @@ impl Gear {
             return;
         }
         if !inside {
+            super::close(player);
             if has_door && site.door_open(stream, collisions) == Some(false) {
                 // A closed door blocks navigation until the player is close
                 // enough to open it; approach the outside landing first.
@@ -661,6 +664,7 @@ impl Gear {
         self.goal = Some(center);
         // The interior cell leaves the doorway clear for the server's two-block door placement.
         if has_door {
+            super::close(player);
             match site.door_open(stream, collisions) {
                 Some(true) => {
                     self.use_block = Some((site.mouth, false));
@@ -682,7 +686,7 @@ impl Gear {
             self.note("Shelter excavated; crafting an entrance door");
             return;
         };
-        if equip(player, slot) {
+        if equip(player, slot, stream.local_player_runtime_id()) {
             self.use_block = Some((site.cell(0, -1, 0), true));
             self.note("Placing shelter door from inside");
         } else {

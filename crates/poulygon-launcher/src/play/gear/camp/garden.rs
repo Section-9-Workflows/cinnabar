@@ -220,7 +220,7 @@ impl Gear {
                         );
                         return true;
                     };
-                    if equip(player, seed) {
+                    if equip(player, seed, stream.local_player_runtime_id()) {
                         self.goal = Some(ground.map(|v| v as f32 + 0.5));
                         self.use_block = Some((ground, true));
                         self.note("Replanting the food plot");

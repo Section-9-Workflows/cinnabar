@@ -3,7 +3,9 @@ mod camp;
 mod crafting;
 mod escape;
 pub(super) mod health;
+mod hotbar;
 mod memory;
+use hotbar::{close, equip, select_tool, tool_tier};
 mod salvage;
 mod starter;
 pub(super) mod strategy;
@@ -251,7 +253,6 @@ impl Gear {
                 Objective::SecureShelter,
                 "Close the available refuge before further exposure",
             );
-            close(player);
             self.securing_refuge = true;
             self.build_shelter(stream, collisions, player, feet, now);
             return;
@@ -274,7 +275,6 @@ impl Gear {
                 Objective::SecureShelter,
                 "Build a local refuge with the available supplies",
             );
-            close(player);
             self.build_shelter(stream, collisions, player, feet, now);
             if self.shelter.is_some() {
                 return;
@@ -296,7 +296,6 @@ impl Gear {
                 Objective::SecureShelter,
                 "Return to the prepared refuge before further work",
             );
-            close(player);
             self.securing_refuge = true;
             let fixed_dest = has_pickaxe.then(|| self.shelter.as_ref().unwrap().center());
             if (route_blocked || self.recovering())
@@ -433,13 +432,22 @@ impl Gear {
                 "Confirmed survival supplies"
             );
         }
-        let sword_slot = items(player)
-            .filter(|(_, id, _)| sword(id))
-            .max_by_key(|(_, id, _)| tool_tier(id))
-            .map(|(slot, _, _)| slot);
-        if let Some(slot) = sword_slot.filter(|slot| *slot >= protocol::HOTBAR_SLOT_COUNT) {
-            equip(player, slot);
-            self.note("Keeping a sword ready in the hotbar");
+        let backpack_tool = [
+            items(player)
+                .filter(|(_, id, _)| sword(id))
+                .max_by_key(|(_, id, _)| tool_tier(id))
+                .map(|(slot, _, _)| slot),
+            items(player)
+                .filter(|(_, id, _)| id.ends_with("_pickaxe"))
+                .max_by_key(|(_, id, _)| tool_tier(id))
+                .map(|(slot, _, _)| slot),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&slot| slot >= protocol::HOTBAR_SLOT_COUNT);
+        if let Some(slot) = backpack_tool {
+            equip(player, slot, stream.local_player_runtime_id());
+            self.note("Keeping primary weapon and tools ready in the hotbar");
             return;
         }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
@@ -454,7 +462,6 @@ impl Gear {
                 Objective::Rest,
                 "Use the existing refuge during darkness, storms or recovery",
             );
-            close(player);
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
@@ -579,8 +586,8 @@ impl Gear {
             self.craft(player, wanted, now);
             return;
         }
-        player.inventory.ledger_mut().request_personal_close();
         if let Some(table) = self.table {
+            player.inventory.ledger_mut().request_personal_close();
             if terrain::identifier(stream, collisions, table).is_none() {
                 self.goal = Some(table.map(|v| v as f32 + 0.5));
                 self.note("Returning to the remembered crafting table to check its state");
@@ -609,7 +616,7 @@ impl Gear {
         let Some(slot) = slot else {
             return;
         };
-        if !equip(player, slot) {
+        if !equip(player, slot, stream.local_player_runtime_id()) {
             self.next_action = now + Duration::from_millis(200);
             self.note("Moving crafting table into the hotbar");
             return;
@@ -808,50 +815,6 @@ impl Gear {
             self.table = Some([target[0], target[1] + 1, target[2]]);
             self.table_dimension = Some(dimension);
         }
-    }
-}
-fn tool_tier(id: &str) -> u8 {
-    if id.contains("netherite_") { 6 }
-    else if id.contains("diamond_") { 5 }
-    else if id.contains("iron_") { 4 }
-    else if id.contains("stone_") { 3 }
-    else if id.contains("golden_") { 2 }
-    else { 1 }
-}
-
-fn select_tool(player: &mut PlayerState, suffix: &str) {
-    let slot = items(player)
-        .filter(|(_, id, _)| id.ends_with(suffix))
-        .max_by_key(|(_, id, _)| tool_tier(id))
-        .map(|(slot, _, _)| slot);
-    if let Some(slot) = slot {
-        equip(player, slot);
-    }
-}
-
-fn close(player: &mut PlayerState) {
-    player.inventory.ledger_mut().request_personal_close();
-    if player.inventory.ledger().window_kind().is_some() {
-        player.inventory.ledger_mut().request_storage_close();
-    }
-}
-fn equip(player: &mut PlayerState, slot: u8) -> bool {
-    let mode = player.facts.player_game_mode();
-    if slot < protocol::HOTBAR_SLOT_COUNT {
-        let selected = player.inventory.selected_hotbar_slot(mode) == Some(slot);
-        player.inventory.queue_local_hotbar_selection(slot, mode);
-        selected
-    } else {
-        let target = (0..protocol::HOTBAR_SLOT_COUNT)
-            .find(|&s| player.inventory.ledger().backing_stack(s).is_none())
-            .unwrap_or(0);
-        if let Err(error) = player.inventory_commands().begin_windowless_hotbar_swap(
-            inventory::inventory_ledger::InventoryTarget::Player(slot),
-            target,
-        ) {
-            tracing::warn!(?error, "Equipment hotbar swap unavailable");
-        }
-        false
     }
 }
 

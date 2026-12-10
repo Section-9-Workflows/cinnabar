@@ -617,8 +617,7 @@ impl Gear {
         let Some(slot) = slot else {
             return;
         };
-        close(player);
-        if !equip(player, slot) {
+        if !equip(player, slot, stream.local_player_runtime_id()) {
             self.note("Preparing construction item");
             return;
         }

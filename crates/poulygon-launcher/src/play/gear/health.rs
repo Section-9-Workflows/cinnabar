@@ -269,6 +269,12 @@ impl Gear {
                         "Eat carried food to stay healthy and keep regeneration active",
                     );
                 }
+                if slot >= protocol::HOTBAR_SLOT_COUNT {
+                    equip(player, slot, stream.local_player_runtime_id());
+                    self.note("Recovery: moving food into the hotbar");
+                    self.last_progress = now;
+                    return true;
+                }
                 close(player);
                 if player.inventory.ledger().pending_request_count() != 0
                     || player.inventory.ledger().window_kind().is_some()
@@ -276,7 +282,7 @@ impl Gear {
                     self.note("Recovery: preparing food inventory");
                     return true;
                 }
-                if equip(player, slot) {
+                if equip(player, slot, stream.local_player_runtime_id()) {
                     let mode = player.facts.player_game_mode();
                     let usable = player
                         .inventory
