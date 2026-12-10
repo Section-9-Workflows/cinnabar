@@ -1,4 +1,4 @@
-//! First-person hand and sword silhouettes driven by the shared swing clock and player skin.
+//! First-person hand, tools, weapons, torches, food, and blocks driven by the swing clock and player skin.
 use anyhow::Result;
 use poulygon::geometry::{Frame, Quad};
 
@@ -34,7 +34,6 @@ impl HandPalette {
                 255,
             ]
         };
-        // Classic right-arm front lies at u=44..48/64, v=20..32/64 (overlay at v=36..48/64).
         let sleeve = sample(46.0 / 64.0, 21.5 / 64.0);
         let cuff = sample(46.0 / 64.0, 27.5 / 64.0);
         let hand = sample(45.0 / 64.0, 30.0 / 64.0);
@@ -63,6 +62,20 @@ impl Default for HandPalette {
     }
 }
 
+fn tier_colors(name: &str) -> ([u8; 4], [u8; 4], [u8; 4]) {
+    if name.contains("diamond") {
+        ([94, 240, 228, 255], [40, 172, 168, 255], [233, 181, 73, 255])
+    } else if name.contains("netherite") {
+        ([96, 86, 102, 255], [56, 48, 62, 255], [233, 181, 73, 255])
+    } else if name.contains("iron") {
+        ([224, 236, 246, 255], [140, 162, 182, 255], [233, 181, 73, 255])
+    } else if name.contains("stone") {
+        ([166, 170, 174, 255], [108, 112, 118, 255], [182, 146, 78, 255])
+    } else {
+        ([168, 128, 76, 255], [116, 84, 46, 255], [140, 102, 52, 255])
+    }
+}
+
 pub fn draw(
     frame: &mut Frame,
     size: [u32; 2],
@@ -88,25 +101,94 @@ pub fn draw(
     let quad = |points: [[f32; 2]; 4], color| {
         Quad::new(points.map(|[x, y]| point(x, y)), color).map_err(anyhow::Error::msg)
     };
-    let sword_tier = held_item.filter(|name| name.ends_with(" sword"));
-    let quads = if let Some(name) = sword_tier {
-        let (blade_lit, blade_shade, guard) = if name.contains("diamond") {
-            ([94, 240, 228, 255], [40, 172, 168, 255], [233, 181, 73, 255])
-        } else if name.contains("netherite") {
-            ([96, 86, 102, 255], [56, 48, 62, 255], [233, 181, 73, 255])
-        } else if name.contains("iron") {
-            ([224, 236, 246, 255], [140, 162, 182, 255], [233, 181, 73, 255])
-        } else if name.contains("stone") {
-            ([166, 170, 174, 255], [108, 112, 118, 255], [182, 146, 78, 255])
+    let name = held_item.unwrap_or("");
+    let handle = [98, 66, 36, 255];
+    let quads = if name.ends_with(" sword") {
+        let (lit, shade, guard) = tier_colors(name);
+        vec![
+            quad([[-9., 8.], [9., 8.], [9., 65.], [-9., 65.]], handle)?,
+            quad([[-13., 57.], [13., 57.], [13., 70.], [-13., 70.]], guard)?,
+            quad([[-16., -5.], [-16., -202.], [0., -225.], [0., -5.]], lit)?,
+            quad([[0., -5.], [0., -225.], [16., -202.], [16., -5.]], shade)?,
+            quad([[-35., -9.], [35., -9.], [35., 9.], [-35., 9.]], guard)?,
+        ]
+    } else if name.ends_with(" pickaxe") {
+        let (lit, shade, _) = tier_colors(name);
+        vec![
+            quad([[-8., -138.], [8., -138.], [8., 68.], [-8., 68.]], handle)?,
+            quad([[-88., -136.], [-42., -164.], [42., -164.], [88., -136.]], lit)?,
+            quad([[-88., -136.], [-68., -108.], [-36., -138.], [-42., -164.]], shade)?,
+            quad([[88., -136.], [42., -164.], [36., -138.], [68., -108.]], shade)?,
+            quad([[-20., -168.], [20., -168.], [20., -132.], [-20., -132.]], lit)?,
+        ]
+    } else if name.ends_with(" axe") {
+        let (lit, shade, _) = tier_colors(name);
+        vec![
+            quad([[-8., -152.], [8., -152.], [8., 68.], [-8., 68.]], handle)?,
+            quad([[-68., -158.], [16., -162.], [16., -82.], [-56., -92.]], lit)?,
+            quad([[-68., -158.], [-56., -92.], [-34., -102.], [-42., -154.]], shade)?,
+        ]
+    } else if name.ends_with(" shovel") {
+        let (lit, shade, _) = tier_colors(name);
+        vec![
+            quad([[-7., -118.], [7., -118.], [7., 68.], [-7., 68.]], handle)?,
+            quad([[-34., -186.], [0., -202.], [0., -114.], [-30., -124.]], lit)?,
+            quad([[0., -202.], [34., -186.], [30., -124.], [0., -114.]], shade)?,
+        ]
+    } else if name.contains("torch") {
+        vec![
+            quad([[-10., -108.], [10., -108.], [10., 68.], [-10., 68.]], handle)?,
+            quad([[-16., -142.], [16., -142.], [16., -106.], [-16., -106.]], [255, 148, 36, 255])?,
+            quad([[-10., -160.], [10., -160.], [12., -120.], [-12., -120.]], [255, 224, 92, 255])?,
+        ]
+    } else if name.contains("door") {
+        vec![
+            quad([[-48., -148.], [48., -148.], [48., 46.], [-48., 46.]], [156, 114, 62, 255])?,
+            quad([[-36., -134.], [36., -134.], [36., -64.], [-36., -64.]], [78, 56, 32, 255])?,
+            quad([[24., -42.], [36., -42.], [36., -18.], [24., -18.]], [210, 214, 218, 255])?,
+        ]
+    } else if name.contains("beef")
+        || name.contains("pork")
+        || name.contains("mutton")
+        || name.contains("chicken")
+        || name.contains("bread")
+        || name.contains("apple")
+        || name.contains("flesh")
+    {
+        let (outer, inner) = if name.contains("bread") {
+            ([212, 162, 74, 255], [242, 206, 124, 255])
+        } else if name.contains("apple") {
+            ([214, 46, 46, 255], [244, 108, 92, 255])
+        } else if name.contains("cooked") {
+            ([132, 72, 42, 255], [176, 106, 66, 255])
+        } else if name.contains("flesh") {
+            ([122, 142, 62, 255], [166, 98, 68, 255])
         } else {
-            ([168, 128, 76, 255], [116, 84, 46, 255], [140, 102, 52, 255])
+            ([196, 62, 62, 255], [236, 134, 126, 255])
         };
         vec![
-            quad([[-9., 8.], [9., 8.], [9., 65.], [-9., 65.]], [66, 42, 36, 255])?,
-            quad([[-13., 57.], [13., 57.], [13., 70.], [-13., 70.]], guard)?,
-            quad([[-16., -5.], [-16., -202.], [0., -225.], [0., -5.]], blade_lit)?,
-            quad([[0., -5.], [0., -225.], [16., -202.], [16., -5.]], blade_shade)?,
-            quad([[-35., -9.], [35., -9.], [35., 9.], [-35., 9.]], guard)?,
+            quad([[-56., -92.], [52., -112.], [64., -22.], [-44., -6.]], outer)?,
+            quad([[-36., -78.], [34., -90.], [42., -34.], [-28., -24.]], inner)?,
+        ]
+    } else if !name.is_empty() {
+        // Render held blocks/items (crafting table, chest, furnace, planks, cobblestone, logs, dirt) as a 3D isometric cube!
+        let (top, left, right) = if name.contains("crafting") {
+            ([166, 120, 68, 255], [134, 92, 48, 255], [96, 64, 34, 255])
+        } else if name.contains("chest") {
+            ([172, 124, 58, 255], [142, 98, 42, 255], [112, 76, 32, 255])
+        } else if name.contains("furnace") || name.contains("cobble") || name.contains("stone") {
+            ([152, 156, 160, 255], [118, 122, 128, 255], [88, 92, 98, 255])
+        } else if name.contains("log") || name.contains("plank") {
+            ([184, 144, 86, 255], [150, 114, 64, 255], [114, 84, 46, 255])
+        } else if name.contains("dirt") || name.contains("grass") {
+            ([96, 154, 64, 255], [136, 94, 58, 255], [102, 70, 42, 255])
+        } else {
+            ([176, 152, 112, 255], [138, 118, 86, 255], [106, 90, 64, 255])
+        };
+        vec![
+            quad([[0., -136.], [68., -102.], [0., -68.], [-68., -102.]], top)?,
+            quad([[-68., -102.], [0., -68.], [0., 16.], [-68., -18.]], left)?,
+            quad([[0., -68.], [68., -102.], [68., -18.], [0., 16.]], right)?,
         ]
     } else {
         vec![

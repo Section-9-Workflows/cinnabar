@@ -11,6 +11,7 @@ mod observer;
 mod overlay;
 mod players;
 mod progress;
+mod props;
 mod resources;
 mod ui;
 mod waypoint;

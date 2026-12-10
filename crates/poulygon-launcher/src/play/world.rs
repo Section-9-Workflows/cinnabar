@@ -147,7 +147,7 @@ pub fn run(
                     let scene = TerrainScene::new(
                         world.dimension,
                         Palette::from_assets(Arc::clone(&resources.carriers.world))?,
-                        false,
+                        true,
                         192 * 1024 * 1024,
                     );
                     writeln!(
@@ -186,6 +186,7 @@ pub fn run(
                         observer,
                         gear,
                         players: super::players::Players::new(Arc::clone(&actors)),
+                        props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
                         playing: false,
@@ -580,7 +581,7 @@ pub fn run(
                     .map_err(|(error, _)| error)?;
             }
             timings.mark("mesh_and_reports");
-            if !game.draw()? {
+            if !game.draw(&resources.collisions, started.elapsed())? {
                 return Ok(());
             }
             timings.mark("draw");
@@ -613,6 +614,7 @@ struct Game {
     scene: TerrainScene,
     environment: super::environment::Environment,
     players: super::players::Players,
+    props: super::props::Props,
     hand_palette: super::held::HandPalette,
     position: [f32; 3],
     waypoint: Option<super::waypoint::Waypoint>,
@@ -729,7 +731,11 @@ impl Game {
         Ok(())
     }
 
-    fn draw(&mut self) -> Result<bool> {
+    fn draw(
+        &mut self,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        elapsed: Duration,
+    ) -> Result<bool> {
         if self.scene.storage_bytes() == 0 {
             return Ok(true);
         }
@@ -742,29 +748,34 @@ impl Game {
         let display = self.display.as_mut().context("Missing display")?;
         let frame = self.frame.as_mut().context("Missing frame")?;
         let prepare_started = Instant::now();
+        let aspect = display.width as f32 / display.height as f32;
+        let view = camera(self.rotation, aspect);
+        let lighting = self
+            .environment
+            .directional_light(self.stream.current_dimension());
         let terrain_matrix = self.scene.prepare_gpu(
             display,
             frame,
-            camera(self.rotation, display.width as f32 / display.height as f32),
+            view,
             self.position.map(f64::from),
             &self.stream,
         )?;
-        self.players.draw(
+        self.players
+            .draw(frame, &self.stream, self.position, view, lighting)?;
+        let mining = self.movement.mining_target();
+        self.props.draw(
             frame,
             &self.stream,
+            collisions,
             self.position,
-            camera(self.rotation, display.width as f32 / display.height as f32),
-            self.environment
-                .directional_light(self.stream.current_dimension()),
+            view,
+            lighting,
+            elapsed,
+            mining,
+            self.movement.mining_progress().is_some(),
         )?;
-        if let Some((cell, face)) = self.movement.mining_target() {
-            super::held::target(
-                frame,
-                cell,
-                face,
-                self.position,
-                camera(self.rotation, display.width as f32 / display.height as f32),
-            )?;
+        if let Some((cell, face)) = mining {
+            super::held::target(frame, cell, face, self.position, view)?;
         }
         self.environment
             .lighting(display, self.stream.current_dimension());

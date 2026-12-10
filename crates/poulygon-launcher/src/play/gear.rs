@@ -262,6 +262,7 @@ impl Gear {
         }
         // A nearby refuge is useful progress even when open ground is unreachable.
         if !escaping
+            && !self.recovering()
             && count(player, sword) > 0
             && count(player, |id| id.ends_with("_pickaxe")) > 0
             && count(player, door) > 0
