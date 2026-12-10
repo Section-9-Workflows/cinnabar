@@ -1,9 +1,10 @@
 //! Skin-coloured geometry for the native flat-colour renderer.
 use anyhow::Result;
+use assets::RuntimeActorCatalog;
 use chunk_pipeline::WorldStream;
-use poulygon::geometry::{Frame, Quad};
+use poulygon::geometry::{DirectionalLight, Frame, Quad, Triangle};
 use render_model::{ActorRigGeometry, RenderBoneTransform};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 struct Patch {
     points: [[f32; 3]; 3],
@@ -18,21 +19,28 @@ struct Model {
     patches: Vec<Patch>,
 }
 
-#[derive(Default)]
 pub struct Players {
     mobs: super::mobs::Mobs,
     models: HashMap<u64, Model>,
-    quads: Vec<Quad>,
+    tris: Vec<Triangle>,
 }
 
 impl Players {
+    pub fn new(actors: Arc<RuntimeActorCatalog>) -> Self {
+        Self {
+            mobs: super::mobs::Mobs::new(actors),
+            models: HashMap::new(),
+            tris: Vec::new(),
+        }
+    }
+
     pub fn draw(
         &mut self,
         frame: &mut Frame,
         stream: &WorldStream,
         eye: [f32; 3],
         view: [[f32; 4]; 4],
-        light: f32,
+        lighting: DirectionalLight,
     ) -> Result<()> {
         let authority = stream.authority();
         self.models.retain(|id, _| authority.actor(*id).is_some());
@@ -97,7 +105,7 @@ impl Players {
             };
             let origin: [f32; 3] = std::array::from_fn(|i| position[i] - eye[i]);
             let (sin, cos) = rig.body_yaw.to_radians().sin_cos();
-            self.quads.clear();
+            self.tris.clear();
             for patch in &model.patches {
                 let Some(Some(bone)) = bones.get(patch.bone) else {
                     continue;
@@ -123,19 +131,16 @@ impl Players {
                         origin[2] - sin * p[0] - cos * p[2],
                     ]
                 });
-                // Duplicate the last corner: the flat backend accepts triangles as degenerate quads.
-                if let Ok(quad) =
-                    Quad::new([points[0], points[1], points[2], points[2]], patch.color)
-                {
-                    self.quads.push(quad);
+                if let Ok(tri) = Triangle::new(points, patch.color) {
+                    self.tris.push(tri);
                 }
             }
             // Capacity failure drops this avatar, rather than taking down the world renderer.
-            if let Err(error) = frame.append(&self.quads, view) {
+            if let Err(error) = frame.append_triangles(&self.tris, view, Some(lighting)) {
                 tracing::debug!(actor = actor.runtime_id, %error, "Native player exceeds frame capacity");
             }
         }
-        self.mobs.draw(frame, stream, eye, view, light)?;
+        self.mobs.draw(frame, stream, eye, view, lighting)?;
         Ok(())
     }
 

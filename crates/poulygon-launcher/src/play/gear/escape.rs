@@ -579,11 +579,16 @@ impl Gear {
             step[1] + 2
         };
         let headroom = [uphill.then_some([approach[0], approach[1] + 2, approach[2]])];
-        for target in headroom
-            .into_iter()
-            .flatten()
-            .chain((step[1] + 1..=top).rev().map(|y| [step[0], y, step[2]]))
-        {
+        // Clear eye-level blocks first so overhead uphill blocks are never occluded by the block below them.
+        let mut column: Vec<[i32; 3]> = (step[1] + 1..=top)
+            .map(|y| [step[0], y, step[2]])
+            .collect();
+        if uphill {
+            column.sort_by_key(|p| (p[1] - (approach[1] + 1)).abs());
+        } else {
+            column.reverse();
+        }
+        for target in headroom.into_iter().flatten().chain(column) {
             let id = terrain::identifier(stream, collisions, target);
             if id == Some("minecraft:air") {
                 continue;

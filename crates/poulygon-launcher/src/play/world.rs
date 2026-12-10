@@ -32,6 +32,7 @@ pub fn run(
     let mut skin_report = None;
     let mut timings = timing::Timings::new();
     let language = Arc::new(resources.carriers.language);
+    let actors = Arc::new(resources.carriers.actors);
     let started = Instant::now();
     let mut game: Option<Game> = None;
     let mut progress = Some(progress);
@@ -184,7 +185,7 @@ pub fn run(
                         input: None,
                         observer,
                         gear,
-                        players: Default::default(),
+                        players: super::players::Players::new(Arc::clone(&actors)),
                         life: Default::default(),
                         playing: false,
                         frames_presented: 0,
@@ -751,7 +752,8 @@ impl Game {
             &self.stream,
             self.position,
             camera(self.rotation, display.width as f32 / display.height as f32),
-            self.environment.light(self.stream.current_dimension()),
+            self.environment
+                .directional_light(self.stream.current_dimension()),
         )?;
         if let Some((cell, face)) = self.movement.mining_target() {
             super::held::target(

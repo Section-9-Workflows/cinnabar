@@ -93,6 +93,15 @@ impl Environment {
         celestial::lightmap_sky_darken(self.angle(), self.rain, self.thunder)
     }
 
+    pub fn directional_light(&self, dimension: i32) -> poulygon::geometry::DirectionalLight {
+        let light = self.light(dimension);
+        poulygon::geometry::DirectionalLight {
+            ambient: [0.46, 0.50, 0.56].map(|v| v * light),
+            diffuse: [0.68, 0.62, 0.52].map(|v| v * light),
+            direction: celestial::sun_direction(self.angle()),
+        }
+    }
+
     pub fn lighting(&self, display: &mut Display, dimension: i32) {
         #[cfg(target_os = "windows")]
         {
