@@ -551,18 +551,25 @@ impl Observer {
         if facing || fleeing || self.work_target.is_none() {
             let airborne_jump = elapsed < self.jump_until;
             let passage = navigation::passage(&world, feet, next);
+            let corner_recovery = passage.is_none()
+                && navigation::standing(&world, feet[0], feet[2], feet[1]).is_none()
+                && navigation::standing(&world, next[0], next[2], next[1]).is_some()
+                && distance <= 1.6
+                && (next[1] - feet[1]).abs() <= 1.05;
             let descending = next[1] < feet[1] - 0.1;
             let descending_step = vertical_motion
                 && feet[1] >= next[1] - 0.1
                 && feet[1] <= next[1] + navigation::MAX_DROP + 0.5;
             if (self.navigation.descend_only && next[1] > feet[1] + 0.1)
-                || (passage.is_none() && !airborne_jump && !descending_step)
+                || (passage.is_none() && !airborne_jump && !descending_step && !corner_recovery)
             {
                 self.block_route(elapsed);
                 self.status = "Explorer: replanning blocked passage | O manual".into();
                 return;
             }
-            if passage == Some(true) && !self.navigation.descend_only && elapsed >= self.jump_again
+            if (passage == Some(true) || (corner_recovery && next[1] > feet[1] + 0.25))
+                && !self.navigation.descend_only
+                && elapsed >= self.jump_again
             {
                 self.jump_until = elapsed + Duration::from_millis(650);
                 self.jump_again = elapsed + Duration::from_millis(950);
