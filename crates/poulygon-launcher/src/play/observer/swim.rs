@@ -36,7 +36,7 @@ pub(super) fn safe_water_step(
     let bz = wz.floor() as i32;
     let base_y = launch[1].floor() as i32;
     let mut surface_y: Option<f32> = None;
-    for y in (base_y - 3..=base_y).rev() {
+    for y in (base_y - 5..=base_y + 1).rev() {
         let sample = world.block_physics([bx, y, bz]).ok()?;
         if sample.layers.iter().any(|l| {
             l.flags.contains(BlockPhysicsFlags::LAVA)
@@ -191,6 +191,7 @@ pub(super) fn find_water_crossing(
         nodes.iter().map(|p| p[2]).sum::<f32>() * inv,
     ];
     let water_y = launches[0].1[1];
+    let shore_ref_y = water_y.max(62.0);
     // Scan outward for climbable dry banks belonging to a DIFFERENT landmass.
     let clock = std::time::Instant::now();
     let mut best: Option<(WaterCrossing, f32)> = None;
@@ -203,11 +204,11 @@ pub(super) fn find_water_crossing(
         for radius in (8..=48).step_by(3) {
             let sx = (feet[0] + sin * radius as f32).floor() + 0.5;
             let sz = (feet[2] + cos * radius as f32).floor() + 0.5;
-            let Some(shore) = super::navigation::standing(world, sx, sz, water_y + 0.35) else {
+            let Some(shore) = super::navigation::standing(world, sx, sz, shore_ref_y + 0.35) else {
                 continue;
             };
             // Must be climbable directly out of water while holding jump.
-            if shore[1] > water_y + 1.15 || shore[1] < water_y - 1.0 {
+            if shore[1] > shore_ref_y + 1.25 || shore[1] < water_y - 1.0 {
                 continue;
             }
             let key = [

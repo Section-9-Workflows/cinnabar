@@ -23,6 +23,7 @@ pub(super) struct Recovery {
     search: destination::Search,
     rejected_destinations: Vec<([f32; 3], Duration)>,
     water_entry: Option<[f32; 3]>,
+    trapped_stalled: bool,
 }
 
 impl Recovery {
@@ -130,7 +131,9 @@ impl Gear {
 
     pub fn emergency_work(&self) -> bool {
         self.securing_refuge
-            || (self.excavation_safe && self.recovery.active.is_some() && self.mine.is_some())
+            || ((self.excavation_safe || self.recovery.trapped_stalled)
+                && self.recovery.active.is_some()
+                && self.mine.is_some())
     }
 
     pub fn descending(&self) -> bool {
@@ -170,8 +173,13 @@ impl Gear {
         let excavation_safe = self.excavation_safe;
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
         let in_ravine = feet[1] < 57.0 && self.shelter.is_none();
+        let cornered_stalled = route_blocked
+            && now.saturating_sub(self.recovery.moved_at)
+                >= Duration::from_secs(if evading { 3 } else { 8 });
+        self.recovery.trapped_stalled = cornered_stalled;
         let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
             || !self.recovery.rejected_destinations.is_empty()
+            || cornered_stalled
             || (in_ravine && excavation_safe);
         if in_ravine && self.recovery.active.is_none() && !evading {
             self.recovery.requested = true;
@@ -182,7 +190,8 @@ impl Gear {
             } else {
                 soft_clearable(id) || (canopy && tree_support(id))
             };
-            material_ok && (!evading || (excavation_safe && soft_clearable(id)))
+            material_ok
+                && (!evading || cornered_stalled || (excavation_safe && soft_clearable(id)))
         };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
