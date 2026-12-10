@@ -441,7 +441,8 @@ impl Gear {
                 // pit, unless this is a ledge or we are stalled in a tiny pocket.
                 let digs_deeper = goal[1] > feet[1] + 0.5 && landing[1] < feet[1];
                 let not_closer = destination::distance(landing, goal) > gap + 3.5;
-                let ledge_descent = (!flat_supported || stalled || circling) && rise < -1;
+                let ledge_descent =
+                    (!flat_supported || (feet[1] >= 60.0 && (stalled || circling))) && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {
                     rejections.push((rise, x, z, "not closer or would dig deeper"));
                     continue;

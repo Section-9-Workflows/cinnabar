@@ -42,14 +42,16 @@ impl Gear {
             if (feet[1] - center[1]).abs() > 2. || distance > 3. {
                 continue;
             }
-            if (!open && crosses) || (open && !crosses && distance > 1.2) {
+            if (!open && crosses) || (!self.recovering() && open && !crosses && distance > 1.2) {
                 self.mine = None;
                 self.use_block = Some((p, false));
-                self.note(if open {
-                    "Closing the entrance behind us"
-                } else {
-                    "Opening the owned entrance on the work route"
-                });
+                if !self.recovering() {
+                    self.note(if open {
+                        "Closing the entrance behind us"
+                    } else {
+                        "Opening the owned entrance on the work route"
+                    });
+                }
                 return;
             }
         }

@@ -38,14 +38,19 @@ impl super::Movement {
         else {
             return Ok(false);
         };
-        if expected.is_some_and(|p| hit.block_pos != p) || (placement && hit.face != 1) {
+        let hit_is_door = collisions
+            .block_identifier(stream.network_id_mode(), hit.runtime_id)
+            .is_some_and(super::super::gear::door);
+        let matches_expected = expected.is_none_or(|p| {
+            hit.block_pos == p
+                || (!placement
+                    && hit_is_door
+                    && hit.block_pos == [p[0], p[1] + 1, p[2]])
+        });
+        if !matches_expected || (placement && hit.face != 1) {
             return Ok(false);
         }
-        if expected.is_none()
-            && !collisions
-                .block_identifier(stream.network_id_mode(), hit.runtime_id)
-                .is_some_and(super::super::gear::door)
-        {
+        if expected.is_none() && !hit_is_door {
             return Ok(false);
         }
         let Some(wire) = stream.block_network_id(hit.runtime_id) else {

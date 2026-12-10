@@ -329,6 +329,34 @@ pub fn top_face(world: &sim::PaletteWorld<'_>, block: [i32; 3]) -> Option<[f32; 
     ])
 }
 
+/// Returns the center of a block's collision box (falling back to the cell center),
+/// so thin blocks such as open or closed doors are aimed directly at their actual hitbox.
+pub fn block_center(world: &sim::PaletteWorld<'_>, block: [i32; 3]) -> [f32; 3] {
+    use sim::CollisionWorld;
+    let probe = sim::Aabb::new(
+        sim::Vec3::new(
+            block[0] as f64 + 0.001,
+            block[1] as f64 + 0.001,
+            block[2] as f64 + 0.001,
+        ),
+        sim::Vec3::new(
+            block[0] as f64 + 0.999,
+            block[1] as f64 + 0.999,
+            block[2] as f64 + 0.999,
+        ),
+    );
+    if let Ok(boxes) = world.collision_boxes(probe) {
+        if let Some(aabb) = boxes.value.first() {
+            return [
+                ((aabb.min.x + aabb.max.x) * 0.5) as f32,
+                ((aabb.min.y + aabb.max.y) * 0.5) as f32,
+                ((aabb.min.z + aabb.max.z) * 0.5) as f32,
+            ];
+        }
+    }
+    block.map(|v| v as f32 + 0.5)
+}
+
 pub fn placement(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,

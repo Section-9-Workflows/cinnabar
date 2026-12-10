@@ -456,13 +456,15 @@ impl Gear {
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
-        if refuge
-            && count(player, |id| id.ends_with("_pickaxe")) > 0
-            && self.camp_work(stream, collisions, player, feet, now)
-        {
+        let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
+        if refuge && has_pickaxe && self.camp_work(stream, collisions, player, feet, now) {
             return;
         }
-        if refuge && self.forage(stream, collisions, player, feet, now, true) {
+        if refuge
+            && ((armed && has_pickaxe)
+                || (count(player, health::safe_food) == 0 && self.health_recovery))
+            && self.forage(stream, collisions, player, feet, now, true)
+        {
             return;
         }
         if !refuge && self.refuge_near(feet) && self.can_secure_refuge(stream, collisions, player) {
@@ -920,7 +922,7 @@ impl Gear {
             };
             aim
         } else {
-            target.map(|v| v as f32 + 0.5)
+            terrain::block_center(&world, target)
         };
         let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
             .iter()
@@ -941,6 +943,10 @@ impl Gear {
             .flatten()
             .is_some_and(|hit| {
                 hit.block_pos == target
+                    || (self.use_block.is_some_and(|(_, p)| !p)
+                        && hit.block_pos == [target[0], target[1] + 1, target[2]]
+                        && terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(door))
                     || (self.mine.is_some()
                         && !self.mine_exact
                         && terrain::identifier(stream, collisions, hit.block_pos)
