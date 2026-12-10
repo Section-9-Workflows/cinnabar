@@ -578,9 +578,13 @@ impl Gear {
             return;
         }
         let center = site.center();
-        let inside = (feet[0] - center[0]).hypot(feet[2] - center[2]) < 0.65
-            && (feet[1] - center[1]).abs() < 0.3;
         let has_door = site.has_door(stream, collisions);
+        let at_center = (feet[0] - center[0]).hypot(feet[2] - center[2]) < 0.65
+            && (feet[1] - center[1]).abs() < 0.3;
+        let inside = at_center
+            || (has_door
+                && site.door_open(stream, collisions) == Some(false)
+                && site.contains(feet));
         let next = (0..ROOM_DEPTH)
             .flat_map(|depth| [1, 0].map(move |height| (depth, height)))
             .find_map(|(d, h)| {

@@ -155,6 +155,15 @@ impl Gear {
             if !self.plan_room(stream, collisions, 0, now) {
                 return self.shelter.is_some();
             }
+            if !self.in_closed_refuge
+                && self
+                    .shelter
+                    .as_ref()
+                    .is_some_and(|s| s.closed_door(stream, collisions) && !s.contains(feet))
+            {
+                self.build_shelter(stream, collisions, player, feet, now);
+                return true;
+            }
             if self.excavate_room(stream, collisions, player) {
                 return true;
             }

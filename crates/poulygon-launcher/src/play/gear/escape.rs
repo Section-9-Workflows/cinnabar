@@ -116,17 +116,7 @@ fn soft_clearable(id: &str) -> bool {
 
 impl Gear {
     pub fn recovering(&self) -> bool {
-        self.recovery.active.is_some() || self.securing_refuge
-    }
-
-    /// Cancels a fixed shelter recovery without re-arming the open-ground
-    /// escape search, so the caller can switch to gathering tools instead.
-    pub(super) fn clear_fixed_recovery(&mut self) {
-        if self.recovery.active.as_ref().is_some_and(|e| e.fixed) {
-            self.recovery.active = None;
-            self.recovery.step = None;
-            self.recovery.clearing = false;
-        }
+        self.recovery.active.is_some()
     }
 
     pub fn emergency_work(&self) -> bool {
@@ -172,7 +162,12 @@ impl Gear {
         // or after a prior escape attempt failed without a soft/water exit).
         let excavation_safe = self.excavation_safe;
         let has_pickaxe = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
-        let in_ravine = feet[1] < 57.0 && self.shelter.is_none();
+        let in_ravine = feet[1] < 57.0
+            && !self.in_closed_refuge
+            && self
+                .shelter
+                .as_ref()
+                .is_none_or(|s| (s.mouth[1] as f32) >= 58.0);
         let cornered_stalled = route_blocked
             && (self.recovery.clearing
                 || self.recovery.step.is_some()
@@ -306,10 +301,16 @@ impl Gear {
         }
         let goal = escape.destination.unwrap();
         let gap = destination::distance(feet, goal);
+        let recently_rejected = recovery
+            .rejected_destinations
+            .iter()
+            .any(|(q, _)| destination::distance(*q, feet) < 5.0);
         let escaped_origin = !escape.fixed
             && !on_tree
+            && !recently_rejected
             && (escape.origin[1] >= 62.0 || feet[1] >= 62.0)
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
+            && gap <= destination::distance(escape.origin, goal) + 1.0
             && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3

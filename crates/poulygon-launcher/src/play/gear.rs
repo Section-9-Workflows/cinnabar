@@ -235,7 +235,7 @@ impl Gear {
         let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
         self.release_cramped_legacy_refuge(feet, now);
         let armed = count(player, sword) > 0;
-        if (escaping || self.health_recovery || (self.jobs.recovering_losses() && armed))
+        if (escaping || self.health_recovery)
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
             && (if escaping || !armed {
                 self.refuge_immediate(feet)
@@ -280,48 +280,41 @@ impl Gear {
             }
         }
         // Finish a committed exit before reconsidering the previous refuge;
-        // only return to a closed refuge during darkness, recovery, or loss recovery,
+        // only return to a closed refuge during darkness, storms or health recovery,
         // and never interrupt work already running safely inside the closed refuge.
         if !escaping
             && !self.recovery.leaving_site()
             && self.refuge_ready(stream, collisions)
-            && (prefer_refuge || self.health_recovery || self.jobs.recovering_losses())
+            && (prefer_refuge || self.health_recovery)
             && (self.refuge_near(feet)
-                || (count(player, sword) > 0 && count(player, |id| id.ends_with("_pickaxe")) > 0))
+                || (armed && count(player, |id| id.ends_with("_pickaxe")) > 0))
             && !self.in_closed_refuge
         {
             let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
-            if route_blocked && !has_pickaxe {
-                // Excavation toward the refuge needs a pickaxe. Let the
-                // ordinary work-route recovery cut toward open ground first;
-                // gathering resumes once movement is possible.
-                self.clear_fixed_recovery();
-            } else {
-                self.pursue(
-                    Objective::SecureShelter,
-                    "Return to the prepared refuge before further work",
-                );
-                close(player);
-                self.securing_refuge = true;
-                let destination = self.shelter.as_ref().unwrap().center();
-                if route_blocked
-                    && self.recover_ground(
-                        stream,
-                        collisions,
-                        player,
-                        feet,
-                        now,
-                        true,
-                        true,
-                        None,
-                        Some(destination),
-                    )
-                {
-                    return;
-                }
-                self.build_shelter(stream, collisions, player, feet, now);
+            self.pursue(
+                Objective::SecureShelter,
+                "Return to the prepared refuge before further work",
+            );
+            close(player);
+            self.securing_refuge = true;
+            let fixed_dest = has_pickaxe.then(|| self.shelter.as_ref().unwrap().center());
+            if (route_blocked || self.recovering())
+                && self.recover_ground(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked,
+                    true,
+                    None,
+                    fixed_dest,
+                )
+            {
                 return;
             }
+            self.build_shelter(stream, collisions, player, feet, now);
+            return;
         }
         let travelling = travelling_to_work
             || self.tree.is_some()
@@ -448,7 +441,7 @@ impl Gear {
             return;
         }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
-        if refuge && (prefer_refuge || self.health_recovery || self.jobs.recovering_losses()) {
+        if refuge && (prefer_refuge || self.health_recovery) {
             if self.in_closed_refuge
                 && !self.health_recovery
                 && self.excavate_interior_while_sheltered(stream, collisions, player, now)

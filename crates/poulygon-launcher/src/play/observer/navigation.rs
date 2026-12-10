@@ -469,7 +469,7 @@ impl Navigator {
                     continue;
                 }
                 let key = cell(next);
-                if self.require_return && passage(world, next, point).is_none() {
+                if self.require_return && next[1] < 62.0 && passage(world, next, point).is_none() {
                     continue;
                 }
                 let Some(jump) = passage(world, point, next) else {
