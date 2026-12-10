@@ -387,6 +387,9 @@ impl Gear {
         if self.secure_second_exit(stream, collisions, player, feet, now) {
             return true;
         }
+        if self.build_portal(stream, collisions, player, feet, now) {
+            return true;
+        }
         self.pursue(Objective::Rest, "Home rooms and food reserves are ready");
         self.build_shelter(stream, collisions, player, feet, now);
         true
@@ -593,8 +596,10 @@ impl Gear {
         let stand = terrain::stand_beside(stream, collisions, p, feet)
             .unwrap_or_else(|| [p[0] as f32 + 1.5, p[1] as f32, p[2] as f32 + 0.5]);
         let horizontal = (feet[0] - (p[0] as f32 + 0.5)).hypot(feet[2] - (p[2] as f32 + 0.5));
+        let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
+        let stand_dy = (feet[1] - stand[1]).abs();
         self.goal = Some(stand);
-        if horizontal < 0.95 || horizontal > 3.5 {
+        if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
             self.note(&format!(
                 "Stepping into position to place {}",
                 id.trim_start_matches("minecraft:")

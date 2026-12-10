@@ -1,11 +1,94 @@
-//! Distinctive timber-and-stone entrance portal framing for the sanctuary mouth.
-//! Places only into confirmed air cells with solid footing beneath, preserving
-//! existing terrain and any unfamiliar nearby blocks.
+//! Procedural hillside landmark architecture for the sanctuary exterior.
+//!
+//! Each sanctuary derives a deterministic architectural motif from its mouth coordinates
+//! and builds stepped stone-and-timber buttresses, entry courtyards, twin beacon spires,
+//! and a hillside summit cairn using only mined/crafted survival materials.
+//! Every tier is ordered bottom-up and terraced so lower tiers act as walkable scaffolding
+//! for placing higher blocks, strictly into confirmed air cells with verified support.
 use super::*;
 
+#[derive(Clone, Copy)]
+enum Material {
+    Stone,
+    Timber,
+    Accent,
+    Torch,
+}
+
+#[derive(Clone, Copy)]
+enum Motif {
+    TwinSpireZiggurat,
+    WatchtowerArch,
+    SteppedTemple,
+    TimberKeep,
+}
+
+impl Motif {
+    fn from_mouth(mouth: [i32; 3]) -> Self {
+        let hash = (mouth[0].wrapping_mul(73856093))
+            ^ (mouth[1].wrapping_mul(19349663))
+            ^ (mouth[2].wrapping_mul(83492791));
+        match hash.rem_euclid(4) {
+            0 => Self::TwinSpireZiggurat,
+            1 => Self::WatchtowerArch,
+            2 => Self::SteppedTemple,
+            _ => Self::TimberKeep,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::TwinSpireZiggurat => "twin-spire ziggurat facade",
+            Self::WatchtowerArch => "cliffside watchtower & grand arch",
+            Self::SteppedTemple => "stepped mountain temple facade",
+            Self::TimberKeep => "timber-and-stone hillside keep",
+        }
+    }
+}
+
+fn find_hilltop_crest(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    site: &super::super::shelter::Shelter,
+) -> Option<[i32; 3]> {
+    // Anchor deterministically on the highest natural hillside surface block above the sanctuary
+    // so placed cobblestone/timber/torch tiers never shift the summit cairn's base upward.
+    for depth in 1..=4 {
+        for across in [0, -1, 1] {
+            let base = site.cell(depth, 0, across);
+            let mut top_natural = None;
+            for dy in 2..=9 {
+                let p = [base[0], base[1] + dy, base[2]];
+                if terrain::identifier(stream, collisions, p).is_some_and(terrain::natural_solid) {
+                    top_natural = Some(dy);
+                }
+            }
+            let Some(ground_dy) = top_natural else {
+                continue;
+            };
+            let crest = [base[0], base[1] + ground_dy + 1, base[2]];
+            let open_above = (0..=3).all(|h| {
+                terrain::identifier(stream, collisions, [crest[0], crest[1] + h, crest[2]])
+                    .is_some_and(|id| {
+                        id == "minecraft:air"
+                            || id == "minecraft:torch"
+                            || id == "minecraft:cobblestone"
+                            || super::super::planks(id)
+                            || super::super::log(id)
+                    })
+            });
+            if open_above {
+                return Some(crest);
+            }
+        }
+    }
+    None
+}
+
 impl Gear {
-    /// Frame the exterior doorway with cobblestone/plank jambs, an overhead lintel,
-    /// and a welcoming entry torch so the shelter is both well-lit and visually unique.
+    /// Progressively builds a distinctive coordinate-seeded hillside monument around the
+    /// sanctuary entrance and a glowing summit beacon above it. Skips any cell that cannot
+    /// currently be placed cleanly so construction adapts organically to any hillside.
     pub(super) fn build_portal(
         &mut self,
         stream: &WorldStream,
@@ -17,31 +100,162 @@ impl Gear {
         let Some(site) = self.shelter.as_ref() else {
             return false;
         };
-        let jamb_material = super::super::items(player)
+        let stone = super::super::items(player)
             .find(|(_, id, _)| *id == "minecraft:cobblestone")
             .or_else(|| super::super::items(player).find(|(_, id, _)| super::super::planks(id)))
             .map(|(_, id, _)| id.to_owned());
+        let timber = super::super::items(player)
+            .find(|(_, id, _)| super::super::planks(id))
+            .or_else(|| {
+                super::super::items(player).find(|(_, id, _)| *id == "minecraft:cobblestone")
+            })
+            .map(|(_, id, _)| id.to_owned());
+        let accent = super::super::items(player)
+            .find(|(_, id, _)| super::super::log(id))
+            .map(|(_, id, _)| id.to_owned())
+            .or_else(|| timber.clone())
+            .or_else(|| stone.clone());
         let has_torch = super::super::count(player, |id| id == "minecraft:torch") > 0;
+        if stone.is_none() && timber.is_none() && !has_torch {
+            return false;
+        }
 
-        // Flanking stone/plank gateposts at depth -1, across -1 and +1 (bottom then upper),
-        // crowned with entry torches so the sanctuary entrance is lit and recognizable.
-        let targets: [([i32; 3], Option<&str>, bool); 6] = [
-            (site.cell(-1, 0, -1), jamb_material.as_deref(), false),
-            (site.cell(-1, 0, 1), jamb_material.as_deref(), false),
-            (site.cell(-1, 1, -1), jamb_material.as_deref(), false),
-            (site.cell(-1, 1, 1), jamb_material.as_deref(), false),
-            (
-                site.cell(-1, 2, -1),
-                has_torch.then_some("minecraft:torch"),
-                true,
-            ),
-            (
-                site.cell(-1, 2, 1),
-                has_torch.then_some("minecraft:torch"),
-                true,
-            ),
-        ];
-        for (p, item, is_torch) in targets {
+        let motif = Motif::from_mouth(site.mouth);
+        // (depth, height, across, material) in strict bottom-up terraced order.
+        let mut plan: Vec<([i32; 3], Material)> = Vec::with_capacity(48);
+        let mut push_rel = |d: i32, h: i32, a: i32, mat: Material| {
+            plan.push((site.cell(d, h, a), mat));
+        };
+
+        // Phase A: Core monumental doorway gateposts (always built first, visible immediately).
+        for a in [-1, 1] {
+            push_rel(-1, 0, a, Material::Stone);
+            push_rel(-1, 1, a, Material::Timber);
+        }
+
+        // Phase B: Coordinate-seeded architectural signature around the entrance.
+        match motif {
+            Motif::TwinSpireZiggurat => {
+                // Stepped outer buttresses act as climbable stairs up to the twin 4-block spires.
+                for a in [-3, 3] {
+                    push_rel(-1, 0, a, Material::Stone);
+                    push_rel(-2, 0, a, Material::Stone);
+                    push_rel(-2, 1, a, Material::Torch);
+                }
+                for a in [-2, 2] {
+                    push_rel(-1, 0, a, Material::Stone);
+                    push_rel(-1, 1, a, Material::Stone);
+                    push_rel(-2, 0, a, Material::Timber);
+                }
+                // Climb the outer steps to raise the twin inner spires & crown torches.
+                for a in [-1, 1] {
+                    push_rel(-1, 2, a, Material::Accent);
+                    push_rel(-1, 3, a, Material::Stone);
+                    push_rel(-1, 4, a, Material::Torch);
+                }
+                for a in [-2, 2] {
+                    push_rel(-1, 2, a, Material::Timber);
+                    push_rel(-1, 3, a, Material::Torch);
+                }
+                // Forecourt flanking brazier piers.
+                for a in [-2, 2] {
+                    push_rel(-4, 0, a, Material::Stone);
+                    push_rel(-4, 1, a, Material::Accent);
+                    push_rel(-4, 2, a, Material::Torch);
+                }
+            }
+            Motif::WatchtowerArch => {
+                // Right-side spiral-stepped lookout tower (climbable h=0 -> 1 -> 2 -> 3 -> 4).
+                push_rel(-2, 0, 2, Material::Stone);
+                push_rel(-2, 0, 3, Material::Stone);
+                push_rel(-1, 0, 3, Material::Stone);
+                push_rel(-1, 0, 2, Material::Stone);
+                push_rel(-1, 1, 3, Material::Timber);
+                push_rel(-1, 1, 2, Material::Stone);
+                push_rel(-2, 1, 2, Material::Timber);
+                push_rel(-1, 2, 2, Material::Accent);
+                push_rel(-1, 2, 1, Material::Stone);
+                push_rel(-1, 3, 2, Material::Stone);
+                push_rel(-1, 3, 1, Material::Timber);
+                push_rel(-1, 4, 2, Material::Torch);
+                push_rel(-1, 4, 1, Material::Torch);
+                // Left counter-buttress & entry sentinel pier.
+                push_rel(-1, 0, -2, Material::Stone);
+                push_rel(-1, 1, -2, Material::Timber);
+                push_rel(-1, 2, -1, Material::Stone);
+                push_rel(-1, 3, -1, Material::Torch);
+                push_rel(-3, 0, -2, Material::Stone);
+                push_rel(-3, 1, -2, Material::Torch);
+                push_rel(-3, 0, 2, Material::Stone);
+                push_rel(-3, 1, 2, Material::Torch);
+            }
+            Motif::SteppedTemple => {
+                // Wide chevron-banded mountain temple facade tapering inward.
+                for a in [-3, -2, 2, 3] {
+                    push_rel(-1, 0, a, Material::Stone);
+                }
+                for a in [-2, 2] {
+                    push_rel(-1, 1, a, Material::Timber);
+                }
+                for a in [-1, 1] {
+                    push_rel(-1, 2, a, Material::Stone);
+                    push_rel(-1, 3, a, Material::Accent);
+                    push_rel(-1, 4, a, Material::Torch);
+                }
+                for a in [-3, 3] {
+                    push_rel(-1, 1, a, Material::Torch);
+                }
+                // Twin freestanding temple obelisks framing the approach promenade.
+                for a in [-3, 3] {
+                    push_rel(-3, 0, a, Material::Stone);
+                    push_rel(-3, 1, a, Material::Timber);
+                    push_rel(-3, 2, a, Material::Stone);
+                    push_rel(-3, 3, a, Material::Torch);
+                }
+            }
+            Motif::TimberKeep => {
+                // Heavy stone foundation piers with rich timber superstructure & corner cairns.
+                for a in [-2, 2] {
+                    push_rel(-1, 0, a, Material::Stone);
+                    push_rel(-2, 0, a, Material::Stone);
+                    push_rel(-1, 1, a, Material::Accent);
+                    push_rel(-2, 1, a, Material::Timber);
+                    push_rel(-2, 2, a, Material::Torch);
+                }
+                for a in [-1, 1] {
+                    push_rel(-1, 2, a, Material::Timber);
+                    push_rel(-1, 3, a, Material::Accent);
+                    push_rel(-1, 4, a, Material::Torch);
+                }
+                for a in [-3, 3] {
+                    push_rel(-3, 0, a, Material::Stone);
+                    push_rel(-3, 1, a, Material::Accent);
+                    push_rel(-3, 2, a, Material::Torch);
+                }
+            }
+        }
+
+        // Phase C: Summit Beacon Cairn crowning the hillside directly above the sanctuary.
+        if let Some(crest) = find_hilltop_crest(stream, collisions, site) {
+            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                plan.push(([crest[0] + dx, crest[1], crest[2] + dz], Material::Stone));
+            }
+            plan.push((crest, Material::Stone));
+            plan.push(([crest[0], crest[1] + 1, crest[2]], Material::Accent));
+            plan.push(([crest[0], crest[1] + 2, crest[2]], Material::Stone));
+            plan.push(([crest[0], crest[1] + 3, crest[2]], Material::Torch));
+            for (dx, dz) in [(-1, 0), (1, 0)] {
+                plan.push(([crest[0] + dx, crest[1] + 1, crest[2] + dz], Material::Torch));
+            }
+        }
+
+        for (p, mat) in plan {
+            let item = match mat {
+                Material::Stone => stone.as_deref(),
+                Material::Timber => timber.as_deref(),
+                Material::Accent => accent.as_deref(),
+                Material::Torch => has_torch.then_some("minecraft:torch"),
+            };
             let Some(item) = item else {
                 continue;
             };
@@ -57,11 +271,12 @@ impl Gear {
             if terrain::stand_beside(stream, collisions, p, feet).is_none() {
                 continue;
             }
-            if is_torch {
-                self.note("Lighting the sanctuary entrance portal");
+            let action = if matches!(mat, Material::Torch) {
+                format!("Lighting the {}", motif.label())
             } else {
-                self.note("Framing the sanctuary entrance portal");
-            }
+                format!("Building the {}", motif.label())
+            };
+            self.note(&action);
             self.place_owned(stream, collisions, player, p, feet, item, now);
             return true;
         }

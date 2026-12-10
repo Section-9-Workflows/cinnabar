@@ -330,7 +330,9 @@ impl Navigator {
         }
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
-            let Some(start) = standing(world, feet[0], feet[2], feet[1]) else {
+            let Some(start) = standing(world, feet[0], feet[2], feet[1])
+                .filter(|s| (s[1] - feet[1]).abs() <= 0.15)
+            else {
                 // When perched on a corner or overhang edge where `feet` itself fails clearance,
                 // step directly onto the nearest adjacent verified floor so the player never freezes.
                 let bx = feet[0].floor() as i32;
@@ -396,9 +398,6 @@ impl Navigator {
                 return;
             };
             self.last_wait = None;
-            if (start[1] - feet[1]).abs() > 0.15 {
-                return;
-            }
             self.destination = goal;
             // Keep the requested destination stable while following a remembered intermediate step.
             let local_goal = goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g));
