@@ -55,7 +55,7 @@ impl Gear {
     }
 
     pub fn sheltered(&self) -> bool {
-        self.status.starts_with("Sheltered behind a closed door")
+        self.in_closed_refuge || self.status.starts_with("Sheltered behind a closed door")
     }
 
     pub fn avoid_danger(&mut self, danger: &[([f32; 3], u32)], now: Duration) {

@@ -35,6 +35,7 @@ pub struct Gear {
     shelter: Option<shelter::Shelter>,
     shelter_search: Duration,
     securing_refuge: bool,
+    pub(super) in_closed_refuge: bool,
     recovery: escape::Recovery,
     digging: bool,
     excavation_safe: bool,
@@ -199,6 +200,10 @@ impl Gear {
         self.hunt_target = None;
         self.goal = None;
         self.securing_refuge = false;
+        self.in_closed_refuge = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
         if !self.enabled {
             self.pursue(Objective::Manual, "Automatic equipment work is disabled");
             return;
@@ -274,13 +279,16 @@ impl Gear {
                 return;
             }
         }
-        // Finish a committed exit before reconsidering the previous refuge.
+        // Finish a committed exit before reconsidering the previous refuge;
+        // only return to a closed refuge during darkness, recovery, or loss recovery,
+        // and never interrupt work already running safely inside the closed refuge.
         if !escaping
             && !self.recovery.leaving_site()
             && self.refuge_ready(stream, collisions)
+            && (prefer_refuge || self.health_recovery || self.jobs.recovering_losses())
             && (self.refuge_near(feet)
                 || (count(player, sword) > 0 && count(player, |id| id.ends_with("_pickaxe")) > 0))
-            && !self.sheltered()
+            && !self.in_closed_refuge
         {
             let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
             if route_blocked && !has_pickaxe {
@@ -441,6 +449,12 @@ impl Gear {
         }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
         if refuge && (prefer_refuge || self.health_recovery || self.jobs.recovering_losses()) {
+            if self.in_closed_refuge
+                && !self.health_recovery
+                && self.excavate_interior_while_sheltered(stream, collisions, player, now)
+            {
+                return;
+            }
             self.pursue(
                 Objective::Rest,
                 "Use the existing refuge during darkness, storms or recovery",

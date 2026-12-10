@@ -139,9 +139,9 @@ fn open_ground(
     position: [f32; 3],
 ) -> bool {
     let base = position.map(|v| v.floor() as i32);
-    (-2..=2).all(|x| {
-        (-2..=2).all(|z| {
-            (0..=2).all(|y| {
+    (-1..=1).all(|x| {
+        (-1..=1).all(|z| {
+            (0..=1).all(|y| {
                 terrain::identifier(stream, collisions, [base[0] + x, base[1] + y, base[2] + z])
                     .is_some_and(|id| !terrain::is_constructed(id))
             })
@@ -385,7 +385,7 @@ impl Gear {
             }
         }
         if now >= self.food_search && self.pickup.is_none() && self.food_target.is_none() {
-            self.food_search = now + Duration::from_secs(2);
+            self.food_search = now + Duration::from_secs(4);
             let base = feet.map(|v| v.floor() as i32);
             let mut best = None;
             let mut score = i32::MAX;
@@ -441,28 +441,31 @@ impl Gear {
         } else {
             14.
         };
-        let eligible = |a: &&client_world::ActorSnapshot| {
+        let in_range = |a: &&client_world::ActorSnapshot| {
             prey(a)
                 && a.position.iter().all(|v| v.is_finite())
                 && distance(a) < max_hunt_range
                 && (a.position[1] - feet[1]).abs() < 6.
-                && open_ground(stream, collisions, a.position)
         };
         let animal = self
             .food_animal
             .and_then(|id| stream.authority().actor(id))
-            .filter(eligible)
+            .filter(|a| in_range(a) && open_ground(stream, collisions, a.position))
             .or_else(|| {
-                stream
+                let mut candidates: Vec<_> = stream
                     .authority()
                     .remote_actors()
-                    .filter(|a| eligible(a))
-                    .min_by(|a, b| {
-                        let score = |x: &client_world::ActorSnapshot| {
-                            distance(x) + f32::from(prey_priority(x)) * 8.0
-                        };
-                        score(a).total_cmp(&score(b))
-                    })
+                    .filter(|a| in_range(a))
+                    .collect();
+                candidates.sort_unstable_by(|a, b| {
+                    let score = |x: &client_world::ActorSnapshot| {
+                        distance(x) + f32::from(prey_priority(x)) * 8.0
+                    };
+                    score(a).total_cmp(&score(b))
+                });
+                candidates
+                    .into_iter()
+                    .find(|a| open_ground(stream, collisions, a.position))
             });
         self.food_animal = animal.map(|a| a.runtime_id);
         if let Some(animal) = animal {

@@ -572,7 +572,7 @@ impl Navigator {
                 }
             }
             self.route = search.route();
-            tracing::info!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
+            tracing::debug!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
             self.search = None;
             if self.route.is_empty() {
                 let base = cell(feet);
@@ -594,7 +594,7 @@ impl Navigator {
                         ((x, z), landing, reason)
                     })
                     .collect();
-                tracing::info!(
+                tracing::debug!(
                     ?feet,
                     ?exits,
                     "Navigation exit checks for current live position"

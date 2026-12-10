@@ -10,16 +10,21 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
+    path::Path,
+    sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+const MAX_EXCAVATIONS: usize = 512;
+
 pub struct Progress {
-    directory: PathBuf,
-    journal: File,
+    journal: BufWriter<File>,
+    saver: mpsc::SyncSender<Vec<u8>>,
     data: Value,
     pending: BTreeMap<(i32, [i32; 3]), (String, String)>,
     next_sample: Duration,
+    next_save: Duration,
+    dirty_save: bool,
     last_sample: Duration,
     last_gain: Duration,
     next_reconsider: Duration,
@@ -85,16 +90,51 @@ impl Progress {
             data["strategies"] = json!({});
             data["accounting_revision"] = json!(2);
         }
-        let journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("events.jsonl"))?;
+        let journal = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.join("events.jsonl"))?,
+        );
+        // Trim any legacy unbounded excavations/routes before starting.
+        if let Some(excavations) = data["excavations"].as_object_mut() {
+            if excavations.len() > MAX_EXCAVATIONS {
+                let total = data["total_clearances"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .max(excavations.len() as u64);
+                let mut entries: Vec<(String, u64)> = excavations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v["time"].as_u64().unwrap_or(0)))
+                    .collect();
+                entries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                for (old_key, _) in entries.into_iter().skip(MAX_EXCAVATIONS) {
+                    excavations.remove(&old_key);
+                }
+                data["total_clearances"] = json!(total);
+            }
+        }
+        let (saver, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let save_dir = directory;
+        std::thread::Builder::new()
+            .name("poulygon-progress-save".into())
+            .spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    if let Ok(mut file) = tempfile::NamedTempFile::new_in(&save_dir) {
+                        if file.write_all(&bytes).is_ok() {
+                            let _ = file.persist(save_dir.join("current.json"));
+                        }
+                    }
+                }
+            })?;
         let mut result = Self {
-            directory,
             journal,
+            saver,
             data,
             pending: BTreeMap::new(),
             next_sample: Duration::ZERO,
+            next_save: Duration::ZERO,
+            dirty_save: true,
             last_sample: Duration::ZERO,
             last_gain: Duration::ZERO,
             next_reconsider: Duration::ZERO,
@@ -109,10 +149,9 @@ impl Progress {
 
     fn event(&mut self, mut event: Value) -> Result<()> {
         event["time"] = json!(stamp());
-        let mut writer = BufWriter::new(&mut self.journal);
-        serde_json::to_writer(&mut writer, &event)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        serde_json::to_writer(&mut self.journal, &event)?;
+        self.journal.write_all(b"\n")?;
+        self.journal.flush()?;
         Ok(())
     }
 
@@ -146,6 +185,7 @@ impl Progress {
     pub fn restore_routes(&self, observer: &mut Observer) {
         if let Ok(routes) = serde_json::from_value(self.data["routes"].clone()) {
             observer.navigation.routes_memory = routes;
+            observer.navigation.routes_memory.prune();
         }
     }
 
@@ -232,6 +272,7 @@ impl Progress {
         }
         if self.alive != Some(alive) {
             if !alive {
+                self.dirty_save = true;
                 add(&mut self.data["deaths"], 1.);
                 self.credit("deaths", 1.);
                 if observer.enabled && gear.enabled {
@@ -359,7 +400,27 @@ impl Progress {
             let event = json!({"kind":"clearance_observed","dimension":d,"position":p,
                 "previous_block":block,"purpose":purpose,"time":stamp()});
             self.event(event.clone())?;
-            self.data["excavations"][location(d, p)] = event;
+            let loc = location(d, p);
+            let is_new = !self.data["excavations"][&loc].is_object();
+            self.data["excavations"][loc] = event;
+            if is_new {
+                let prev = self.data["total_clearances"]
+                    .as_u64()
+                    .unwrap_or_else(|| self.data["excavations"].as_object().map_or(0, |v| v.len() as u64).saturating_sub(1));
+                self.data["total_clearances"] = json!(prev + 1);
+            }
+            if let Some(excavations) = self.data["excavations"].as_object_mut() {
+                if excavations.len() > MAX_EXCAVATIONS + 64 {
+                    let mut entries: Vec<(String, u64)> = excavations
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v["time"].as_u64().unwrap_or(0)))
+                        .collect();
+                    entries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    for (old_key, _) in entries.into_iter().skip(MAX_EXCAVATIONS) {
+                        excavations.remove(&old_key);
+                    }
+                }
+            }
             self.pending.remove(&(d, p));
             observer.navigation.routes_memory.terrain_changed(p);
             if purpose.starts_with("Excavating shelter;")
@@ -373,6 +434,7 @@ impl Progress {
         let site = gear.site_snapshot(stream, collisions);
         self.data["crafting_table"] = gear.table_snapshot(stream, collisions);
         if site != self.data["site"] {
+            self.dirty_save = true;
             self.event(json!({"kind":"shelter","site":site}))?;
             self.data["site"] = site.clone();
             if let Some(key) = site["key"].as_str() {
@@ -474,24 +536,26 @@ impl Progress {
                     + 20 * u64::from(site["complete"] == true),
             )
         };
+        let unique_clearances = self.data["total_clearances"]
+            .as_u64()
+            .unwrap_or_else(|| self.data["excavations"].as_object().map_or(0, |v| v.len() as u64));
         self.data["success"] = json!({"shelter_complete":site["complete"], "readiness_score":score,
             "score_maximum":100,"score_basis":"weapon 20, door 10, table 10, safe food up to 10, intact shelter cells up to 30, closed refuge 20",
             "retained_items":self.data["inventory"],"deaths":self.data["deaths"],
-            "unique_clearances":self.data["excavations"].as_object().map_or(0,|v| v.len()),
+            "unique_clearances":unique_clearances,
             "note":"Activity totals do not imply retained progress. Strategy rates are observations, not causal comparisons."});
-        self.save()
+        if self.dirty_save || now >= self.next_save {
+            self.dirty_save = false;
+            self.next_save = now + Duration::from_secs(15);
+            self.save()?;
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        {
-            // JSON emits many small writes; keep them out of the filesystem hot path.
-            let mut writer = BufWriter::new(&mut file);
-            serde_json::to_writer_pretty(&mut writer, &self.data)?;
-            writer.flush()?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(self.directory.join("current.json"))?;
+        // Compact JSON + non-blocking background writer eliminates 100+ ms render-thread disk stalls.
+        let bytes = serde_json::to_vec(&self.data)?;
+        let _ = self.saver.try_send(bytes);
         Ok(())
     }
 

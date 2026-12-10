@@ -192,8 +192,12 @@ pub(super) fn find_water_crossing(
     ];
     let water_y = launches[0].1[1];
     // Scan outward for climbable dry banks belonging to a DIFFERENT landmass.
+    let clock = std::time::Instant::now();
     let mut best: Option<(WaterCrossing, f32)> = None;
     for step_idx in 0..24 {
+        if clock.elapsed() >= Duration::from_millis(3) {
+            break;
+        }
         let angle = step_idx as f32 * std::f32::consts::TAU / 24.0;
         let (sin, cos) = angle.sin_cos();
         for radius in (8..=48).step_by(3) {

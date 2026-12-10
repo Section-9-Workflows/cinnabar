@@ -38,6 +38,34 @@ pub struct Camp {
 }
 
 impl Gear {
+    pub(super) fn excavate_interior_while_sheltered(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        now: Duration,
+    ) -> bool {
+        if self.camp.rooms > 0
+            || !self.refuge_ready(stream, collisions)
+            || super::count(player, |id| id.ends_with("_pickaxe")) == 0
+            || self.camp.blocked.is_some()
+        {
+            return false;
+        }
+        self.pursue(
+            Objective::BuildHome,
+            "Expand the verified home without opening its enclosure",
+        );
+        if !self.plan_room(stream, collisions, 0, now) {
+            return false;
+        }
+        if self.excavate_room(stream, collisions, player) {
+            return true;
+        }
+        self.camp.rooms = 1;
+        false
+    }
+
     pub(super) fn camp_work(
         &mut self,
         stream: &WorldStream,

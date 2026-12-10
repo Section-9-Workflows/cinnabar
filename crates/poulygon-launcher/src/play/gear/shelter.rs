@@ -63,6 +63,28 @@ impl Shelter {
         [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]
     }
 
+    /// True when the player is physically inside the shelter vestibule or planned interior cavity.
+    pub(super) fn contains(&self, feet: [f32; 3]) -> bool {
+        let center = self.center();
+        if (feet[0] - center[0]).hypot(feet[2] - center[2]) < 0.9
+            && (feet[1] - center[1]).abs() < 0.6
+        {
+            return true;
+        }
+        let cell = feet.map(|v| v.floor() as i32);
+        self.cavity.iter().any(|&p| p == cell)
+    }
+
+    pub(super) fn closed_door(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        self.dimension == stream.current_dimension()
+            && self.has_door(stream, collisions)
+            && self.door_open(stream, collisions) == Some(false)
+    }
+
     pub fn has_door(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
         terrain::identifier(stream, collisions, self.mouth).is_some_and(door)
     }
@@ -243,12 +265,16 @@ impl Shelter {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        let clock = std::time::Instant::now();
         let mut best = None;
         let mut best_score = f32::INFINITY;
         let mut shells = 0;
         let mut approaches = 0;
-        for x in -20..=20 {
+        'search: for x in -20..=20 {
             for z in -20..=20 {
+                if clock.elapsed() >= Duration::from_millis(if best.is_some() { 4 } else { 8 }) {
+                    break 'search;
+                }
                 for y in -4..=4 {
                     let mouth = [base[0] + x, base[1] + y, base[2] + z];
                     if rejected.iter().any(|(p, until)| {
@@ -285,6 +311,14 @@ impl Shelter {
                             last_block: None,
                             progress_at: now,
                         };
+                        // Reject buried interior rock in 2 lookups before scanning all 36 shell blocks.
+                        if terrain::identifier(stream, collisions, site.cell(-1, 0, 0))
+                            != Some("minecraft:air")
+                            || terrain::identifier(stream, collisions, site.cell(-1, 1, 0))
+                                != Some("minecraft:air")
+                        {
+                            continue;
+                        }
                         if !site.intact_shell(stream, collisions) {
                             continue;
                         }

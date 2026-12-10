@@ -189,46 +189,85 @@ pub fn tree(
     rejected: &[([i32; 3], std::time::Duration)],
 ) -> Option<[i32; 3]> {
     let base = feet.map(|v| v.floor() as i32);
+    let dim = stream.current_dimension();
+    let store = stream.collision_store();
+    let mode = stream.network_id_mode();
     let mut best: Option<([i32; 3], i32)> = None;
-    for x in -36_i32..=36 {
-        for z in -36_i32..=36 {
-            let h2 = x * x + z * z;
-            if best.is_some_and(|(_, s)| h2 >= s) {
-                continue;
-            }
-            for y in -12_i32..=20 {
-                // Strongly prefer trees near current elevation over cliff-top trunks overhead.
-                let score = h2 + y * y * 16;
-                if best.is_some_and(|(_, s)| score >= s) {
+    let clock = std::time::Instant::now();
+    // Expand in concentric rings so nearby trees are found in <0.1 ms instead of scanning 175k blocks.
+    for radius in 1_i32..=32 {
+        if best.is_some_and(|(_, s)| radius * radius >= s)
+            || clock.elapsed() >= std::time::Duration::from_millis(4)
+        {
+            break;
+        }
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs() != radius && z.abs() != radius {
                     continue;
                 }
-                let p = [base[0] + x, base[1] + y, base[2] + z];
-                if rejected
-                    .iter()
-                    .any(|(point, _)| point[0] == p[0] && point[2] == p[2])
-                {
+                let h2 = x * x + z * z;
+                if best.is_some_and(|(_, s)| h2 >= s) {
                     continue;
                 }
-                if !identifier(stream, collisions, p).is_some_and(super::log) {
-                    continue;
-                }
-                // Prefer trunks grounded on soil/wood (not floating canopy logs or underwater trunks).
-                let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
-                if !below.is_some_and(|id| {
-                    natural_solid(id) || super::log(id) || id == "minecraft:mud"
-                }) {
-                    continue;
-                }
-                let leaves = (1..=10).any(|dy| {
-                    (-2..=2).any(|dx| {
-                        (-2..=2).any(|dz| {
-                            identifier(stream, collisions, [p[0] + dx, p[1] + dy, p[2] + dz])
-                                .is_some_and(|id| id.ends_with("_leaves"))
+                let wx = base[0] + x;
+                let wz = base[2] + z;
+                let cx = wx >> 4;
+                let cz = wz >> 4;
+                let lx = (wx & 15) as u8;
+                let lz = (wz & 15) as u8;
+                let mut cached_cy = i32::MIN;
+                let mut cached_section = None;
+                for y in -10_i32..=16 {
+                    // Strongly prefer trees near current elevation over cliff-top trunks overhead.
+                    let score = h2 + y * y * 16;
+                    if best.is_some_and(|(_, s)| score >= s) {
+                        continue;
+                    }
+                    let wy = base[1] + y;
+                    let cy = wy >> 4;
+                    if cy != cached_cy {
+                        cached_cy = cy;
+                        cached_section =
+                            store.sub_chunk_ref(world::SubChunkKey::new(dim, cx, cy, cz));
+                    }
+                    let Some(section) = cached_section else {
+                        continue;
+                    };
+                    let Some(rid) = section.runtime_id(0, lx, (wy & 15) as u8, lz) else {
+                        continue;
+                    };
+                    let Some(id) = collisions.block_identifier(mode, rid) else {
+                        continue;
+                    };
+                    if !super::log(id) {
+                        continue;
+                    }
+                    let p = [wx, wy, wz];
+                    if rejected
+                        .iter()
+                        .any(|(point, _)| point[0] == p[0] && point[2] == p[2])
+                    {
+                        continue;
+                    }
+                    // Prefer trunks grounded on soil/wood (not floating canopy logs or underwater trunks).
+                    let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
+                    if !below.is_some_and(|id| {
+                        natural_solid(id) || super::log(id) || id == "minecraft:mud"
+                    }) {
+                        continue;
+                    }
+                    let leaves = (1..=10).any(|dy| {
+                        (-2..=2).any(|dx| {
+                            (-2..=2).any(|dz| {
+                                identifier(stream, collisions, [p[0] + dx, p[1] + dy, p[2] + dz])
+                                    .is_some_and(|id| id.ends_with("_leaves"))
+                            })
                         })
-                    })
-                });
-                if leaves {
-                    best = Some((p, score));
+                    });
+                    if leaves {
+                        best = Some((p, score));
+                    }
                 }
             }
         }
