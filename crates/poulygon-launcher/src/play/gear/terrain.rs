@@ -218,9 +218,10 @@ pub fn tree(
                 let lz = (wz & 15) as u8;
                 let mut cached_cy = i32::MIN;
                 let mut cached_section = None;
-                for y in -10_i32..=16 {
-                    // Strongly prefer trees near current elevation over cliff-top trunks overhead.
-                    let score = h2 + y * y * 16;
+                // Restrict tree selection to reachable elevations near the player so sheer
+                // cliff-top trunks (+10..+16 blocks up) never trap the bot looping below them.
+                for y in -4_i32..=4 {
+                    let score = h2 + y * y * 24;
                     if best.is_some_and(|(_, s)| score >= s) {
                         continue;
                     }
@@ -250,11 +251,30 @@ pub fn tree(
                     {
                         continue;
                     }
-                    // Prefer trunks grounded on soil/wood (not floating canopy logs or underwater trunks).
+                    // Prefer trunks grounded on soil/wood with at least one adjacent dry footing
+                    // cell so we never target trunks perched on sheer cliffs or over water.
                     let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
                     if !below.is_some_and(|id| {
                         natural_solid(id) || super::log(id) || id == "minecraft:mud"
                     }) {
+                        continue;
+                    }
+                    let reachable_footing = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(
+                        |(dx, dz)| {
+                            (-1..=0).any(|dy| {
+                                let stand = [p[0] + dx, p[1] + dy, p[2] + dz];
+                                identifier(stream, collisions, [stand[0], stand[1] - 1, stand[2]])
+                                    .is_some_and(natural_solid)
+                                    && identifier(stream, collisions, stand) == Some("minecraft:air")
+                                    && identifier(
+                                        stream,
+                                        collisions,
+                                        [stand[0], stand[1] + 1, stand[2]],
+                                    ) == Some("minecraft:air")
+                            })
+                        },
+                    );
+                    if !reachable_footing {
                         continue;
                     }
                     let leaves = (1..=10).any(|dy| {

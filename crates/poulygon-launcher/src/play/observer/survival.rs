@@ -263,6 +263,7 @@ impl Survival {
         health: Option<f32>,
         now: Duration,
         armed: bool,
+        dark: bool,
         retaliation_target: Option<u64>,
     ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
@@ -290,7 +291,29 @@ impl Survival {
         }
         self.ignored_threats.retain(|(_, until)| *until > now);
         let is_threat = |a: &client_world::ActorSnapshot| {
-            !a.life().dead && (hostile(a) || retaliation_target == Some(a.runtime_id))
+            if a.life().dead {
+                return false;
+            }
+            if retaliation_target == Some(a.runtime_id) {
+                return true;
+            }
+            if !hostile(a) {
+                return false;
+            }
+            // Spiders are neutral in daylight unless they have already attacked us.
+            if !dark
+                && matches!(
+                    &a.kind,
+                    protocol::ActorKind::Entity { identifier }
+                        if identifier.as_ref() == "minecraft:spider"
+                )
+                && stream
+                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
+                    .is_some_and(|(_, sky)| sky >= 12)
+            {
+                return false;
+            }
+            true
         };
         let nearby_threats: Vec<_> = stream
             .authority()

@@ -743,7 +743,7 @@ impl Gear {
                         distance,
                         "Gathering abandoned tree after no approach or harvest progress"
                     );
-                    self.rejected.push((tree, now + Duration::from_secs(120)));
+                    self.rejected.push((tree, now + Duration::from_secs(600)));
                     self.tree = None;
                     let p = feet.map(|v| v.floor() as i32);
                     if terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])

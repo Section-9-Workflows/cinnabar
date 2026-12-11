@@ -157,6 +157,7 @@ impl Observer {
         elapsed: Duration,
         health: Option<f32>,
         armed: bool,
+        dark: bool,
         attack_reach: f32,
         retaliation_target: Option<u64>,
     ) {
@@ -189,6 +190,7 @@ impl Observer {
             health,
             elapsed,
             armed,
+            dark,
             retaliation_target,
         );
         self.retreat_goal = response

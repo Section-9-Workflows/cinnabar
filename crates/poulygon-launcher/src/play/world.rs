@@ -347,6 +347,8 @@ pub fn run(
                         game.movement.retaliation.enabled
                             && super::movement::Movement::weapon_slot(&game.stream, &game.player)
                                 .is_some(),
+                        game.environment
+                            .prefer_refuge(game.stream.current_dimension()),
                         game.player.facts.game_mode_capabilities().map_or(
                             client_world::game_mode_capabilities::SURVIVAL_ATTACK_REACH,
                             |caps| caps.attack_reach,
