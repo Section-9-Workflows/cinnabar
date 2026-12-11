@@ -341,10 +341,9 @@ impl Gear {
         // Finish pickaxe + door / shelter kit at the crafting table before wandering off
         // for optional food buffer (acute hunger still triggers foraging immediately).
         let shelter_kit_ready = self.refuge_ready(stream, collisions)
-            || (armed
-                && super::count(player, |id| id.ends_with("_pickaxe")) > 0
+            || (super::count(player, |id| id.ends_with("_pickaxe")) > 0
                 && super::count(player, super::door) > 0);
-        let low_buffer = shelter_kit_ready && carried_food < 4;
+        let low_buffer = armed && shelter_kit_ready && carried_food < 4;
         let stored = self
             .camp
             .stored

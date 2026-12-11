@@ -456,7 +456,8 @@ impl Survival {
         // Break dead-end cave/corridor retreat loops: if we have been retreating for >= 15s
         // without taking any damage and the mob is stuck well outside strike range, ignore it
         // temporarily so terrain escape or normal gathering can resume.
-        let stalemate_distance = if ranged(actor) { 13.0 } else { 8.5 };
+        // Skeletons can shoot up to ~16 blocks, so only ignore ranged threats beyond 18m.
+        let stalemate_distance = if ranged(actor) { 18.0 } else { 8.5 };
         if !is_retaliation
             && !creeper
             && now >= self.hurt_until

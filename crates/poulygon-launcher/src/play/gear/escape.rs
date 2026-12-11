@@ -395,6 +395,7 @@ impl Gear {
             let unreachable = route_blocked && stalled && !self.digging && !recovery.clearing;
             if now > until || reached || unreachable {
                 let climbed_uphill = reached && step[1] >= approach[1];
+                let stayed_level = reached && step[1] + 1 >= approach[1];
                 if !reached {
                     recovery
                         .failed_steps
@@ -414,8 +415,8 @@ impl Gear {
                 recovery.step = None;
                 recovery.clearing = false;
                 recovery.moved_at = now;
-                if climbed_uphill && escape.staircasing && !evading {
-                    // Chain straight into the next uphill step so navigation never walks back down.
+                if stayed_level && escape.staircasing && !evading {
+                    // Chain straight into the next staircase step so navigation never walks back down.
                     recovery.retry_at = now;
                 } else {
                     recovery.retry_at = now + Duration::from_secs(1);
@@ -462,7 +463,23 @@ impl Gear {
                 let score = |rise: i32, x: i32, z: i32| {
                     let p = [base[0] + x, base[1] + rise + 1, base[2] + z];
                     let stair_bonus = if continue_staircase {
-                        let up = if rise == 0 { -12. } else { 0. };
+                        let up = if rise == 0 {
+                            -14.
+                        } else if rise == -1
+                            && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(nx, nz)| {
+                                terrain::identifier(
+                                    stream,
+                                    collisions,
+                                    [p[0] + nx, p[1], p[2] + nz],
+                                )
+                                .is_some_and(support)
+                            })
+                        {
+                            // If stepping horizontally in a cave, move toward a climbable wall.
+                            -6.
+                        } else {
+                            0.
+                        };
                         let straight = if escape.stair_dir == Some((x, z)) {
                             -4.
                         } else {
