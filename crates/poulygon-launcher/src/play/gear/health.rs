@@ -365,10 +365,14 @@ impl Gear {
         // Always scan dropped food items immediately so hunted meat and oak apples are never left behind.
         let mut drops = Vec::new();
         stream.authority().dropped_items_into(0., &mut drops);
+        let want_leather = super::outfit::needs_leather(player);
         if let Some(drop) = drops
             .iter()
             .filter(|d| {
-                d.item.identifier.as_deref().is_some_and(safe_food)
+                d.item
+                    .identifier
+                    .as_deref()
+                    .is_some_and(|id| safe_food(id) || (want_leather && id == "minecraft:leather"))
                     && (d.position[1] - feet[1]).abs() < 4.
                     && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
             })
@@ -468,7 +472,6 @@ impl Gear {
                     .remote_actors()
                     .filter(|a| in_range(a))
                     .collect();
-                let want_leather = super::outfit::needs_leather(player);
                 candidates.sort_unstable_by(|a, b| {
                     let score = |x: &client_world::ActorSnapshot| {
                         let cow_bonus = if want_leather
@@ -523,5 +526,68 @@ impl Gear {
         }
         // No observed food source: continue useful work instead of stalling.
         false
+    }
+
+    /// Actively hunts nearby open-ground cows (and gathers dropped leather/beef)
+    /// during Chapter 4 until a full wearable outfit is crafted.
+    pub(super) fn hunt_cow_for_leather(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+    ) -> bool {
+        let mut drops = Vec::new();
+        stream.authority().dropped_items_into(0., &mut drops);
+        if let Some(drop) = drops
+            .iter()
+            .filter(|d| {
+                d.item
+                    .identifier
+                    .as_deref()
+                    .is_some_and(|id| id == "minecraft:leather" || id == "minecraft:beef")
+                    && (d.position[1] - feet[1]).abs() < 4.
+                    && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
+            })
+            .min_by(|a, b| {
+                let d = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
+                d(a.position).total_cmp(&d(b.position))
+            })
+        {
+            close(player);
+            self.goal = Some(drop.position);
+            self.outfit_objective();
+            self.note("Outfit: collecting dropped leather");
+            return true;
+        }
+        let distance = |a: &client_world::ActorSnapshot| {
+            (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
+        };
+        let cow = stream
+            .authority()
+            .remote_actors()
+            .filter(|a| {
+                prey(a)
+                    && matches!(
+                        &a.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref() == "minecraft:cow"
+                    )
+                    && a.position.iter().all(|v| v.is_finite())
+                    && distance(a) < 28.
+                    && (a.position[1] - feet[1]).abs() < 6.
+                    && open_ground(stream, collisions, a.position)
+            })
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let Some(cow) = cow else {
+            return false;
+        };
+        close(player);
+        select_tool(player, "_sword");
+        self.hunt_target = Some(cow.runtime_id);
+        self.goal = Some(cow.position);
+        self.outfit_objective();
+        self.note("Outfit: hunting cow for leather");
+        true
     }
 }

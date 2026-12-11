@@ -6,6 +6,7 @@
 //! as iron is available, a golden crown or iron armor from smelted ore, and auto-equips
 //! any stronger piece it crafts or loots.
 
+use super::super::overlay::OutfitSlot;
 use super::{Gear, Objective, count, equip, items, planks};
 use chunk_pipeline::WorldStream;
 use inventory::inventory_ledger::{InventoryTarget, PlayerInventorySlot};
@@ -108,6 +109,104 @@ fn best_owned_offhand_tier(player: &PlayerState) -> u8 {
 /// True when any armor slot still has no piece (encourages hunting cows for leather + beef).
 pub(super) fn needs_leather(player: &PlayerState) -> bool {
     (0..4u8).any(|slot| best_owned_armor_tier(player, slot) < 2)
+}
+
+/// Number of armor slots (`0..=4`) currently wearing any recognized armor piece.
+pub(super) fn worn_armor_count(player: &PlayerState) -> usize {
+    (0..4u8)
+        .filter(|&slot| worn_state(player, InventoryTarget::Armor(slot)).2 > 0)
+        .count()
+}
+
+/// True when a shield or totem is currently worn in the offhand slot.
+pub(super) fn worn_offhand(player: &PlayerState) -> bool {
+    worn_state(player, InventoryTarget::Offhand).2 > 0
+}
+
+/// Leather required for the cheapest missing armor slot (`boots=4, helm=5, legs=7, chest=8`).
+pub(super) fn next_leather_needed(player: &PlayerState) -> u32 {
+    for (slot, cost) in [(3u8, 4u32), (0, 5), (2, 7), (1, 8)] {
+        if best_owned_armor_tier(player, slot) < 2 {
+            return cost;
+        }
+    }
+    4
+}
+
+/// True when inventory already carries a wearable upgrade stronger than what is currently worn.
+pub(super) fn has_unequipped_upgrade(player: &PlayerState) -> bool {
+    for armor_slot in 0..4u8 {
+        let (known, _, worn) = worn_state(player, InventoryTarget::Armor(armor_slot));
+        if known
+            && items(player)
+                .filter_map(|(_, id, _)| armor_piece(id))
+                .any(|(s, tier)| s == armor_slot && tier > worn)
+        {
+            return true;
+        }
+    }
+    let (known, _, worn) = worn_state(player, InventoryTarget::Offhand);
+    known && items(player).any(|(_, id, _)| offhand_tier(id) > worn)
+}
+
+fn outfit_color(id: &str) -> [u8; 4] {
+    if id.contains("netherite") {
+        [134, 108, 152, 255]
+    } else if id.contains("diamond") {
+        [84, 232, 224, 255]
+    } else if id.contains("iron") {
+        [214, 220, 228, 255]
+    } else if id.contains("golden") || id == "minecraft:totem_of_undying" {
+        [255, 211, 76, 255]
+    } else if id.contains("chainmail") {
+        [156, 166, 178, 255]
+    } else if id.contains("turtle") {
+        [94, 198, 120, 255]
+    } else if id.contains("leather") {
+        [184, 118, 68, 255]
+    } else if id == "minecraft:carved_pumpkin" {
+        [234, 134, 44, 255]
+    } else if id == "minecraft:shield" {
+        [198, 154, 92, 255]
+    } else {
+        [69, 77, 89, 255]
+    }
+}
+
+/// Builds the 5 compact HUD badges (`H C L B S`) from authoritative worn gear slots.
+pub(super) fn hud_badges(player: &PlayerState) -> [OutfitSlot; 5] {
+    let ledger = player.inventory.ledger();
+    let specs = [
+        ('H', InventoryTarget::Armor(0)),
+        ('C', InventoryTarget::Armor(1)),
+        ('L', InventoryTarget::Armor(2)),
+        ('B', InventoryTarget::Armor(3)),
+        ('S', InventoryTarget::Offhand),
+    ];
+    let mut badges = [OutfitSlot::default(); 5];
+    for (i, (label, target)) in specs.into_iter().enumerate() {
+        let mut badge = OutfitSlot {
+            label,
+            color: [69, 77, 89, 255],
+            worn: false,
+        };
+        if let Some(PlayerInventorySlot::Present(stack)) = ledger.gear_slot_state(target)
+            && let Some(entry) = ledger.negotiated_item_entry(stack.network_id)
+        {
+            let id = entry.identifier.as_ref();
+            let recognized = match target {
+                InventoryTarget::Armor(_) => armor_piece(id).is_some(),
+                InventoryTarget::Offhand => offhand_tier(id) > 0,
+                _ => false,
+            };
+            if recognized {
+                badge.worn = true;
+                badge.color = outfit_color(id);
+            }
+        }
+        badges[i] = badge;
+    }
+    badges
 }
 
 impl Gear {
@@ -289,5 +388,9 @@ impl Gear {
             Objective::ImproveTools,
             "Craft and wear a visible survival outfit (armor and shield)",
         );
+    }
+
+    pub fn outfit_badges(&self, player: &PlayerState) -> [OutfitSlot; 5] {
+        hud_badges(player)
     }
 }

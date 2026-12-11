@@ -1,5 +1,6 @@
 //! Optional starter equipment through normal gathering, recipe and inventory actions.
 mod camp;
+pub(super) mod campaign;
 mod crafting;
 mod escape;
 pub(super) mod health;
@@ -22,6 +23,7 @@ pub(super) const INTERACTION_DISTANCE: f32 = 3.4;
 #[derive(Default)]
 pub struct Gear {
     pub objective: Objective,
+    pub campaign: campaign::CampaignPlan,
     pub jobs: strategy::Jobs,
     pub camp: camp::Camp,
     pub objective_reason: &'static str,

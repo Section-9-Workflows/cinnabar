@@ -1,0 +1,404 @@
+//! Authoritative 6-chapter survival campaign planner with interrupt-and-resume telemetry.
+//!
+//! Every chapter milestone is derived directly from live observed inventory, armor/offhand
+//! state, sanctuary status, camp fixtures, and monument block placement. Survival reflexes
+//! (combat, eating, evasion, cave escape, night shelter) pause the active chapter with an
+//! explicit reason without discarding which long-term goal will resume next.
+
+use super::{Gear, Objective, count, door, health, outfit, sword};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use serde::Serialize;
+
+const CHAPTER_TOTAL: usize = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chapter {
+    #[default]
+    StarterKit,
+    SanctuaryAnchor,
+    ToolsAndHearth,
+    CraftOutfit,
+    BuildMonument,
+    ExpandSanctuary,
+}
+
+impl Chapter {
+    pub fn index(self) -> usize {
+        match self {
+            Self::StarterKit => 1,
+            Self::SanctuaryAnchor => 2,
+            Self::ToolsAndHearth => 3,
+            Self::CraftOutfit => 4,
+            Self::BuildMonument => 5,
+            Self::ExpandSanctuary => 6,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::StarterKit => "STARTER KIT",
+            Self::SanctuaryAnchor => "SANCTUARY & BED",
+            Self::ToolsAndHearth => "TOOLS & HEARTH",
+            Self::CraftOutfit => "SIGNATURE OUTFIT",
+            Self::BuildMonument => "HILLSIDE MONUMENT",
+            Self::ExpandSanctuary => "EXPAND SANCTUARY",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CampaignPlan {
+    pub chapter: Chapter,
+    pub chapter_index: usize,
+    pub chapter_total: usize,
+    pub title: &'static str,
+    pub done: usize,
+    pub total: usize,
+    pub step: String,
+    pub paused_by: Option<String>,
+    pub summary: String,
+    pub kit_done: usize,
+    pub home_done: usize,
+    pub hearth_done: usize,
+    pub outfit_worn: usize,
+    pub monument_motif: Option<&'static str>,
+    pub monument_placed: usize,
+    pub monument_total: usize,
+}
+
+impl CampaignPlan {
+    pub fn hud_header(&self) -> String {
+        if self.chapter_total == 0 {
+            return String::new();
+        }
+        if self.chapter == Chapter::BuildMonument
+            && let Some(motif) = self.monument_motif
+        {
+            return format!(
+                "GOAL [{}/{}]: {} ({}/{})",
+                self.chapter_index,
+                self.chapter_total,
+                motif.to_ascii_uppercase(),
+                self.done,
+                self.total
+            );
+        }
+        format!(
+            "GOAL [{}/{}]: {} ({}/{})",
+            self.chapter_index, self.chapter_total, self.title, self.done, self.total
+        )
+    }
+
+    pub fn hud_step(&self, live_status: &str) -> (String, bool) {
+        if live_status.starts_with("Defending") {
+            return (format!("PAUSED: {live_status}"), true);
+        }
+        if let Some(reason) = &self.paused_by {
+            return (format!("PAUSED: {reason}"), true);
+        }
+        if !live_status.is_empty() {
+            return (format!("STEP: {live_status}"), false);
+        }
+        (format!("STEP: {}", self.step), false)
+    }
+
+    pub fn hud_summary(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+fn upgraded_sword(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:stone_sword"
+            | "minecraft:iron_sword"
+            | "minecraft:diamond_sword"
+            | "minecraft:netherite_sword"
+    )
+}
+
+fn upgraded_pickaxe(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:stone_pickaxe"
+            | "minecraft:iron_pickaxe"
+            | "minecraft:diamond_pickaxe"
+            | "minecraft:netherite_pickaxe"
+    )
+}
+
+fn animal_near(stream: &WorldStream, feet: [f32; 3], kind_id: &str, radius: f32) -> bool {
+    stream.authority().remote_actors().any(|a| {
+        health::prey(a)
+            && matches!(
+                &a.kind,
+                protocol::ActorKind::Entity { identifier } if identifier.as_ref() == kind_id
+            )
+            && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < radius
+            && (a.position[1] - feet[1]).abs() < 8.
+    })
+}
+
+fn compact_pause(status: &str, fallback: &str) -> String {
+    let trimmed = status.trim();
+    if trimmed.is_empty() {
+        fallback.into()
+    } else {
+        trimmed.into()
+    }
+}
+
+impl Gear {
+    /// Recomputes the authoritative 6-chapter campaign state from observed world,
+    /// inventory, outfit, sanctuary, and monument progress.
+    pub fn refresh_campaign(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+    ) {
+        let has_sword = count(player, sword) > 0;
+        let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
+        let refuge_ready = self.refuge_ready(stream, collisions);
+        let shelter_has_door = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| s.has_door(stream, collisions));
+        let has_door_or_refuge = count(player, door) > 0 || refuge_ready || shelter_has_door;
+        let carried_food = count(player, health::safe_food);
+        let food_ok = carried_food > 0 || refuge_ready;
+
+        // Chapter 1: Starter Kit (4 milestones).
+        let kit_done = usize::from(has_sword)
+            + usize::from(has_pick)
+            + usize::from(has_door_or_refuge)
+            + usize::from(food_ok);
+
+        // Chapter 2: Sanctuary & Bed Anchor (5 milestones).
+        let room0_ready = self.camp.rooms >= 1
+            && self
+                .shelter
+                .as_ref()
+                .is_some_and(|s| !s.cavity.is_empty());
+        let has_table = self
+            .camp
+            .owned
+            .iter()
+            .any(|(_, id)| id == "minecraft:crafting_table");
+        let has_chest = self
+            .camp
+            .owned
+            .iter()
+            .any(|(_, id)| id == "minecraft:chest");
+        let bed_bound = self.camp.bed_registered;
+        let home_done = usize::from(refuge_ready)
+            + usize::from(room0_ready)
+            + usize::from(has_table)
+            + usize::from(has_chest)
+            + usize::from(bed_bound);
+        let has_bed_item =
+            count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
+        let has_wool =
+            count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
+        let sheep_near = animal_near(stream, feet, "minecraft:sheep", 32.);
+        let can_bind_bed = !bed_bound && (has_bed_item || has_wool || sheep_near);
+
+        // Chapter 3: Tools & Hearth (5 milestones).
+        let good_sword = count(player, upgraded_sword) > 0;
+        let good_pick = count(player, upgraded_pickaxe) > 0;
+        let has_furnace = self
+            .camp
+            .owned
+            .iter()
+            .any(|(_, id)| id == "minecraft:furnace");
+        let has_torches = self
+            .camp
+            .owned
+            .iter()
+            .filter(|(_, id)| id == "minecraft:torch")
+            .count()
+            >= 2;
+        let stored_food: u32 = self
+            .camp
+            .stored
+            .iter()
+            .filter(|(id, _)| health::reserve_food(id))
+            .map(|(_, n)| *n)
+            .sum();
+        let hearth_food_ok = carried_food >= 4 || stored_food >= 8;
+        let hearth_done = usize::from(good_sword)
+            + usize::from(good_pick)
+            + usize::from(has_furnace)
+            + usize::from(has_torches)
+            + usize::from(hearth_food_ok);
+
+        // Chapter 4: Signature Outfit (4 armor slots + offhand shield = 5).
+        let armor_worn = outfit::worn_armor_count(player);
+        let offhand_worn = outfit::worn_offhand(player);
+        let outfit_worn = armor_worn + usize::from(offhand_worn);
+        let has_iron_for_shield = count(player, |id| {
+            id == "minecraft:iron_ingot" || id == "minecraft:raw_iron"
+        }) > 0;
+        let cow_near = animal_near(stream, feet, "minecraft:cow", 28.);
+        let can_advance_outfit = self.next_outfit_craft(player).is_some()
+            || outfit::has_unequipped_upgrade(player)
+            || (!offhand_worn && has_iron_for_shield)
+            || (armor_worn < 4 && cow_near);
+
+        // Chapter 5: Hillside Monument (authoritative placed / total from portal.rs).
+        let portal = self.portal_summary(stream, collisions);
+        let monument_pending =
+            portal.is_some_and(|p| p.can_place_more && (p.total == 0 || p.placed < p.total));
+
+        // Chapter 6: Expand & Thrive (4 milestones).
+        let expand_done = usize::from(self.camp.rooms >= 2)
+            + usize::from(self.camp.rooms >= 3)
+            + usize::from(self.camp.second_exit_ready)
+            + usize::from(stored_food >= 16);
+
+        // Pick the highest-priority incomplete chapter that can make progress right now.
+        let (chapter, done, total, step) = if kit_done < 4 {
+            let step = if !has_sword {
+                "Craft a sword for defense".into()
+            } else if !has_pick {
+                "Craft a pickaxe for hillside shelter".into()
+            } else if !has_door_or_refuge {
+                "Craft a wooden door for sanctuary".into()
+            } else {
+                "Gather initial food supplies".into()
+            };
+            (Chapter::StarterKit, kit_done, 4, step)
+        } else if !refuge_ready || !room0_ready || !has_table || !has_chest || can_bind_bed {
+            let step = if !refuge_ready {
+                "Carve and close sunlit hillside sanctuary".into()
+            } else if !room0_ready {
+                "Excavate sanctuary Room 0".into()
+            } else if !has_table {
+                "Place indoor crafting table".into()
+            } else if !has_chest {
+                "Place indoor storage chest".into()
+            } else if has_bed_item {
+                "Place and bind sanctuary bed".into()
+            } else if has_wool {
+                "Craft sanctuary bed at workbench".into()
+            } else {
+                let wool = count(player, |id| id.ends_with("_wool") || id == "minecraft:wool");
+                format!("Hunt sheep for bed wool ({wool}/3)")
+            };
+            (Chapter::SanctuaryAnchor, home_done, 5, step)
+        } else if hearth_done < 5 {
+            let step = if !good_sword {
+                "Forge stone or iron sword".into()
+            } else if !good_pick {
+                "Forge stone or iron pickaxe".into()
+            } else if !has_furnace {
+                "Build and place sanctuary furnace".into()
+            } else if !has_torches {
+                "Craft and light sanctuary torches".into()
+            } else {
+                format!("Stock cooked food ({carried_food}/4)")
+            };
+            (Chapter::ToolsAndHearth, hearth_done, 5, step)
+        } else if can_advance_outfit {
+            let step = if outfit::has_unequipped_upgrade(player) {
+                "Equip crafted outfit piece".into()
+            } else if let Some(piece) = self.next_outfit_craft(player) {
+                format!("Craft {}", piece.trim_start_matches("minecraft:"))
+            } else if !offhand_worn && has_iron_for_shield {
+                "Smelt iron and craft offhand shield".into()
+            } else {
+                let leather = count(player, |id| id == "minecraft:leather");
+                let need = outfit::next_leather_needed(player);
+                format!("Hunt cows for leather outfit ({leather}/{need})")
+            };
+            (Chapter::CraftOutfit, outfit_worn, 5, step)
+        } else if monument_pending {
+            let p = portal.unwrap();
+            let step = format!("Build {} ({}/{})", p.motif, p.placed, p.total);
+            (Chapter::BuildMonument, p.placed, p.total.max(1), step)
+        } else if armor_worn < 4 {
+            let leather = count(player, |id| id == "minecraft:leather");
+            let need = outfit::next_leather_needed(player);
+            (
+                Chapter::CraftOutfit,
+                outfit_worn,
+                5,
+                format!("Seek cows or ore for outfit ({leather}/{need})"),
+            )
+        } else {
+            let step = if self.camp.rooms < 2 {
+                "Carve vaulted sanctuary wing 1".into()
+            } else if self.camp.rooms < 3 {
+                "Carve vaulted sanctuary wing 2".into()
+            } else if !self.camp.second_exit_ready {
+                "Tunnel second hillside exit".into()
+            } else if stored_food < 16 {
+                format!("Expand garden & food stores ({stored_food}/16)")
+            } else {
+                "Sanctuary thriving; patrolling & upgrading".into()
+            };
+            (Chapter::ExpandSanctuary, expand_done, 4, step)
+        };
+
+        let paused_by = match self.objective {
+            Objective::Manual => Some("Automatic mode off (press G)".into()),
+            Objective::Respawn => Some("Waiting for respawn".into()),
+            Objective::Defend => Some(compact_pause(&self.status, "Defending against attacker")),
+            Objective::Escape => Some(compact_pause(&self.status, "Evading threat / terrain exit")),
+            Objective::RecoverHealth => {
+                Some(compact_pause(&self.status, "Eating / recovering health"))
+            }
+            Objective::RecoverItems => Some("Recovering dropped gear".into()),
+            Objective::Rest if chapter != Chapter::ExpandSanctuary => {
+                Some("Sheltering for night or healing".into())
+            }
+            _ => None,
+        };
+
+        let kit_tag = if kit_done >= 4 {
+            "OK".into()
+        } else {
+            format!("{kit_done}/4")
+        };
+        let home_tag = if home_done >= 5 {
+            "OK".into()
+        } else {
+            format!("{home_done}/5")
+        };
+        let outfit_tag = if outfit_worn >= 5 {
+            "OK".into()
+        } else {
+            format!("{outfit_worn}/5")
+        };
+        let landmark_tag = match portal {
+            Some(p) if p.total > 0 => format!("{}/{}", p.placed, p.total),
+            _ => "0/0".into(),
+        };
+        let summary = format!(
+            "KIT:{kit_tag}  HOME:{home_tag}  OUTFIT:{outfit_tag}  MONUMENT:{landmark_tag}"
+        );
+
+        self.campaign = CampaignPlan {
+            chapter,
+            chapter_index: chapter.index(),
+            chapter_total: CHAPTER_TOTAL,
+            title: chapter.title(),
+            done,
+            total,
+            step,
+            paused_by,
+            summary,
+            kit_done,
+            home_done,
+            hearth_done,
+            outfit_worn,
+            monument_motif: portal.map(|p| p.motif),
+            monument_placed: portal.map_or(0, |p| p.placed),
+            monument_total: portal.map_or(0, |p| p.total),
+        };
+    }
+}

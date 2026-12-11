@@ -188,7 +188,7 @@ impl Gear {
                 }
             }
         }
-        let (table_pos, fixtures) = {
+        let (table_pos, chest_pos, hearth_fixtures) = {
             let site = self.shelter.as_ref().unwrap();
             // Adapt fixture coordinates to whichever sanctuary footprint fit the hillside,
             // leaving a clear central aisle from the entrance into the chamber.
@@ -196,15 +196,15 @@ impl Gear {
             let d_far = (d_min + 2).min(d_max);
             (
                 site.cell(d_min, 0, a_min),
+                site.cell(d_mid, 0, a_min),
                 [
-                    (site.cell(d_mid, 0, a_min), "minecraft:chest"),
                     (site.cell(d_far, 0, a_min), "minecraft:furnace"),
                     (site.cell(d_min, 0, a_max), "minecraft:torch"),
                     (site.cell(d_max, 0, a_max), "minecraft:torch"),
                 ],
             )
         };
-        // Step 1: Install interior workbench first so all upgrades & furnishings craft indoors.
+        // Chapter 2: Sanctuary Anchor — workbench, chest, and early Bed Respawn Anchor.
         let table_ready = self
             .camp
             .owned
@@ -240,7 +240,21 @@ impl Gear {
             );
             return true;
         }
-        // Step 2: Upgrade weapon & tools to iron (when smelted) or stone using mined cobblestone.
+        if self.ensure_fixture(
+            stream,
+            collisions,
+            player,
+            chest_pos,
+            "minecraft:chest",
+            feet,
+            now,
+        ) {
+            return true;
+        }
+        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
+            return true;
+        }
+        // Chapter 3: Tools & Hearth — iron/stone tools, furnace, torches, cooking, and stores.
         let iron = super::count(player, |id| id == "minecraft:iron_ingot")
             + self.camp.stored.get("minecraft:iron_ingot").copied().unwrap_or(0);
         if iron >= 2 {
@@ -297,6 +311,18 @@ impl Gear {
                 }
             }
         }
+        for (p, id) in hearth_fixtures {
+            if self.ensure_fixture(stream, collisions, player, p, id, feet, now) {
+                return true;
+            }
+        }
+        if self.cook_food(stream, collisions, player, now) {
+            return true;
+        }
+        if self.manage_stores(stream, collisions, player, feet, now) {
+            return true;
+        }
+        // Chapter 4: Signature Outfit — craft armor/shield and hunt nearby cows for leather.
         if let Some(piece) = self.next_outfit_craft(player) {
             self.outfit_objective();
             if !self.ensure_supply(
@@ -312,46 +338,33 @@ impl Gear {
                 return true;
             }
         }
-        for (p, id) in fixtures {
-            if self
-                .camp
-                .owned
-                .iter()
-                .any(|(q, kind)| *q == p && kind == id)
-                && terrain::identifier(stream, collisions, p).is_some_and(|a| {
-                    a == id || (id == "minecraft:furnace" && a == "minecraft:lit_furnace")
-                })
-            {
-                continue;
-            }
-            self.camp.stage = self.camp.owned.len();
-            if !self.ensure_supply(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                id,
-                1,
-                &mut Vec::new(),
-            ) {
-                return true;
-            }
-            self.place_owned(stream, collisions, player, p, feet, id, now);
+        if super::outfit::needs_leather(player)
+            && super::count(player, super::sword) > 0
+            && self.hunt_cow_for_leather(stream, collisions, player, feet)
+        {
             return true;
         }
-        // Step 3: Cook raw meat & deposit spare supplies in the chest so progress survives deaths.
-        if self.cook_food(stream, collisions, player, now) {
-            return true;
-        }
-        if self.manage_stores(stream, collisions, player, feet, now) {
-            return true;
-        }
-        // Step 4: Bind respawn point inside the sanctuary as soon as sheep/wool are observed.
-        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
-            return true;
-        }
+        // Chapter 5: Hillside Landmark Monument.
         if self.build_portal(stream, collisions, player, feet, now) {
+            return true;
+        }
+        if let Some(summary) = self.portal_summary(stream, collisions)
+            && summary.can_place_more
+            && super::count(player, |id| {
+                id == "minecraft:cobblestone" || super::planks(id) || id == "minecraft:torch"
+            }) == 0
+        {
+            if super::count(player, super::log) > 0 {
+                player
+                    .inventory
+                    .ledger_mut()
+                    .request_personal_open(stream.local_player_runtime_id());
+                self.craft(player, "planks", now);
+            } else {
+                close(player);
+                select_tool(player, "_axe");
+                self.gather(stream, collisions, feet, now);
+            }
             return true;
         }
         for item in [
@@ -441,6 +454,44 @@ impl Gear {
         }
         self.pursue(Objective::Rest, "Home rooms and food reserves are ready");
         self.build_shelter(stream, collisions, player, feet, now);
+        true
+    }
+
+    fn ensure_fixture(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        p: [i32; 3],
+        id: &str,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self
+            .camp
+            .owned
+            .iter()
+            .any(|(q, kind)| *q == p && kind == id)
+            && terrain::identifier(stream, collisions, p).is_some_and(|a| {
+                a == id || (id == "minecraft:furnace" && a == "minecraft:lit_furnace")
+            })
+        {
+            return false;
+        }
+        self.camp.stage = self.camp.owned.len();
+        if !self.ensure_supply(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            id,
+            1,
+            &mut Vec::new(),
+        ) {
+            return true;
+        }
+        self.place_owned(stream, collisions, player, p, feet, id, now);
         true
     }
 

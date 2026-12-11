@@ -2,7 +2,7 @@
 mod hud;
 use anyhow::{Context, Result};
 use assets::RuntimeFontCatalog;
-pub use hud::{Hud, Slot};
+pub use hud::{Hud, OutfitSlot, Slot};
 use poulygon::geometry::{Frame, Quad};
 use std::{collections::HashMap, sync::Arc};
 

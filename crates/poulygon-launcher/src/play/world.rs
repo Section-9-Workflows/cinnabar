@@ -372,6 +372,12 @@ pub fn run(
                     game.environment
                         .prefer_refuge(game.stream.current_dimension()),
                 );
+                game.gear.refresh_campaign(
+                    &game.stream,
+                    &resources.collisions,
+                    &game.player,
+                    game.movement.feet().unwrap_or(game.position),
+                );
                 game.gear.access_doors(
                     &game.stream,
                     &resources.collisions,
@@ -804,6 +810,41 @@ impl Game {
             .player
             .inventory
             .selected_hotbar_slot(self.player.facts.player_game_mode());
+        let status: String = if !self.text_error.is_empty() {
+            self.text_error.clone()
+        } else if self.life.dead() {
+            self.life.status(&self.ui)
+        } else if self
+            .movement
+            .defense_label(&self.stream)
+            .starts_with("Defending")
+        {
+            self.movement.defense_label(&self.stream)
+        } else if self.gear.enabled {
+            self.gear
+                .feedback(&self.observer.status, self.movement.mining_progress())
+        } else if self.observer.enabled {
+            self.observer
+                .status
+                .split(" | ")
+                .next()
+                .unwrap_or_default()
+                .into()
+        } else {
+            String::new()
+        };
+        let (goal_header, goal_step, goal_summary, goal_paused) =
+            if self.gear.enabled && self.text_error.is_empty() {
+                let (step, paused) = self.gear.campaign.hud_step(&status);
+                (
+                    self.gear.campaign.hud_header(),
+                    step,
+                    self.gear.campaign.hud_summary(),
+                    paused,
+                )
+            } else {
+                (String::new(), String::new(), String::new(), false)
+            };
         let mut hud = super::overlay::Hud {
             health: self
                 .ui
@@ -827,29 +868,12 @@ impl Game {
             automatic: self.observer.enabled,
             gathering: self.gear.enabled,
             mining: self.movement.mining_progress(),
-            status: if !self.text_error.is_empty() {
-                self.text_error.clone()
-            } else if self.life.dead() {
-                self.life.status(&self.ui)
-            } else if self
-                .movement
-                .defense_label(&self.stream)
-                .starts_with("Defending")
-            {
-                self.movement.defense_label(&self.stream)
-            } else if self.gear.enabled {
-                self.gear
-                    .feedback(&self.observer.status, self.movement.mining_progress())
-            } else if self.observer.enabled {
-                self.observer
-                    .status
-                    .split(" | ")
-                    .next()
-                    .unwrap_or_default()
-                    .into()
-            } else {
-                String::new()
-            },
+            status,
+            goal_header,
+            goal_step,
+            goal_summary,
+            goal_paused,
+            outfit: self.gear.outfit_badges(&self.player),
             waypoint: self
                 .waypoint
                 .as_ref()

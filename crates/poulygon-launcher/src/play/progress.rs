@@ -496,6 +496,7 @@ impl Progress {
         }
         self.data["jobs"] = serde_json::to_value(&gear.jobs)?;
         self.data["camp"] = serde_json::to_value(&gear.camp)?;
+        self.data["campaign"] = serde_json::to_value(&gear.campaign)?;
         let stalled = alive
             && now.saturating_sub(self.last_gain) >= Duration::from_secs(180)
             && !observer.escaping

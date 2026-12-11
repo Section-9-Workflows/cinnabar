@@ -8,6 +8,13 @@ pub struct Slot {
     pub count: u32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutfitSlot {
+    pub label: char,
+    pub color: [u8; 4],
+    pub worn: bool,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Hud {
     pub health: Option<f32>,
@@ -18,6 +25,11 @@ pub struct Hud {
     pub automatic: bool,
     pub gathering: bool,
     pub status: String,
+    pub goal_header: String,
+    pub goal_step: String,
+    pub goal_summary: String,
+    pub goal_paused: bool,
+    pub outfit: [OutfitSlot; 5],
     pub waypoint: String,
     pub mining: Option<u8>,
     pub messages: Vec<String>,
@@ -26,8 +38,11 @@ pub struct Hud {
 
 const WHITE: [u8; 4] = [242, 242, 232, 255];
 const DARK: [u8; 4] = [20, 24, 32, 255];
+const PANEL: [u8; 4] = [16, 20, 28, 255];
 const DIM: [u8; 4] = [69, 77, 89, 255];
 const GOLD: [u8; 4] = [255, 211, 76, 255];
+const AMBER: [u8; 4] = [245, 168, 72, 255];
+const MINT: [u8; 4] = [132, 224, 186, 255];
 const HEART: [u8; 8] = [0x66, 0xff, 0xff, 0xff, 0x7e, 0x3c, 0x18, 0];
 const FOOD: [u8; 8] = [0x38, 0x7c, 0x7c, 0x38, 0x18, 0x0c, 0x1e, 0x0c];
 const SHIELD: [u8; 8] = [0x7e, 0xff, 0xdb, 0xdb, 0x7e, 0x3c, 0x18, 0];
@@ -209,7 +224,57 @@ impl Overlay {
             let length = (label.chars().count() as f32 * 12.).min(w - 32.);
             self.text(label, (w - length) * 0.5, h - 73., w - 16., 0.75, WHITE)?;
         }
-        self.text(&hud.status, 16., 76., w - 170., 0.75, WHITE)?;
+        for (i, badge) in hud.outfit.iter().enumerate() {
+            if badge.label == '\0' {
+                continue;
+            }
+            let x = 206. + i as f32 * 23.;
+            let y = 12.;
+            let border = if badge.worn { badge.color } else { DIM };
+            self.quads.push(rect(x, y, 20., 23., border)?);
+            self.quads.push(rect(x + 2., y + 2., 16., 19., DARK)?);
+            if badge.worn {
+                self.quads.push(rect(x + 2., y + 18., 16., 3., badge.color)?);
+            }
+            let mut buf = [0u8; 4];
+            let label = badge.label.encode_utf8(&mut buf);
+            self.text(
+                label,
+                x + 6.,
+                y + 6.,
+                x + 19.,
+                0.5,
+                if badge.worn { WHITE } else { DIM },
+            )?;
+        }
+        if !hud.goal_header.is_empty() {
+            let header_w = hud.goal_header.chars().count() as f32 * 12. + 20.;
+            let step_w = hud.goal_step.chars().count() as f32 * 10. + 20.;
+            let summary_w = hud.goal_summary.chars().count() as f32 * 8. + 20.;
+            let max_w = (w - 180.).max(260.);
+            let panel_w = header_w.max(step_w).max(summary_w).clamp(260., max_w);
+            let limit = 12. + panel_w - 6.;
+            self.quads.push(rect(12., 65., panel_w, 59., PANEL)?);
+            self.quads.push(rect(
+                12.,
+                65.,
+                3.,
+                59.,
+                if hud.goal_paused { AMBER } else { GOLD },
+            )?);
+            self.text(&hud.goal_header, 20., 70., limit, 0.75, GOLD)?;
+            self.text(
+                &hud.goal_step,
+                20.,
+                89.,
+                limit,
+                0.625,
+                if hud.goal_paused { AMBER } else { WHITE },
+            )?;
+            self.text(&hud.goal_summary, 20., 107., limit, 0.5, MINT)?;
+        } else {
+            self.text(&hud.status, 16., 76., w - 170., 0.75, WHITE)?;
+        }
         let label_width = hud.waypoint.chars().count() as f32 * 12.;
         self.text(
             &hud.waypoint,
