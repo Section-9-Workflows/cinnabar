@@ -5,6 +5,7 @@ mod escape;
 pub(super) mod health;
 mod hotbar;
 mod memory;
+mod outfit;
 use hotbar::{close, equip, select_tool, tool_tier};
 mod salvage;
 mod starter;
@@ -450,6 +451,9 @@ impl Gear {
             self.note("Keeping primary weapon and tools ready in the hotbar");
             return;
         }
+        if self.equip_outfit(stream, player, now) {
+            return;
+        }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
         if refuge && (prefer_refuge || self.health_recovery) {
             if self.in_closed_refuge
@@ -501,6 +505,13 @@ impl Gear {
         {
             self.pursue(Objective::SecureShelter, "A reusable refuge needs a door");
             "door"
+        } else if (refuge
+            || self.table.is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0)
+            && self.next_outfit_craft(player).is_some()
+        {
+            self.outfit_objective();
+            self.next_outfit_craft(player).unwrap()
         } else if refuge && count(player, |id| id.ends_with("_axe")) == 0 {
             self.pursue(Objective::ImproveTools, "Food and shelter are available; reduce gathering time");
             if cobble >= 3 { "minecraft:stone_axe" } else { "minecraft:wooden_axe" }
@@ -542,7 +553,7 @@ impl Gear {
         let sticks = count(player, |id| id == "minecraft:stick");
         let tables = count(player, |id| id == "minecraft:crafting_table");
         // Recipe settlement consumes the supplies reserved by the starter stage.
-        let need_sticks = if wanted == "door" {
+        let need_sticks = if wanted == "door" || outfit::is_wearable(wanted) {
             0
         } else if wanted.ends_with("_sword") {
             1
@@ -551,7 +562,7 @@ impl Gear {
         };
         let table_boards = if tables == 0 && self.table.is_none() { 4 } else { 0 };
         let stick_boards = if sticks < need_sticks { 2 } else { 0 };
-        let head_boards = if wanted == "door" {
+        let head_boards = if wanted == "door" || wanted == "minecraft:shield" {
             6
         } else if wanted == "minecraft:wooden_sword" {
             2

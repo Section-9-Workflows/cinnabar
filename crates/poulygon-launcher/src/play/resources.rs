@@ -78,6 +78,7 @@ impl Resources {
         } else {
             launcher::dressing_room::SkinModel::Classic
         };
+        let has_custom = custom.is_some();
         let (id, rgba8, width) = custom.unwrap_or_else(|| {
             (
                 protocol::builtin_skin_id(&skin.name),
@@ -92,7 +93,9 @@ impl Resources {
             height: width,
             arm_size: model.arm_size().into(),
             cape: None,
-            geometry: Some(protocol::ClientSkinGeometry {
+            // Classic custom PNG skins use vanilla's built-in humanoid geometry (`null\n` data)
+            // so 128x128 textures are never paired with a mismatched 64x64 starter geometry JSON.
+            geometry: (!has_custom).then(|| protocol::ClientSkinGeometry {
                 resource_patch: serde_json::json!({"geometry": {"default": model.geometry()}})
                     .to_string(),
                 geometry_data: skins.geometry.into_string(),

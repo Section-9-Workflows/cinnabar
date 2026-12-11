@@ -109,6 +109,18 @@ impl Gear {
                 "minecraft:stick" | "minecraft:coal" | "minecraft:charcoal"
             ) {
                 8
+            } else if matches!(
+                id,
+                "minecraft:leather"
+                    | "minecraft:iron_ingot"
+                    | "minecraft:gold_ingot"
+                    | "minecraft:raw_iron"
+                    | "minecraft:raw_gold"
+                    | "minecraft:diamond"
+            ) {
+                24
+            } else if super::super::outfit::is_wearable(id) {
+                1
             } else {
                 0
             }
@@ -253,6 +265,7 @@ impl Gear {
                                 super::super::health::safe_food(&i.identifier)
                                     || i.identifier.as_ref() == "minecraft:charcoal"
                                     || i.identifier.as_ref() == "minecraft:iron_ingot"
+                                    || i.identifier.as_ref() == "minecraft:gold_ingot"
                             })
                     })
                 })

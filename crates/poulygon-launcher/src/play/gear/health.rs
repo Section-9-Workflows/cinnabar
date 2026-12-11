@@ -469,9 +469,21 @@ impl Gear {
                     .remote_actors()
                     .filter(|a| in_range(a))
                     .collect();
+                let want_leather = super::outfit::needs_leather(player);
                 candidates.sort_unstable_by(|a, b| {
                     let score = |x: &client_world::ActorSnapshot| {
-                        distance(x) + f32::from(prey_priority(x)) * 8.0
+                        let cow_bonus = if want_leather
+                            && matches!(
+                                &x.kind,
+                                protocol::ActorKind::Entity { identifier }
+                                    if identifier.as_ref() == "minecraft:cow"
+                            )
+                        {
+                            -6.0
+                        } else {
+                            0.0
+                        };
+                        distance(x) + f32::from(prey_priority(x)) * 8.0 + cow_bonus
                     };
                     score(a).total_cmp(&score(b))
                 });

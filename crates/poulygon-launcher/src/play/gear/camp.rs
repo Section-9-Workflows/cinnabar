@@ -297,6 +297,21 @@ impl Gear {
                 }
             }
         }
+        if let Some(piece) = self.next_outfit_craft(player) {
+            self.outfit_objective();
+            if !self.ensure_supply(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                piece,
+                1,
+                &mut Vec::new(),
+            ) {
+                return true;
+            }
+        }
         for (p, id) in fixtures {
             if self
                 .camp
