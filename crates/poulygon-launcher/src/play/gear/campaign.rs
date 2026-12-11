@@ -10,6 +10,7 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use serde::Serialize;
+use std::time::Duration;
 
 const CHAPTER_TOTAL: usize = 6;
 
@@ -67,6 +68,18 @@ pub struct CampaignPlan {
     pub monument_motif: Option<&'static str>,
     pub monument_placed: usize,
     pub monument_total: usize,
+    #[serde(skip)]
+    next_refresh: Duration,
+    #[serde(skip)]
+    last_objective: Option<Objective>,
+    #[serde(skip)]
+    next_portal_scan: Duration,
+    #[serde(skip)]
+    cached_portal: Option<(&'static str, usize, usize, bool)>,
+    #[serde(skip)]
+    cached_owned_len: usize,
+    #[serde(skip)]
+    cached_mouth: Option<[i32; 3]>,
 }
 
 impl CampaignPlan {
@@ -153,14 +166,36 @@ fn compact_pause(status: &str, fallback: &str) -> String {
 
 impl Gear {
     /// Recomputes the authoritative 6-chapter campaign state from observed world,
-    /// inventory, outfit, sanctuary, and monument progress.
+    /// inventory, outfit, sanctuary, and monument progress (throttled to 4 Hz with
+    /// a 2-second monument scan cache to avoid per-frame terrain queries).
     pub fn refresh_campaign(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &PlayerState,
         feet: [f32; 3],
+        now: Duration,
     ) {
+        if self.campaign.chapter_total > 0
+            && now < self.campaign.next_refresh
+            && self.campaign.last_objective == Some(self.objective)
+        {
+            return;
+        }
+        let next_refresh = now + Duration::from_millis(250);
+        let current_mouth = self.shelter.as_ref().map(|s| s.mouth);
+        let owned_len = self.camp.owned.len();
+        let (cached_portal, next_portal_scan) = if now >= self.campaign.next_portal_scan
+            || self.campaign.cached_owned_len != owned_len
+            || self.campaign.cached_mouth != current_mouth
+        {
+            let fresh = self
+                .portal_summary(stream, collisions)
+                .map(|p| (p.motif, p.placed, p.total, p.can_place_more));
+            (fresh, now + Duration::from_secs(2))
+        } else {
+            (self.campaign.cached_portal, self.campaign.next_portal_scan)
+        };
         let has_sword = count(player, sword) > 0;
         let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
         let refuge_ready = self.refuge_ready(stream, collisions);
@@ -249,10 +284,12 @@ impl Gear {
             || (!offhand_worn && has_iron_for_shield)
             || (armor_worn < 4 && cow_near);
 
-        // Chapter 5: Hillside Monument (authoritative placed / total from portal.rs).
-        let portal = self.portal_summary(stream, collisions);
+        // Chapter 5: Hillside Monument (cached placed / total from portal.rs).
+        let portal = cached_portal;
         let monument_pending =
-            portal.is_some_and(|p| p.can_place_more && (p.total == 0 || p.placed < p.total));
+            portal.is_some_and(|(_, placed, total, can_place_more)| {
+                can_place_more && (total == 0 || placed < total)
+            });
 
         // Chapter 6: Expand & Thrive (4 milestones).
         let expand_done = usize::from(self.camp.rooms >= 2)
@@ -317,9 +354,9 @@ impl Gear {
             };
             (Chapter::CraftOutfit, outfit_worn, 5, step)
         } else if monument_pending {
-            let p = portal.unwrap();
-            let step = format!("Build {} ({}/{})", p.motif, p.placed, p.total);
-            (Chapter::BuildMonument, p.placed, p.total.max(1), step)
+            let (motif, placed, total, _) = portal.unwrap();
+            let step = format!("Build {motif} ({placed}/{total})");
+            (Chapter::BuildMonument, placed, total.max(1), step)
         } else if armor_worn < 4 {
             let leather = count(player, |id| id == "minecraft:leather");
             let need = outfit::next_leather_needed(player);
@@ -378,7 +415,7 @@ impl Gear {
             format!("{outfit_worn}/5")
         };
         let landmark_tag = match portal {
-            Some(p) if p.total > 0 => format!("{}/{}", p.placed, p.total),
+            Some((_, placed, total, _)) if total > 0 => format!("{placed}/{total}"),
             _ => "0/0".into(),
         };
         let summary = format!(
@@ -399,9 +436,15 @@ impl Gear {
             home_done,
             hearth_done,
             outfit_worn,
-            monument_motif: portal.map(|p| p.motif),
-            monument_placed: portal.map_or(0, |p| p.placed),
-            monument_total: portal.map_or(0, |p| p.total),
+            monument_motif: portal.map(|(motif, _, _, _)| motif),
+            monument_placed: portal.map_or(0, |(_, placed, _, _)| placed),
+            monument_total: portal.map_or(0, |(_, _, total, _)| total),
+            next_refresh,
+            last_objective: Some(self.objective),
+            next_portal_scan,
+            cached_portal,
+            cached_owned_len: owned_len,
+            cached_mouth: current_mouth,
         };
     }
 }

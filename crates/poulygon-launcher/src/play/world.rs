@@ -377,6 +377,7 @@ pub fn run(
                     &resources.collisions,
                     &game.player,
                     game.movement.feet().unwrap_or(game.position),
+                    started.elapsed(),
                 );
                 game.gear.access_doors(
                     &game.stream,

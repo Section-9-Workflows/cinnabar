@@ -75,6 +75,7 @@ impl Recovery {
 
 struct Escape {
     origin: [f32; 3],
+    origin_sky: u8,
     destination: Option<[f32; 3]>,
     fixed: bool,
     best: f32,
@@ -169,8 +170,8 @@ impl Gear {
         let sky = stream
             .solved_light_at([feet[0], feet[1] + 1.0, feet[2]])
             .map_or(15, |(_, s)| s);
-        let in_ravine = !self.in_closed_refuge
-            && (feet[1] < 57.0 || (feet[1] < 64.0 && sky < 6))
+        let underground = !self.in_closed_refuge && (feet[1] < 57.0 || sky < 10);
+        let in_ravine = underground
             && self.shelter.as_ref().is_none_or(|s| {
                 (s.mouth[1] as f32) < 58.0
                     || (feet[0] - s.mouth[0] as f32).hypot(feet[2] - s.mouth[2] as f32) > 8.0
@@ -234,6 +235,7 @@ impl Gear {
             let fixed = fixed_destination.is_some();
             recovery.active = Some(Escape {
                 origin: feet,
+                origin_sky: sky,
                 destination: fixed_destination,
                 fixed,
                 best: 0.,
@@ -288,7 +290,7 @@ impl Gear {
         if !escape.fixed
             && escape.destination.is_some()
             && recovery.step.is_none()
-            && now.saturating_sub(escape.progress_at) > Duration::from_secs(30)
+            && now.saturating_sub(escape.progress_at) > Duration::from_secs(12)
         {
             let goal = escape.destination.take().unwrap();
             recovery
@@ -330,10 +332,11 @@ impl Gear {
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
             && gap <= destination::distance(escape.origin, goal) + 1.0
             && destination::usable(stream, collisions, feet);
+        let started_underground =
+            escape.staircasing || escape.origin[1] < 60.0 || escape.origin_sky < 10;
         let popped_to_surface = !escape.fixed
             && !on_tree
-            && (escape.staircasing || escape.origin[1] < 60.0)
-            && feet[1] >= 62.0
+            && started_underground
             && sky >= 12
             && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {
@@ -379,12 +382,16 @@ impl Gear {
         if in_ravine
             && !escape.fixed
             && !evading
-            && goal[1] > feet[1] + 1.5
             && now.saturating_sub(escape.climbed_at) >= Duration::from_secs(6)
         {
             escape.staircasing = true;
         }
-        self.goal = Some(goal);
+        let continue_staircase = escape.staircasing && !escape.fixed && sky < 12 && !evading;
+        self.goal = if continue_staircase {
+            Some(feet)
+        } else {
+            Some(goal)
+        };
         let direction = [goal[0] - feet[0], goal[2] - feet[2]];
         let mut cleared = false;
         if let Some((step, until, approach)) = recovery.step {
@@ -405,7 +412,7 @@ impl Gear {
                         unreachable,
                         "Terrain escape step failed; choosing another route"
                     );
-                } else if climbed_uphill && goal[1] > feet[1] + 0.5 && sky < 12 {
+                } else if climbed_uphill && sky < 12 {
                     escape.staircasing = true;
                     escape.stair_dir = Some((step[0] - approach[0], step[2] - approach[2]));
                     escape.best_y = escape.best_y.max(feet[1]);
@@ -425,8 +432,10 @@ impl Gear {
             }
         }
         recovery.failed_steps.retain(|(_, until)| *until > now);
-        let continue_staircase =
-            escape.staircasing && !escape.fixed && goal[1] > feet[1] + 0.5 && sky < 12 && !evading;
+        let continue_staircase = escape.staircasing && !escape.fixed && sky < 12 && !evading;
+        if continue_staircase {
+            self.goal = Some(feet);
+        }
         if recovery.step.is_none()
             && !cleared
             && (route_blocked || circling || stalled || continue_staircase)
@@ -458,13 +467,20 @@ impl Gear {
                 .collect();
             if canopy {
                 candidates.extend([(-2, 0, 0), (-3, 0, 0)]);
+                if !careful_descent {
+                    candidates.extend([(-4, 0, 0), (-5, 0, 0)]);
+                    for (x, z) in directions {
+                        candidates.push((-4, x, z));
+                        candidates.push((-5, x, z));
+                    }
+                }
             }
             candidates.sort_by(|&(ar, ax, az), &(br, bx, bz)| {
                 let score = |rise: i32, x: i32, z: i32| {
                     let p = [base[0] + x, base[1] + rise + 1, base[2] + z];
                     let stair_bonus = if continue_staircase {
                         let up = if rise == 0 {
-                            -14.
+                            -30.
                         } else if rise == -1
                             && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(nx, nz)| {
                                 terrain::identifier(
@@ -481,7 +497,7 @@ impl Gear {
                             0.
                         };
                         let straight = if escape.stair_dir == Some((x, z)) {
-                            -4.
+                            -8.
                         } else {
                             0.
                         };
@@ -518,13 +534,15 @@ impl Gear {
                     (base[1] + rise + 1) as f32,
                     (base[2] + z) as f32 + 0.5,
                 ];
-                // A route to a higher exit must not excavate deeper into the
-                // pit, unless this is a ledge or we are stalled in a tiny pocket.
-                let digs_deeper = goal[1] > feet[1] + 0.5 && landing[1] < feet[1];
-                let not_closer = !(continue_staircase && rise == 0)
+                // Never excavate deeper into a cave while underground (`sky < 10`),
+                // and keep straight uphill staircases climbing toward daylight.
+                let digs_deeper =
+                    (underground || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
+                let not_closer = !(continue_staircase && rise >= -1)
                     && destination::distance(landing, goal) > gap + 3.5;
-                let ledge_descent =
-                    (!flat_supported || (feet[1] >= 60.0 && (stalled || circling))) && rise < -1;
+                let ledge_descent = !underground
+                    && (!flat_supported || (feet[1] >= 60.0 && (stalled || circling)))
+                    && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {
                     rejections.push((rise, x, z, "not closer or would dig deeper"));
                     continue;
@@ -666,8 +684,39 @@ impl Gear {
                 }
             }
         }
+        if recovery.step.is_none() && on_tree {
+            let under = [base[0], base[1] - 1, base[2]];
+            let leaf_under = terrain::identifier(stream, collisions, under)
+                .is_some_and(|id| id.ends_with("_leaves"));
+            if leaf_under {
+                let world = sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                );
+                let safe_floor_below = (2..=6).any(|dy| {
+                    let p = [base[0], base[1] - dy, base[2]];
+                    terrain::identifier(stream, collisions, p).is_some_and(terrain::natural_solid)
+                        && dry_cut(&world, [p[0], p[1] + 1, p[2]])
+                });
+                if safe_floor_below && dry_cut(&world, under) {
+                    select_tool(player, "_axe");
+                    self.mine = Some(under);
+                    self.mine_exact = true;
+                    self.goal = Some(feet);
+                    recovery.clearing = true;
+                    escape.progress_at = now;
+                    self.note("Clearing canopy leaves underfoot to descend safely");
+                    return true;
+                }
+            }
+        }
         let Some((step, _, approach)) = recovery.step else {
-            self.note("Escaping repeated routes; seeking a safe exit");
+            self.note(if continue_staircase {
+                "Climbing staircase out of cave"
+            } else {
+                "Escaping repeated routes; seeking a safe exit"
+            });
             return true;
         };
         if !terrain::identifier(stream, collisions, step).is_some_and(support) {

@@ -61,6 +61,7 @@ impl Overlay {
         limit: f32,
         scale: f32,
         color: [u8; 4],
+        shadow: bool,
     ) -> Result<()> {
         let mut cursor = x;
         for ch in text.chars().filter(|c| !c.is_control()) {
@@ -71,13 +72,15 @@ impl Overlay {
                 break;
             }
             for [gx, gy, w, h] in runs {
-                self.quads.push(rect(
-                    cursor + gx * scale + 1.,
-                    y + gy * scale + 1.,
-                    w * scale,
-                    h * scale,
-                    DARK,
-                )?);
+                if shadow {
+                    self.quads.push(rect(
+                        cursor + gx * scale + 1.,
+                        y + gy * scale + 1.,
+                        w * scale,
+                        h * scale,
+                        DARK,
+                    )?);
+                }
                 self.quads.push(rect(
                     cursor + gx * scale,
                     y + gy * scale,
@@ -143,7 +146,7 @@ impl Overlay {
                     )?;
                 }
             } else {
-                self.text("?", 18., y, 190., 1., WHITE)?;
+                self.text("?", 18., y, 190., 1., WHITE, false)?;
             }
         }
         for (i, (shape, on, key)) in [
@@ -170,6 +173,7 @@ impl Overlay {
                 x + 24.,
                 0.75,
                 if on { WHITE } else { DIM },
+                false,
             )?;
         }
         let bar_width = 9. * 36.;
@@ -211,6 +215,7 @@ impl Overlay {
                         x + 33.,
                         0.5,
                         WHITE,
+                        false,
                     )?;
                 }
             }
@@ -222,7 +227,7 @@ impl Overlay {
                 &slot.name
             };
             let length = (label.chars().count() as f32 * 12.).min(w - 32.);
-            self.text(label, (w - length) * 0.5, h - 73., w - 16., 0.75, WHITE)?;
+            self.text(label, (w - length) * 0.5, h - 73., w - 16., 0.75, WHITE, true)?;
         }
         for (i, badge) in hud.outfit.iter().enumerate() {
             if badge.label == '\0' {
@@ -245,6 +250,7 @@ impl Overlay {
                 x + 19.,
                 0.5,
                 if badge.worn { WHITE } else { DIM },
+                false,
             )?;
         }
         if !hud.goal_header.is_empty() {
@@ -262,7 +268,7 @@ impl Overlay {
                 59.,
                 if hud.goal_paused { AMBER } else { GOLD },
             )?);
-            self.text(&hud.goal_header, 20., 70., limit, 0.75, GOLD)?;
+            self.text(&hud.goal_header, 20., 70., limit, 0.75, GOLD, false)?;
             self.text(
                 &hud.goal_step,
                 20.,
@@ -270,10 +276,11 @@ impl Overlay {
                 limit,
                 0.625,
                 if hud.goal_paused { AMBER } else { WHITE },
+                false,
             )?;
-            self.text(&hud.goal_summary, 20., 107., limit, 0.5, MINT)?;
+            self.text(&hud.goal_summary, 20., 107., limit, 0.5, MINT, false)?;
         } else {
-            self.text(&hud.status, 16., 76., w - 170., 0.75, WHITE)?;
+            self.text(&hud.status, 16., 76., w - 170., 0.75, WHITE, true)?;
         }
         let label_width = hud.waypoint.chars().count() as f32 * 12.;
         self.text(
@@ -283,6 +290,7 @@ impl Overlay {
             w - 16.,
             0.75,
             GOLD,
+            true,
         )?;
         let center = [w * 0.5, h * 0.5];
         self.quads
@@ -310,7 +318,7 @@ impl Overlay {
         for message in messages {
             let width = (message.chars().count() as f32 * 12. + 12.).min(w - 32.);
             self.quads.push(rect(12., y - 3., width, 19., DARK)?);
-            self.text(&message, 16., y, w - 20., 0.75, WHITE)?;
+            self.text(&message, 16., y, w - 20., 0.75, WHITE, false)?;
             y += 20.;
         }
         self.previous = Some(([width, height], hud.clone()));

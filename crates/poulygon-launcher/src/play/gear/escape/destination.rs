@@ -15,6 +15,27 @@ pub(super) struct Search {
     retry: Duration,
 }
 
+fn open_surface_block(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:short_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:leaf_litter"
+            | "minecraft:snow_layer"
+            | "minecraft:deadbush"
+            | "minecraft:dandelion"
+            | "minecraft:poppy"
+            | "minecraft:wildflowers"
+            | "minecraft:pink_petals"
+            | "minecraft:red_flower"
+            | "minecraft:yellow_flower"
+    )
+}
+
 pub(super) fn usable(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -25,9 +46,10 @@ pub(super) fn usable(
         .is_some_and(terrain::natural_solid)
         || !stream
             .solved_light_at([point[0], point[1] + 1., point[2]])
-            .is_some_and(|(_, sky)| sky == 15)
-        || !(0..4).all(|y| {
-            terrain::identifier(stream, collisions, [p[0], p[1] + y, p[2]]) == Some("minecraft:air")
+            .is_some_and(|(_, sky)| sky >= 12)
+        || !(0..2).all(|y| {
+            terrain::identifier(stream, collisions, [p[0], p[1] + y, p[2]])
+                .is_some_and(open_surface_block)
         })
     {
         return false;
@@ -85,19 +107,25 @@ impl Search {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        let cur_sky = stream
+            .solved_light_at([feet[0], feet[1] + 1.0, feet[2]])
+            .map_or(15, |(_, s)| s);
+        let underground = feet[1] < 62.0 || cur_sky < 12;
         let eligible = |p: [f32; 3]| {
             let [x, y, z] = p.map(|v| v.floor() as i32);
-            (feet[0] - p[0]).hypot(feet[2] - p[2]) >= 6.
-                && !(-2..=2).any(|dx| {
+            let min_gap = if underground { 3. } else { 6. };
+            let hostile_margin = if underground { 12. } else { 16. };
+            let visit_ok = underground
+                || (!(-2..=2).any(|dx| {
                     (-2..=2)
                         .any(|dz| (-1..=1).any(|dy| visited.contains(&[x + dx, y + dy, z + dz])))
-                })
-                && !rejected.iter().any(|(q, _)| distance(*q, p) < 6.)
+                }) && !rejected.iter().any(|(q, _)| distance(*q, p) < 6.));
+            (feet[0] - p[0]).hypot(feet[2] - p[2]) >= min_gap
+                && visit_ok
                 && usable(stream, collisions, p)
-                && !stream
-                    .authority()
-                    .remote_actors()
-                    .any(|a| crate::play::observer::hostile(a) && distance(a.position, p) < 16.)
+                && !stream.authority().remote_actors().any(|a| {
+                    crate::play::observer::hostile(a) && distance(a.position, p) < hostile_margin
+                })
         };
         // Prefer a connected exit before choosing terrain that would require excavation.
         if !self.walked {
@@ -114,15 +142,23 @@ impl Search {
             while let Some(&point) = self.walking.get(self.cursor) {
                 self.cursor += 1;
                 let range = (point[0] - anchor[0] as f32).hypot(point[2] - anchor[2] as f32);
-                let surface_bias = if feet[1] < 62.0 {
-                    if point[1] >= 62.0 { -25. } else { 30. }
+                let surface_bias = if underground {
+                    if point[1] >= feet[1] + 1.0 || point[1] >= 62.0 {
+                        -35.
+                    } else {
+                        30.
+                    }
                 } else {
                     0.
                 };
-                let score = -range
-                    + surface_bias
-                    + (feet[1] - point[1]).max(0.) * 3.
-                    + preferred.map_or(0., |g| distance(g, point) * 0.2);
+                let score = if underground {
+                    range + surface_bias + (feet[1] - point[1]).max(0.) * 4.
+                } else {
+                    -range
+                        + surface_bias
+                        + (feet[1] - point[1]).max(0.) * 3.
+                        + preferred.map_or(0., |g| distance(g, point) * 0.2)
+                };
                 if self.best.is_none_or(|(_, best)| score < best) && eligible(point) {
                     self.best = Some((point, score));
                 }
@@ -151,10 +187,11 @@ impl Search {
                 }
             }
             self.walked = true;
-            // A tiny isolated island (<180 cells) needs an exit OFF the island, not another cell on it.
-            if self.walking.len() >= 180 {
+            // A tiny isolated island (<180 cells) needs an exit OFF the island, unless we're
+            // underground and already found a connected walkable ramp out into open daylight.
+            if self.walking.len() >= 180 || underground {
                 if let Some((point, _)) = self.best.take() {
-                    tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), "Recovery chose connected walking terrain");
+                    tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");
                     *self = Self {
                         retry: now + Duration::from_secs(3),
                         ..Self::default()
@@ -166,7 +203,7 @@ impl Search {
             }
         }
         // Search a loaded neighbourhood over several frames, without blocking movement ticks.
-        let small_island = self.walking.len() < 180;
+        let small_island = !underground && self.walking.len() < 180;
         while self.column < 65 * 65 {
             let x = anchor[0] + (self.column % 65) as i32 - 32;
             let z = anchor[2] + (self.column / 65) as i32 - 32;
@@ -181,13 +218,13 @@ impl Search {
                         continue;
                     }
                 }
-                let surface_bias = if feet[1] < 62.0 {
-                    if p[1] >= 62.0 { -30. } else { 40. }
+                let score = if underground {
+                    let horiz = (feet[0] - p[0]).hypot(feet[2] - p[2]);
+                    let surface_bias = if p[1] >= feet[1] + 1.0 { -40. } else { 40. };
+                    horiz * 2.0 + (p[1] - feet[1]).abs() * 0.5 + surface_bias
                 } else {
-                    0.
+                    distance(feet, p) + preferred.map_or(0., |g| distance(g, p) * 0.2)
                 };
-                let score =
-                    distance(feet, p) + surface_bias + preferred.map_or(0., |g| distance(g, p) * 0.2);
                 if self.best.is_some_and(|(_, best)| score >= best) || !eligible(p) {
                     continue;
                 }

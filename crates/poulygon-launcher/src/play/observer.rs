@@ -502,6 +502,7 @@ impl Observer {
             self.navigation.route.pop_front();
         }
         self.navigation.plan(
+            stream,
             &world,
             feet,
             goal,

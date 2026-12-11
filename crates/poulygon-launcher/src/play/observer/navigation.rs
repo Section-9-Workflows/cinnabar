@@ -318,6 +318,7 @@ impl Navigator {
     }
     pub fn plan(
         &mut self,
+        stream: &chunk_pipeline::WorldStream,
         world: &sim::PaletteWorld<'_>,
         feet: [f32; 3],
         goal: Option<[f32; 3]>,
@@ -428,6 +429,11 @@ impl Navigator {
             self.search = Some(search);
         }
         let search = self.search.as_mut().unwrap();
+        let goal_in_daylight = search.goal.is_none_or(|g| {
+            stream
+                .solved_light_at([g[0], g[1] + 1.0, g[2]])
+                .is_none_or(|(_, s)| s >= 10)
+        });
         let clock = Instant::now();
         let mut finished = false;
         let mut reached_goal = false;
@@ -525,9 +531,35 @@ impl Navigator {
                     .filter(|(p, _)| (p[1] - next[1]).abs() < 8.)
                     .map(|(p, n)| ((12. - horizontal(*p, next)).max(0.) * 2.) as u32 * n)
                     .sum::<u32>();
+                let cur_sky = stream
+                    .solved_light_at([point[0], point[1] + 1.0, point[2]])
+                    .map_or(15, |(_, s)| s);
+                let next_sky = stream
+                    .solved_light_at([next[0], next[1] + 1.0, next[2]])
+                    .map_or(15, |(_, s)| s);
+                let cave_cost = if goal_in_daylight && next_sky < 8 && next_sky <= cur_sky {
+                    120
+                } else if cur_sky < 12 && next_sky <= cur_sky {
+                    25
+                } else {
+                    0
+                };
+                let terrain_band_cost = if goal.is_none() {
+                    if next[1] < 62.0 {
+                        40
+                    } else if next[1] > 76.0 && next[1] > point[1] {
+                        35
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 let cost = cost
                     + 10
                     + u32::from(jump) * 8
+                    + cave_cost
+                    + terrain_band_cost
                     // Prefer level or one-block drops, and strongly discourage descending
                     // deeper into sub-surface caves/ravines (Y < 62).
                     + if drop > 1.0 {

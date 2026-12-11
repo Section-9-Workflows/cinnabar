@@ -195,7 +195,7 @@ pub fn tree(
     let mut best: Option<([i32; 3], i32)> = None;
     let clock = std::time::Instant::now();
     // Expand in concentric rings so nearby trees are found in <0.1 ms instead of scanning 175k blocks.
-    for radius in 1_i32..=32 {
+    for radius in 1_i32..=40 {
         if best.is_some_and(|(_, s)| radius * radius >= s)
             || clock.elapsed() >= std::time::Duration::from_millis(4)
         {
@@ -220,7 +220,7 @@ pub fn tree(
                 let mut cached_section = None;
                 // Restrict tree selection to reachable elevations near the player so sheer
                 // cliff-top trunks (+10..+16 blocks up) never trap the bot looping below them.
-                for y in -4_i32..=4 {
+                for y in -6_i32..=6 {
                     let score = h2 + y * y * 24;
                     if best.is_some_and(|(_, s)| score >= s) {
                         continue;

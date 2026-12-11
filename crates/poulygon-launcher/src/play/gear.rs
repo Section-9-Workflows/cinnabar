@@ -245,9 +245,12 @@ impl Gear {
                 u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
             });
         let rest_to_heal = self.health_recovery && can_heal;
-        if (escaping || rest_to_heal)
+        let night_shelter_sprint = !armed && prefer_refuge && self.refuge_near(feet);
+        if (escaping || rest_to_heal || night_shelter_sprint)
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
-            && (if escaping || !armed {
+            && (if night_shelter_sprint {
+                true
+            } else if escaping || !armed {
                 self.refuge_immediate(feet)
             } else {
                 self.refuge_near(feet)
@@ -839,7 +842,10 @@ impl Gear {
 impl Gear {
     pub fn feedback(&self, navigation: &str, progress: Option<u8>) -> String {
         if let Some(percent) = progress {
-            return format!("Breaking block: {percent}% (awaiting server removal)");
+            return format!(
+                "Breaking block: {}% (awaiting server removal)",
+                (percent / 10) * 10
+            );
         }
         if self.mine.is_some() {
             return if self.digging {
