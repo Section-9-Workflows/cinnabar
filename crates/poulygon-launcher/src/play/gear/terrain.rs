@@ -369,8 +369,31 @@ pub fn placement(
         stream.current_dimension(),
     );
     let base = feet.map(|v| v.floor() as i32);
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
+    for (dx, dz) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (2, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+    ] {
         let destination = [base[0] + dx, base[1], base[2] + dz];
+        // Never try to place a solid block into a cell overlapping the player's own hitbox.
+        let overlaps_player = (feet[0] + 0.35) > destination[0] as f32
+            && (feet[0] - 0.35) < (destination[0] + 1) as f32
+            && (feet[2] + 0.35) > destination[2] as f32
+            && (feet[2] - 0.35) < (destination[2] + 1) as f32
+            && (feet[1] + 1.8) > destination[1] as f32
+            && feet[1] < (destination[1] + 1) as f32;
+        if overlaps_player {
+            continue;
+        }
         let ground = [destination[0], destination[1] - 1, destination[2]];
         let replaceable = world.is_air(destination) == Ok(true)
             || identifier(stream, collisions, destination).is_some_and(|id| {
