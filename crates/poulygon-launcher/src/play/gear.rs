@@ -240,7 +240,12 @@ impl Gear {
         let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
         self.release_cramped_legacy_refuge(feet, now);
         let armed = count(player, sword) > 0;
-        if (escaping || self.health_recovery)
+        let can_heal = count(player, health::safe_food) > 0
+            || player.facts.hunger().is_some_and(|h| {
+                u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
+            });
+        let rest_to_heal = self.health_recovery && can_heal;
+        if (escaping || rest_to_heal)
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
             && (if escaping || !armed {
                 self.refuge_immediate(feet)
@@ -289,7 +294,7 @@ impl Gear {
         if !escaping
             && !self.recovery.leaving_site()
             && self.refuge_ready(stream, collisions)
-            && (prefer_refuge || self.health_recovery)
+            && (prefer_refuge || rest_to_heal)
             && (self.refuge_near(feet)
                 || (armed && count(player, |id| id.ends_with("_pickaxe")) > 0))
             && !self.in_closed_refuge
@@ -457,9 +462,9 @@ impl Gear {
             return;
         }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
-        if refuge && (prefer_refuge || self.health_recovery) {
+        if refuge && (prefer_refuge || rest_to_heal) {
             if self.in_closed_refuge
-                && !self.health_recovery
+                && !rest_to_heal
                 && self.excavate_interior_while_sheltered(stream, collisions, player, now)
             {
                 return;

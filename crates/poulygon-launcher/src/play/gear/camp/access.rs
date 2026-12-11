@@ -7,7 +7,7 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
     ) {
-        if !self.enabled || self.eating {
+        if !self.enabled || self.eating || self.securing_refuge {
             return;
         }
         let Some(goal) = self.goal else {

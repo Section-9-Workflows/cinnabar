@@ -356,6 +356,9 @@ impl Gear {
             Objective::Rest if chapter != Chapter::ExpandSanctuary => {
                 Some("Sheltering for night or healing".into())
             }
+            Objective::SecureShelter if self.securing_refuge && chapter != Chapter::SanctuaryAnchor => {
+                Some("Returning to sanctuary".into())
+            }
             _ => None,
         };
 
