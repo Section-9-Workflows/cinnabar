@@ -56,6 +56,7 @@ pub struct Gear {
     last_progress: Duration,
     table: Option<[i32; 3]>,
     table_dimension: Option<i32>,
+    table_use_attempts: u8,
     pickup: Option<([f32; 3], Duration)>,
     next_search: Duration,
     next_action: Duration,
@@ -374,7 +375,12 @@ impl Gear {
         if !self.jobs.recovering_losses() && self.recover_supplies(stream, player, feet, now) {
             return;
         }
-        if self.forage(stream, collisions, player, feet, now, false) {
+        let hold_for_craft =
+            player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench)
+                || self.ready_to_craft_weapon(player);
+        if (!hold_for_craft || crafting::acutely_starving(player))
+            && self.forage(stream, collisions, player, feet, now, false)
+        {
             return;
         }
         if let Some(message) = self.craft_failure.clone() {
@@ -546,7 +552,13 @@ impl Gear {
             }
             return;
         };
-        if now < self.next_action {
+        let workbench_ready = self.table.is_some()
+            && player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench)
+            && player.inventory.ledger().screen_accepts_gestures();
+        if now < self.next_action && !workbench_ready {
+            if let Some(table) = self.table {
+                self.goal = Some(table.map(|v| v as f32 + 0.5));
+            }
             return;
         }
         let logs = count(player, log);
@@ -619,11 +631,24 @@ impl Gear {
                 return;
             }
             if player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench) {
+                self.table_use_attempts = 0;
                 if player.inventory.ledger().screen_accepts_gestures() {
                     self.craft(player, wanted, now);
                 } else {
                     self.note("Waiting for crafting-table contents");
                 }
+                return;
+            }
+            if self.table_use_attempts >= 10 {
+                tracing::warn!(
+                    ?table,
+                    attempts = self.table_use_attempts,
+                    "Crafting table failed to open; abandoning and relocating"
+                );
+                self.rejected.push((table, now + Duration::from_secs(300)));
+                self.table = None;
+                self.table_dimension = None;
+                self.table_use_attempts = 0;
                 return;
             }
             self.goal = Some(table.map(|v| v as f32 + 0.5));
@@ -835,6 +860,9 @@ impl Gear {
         if placement && self.placing_table {
             self.table = Some([target[0], target[1] + 1, target[2]]);
             self.table_dimension = Some(dimension);
+            self.table_use_attempts = 0;
+        } else if !placement && self.table == Some(target) {
+            self.table_use_attempts = self.table_use_attempts.saturating_add(1);
         }
     }
 }

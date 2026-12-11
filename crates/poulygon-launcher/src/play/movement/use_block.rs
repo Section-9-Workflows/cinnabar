@@ -70,16 +70,35 @@ impl super::Movement {
             ],
             block_runtime_id: u64::from(wire),
         };
-        // Leave block and stack changes to server updates; no local placement prediction.
-        let packet = protocol::click_block_transaction_packet(
-            request,
-            protocol::ItemUseTrigger::PlayerInput,
-            false,
-            None,
-        )?;
-        match network.send_inventory_packets(vec![packet]) {
+        // Leave block and stack changes to server updates; send the vanilla Bedrock
+        // start + swing + predicted-success click transaction sequence so containers open.
+        let runtime_id = stream.local_player_runtime_id();
+        let destination = gameplay::block_use::placement_cell(hit.block_pos, hit.face);
+        let swing = if placement {
+            protocol::SwingSource::Build
+        } else {
+            protocol::SwingSource::Interact
+        };
+        let packets = vec![
+            protocol::start_item_use_on_packet(runtime_id, hit.block_pos, destination, hit.face),
+            protocol::swing_arm_packet(runtime_id, swing),
+            protocol::click_block_transaction_packet(
+                request,
+                protocol::ItemUseTrigger::PlayerInput,
+                true,
+                None,
+            )?,
+        ];
+        match network.send_inventory_packets(packets) {
             Ok(()) => {
-                tracing::info!(?expected, placement, "Equipment block use sent");
+                tracing::info!(
+                    ?expected,
+                    hit = ?hit.block_pos,
+                    face = hit.face,
+                    slot = selection.slot,
+                    placement,
+                    "Equipment block use sent"
+                );
                 Ok(true)
             }
             Err(protocol::BatchSendError::Full) => Ok(false),

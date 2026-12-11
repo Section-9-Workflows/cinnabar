@@ -22,23 +22,68 @@ impl Craft {
     }
 }
 
+pub(super) fn acutely_starving(player: &PlayerState) -> bool {
+    player
+        .facts
+        .hunger()
+        .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3)
+}
+
 impl Gear {
-    pub fn inventory_reply(&mut self, event: &protocol::InventoryEvent) {
-        let protocol::InventoryEvent::Response(event) = event else {
-            return;
-        };
-        let Some(craft) = &mut self.waiting_craft else {
-            return;
-        };
-        for reply in event
-            .responses
-            .iter()
-            .filter(|r| r.request_id == craft.request)
+    /// True when unarmed and already carrying enough materials to craft a sword immediately.
+    pub(super) fn ready_to_craft_weapon(&self, player: &PlayerState) -> bool {
+        if count(player, super::sword) > 0 {
+            return false;
+        }
+        let planks_eq = count(player, super::planks) + count(player, super::log) * 4;
+        let sticks = count(player, |id| id == "minecraft:stick");
+        let has_table =
+            self.table.is_some() || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let stick_boards = if sticks >= 1 { 0 } else { 2 };
+        let table_boards = if has_table { 0 } else { 4 };
+        let head_boards = if count(player, |id| id == "minecraft:iron_ingot") >= 2
+            || count(player, |id| id == "minecraft:cobblestone") >= 2
         {
-            craft.accepted = Some(reply.status == protocol::StackResponseStatus::Accepted);
-            self.events
-                .push(json!({"kind":"craft_response", "request":craft.request,
-                "output":craft.output, "status":format!("{:?}", reply.status)}));
+            0
+        } else {
+            2
+        };
+        planks_eq >= head_boards + stick_boards + table_boards
+    }
+
+    pub fn inventory_reply(&mut self, event: &protocol::InventoryEvent) {
+        match event {
+            protocol::InventoryEvent::Open(open) => {
+                tracing::info!(
+                    window_type = open.window_type,
+                    position = ?open.position,
+                    "Inventory container opened"
+                );
+                return;
+            }
+            protocol::InventoryEvent::Close(closed) => {
+                tracing::info!(
+                    window_type = closed.window_type,
+                    server_initiated = closed.server_initiated,
+                    "Inventory container closed"
+                );
+                return;
+            }
+            protocol::InventoryEvent::Response(event) => {
+                let Some(craft) = &mut self.waiting_craft else {
+                    return;
+                };
+                for reply in event
+                    .responses
+                    .iter()
+                    .filter(|r| r.request_id == craft.request)
+                {
+                    craft.accepted = Some(reply.status == protocol::StackResponseStatus::Accepted);
+                    self.events.push(json!({"kind":"craft_response", "request":craft.request,
+                        "output":craft.output, "status":format!("{:?}", reply.status)}));
+                }
+            }
+            _ => {}
         }
     }
 
