@@ -110,17 +110,19 @@ impl Search {
         let cur_sky = stream
             .solved_light_at([feet[0], feet[1] + 1.0, feet[2]])
             .map_or(15, |(_, s)| s);
-        let underground = feet[1] < 62.0 || cur_sky < 12;
+        let underground = feet[1] < 62.0 || cur_sky < 6;
         let eligible = |p: [f32; 3]| {
             let [x, y, z] = p.map(|v| v.floor() as i32);
             let min_gap = if underground { 3. } else { 6. };
             let hostile_margin = if underground { 12. } else { 16. };
+            let not_rejected = !rejected.iter().any(|(q, _)| distance(*q, p) < 6.);
             let visit_ok = underground
-                || (!(-2..=2).any(|dx| {
+                || !(-2..=2).any(|dx| {
                     (-2..=2)
                         .any(|dz| (-1..=1).any(|dy| visited.contains(&[x + dx, y + dy, z + dz])))
-                }) && !rejected.iter().any(|(q, _)| distance(*q, p) < 6.));
+                });
             (feet[0] - p[0]).hypot(feet[2] - p[2]) >= min_gap
+                && not_rejected
                 && visit_ok
                 && usable(stream, collisions, p)
                 && !stream.authority().remote_actors().any(|a| {
@@ -191,8 +193,10 @@ impl Search {
             self.walked = true;
             // A tiny isolated island (<180 cells) needs an exit OFF the island, unless we're
             // underground and already found a connected walkable ramp all the way up to surface elevation.
-            let walks_to_surface =
-                underground && self.best.is_some_and(|(point, _)| point[1] >= 62.0);
+            let walks_to_surface = underground
+                && self.best.is_some_and(|(point, _)| {
+                    point[1] >= 62.0 && (feet[1] < 62.0 || cur_sky < 6)
+                });
             if self.walking.len() >= 180 || walks_to_surface {
                 if let Some((point, _)) = self.best.take() {
                     tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");
@@ -212,7 +216,7 @@ impl Search {
             let x = anchor[0] + (self.column % 65) as i32 - 32;
             let z = anchor[2] + (self.column / 65) as i32 - 32;
             self.column += 1;
-            for y in anchor[1] - 16..=anchor[1] + 48 {
+            for y in anchor[1] - 36..=anchor[1] + 48 {
                 let p = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
                 if small_island {
                     let key = [x, (p[1] * 16.).round() as i32, z];
@@ -233,7 +237,14 @@ impl Search {
                     };
                     horiz * 1.5 + (64.0 - p[1]).max(0.) * 3.0 + surface_bias
                 } else {
-                    distance(feet, p) + preferred.map_or(0., |g| distance(g, p) * 0.2)
+                    let peak_descent_bias = if feet[1] > 78.0 {
+                        (p[1] - 68.0).max(0.) * 2.5
+                    } else {
+                        0.
+                    };
+                    distance(feet, p)
+                        + peak_descent_bias
+                        + preferred.map_or(0., |g| distance(g, p) * 0.2)
                 };
                 if self.best.is_some_and(|(_, best)| score >= best) || !eligible(p) {
                     continue;

@@ -264,10 +264,16 @@ pub fn tree(
                 let lz = (wz & 15) as u8;
                 let mut cached_cy = i32::MIN;
                 let mut cached_section = None;
-                // Restrict tree selection to reachable elevations near the player so sheer
-                // cliff-top trunks (+10..+16 blocks up) never trap the bot looping below them.
-                for y in -6_i32..=6 {
-                    let score = h2 + y * y * 24;
+                // Restrict uphill tree selection (+6) so sheer cliff-top trunks never trap the bot
+                // below them, while scanning down into the y>=62 valley when perched on a high ridge.
+                let min_dy = if base[1] > 74 {
+                    -(base[1] - 62).min(36)
+                } else {
+                    -8
+                };
+                for y in min_dy..=6 {
+                    let v_cost = if y > 0 { y * y * 24 } else { (-y) * 16 };
+                    let score = h2 + v_cost;
                     if best.is_some_and(|(_, s)| score >= s) {
                         continue;
                     }

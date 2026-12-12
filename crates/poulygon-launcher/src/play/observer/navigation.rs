@@ -472,8 +472,11 @@ impl Navigator {
                 let visits = self.visits.get(&cell(point)).map_or(0., |(n, _)| *n as f32);
                 let (sin, cos) = search.heading.to_radians().sin_cos();
                 let forward = -(point[0] - start[0]) * sin + (point[2] - start[2]) * cos;
+                let altitude_penalty =
+                    (point[1] - 74.0).max(0.) * 1.5 + (62.0 - point[1]).max(0.) * 2.0;
                 let exploration = range + forward * 0.25
                     - visits.min(20.) * 3.
+                    - altitude_penalty
                     - cost as f32 * 0.008
                     - self
                         .danger
@@ -496,7 +499,11 @@ impl Navigator {
                     search.best = index;
                     search.best_score = score;
                 }
-                if search.goal.is_none() && range >= RADIUS as f32 - 1. && visits == 0. {
+                if search.goal.is_none()
+                    && range >= RADIUS as f32 - 1.
+                    && visits == 0.
+                    && (62.0..=76.0).contains(&point[1])
+                {
                     finished = true;
                     break;
                 }
