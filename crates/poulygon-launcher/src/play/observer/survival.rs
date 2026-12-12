@@ -1,5 +1,6 @@
 //! Fight or retreat goals for automatic travel; shared melee admission owns each strike.
-use std::time::Duration;
+use sim::{Aabb, CollisionWorld, Vec3};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Survival {
@@ -83,9 +84,9 @@ fn exposed(
     let Some((min, max)) = actor.bounding_box() else {
         return false;
     };
-    let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+    let eye = Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
     [0.5, 0.9].into_iter().any(|height| {
-        let target = sim::Vec3::new(
+        let target = Vec3::new(
             f64::from((min[0] + max[0]) * 0.5),
             f64::from(min[1] + (max[1] - min[1]) * height),
             f64::from((min[2] + max[2]) * 0.5),
@@ -137,6 +138,7 @@ fn retreat(
             .min_by(f32::total_cmp)
             .unwrap_or(32.)
     };
+    let clock = Instant::now();
     let initial_safety = safety(feet);
     let mut best = None;
     let mut seen = std::collections::HashSet::new();
@@ -150,6 +152,17 @@ fn retreat(
     };
     seen.insert(key(feet));
     while let Some((point, steps, reversible)) = queue.pop_front() {
+        let neighbors = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|(x, z)| {
+            (
+                (x, z),
+                super::navigation::standing(
+                    world,
+                    point[0] + x as f32,
+                    point[2] + z as f32,
+                    point[1],
+                ),
+            )
+        });
         if steps > 0 {
             let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
             if separation >= length - 0.5 {
@@ -172,17 +185,23 @@ fn retreat(
                         (point[1] - feet[1]).max(0.) * 2.
                     };
                     let cave_penalty = (62.0 - point[1]).max(0.) * 3.;
-                    // Penalize cliff edges where stepping off would drop > 3 blocks.
-                    let cliff_edge = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(cx, cz)| {
-                        super::navigation::standing(
-                            world,
-                            point[0] + cx as f32,
-                            point[2] + cz as f32,
-                            point[1],
-                        )
-                        .is_none()
+                    // Penalize actual >2-block drops without treating walls or tree trunks as cliffs.
+                    let cliff_edge = neighbors.iter().any(|&((cx, cz), landing)| {
+                        landing.is_none() && {
+                            let nx = f64::from(point[0] + cx as f32);
+                            let nz = f64::from(point[2] + cz as f32);
+                            let py = f64::from(point[1]);
+                            let probe = Aabb::new(
+                                Vec3::new(nx - 0.1, py - 2.2, nz - 0.1),
+                                Vec3::new(nx + 0.1, py + 1.5, nz + 0.1),
+                            );
+                            world
+                                .collision_boxes(probe)
+                                .is_ok_and(|q| q.value.is_empty())
+                        }
                     });
-                    let score = clearance - initial_safety + f32::from(steps) * 0.25
+                    let score = clearance - initial_safety
+                        + f32::from(steps) * 0.85
                         + sky_bias
                         + climb_bonus
                         - cave_penalty
@@ -195,16 +214,14 @@ fn retreat(
                 }
             }
         }
-        if steps >= 6 || seen.len() >= 128 {
+        if steps >= 6 || seen.len() >= 64 || clock.elapsed() >= Duration::from_millis(2) {
+            if clock.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
             continue;
         }
-        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let Some(next) = super::navigation::standing(
-                world,
-                point[0] + x as f32,
-                point[2] + z as f32,
-                point[1],
-            ) else {
+        for (_, next) in neighbors {
+            let Some(next) = next else {
                 continue;
             };
             // Never leap off a steep drop while fleeing (prevents fatal cliff/ravine falls).

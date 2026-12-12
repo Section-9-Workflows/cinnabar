@@ -548,6 +548,8 @@ impl Navigator {
                 } else {
                     0
                 };
+                let surface_to_surface =
+                    point[1] >= 62.0 && search.goal.is_some_and(|g| g[1] >= 62.0);
                 let terrain_band_cost = if goal.is_none() {
                     if next[1] < 62.0 {
                         40
@@ -556,6 +558,8 @@ impl Navigator {
                     } else {
                         0
                     }
+                } else if surface_to_surface && next[1] < 62.0 && next[1] < point[1] - 0.1 {
+                    90
                 } else {
                     0
                 };

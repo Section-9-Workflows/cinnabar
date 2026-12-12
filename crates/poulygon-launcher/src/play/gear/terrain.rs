@@ -241,7 +241,7 @@ pub fn tree(
     let mut best: Option<([i32; 3], i32)> = None;
     let clock = std::time::Instant::now();
     // Expand in concentric rings so nearby trees are found in <0.1 ms instead of scanning 175k blocks.
-    for radius in 1_i32..=40 {
+    for radius in 1_i32..=52 {
         if best.is_some_and(|(_, s)| radius * radius >= s)
             || clock.elapsed() >= std::time::Duration::from_millis(4)
         {

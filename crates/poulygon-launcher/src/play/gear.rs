@@ -254,8 +254,28 @@ impl Gear {
                 u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
             });
         let rest_to_heal = self.health_recovery && can_heal;
-        let night_shelter_sprint =
-            !escaping && !armed && prefer_refuge && self.refuge_near(feet);
+        let has_wood = count(player, log) > 0
+            || count(player, planks) > 0
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let finishing_starter_wood = !escaping
+            && !armed
+            && (self.ready_to_craft_weapon(player)
+                || player.inventory.ledger().window_kind()
+                    == Some(protocol::WindowKind::Workbench)
+                || self.tree.is_some_and(|t| {
+                    (t[0] as f32 + 0.5 - feet[0]).hypot(t[2] as f32 + 0.5 - feet[2]) <= 22.0
+                }));
+        let unarmed_refuge_reachable = self.shelter.as_ref().is_some_and(|site| {
+            let center = site.center();
+            let max_dist = if has_wood { 48.0 } else { 20.0 };
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= max_dist
+                && (feet[1] - center[1]).abs() <= 10.0
+        });
+        let night_shelter_sprint = !escaping
+            && !armed
+            && !finishing_starter_wood
+            && prefer_refuge
+            && unarmed_refuge_reachable;
         if (escaping || rest_to_heal || night_shelter_sprint)
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
             && (if night_shelter_sprint {
@@ -305,11 +325,15 @@ impl Gear {
         // only return to a closed refuge during darkness, storms or health recovery,
         // and never interrupt work already running safely inside the closed refuge.
         if !escaping
+            && !finishing_starter_wood
             && !self.recovery.leaving_site()
             && self.refuge_ready(stream, collisions)
             && (prefer_refuge || rest_to_heal)
-            && (self.refuge_near(feet)
-                || (armed && count(player, |id| id.ends_with("_pickaxe")) > 0))
+            && (if armed {
+                self.refuge_near(feet) || count(player, |id| id.ends_with("_pickaxe")) > 0
+            } else {
+                unarmed_refuge_reachable
+            })
             && !self.in_closed_refuge
         {
             let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;

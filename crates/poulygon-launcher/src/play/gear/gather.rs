@@ -25,7 +25,13 @@ impl Gear {
                     + (tree[1] as f32 + 0.5 - (feet[1] + 1.62)).powi(2)
                     + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
                 .sqrt();
-                let timeout = if distance > 12. { 25 } else { 15 };
+                let timeout = if distance > 16. {
+                    45
+                } else if distance > 10. {
+                    25
+                } else {
+                    15
+                };
                 if distance < self.best_distance - 0.4 {
                     self.best_distance = distance;
                     self.last_progress = now;
