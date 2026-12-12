@@ -282,10 +282,15 @@ impl Gear {
         recovery
             .rejected_destinations
             .retain(|(_, until)| *until > now);
-        if !escape.fixed
+        let stale_pit_goal = (escape.staircasing || escape.origin[1] < 60.0 || escape.origin_sky < 10)
             && escape
                 .destination
-                .is_some_and(|goal| !destination::usable(stream, collisions, goal))
+                .is_some_and(|goal| goal[1] < 61.0 && feet[1] > goal[1] + 1.0);
+        if !escape.fixed
+            && (stale_pit_goal
+                || escape
+                    .destination
+                    .is_some_and(|goal| !destination::usable(stream, collisions, goal)))
         {
             escape.destination = None;
             recovery.step = None;

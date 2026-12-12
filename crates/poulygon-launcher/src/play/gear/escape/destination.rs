@@ -143,10 +143,12 @@ impl Search {
                 self.cursor += 1;
                 let range = (point[0] - anchor[0] as f32).hypot(point[2] - anchor[2] as f32);
                 let surface_bias = if underground {
-                    if point[1] >= feet[1] + 1.0 || point[1] >= 62.0 {
-                        -35.
+                    if point[1] >= 62.0 {
+                        -80.
+                    } else if point[1] >= feet[1] + 2.0 {
+                        -20.
                     } else {
-                        30.
+                        40.
                     }
                 } else {
                     0.
@@ -188,8 +190,10 @@ impl Search {
             }
             self.walked = true;
             // A tiny isolated island (<180 cells) needs an exit OFF the island, unless we're
-            // underground and already found a connected walkable ramp out into open daylight.
-            if self.walking.len() >= 180 || underground {
+            // underground and already found a connected walkable ramp all the way up to surface elevation.
+            let walks_to_surface =
+                underground && self.best.is_some_and(|(point, _)| point[1] >= 62.0);
+            if self.walking.len() >= 180 || walks_to_surface {
                 if let Some((point, _)) = self.best.take() {
                     tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");
                     *self = Self {
@@ -220,8 +224,14 @@ impl Search {
                 }
                 let score = if underground {
                     let horiz = (feet[0] - p[0]).hypot(feet[2] - p[2]);
-                    let surface_bias = if p[1] >= feet[1] + 1.0 { -40. } else { 40. };
-                    horiz * 2.0 + (p[1] - feet[1]).abs() * 0.5 + surface_bias
+                    let surface_bias = if p[1] >= 62.0 {
+                        -80.
+                    } else if p[1] >= feet[1] + 4.0 {
+                        -20.
+                    } else {
+                        80.
+                    };
+                    horiz * 1.5 + (64.0 - p[1]).max(0.) * 3.0 + surface_bias
                 } else {
                     distance(feet, p) + preferred.map_or(0., |g| distance(g, p) * 0.2)
                 };
