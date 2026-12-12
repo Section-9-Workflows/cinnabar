@@ -179,10 +179,10 @@ impl Gear {
                 (s.mouth[1] as f32) < 58.0
                     || (feet[0] - s.mouth[0] as f32).hypot(feet[2] - s.mouth[2] as f32) > 8.0
             });
-        let cornered_stalled = route_blocked
-            && (self.recovery.clearing
-                || self.recovery.step.is_some()
-                || now.saturating_sub(self.recovery.moved_at)
+        let cornered_stalled = self.recovery.clearing
+            || self.recovery.step.is_some()
+            || (route_blocked
+                && now.saturating_sub(self.recovery.moved_at)
                     >= Duration::from_secs(if evading { 3 } else { 8 }));
         self.recovery.trapped_stalled = cornered_stalled;
         let active_staircasing = self
