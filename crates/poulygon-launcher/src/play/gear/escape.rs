@@ -335,12 +335,11 @@ impl Gear {
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
             && gap <= destination::distance(escape.origin, goal) + 1.0
             && destination::usable(stream, collisions, feet);
-        let started_underground =
-            escape.staircasing || escape.origin[1] < 60.0 || escape.origin_sky < 10;
+        let emerged_from_roof = escape.origin_sky < 10 && sky >= 12 && feet[1] >= 60.0;
+        let climbed_out_of_pit = escape.origin[1] < 60.0 && feet[1] >= 62.0 && sky >= 12;
         let popped_to_surface = !escape.fixed
             && !on_tree
-            && started_underground
-            && sky >= 12
+            && (emerged_from_roof || climbed_out_of_pit)
             && destination::usable(stream, collisions, feet);
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
@@ -389,7 +388,8 @@ impl Gear {
         {
             escape.staircasing = true;
         }
-        let continue_staircase = escape.staircasing && !escape.fixed && sky < 12 && !evading;
+        let below_surface = sky < 12 || feet[1] < 60.0;
+        let continue_staircase = escape.staircasing && !escape.fixed && below_surface && !evading;
         self.goal = if continue_staircase {
             Some(feet)
         } else {
@@ -415,7 +415,7 @@ impl Gear {
                         unreachable,
                         "Terrain escape step failed; choosing another route"
                     );
-                } else if climbed_uphill && sky < 12 {
+                } else if climbed_uphill && below_surface {
                     escape.staircasing = true;
                     escape.stair_dir = Some((step[0] - approach[0], step[2] - approach[2]));
                     escape.best_y = escape.best_y.max(feet[1]);
@@ -435,7 +435,7 @@ impl Gear {
             }
         }
         recovery.failed_steps.retain(|(_, until)| *until > now);
-        let continue_staircase = escape.staircasing && !escape.fixed && sky < 12 && !evading;
+        let continue_staircase = escape.staircasing && !escape.fixed && below_surface && !evading;
         if continue_staircase {
             self.goal = Some(feet);
         }

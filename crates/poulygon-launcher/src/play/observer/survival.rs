@@ -497,18 +497,27 @@ impl Survival {
         let stalled = self
             .progress
             .is_some_and(|(_, at)| now.saturating_sub(at) > Duration::from_secs(3));
-        let changed = self.engaging
+        let recompute = self.engaging
             || self.retreat_origin.is_none()
             || ((!useful_goal || stalled)
                 && now.saturating_sub(self.goal_at) >= Duration::from_secs(2));
-        if changed {
-            self.goal = Some(retreat(stream, world, feet, actor));
+        let mut changed = self.engaging || self.retreat_origin.is_none();
+        if recompute {
+            let next_goal = retreat(stream, world, feet, actor);
+            let moved = self.goal.is_none_or(|old| {
+                (old[0] - next_goal[0]).hypot(old[2] - next_goal[2]) > 0.5
+                    || (old[1] - next_goal[1]).abs() > 0.5
+            });
+            self.goal = Some(next_goal);
             self.goal_at = now;
-            self.progress = Some((feet, now));
             self.retreat_origin.get_or_insert(feet);
             self.retreat_started.get_or_insert(now);
-            tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, armed,
-                goal = ?self.goal, ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
+            if changed || moved {
+                changed = true;
+                self.progress = Some((feet, now));
+                tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, armed,
+                    goal = ?self.goal, ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
+            }
         }
         self.engaging = false;
         self.threat = Some(actor.runtime_id);

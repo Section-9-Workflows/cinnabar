@@ -254,7 +254,8 @@ impl Gear {
                 u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
             });
         let rest_to_heal = self.health_recovery && can_heal;
-        let night_shelter_sprint = !armed && prefer_refuge && self.refuge_near(feet);
+        let night_shelter_sprint =
+            !escaping && !armed && prefer_refuge && self.refuge_near(feet);
         if (escaping || rest_to_heal || night_shelter_sprint)
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
             && (if night_shelter_sprint {

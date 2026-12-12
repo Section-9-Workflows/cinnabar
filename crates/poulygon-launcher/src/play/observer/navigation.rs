@@ -247,6 +247,7 @@ pub struct Navigator {
     pub route: VecDeque<[f32; 3]>,
     pub destination: Option<[f32; 3]>,
     pub pending_crossing: Option<super::swim::WaterCrossing>,
+    pub no_route: bool,
     avoid_shores: Vec<([f32; 3], Duration)>,
     next_crossing_search: Duration,
     search: Option<Search>,
@@ -267,6 +268,7 @@ impl Navigator {
         self.search = None;
         self.destination = None;
         self.retry_at = Duration::ZERO;
+        self.no_route = false;
     }
     pub fn avoid_shore(&mut self, shore: [f32; 3], until: Duration) {
         self.avoid_shores.push((shore, until));
@@ -370,6 +372,7 @@ impl Navigator {
                 });
                 if let Some(step) = escape_step {
                     self.last_wait = None;
+                    self.no_route = false;
                     self.route.push_back(step);
                     tracing::info!(
                         position = ?feet,
@@ -396,6 +399,7 @@ impl Navigator {
                     self.last_wait = Some(reason);
                 }
                 self.retry_at = now + Duration::from_secs(3);
+                self.no_route = true;
                 return;
             };
             self.last_wait = None;
@@ -674,8 +678,10 @@ impl Navigator {
                     "Navigation exit checks for current live position"
                 );
                 self.retry_at = now + Duration::from_secs(3);
+                self.no_route = true;
             } else {
                 self.routes += 1;
+                self.no_route = false;
             }
         }
     }

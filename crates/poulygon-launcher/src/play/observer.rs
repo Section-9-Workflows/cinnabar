@@ -90,7 +90,9 @@ impl Observer {
     }
 
     pub fn route_blocked(&self) -> bool {
-        self.navigation.route.is_empty() && !self.navigation.planning()
+        self.navigation.route.is_empty()
+            && !self.navigation.planning()
+            && self.navigation.no_route
     }
 
     fn block_route(&mut self, now: Duration) {
@@ -109,6 +111,7 @@ impl Observer {
         recovery_action: bool,
     ) {
         self.working = working;
+        let prev_recovery_action = self.recovery_action;
         self.recovery_action = recovery_action;
         let recovering = recovering && goal.is_some();
         if self.recovering != recovering {
@@ -122,9 +125,10 @@ impl Observer {
             (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[2] - b[2]) > 1. || (a[1] - b[1]).abs() > 1.,
             (a, b) => a != b,
         };
+        let work_controls_route = !self.escaping || recovery_action;
         if self.crossing.is_none()
-            && (changed
-                || self.work_target != target
+            && ((work_controls_route && (changed || self.work_target != target))
+                || (self.escaping && prev_recovery_action != recovery_action)
                 || self.recovering != recovering
                 || self.navigation.descend_only != descending)
         {
@@ -260,8 +264,8 @@ impl Observer {
         );
         let close_combat = self.in_melee;
         let response = self.response.take();
-        // Only a checked emergency cut or refuge closure can interrupt retreat.
-        let response_allowed = !self.recovering || !self.recovery_action || close_combat;
+        // Only a checked emergency cut or immediate refuge closure can interrupt retreat.
+        let response_allowed = !self.recovery_action || close_combat;
         let escape = response.filter(|_| response_allowed);
         self.engaging = escape.as_ref().is_some_and(|r| r.engage.is_some());
         if close_combat && !in_water {
