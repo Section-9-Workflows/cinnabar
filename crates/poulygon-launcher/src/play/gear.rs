@@ -3,6 +3,7 @@ mod camp;
 pub(super) mod campaign;
 mod crafting;
 mod escape;
+mod gather;
 pub(super) mod health;
 mod hotbar;
 mod memory;
@@ -50,6 +51,8 @@ pub struct Gear {
     pub use_block: Option<([i32; 3], bool)>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
+    tree_swim_bounces: u8,
+    was_in_water: bool,
     wood_site: Option<(i32, [f32; 3])>,
     rejected: Vec<([i32; 3], Duration)>,
     best_distance: f32,
@@ -222,6 +225,10 @@ impl Gear {
             return;
         }
         if in_water {
+            if !self.was_in_water && self.tree.is_some() {
+                self.tree_swim_bounces = self.tree_swim_bounces.saturating_add(1);
+            }
+            self.was_in_water = true;
             self.pursue(Objective::Escape, "Reach dry ground before work");
             self.last_progress = now;
             self.recovery.note_water(feet);
@@ -229,6 +236,7 @@ impl Gear {
             self.note("Swimming to shore before gathering");
             return;
         }
+        self.was_in_water = false;
         self.recovery.check_swim_escape(feet, now);
         if fighting {
             self.pursue(Objective::Defend, "An immediate attacker interrupts work");
@@ -746,112 +754,6 @@ impl Gear {
                     &format!("Craft unavailable: {error:?}; recovering inventory"),
                 );
             }
-        }
-    }
-
-    fn gather(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &gameplay::movement::PhysicsCollisionRegistries,
-        feet: [f32; 3],
-        now: Duration,
-    ) {
-        self.rejected.retain(|(_, until)| *until > now);
-        if let Some(tree) = self.tree {
-            if !terrain::identifier(stream, collisions, tree).is_some_and(log) {
-                self.tree = None;
-                self.pickup = Some((
-                    [tree[0] as f32 + 0.5, feet[1], tree[2] as f32 + 0.5],
-                    now + Duration::from_secs(20),
-                ));
-            } else {
-                let distance = ((tree[0] as f32 + 0.5 - feet[0]).powi(2)
-                    + (tree[1] as f32 + 0.5 - (feet[1] + 1.62)).powi(2)
-                    + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
-                .sqrt();
-                if distance < self.best_distance - 0.4 {
-                    self.best_distance = distance;
-                    self.last_progress = now;
-                } else if now.saturating_sub(self.last_progress) > Duration::from_secs(15) {
-                    tracing::info!(
-                        ?tree,
-                        distance,
-                        "Gathering abandoned tree after no approach or harvest progress"
-                    );
-                    self.rejected.push((tree, now + Duration::from_secs(600)));
-                    self.tree = None;
-                    let p = feet.map(|v| v.floor() as i32);
-                    if terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
-                        .is_some_and(|id| id.ends_with("_leaves") || log(id))
-                    {
-                        self.recovery.requested = true;
-                    }
-                    // Move beyond this bank or cliff before choosing another nearby trunk.
-                    self.next_search = now + Duration::from_secs(8);
-                }
-            }
-        }
-        if let Some((point, until)) = self.pickup {
-            if now < until {
-                let mut drops = Vec::new();
-                stream.authority().dropped_items_into(0., &mut drops);
-                if let Some(drop) = drops
-                    .iter()
-                    .filter(|d| {
-                        d.item.identifier.as_deref().is_some_and(log)
-                            && (d.position[0] - point[0]).hypot(d.position[2] - point[2]) < 6.
-                            && (d.position[1] - point[1]).abs() < 16.
-                    })
-                    .min_by(|a, b| {
-                        let gap = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
-                        gap(a.position).total_cmp(&gap(b.position))
-                    })
-                {
-                    self.goal = Some(drop.position);
-                    self.note("Collecting observed wood drops before harvesting again");
-                    return;
-                }
-                // Give the server time to announce the drop after removing its block.
-                if until.saturating_sub(now) > Duration::from_secs(15) {
-                    self.goal = Some(point);
-                    self.note("Waiting for the harvested wood drop");
-                    return;
-                }
-            }
-            self.pickup = None;
-        }
-        if self.tree.is_none() && now >= self.next_search {
-            self.next_search = now + Duration::from_secs(2);
-            self.tree = terrain::tree(stream, collisions, feet, &self.rejected);
-            self.best_distance = f32::INFINITY;
-            self.last_progress = now;
-            if let Some(tree) = self.tree {
-                tracing::info!(?tree, ?feet, "Gathering selected tree");
-            }
-        }
-        if let Some(tree) = self.tree {
-            let obstruction = terrain::tree_obstruction(stream, collisions, feet, tree);
-            let target = obstruction.unwrap_or(tree);
-            self.goal = Some(target.map(|v| v as f32 + 0.5));
-            self.mine = Some(target);
-            self.mine_exact = obstruction.is_some();
-            self.note(if obstruction.is_some() {
-                "Clearing reachable foliage on the wood-gathering route"
-            } else {
-                "Approaching a nearby tree"
-            });
-        } else {
-            if let Some((dimension, site)) = self.wood_site {
-                if dimension == stream.current_dimension()
-                    && (site[0] - feet[0]).hypot(site[2] - feet[2]) > 6.
-                {
-                    self.goal = Some(site);
-                    self.note("Travelling toward a confirmed wood collection area");
-                    return;
-                }
-                self.wood_site = None;
-            }
-            self.note("Exploring for a reachable tree");
         }
     }
 

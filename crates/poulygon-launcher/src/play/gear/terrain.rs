@@ -182,6 +182,52 @@ pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
     section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
 }
 
+fn passable_forest_floor(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:short_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:leaf_litter"
+            | "minecraft:snow_layer"
+            | "minecraft:deadbush"
+            | "minecraft:dandelion"
+            | "minecraft:poppy"
+            | "minecraft:wildflowers"
+            | "minecraft:pink_petals"
+            | "minecraft:red_flower"
+            | "minecraft:yellow_flower"
+    )
+}
+
+fn crosses_water(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    base: [i32; 3],
+    target: [i32; 3],
+) -> bool {
+    let low_y = base[1].min(target[1]).min(63) - 1;
+    let high_y = base[1].max(target[1]).min(66);
+    if high_y < low_y {
+        return false;
+    }
+    for (num, den) in [(1, 4), (1, 2), (3, 4)] {
+        let sx = base[0] + (target[0] - base[0]) * num / den;
+        let sz = base[2] + (target[2] - base[2]) * num / den;
+        for sy in low_y..=high_y {
+            if identifier(stream, collisions, [sx, sy, sz])
+                .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn tree(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -265,16 +311,28 @@ pub fn tree(
                                 let stand = [p[0] + dx, p[1] + dy, p[2] + dz];
                                 identifier(stream, collisions, [stand[0], stand[1] - 1, stand[2]])
                                     .is_some_and(natural_solid)
-                                    && identifier(stream, collisions, stand) == Some("minecraft:air")
+                                    && identifier(stream, collisions, stand)
+                                        .is_some_and(passable_forest_floor)
                                     && identifier(
                                         stream,
                                         collisions,
                                         [stand[0], stand[1] + 1, stand[2]],
-                                    ) == Some("minecraft:air")
+                                    )
+                                    .is_some_and(passable_forest_floor)
                             })
                         },
                     );
                     if !reachable_footing {
+                        continue;
+                    }
+                    // Strongly prefer same-shore trees over trunks across a river.
+                    let water_penalty = if h2 >= 36 && crosses_water(stream, collisions, base, p) {
+                        900
+                    } else {
+                        0
+                    };
+                    let total_score = score + water_penalty;
+                    if best.is_some_and(|(_, s)| total_score >= s) {
                         continue;
                     }
                     let leaves = (1..=10).any(|dy| {
@@ -286,7 +344,7 @@ pub fn tree(
                         })
                     });
                     if leaves {
-                        best = Some((p, score));
+                        best = Some((p, total_score));
                     }
                 }
             }

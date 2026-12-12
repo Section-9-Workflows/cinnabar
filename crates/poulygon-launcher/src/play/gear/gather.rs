@@ -1,0 +1,120 @@
+//! Wood gathering with same-shore bounce rejection and detour-tolerant timeouts.
+use super::{Gear, log, terrain};
+use chunk_pipeline::WorldStream;
+use std::time::Duration;
+
+impl Gear {
+    pub(super) fn gather(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        self.rejected.retain(|(_, until)| *until > now);
+        if let Some(tree) = self.tree {
+            if !terrain::identifier(stream, collisions, tree).is_some_and(log) {
+                self.tree = None;
+                self.tree_swim_bounces = 0;
+                self.pickup = Some((
+                    [tree[0] as f32 + 0.5, feet[1], tree[2] as f32 + 0.5],
+                    now + Duration::from_secs(20),
+                ));
+            } else {
+                let distance = ((tree[0] as f32 + 0.5 - feet[0]).powi(2)
+                    + (tree[1] as f32 + 0.5 - (feet[1] + 1.62)).powi(2)
+                    + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
+                .sqrt();
+                let timeout = if distance > 12. { 25 } else { 15 };
+                if distance < self.best_distance - 0.4 {
+                    self.best_distance = distance;
+                    self.last_progress = now;
+                    self.tree_swim_bounces = 0;
+                } else if self.tree_swim_bounces >= 3
+                    || now.saturating_sub(self.last_progress) > Duration::from_secs(timeout)
+                {
+                    tracing::info!(
+                        ?tree,
+                        distance,
+                        swim_bounces = self.tree_swim_bounces,
+                        "Gathering abandoned tree after no approach or harvest progress"
+                    );
+                    self.rejected.push((tree, now + Duration::from_secs(600)));
+                    self.tree = None;
+                    self.tree_swim_bounces = 0;
+                    let p = feet.map(|v| v.floor() as i32);
+                    if terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
+                        .is_some_and(|id| id.ends_with("_leaves") || log(id))
+                    {
+                        self.recovery.requested = true;
+                    }
+                    // Move beyond this bank or cliff before choosing another nearby trunk.
+                    self.next_search = now + Duration::from_secs(5);
+                }
+            }
+        }
+        if let Some((point, until)) = self.pickup {
+            if now < until {
+                let mut drops = Vec::new();
+                stream.authority().dropped_items_into(0., &mut drops);
+                if let Some(drop) = drops
+                    .iter()
+                    .filter(|d| {
+                        d.item.identifier.as_deref().is_some_and(log)
+                            && (d.position[0] - point[0]).hypot(d.position[2] - point[2]) < 6.
+                            && (d.position[1] - point[1]).abs() < 16.
+                    })
+                    .min_by(|a, b| {
+                        let gap = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
+                        gap(a.position).total_cmp(&gap(b.position))
+                    })
+                {
+                    self.goal = Some(drop.position);
+                    self.note("Collecting observed wood drops before harvesting again");
+                    return;
+                }
+                // Give the server time to announce the drop after removing its block.
+                if until.saturating_sub(now) > Duration::from_secs(15) {
+                    self.goal = Some(point);
+                    self.note("Waiting for the harvested wood drop");
+                    return;
+                }
+            }
+            self.pickup = None;
+        }
+        if self.tree.is_none() && now >= self.next_search {
+            self.next_search = now + Duration::from_secs(2);
+            self.tree = terrain::tree(stream, collisions, feet, &self.rejected);
+            self.best_distance = f32::INFINITY;
+            self.last_progress = now;
+            self.tree_swim_bounces = 0;
+            if let Some(tree) = self.tree {
+                tracing::info!(?tree, ?feet, "Gathering selected tree");
+            }
+        }
+        if let Some(tree) = self.tree {
+            let obstruction = terrain::tree_obstruction(stream, collisions, feet, tree);
+            let target = obstruction.unwrap_or(tree);
+            self.goal = Some(target.map(|v| v as f32 + 0.5));
+            self.mine = Some(target);
+            self.mine_exact = obstruction.is_some();
+            self.note(if obstruction.is_some() {
+                "Clearing reachable foliage on the wood-gathering route"
+            } else {
+                "Approaching a nearby tree"
+            });
+        } else {
+            if let Some((dimension, site)) = self.wood_site {
+                if dimension == stream.current_dimension()
+                    && (site[0] - feet[0]).hypot(site[2] - feet[2]) > 6.
+                {
+                    self.goal = Some(site);
+                    self.note("Travelling toward a confirmed wood collection area");
+                    return;
+                }
+                self.wood_site = None;
+            }
+            self.note("Exploring for a reachable tree");
+        }
+    }
+}

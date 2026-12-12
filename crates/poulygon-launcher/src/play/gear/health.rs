@@ -462,37 +462,44 @@ impl Gear {
                 && distance(a) < max_hunt_range
                 && (a.position[1] - feet[1]).abs() < 6.
         };
-        let animal = self
-            .food_animal
-            .and_then(|id| stream.authority().actor(id))
-            .filter(|a| in_range(a) && open_ground(stream, collisions, a.position))
-            .or_else(|| {
-                let mut candidates: Vec<_> = stream
-                    .authority()
-                    .remote_actors()
-                    .filter(|a| in_range(a))
-                    .collect();
-                candidates.sort_unstable_by(|a, b| {
-                    let score = |x: &client_world::ActorSnapshot| {
-                        let cow_bonus = if want_leather
-                            && matches!(
-                                &x.kind,
-                                protocol::ActorKind::Entity { identifier }
-                                    if identifier.as_ref() == "minecraft:cow"
-                            )
-                        {
-                            -6.0
-                        } else {
-                            0.0
+        let starving = player.facts.hunger().is_some_and(|h| {
+            u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3
+        });
+        // Avoid chasing live animals bare-handed unless acutely starving; craft a sword first.
+        let animal = if !(armed || starving) {
+            None
+        } else {
+            self.food_animal
+                .and_then(|id| stream.authority().actor(id))
+                .filter(|a| in_range(a) && open_ground(stream, collisions, a.position))
+                .or_else(|| {
+                    let mut candidates: Vec<_> = stream
+                        .authority()
+                        .remote_actors()
+                        .filter(|a| in_range(a))
+                        .collect();
+                    candidates.sort_unstable_by(|a, b| {
+                        let score = |x: &client_world::ActorSnapshot| {
+                            let cow_bonus = if want_leather
+                                && matches!(
+                                    &x.kind,
+                                    protocol::ActorKind::Entity { identifier }
+                                        if identifier.as_ref() == "minecraft:cow"
+                                )
+                            {
+                                -6.0
+                            } else {
+                                0.0
+                            };
+                            distance(x) + f32::from(prey_priority(x)) * 8.0 + cow_bonus
                         };
-                        distance(x) + f32::from(prey_priority(x)) * 8.0 + cow_bonus
-                    };
-                    score(a).total_cmp(&score(b))
-                });
-                candidates
-                    .into_iter()
-                    .find(|a| open_ground(stream, collisions, a.position))
-            });
+                        score(a).total_cmp(&score(b))
+                    });
+                    candidates
+                        .into_iter()
+                        .find(|a| open_ground(stream, collisions, a.position))
+                })
+        };
         self.food_animal = animal.map(|a| a.runtime_id);
         if let Some(animal) = animal {
             self.hunt_target = Some(animal.runtime_id);
