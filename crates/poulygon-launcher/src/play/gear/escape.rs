@@ -331,7 +331,7 @@ impl Gear {
         let escaped_origin = !escape.fixed
             && !on_tree
             && !recently_rejected
-            && (escape.origin[1] >= 62.0 || feet[1] >= 62.0)
+            && (escape.origin[1] >= 62.0 || feet[1] >= 62.0 || (feet[1] >= 60.0 && sky == 15))
             && (feet[0] - escape.origin[0]).hypot(feet[2] - escape.origin[2]) >= 8.0
             && gap <= destination::distance(escape.origin, goal) + 1.0
             && destination::usable(stream, collisions, feet);
@@ -388,7 +388,7 @@ impl Gear {
         {
             escape.staircasing = true;
         }
-        let below_surface = sky < 12 || feet[1] < 60.0;
+        let below_surface = sky < 12 || (escape.origin[1] < 60.0 && feet[1] < 62.0);
         let continue_staircase = escape.staircasing && !escape.fixed && below_surface && !evading;
         self.goal = if continue_staircase {
             Some(feet)
@@ -537,13 +537,14 @@ impl Gear {
                     (base[1] + rise + 1) as f32,
                     (base[2] + z) as f32 + 0.5,
                 ];
-                // Never excavate deeper into a cave while underground (`sky < 10`),
+                // Never excavate deeper into a cave while underground or climbing out of a pit,
                 // and keep straight uphill staircases climbing toward daylight.
+                let climbing_out = underground || (escape.staircasing && below_surface);
                 let digs_deeper =
-                    (underground || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
+                    (climbing_out || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
                 let not_closer = !(continue_staircase && rise >= -1)
                     && destination::distance(landing, goal) > gap + 3.5;
-                let ledge_descent = !underground
+                let ledge_descent = !climbing_out
                     && (!flat_supported || (feet[1] >= 60.0 && (stalled || circling)))
                     && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {
