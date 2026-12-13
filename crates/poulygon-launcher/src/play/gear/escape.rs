@@ -64,9 +64,11 @@ impl Recovery {
     }
 
     pub(super) fn reconsider(&mut self, now: Duration) {
-        // Never abort an actively climbing cave staircase during the 3-minute no-gain check.
+        // Never abort an actively climbing or cutting escape during the 3-minute no-gain check.
         if self.active.as_ref().is_some_and(|e| {
-            e.staircasing && now.saturating_sub(e.climbed_at) < Duration::from_secs(60)
+            now.saturating_sub(e.climbed_at) < Duration::from_secs(60)
+                || (self.step.is_some()
+                    && now.saturating_sub(e.progress_at) < Duration::from_secs(45))
         }) {
             return;
         }
