@@ -284,15 +284,17 @@ impl Gear {
         let has_wood = count(player, log) > 0
             || count(player, planks) > 0
             || count(player, |id| id == "minecraft:crafting_table") > 0;
-        // Any committed tree counts, not just one within 22 blocks: the
-        // shelter sprint kept cancelling half-finished cross-country
-        // wood trips at dusk, so the bot never arrived anywhere.
+        // Finish a close-by tree or ready weapon craft at dusk, but do not
+        // cancel night shelter sprints for a far-away tree while unarmed.
+        let near_tree = self.tree.is_some_and(|t| {
+            (t[0] as f32 + 0.5 - feet[0]).hypot(t[2] as f32 + 0.5 - feet[2]) <= 12.0
+        });
         let finishing_starter_wood = !escaping
             && !armed
             && (self.ready_to_craft_weapon(player)
                 || player.inventory.ledger().window_kind()
                     == Some(protocol::WindowKind::Workbench)
-                || self.tree.is_some());
+                || near_tree);
         let unarmed_refuge_reachable = self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
             let max_dist = if has_wood { 48.0 } else { 20.0 };
