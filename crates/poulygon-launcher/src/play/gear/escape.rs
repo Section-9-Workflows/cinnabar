@@ -279,7 +279,7 @@ impl Gear {
         let Some(escape) = &mut recovery.active else {
             return false;
         };
-        if escape.fixed && !fixed_refuge_ready {
+        if escape.fixed && (!fixed_refuge_ready || fixed_destination.is_none()) {
             recovery.active = None;
             recovery.step = None;
             recovery.clearing = false;
