@@ -191,7 +191,11 @@ pub(super) fn find_water_crossing(
         nodes.iter().map(|p| p[2]).sum::<f32>() * inv,
     ];
     let water_y = launches[0].1[1];
-    let shore_ref_y = water_y.max(62.0);
+    // Underground puddles/aquifers cannot be swum across to reach surface banks.
+    if water_y < 58.0 {
+        return None;
+    }
+    let shore_ref_y = water_y;
     // Scan outward for climbable dry banks belonging to a DIFFERENT landmass.
     let clock = std::time::Instant::now();
     let mut best: Option<(WaterCrossing, f32)> = None;
@@ -240,7 +244,11 @@ pub(super) fn find_water_crossing(
                 continue;
             };
             let swim_dist = (water_step[0] - shore[0]).hypot(water_step[2] - shore[2]);
-            if swim_dist < 4.0 || !open_water_corridor(world, water_step, shore) {
+            if swim_dist < 4.0
+                || shore[1] > water_step[1] + 1.25
+                || shore[1] < water_step[1] - 1.0
+                || !open_water_corridor(world, water_step, shore)
+            {
                 continue;
             }
             let area = shore_area(world, shore);
