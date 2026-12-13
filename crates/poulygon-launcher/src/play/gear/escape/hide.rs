@@ -77,17 +77,23 @@ impl Gear {
             None => self.still = Some((feet, now)),
             _ => {}
         }
+        let stuck_limit = if self.mine.is_none() && self.use_block.is_none() {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(120)
+        };
         let stuck = !self.in_closed_refuge
             && self
                 .still
-                .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(120));
+                .is_some_and(|(_, since)| now.saturating_sub(since) >= stuck_limit);
         if stuck && self.hide.is_none() {
-            // Direction: the current work goal, or the refuge centre when
-            // the tick's branch has not assigned a goal yet.
+            // Direction: the current work goal, the refuge centre, or a default
+            // heading when neither is set so a shelterless ledge still unsticks.
             let goal = self
                 .goal
-                .or_else(|| self.shelter.as_ref().map(|s| s.center()));
-            if let Some(goal) = goal {
+                .or_else(|| self.shelter.as_ref().map(|s| s.center()))
+                .unwrap_or([feet[0], feet[1], feet[2] + 8.]);
+            {
                 let base = feet.map(|v| v.floor() as i32);
                 // Try every heading, most goal-aligned first: mine the
                 // first walled one, else walk the first with standing

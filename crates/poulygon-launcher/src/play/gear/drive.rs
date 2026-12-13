@@ -36,12 +36,14 @@ impl Gear {
             input.look = [0.; 2];
             input.jump = Default::default();
         }
-        // Direct step-off when perched on a stuck 1x1 pillar/ledge whose safe
-        // drop exceeds normal A* walking height limits.
-        if self.mine.is_none()
-            && self.use_block.is_none()
-            && self.status == "Dropping off a stuck ledge toward the goal"
-        {
+        // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
+        // onto a checked landing whose drop exceeds normal A* walking height limits.
+        let direct_drop = self.status == "Dropping off a stuck ledge toward the goal"
+            || (self.status == "Descending onto the checked landing"
+                && self.goal.is_some_and(|g| {
+                    g[1] < eye[1] - 3.0 && (g[0] - eye[0]).hypot(g[2] - eye[2]) <= 2.2
+                }));
+        if self.mine.is_none() && self.use_block.is_none() && direct_drop {
             if let Some(goal) = self.goal {
                 let target = [goal[0], eye[1], goal[2]];
                 crate::play::observer::steer(input, rotation, eye, target, delta);
