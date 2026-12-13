@@ -89,6 +89,24 @@ pub(super) fn is_constructed(id: &str) -> bool {
         )
 }
 
+/// True when any constructed block sits near `p`, so harvesting or digging
+/// there could dismantle another player's build. Natural terrain almost
+/// never contains these blocks; villages and player bases do, and both are
+/// left alone. The bot's own camp work never goes through this check.
+pub(super) fn constructed_near(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    radius: i32,
+) -> bool {
+    (p[0] - radius..=p[0] + radius).any(|x| {
+        (p[1] - 2..=p[1] + 4).any(|y| {
+            (p[2] - radius..=p[2] + radius)
+                .any(|z| identifier(stream, collisions, [x, y, z]).is_some_and(is_constructed))
+        })
+    })
+}
+
 /// Choose a clear walkable standing spot adjacent to `target` (never overlapping `target`'s cell)
 /// with line-of-sight to the top face of `[target[0], target[1] - 1, target[2]]`.
 pub(super) fn stand_beside(
@@ -112,33 +130,24 @@ pub(super) fn stand_beside(
             }
             let cx = target[0] as f32 + dx as f32 + 0.5;
             let cz = target[2] as f32 + dz as f32 + 0.5;
-            let Some(stand) = super::super::observer::navigation::standing(
-                &world,
-                cx,
-                cz,
-                target[1] as f32,
-            ) else {
+            let Some(stand) =
+                super::super::observer::navigation::standing(&world, cx, cz, target[1] as f32)
+            else {
                 continue;
             };
             if (stand[1] - target[1] as f32).abs() > 1.2 {
                 continue;
             }
-            let gap = (stand[0] - (target[0] as f32 + 0.5))
-                .hypot(stand[2] - (target[2] as f32 + 0.5));
+            let gap =
+                (stand[0] - (target[0] as f32 + 0.5)).hypot(stand[2] - (target[2] as f32 + 0.5));
             if !(1.1..=3.2).contains(&gap) {
                 continue;
             }
             if let Some(aim_pos) = aim {
-                let eye = sim::Vec3::new(
-                    stand[0].into(),
-                    f64::from(stand[1]) + 1.62,
-                    stand[2].into(),
-                );
-                let aim_vec = sim::Vec3::new(
-                    aim_pos[0].into(),
-                    aim_pos[1].into(),
-                    aim_pos[2].into(),
-                );
+                let eye =
+                    sim::Vec3::new(stand[0].into(), f64::from(stand[1]) + 1.62, stand[2].into());
+                let aim_vec =
+                    sim::Vec3::new(aim_pos[0].into(), aim_pos[1].into(), aim_pos[2].into());
                 let delta = aim_vec - eye;
                 let dist = delta.length_squared().sqrt();
                 if dist > f64::from(super::INTERACTION_DISTANCE) || dist < 0.01 {
@@ -240,10 +249,15 @@ pub fn tree(
     let mode = stream.network_id_mode();
     let mut best: Option<([i32; 3], i32)> = None;
     let clock = std::time::Instant::now();
-    // Expand in concentric rings so nearby trees are found in <0.1 ms instead of scanning 175k blocks.
+    // Expand in concentric rings so nearby trees are found quickly
+    // instead of scanning 175k blocks. The budget must cover the whole
+    // 52-ring scan on a loaded host: at 4 ms the search stopped after a
+    // few rings and the bot wandered a deforested hillside for hours
+    // without ever selecting a tree. The search runs at most every two
+    // seconds while no tree is committed, so a wider budget is cheap.
     for radius in 1_i32..=52 {
         if best.is_some_and(|(_, s)| radius * radius >= s)
-            || clock.elapsed() >= std::time::Duration::from_millis(4)
+            || clock.elapsed() >= std::time::Duration::from_millis(25)
         {
             break;
         }
@@ -311,23 +325,28 @@ pub fn tree(
                     }) {
                         continue;
                     }
-                    let reachable_footing = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(
-                        |(dx, dz)| {
-                            (-1..=0).any(|dy| {
-                                let stand = [p[0] + dx, p[1] + dy, p[2] + dz];
-                                identifier(stream, collisions, [stand[0], stand[1] - 1, stand[2]])
-                                    .is_some_and(natural_solid)
-                                    && identifier(stream, collisions, stand)
-                                        .is_some_and(passable_forest_floor)
-                                    && identifier(
+                    let reachable_footing =
+                        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                            .into_iter()
+                            .any(|(dx, dz)| {
+                                (-1..=0).any(|dy| {
+                                    let stand = [p[0] + dx, p[1] + dy, p[2] + dz];
+                                    identifier(
                                         stream,
                                         collisions,
-                                        [stand[0], stand[1] + 1, stand[2]],
+                                        [stand[0], stand[1] - 1, stand[2]],
                                     )
-                                    .is_some_and(passable_forest_floor)
-                            })
-                        },
-                    );
+                                    .is_some_and(natural_solid)
+                                        && identifier(stream, collisions, stand)
+                                            .is_some_and(passable_forest_floor)
+                                        && identifier(
+                                            stream,
+                                            collisions,
+                                            [stand[0], stand[1] + 1, stand[2]],
+                                        )
+                                        .is_some_and(passable_forest_floor)
+                                })
+                            });
                     if !reachable_footing {
                         continue;
                     }
@@ -349,7 +368,10 @@ pub fn tree(
                             })
                         })
                     });
-                    if leaves {
+                    // Never harvest a trunk beside built structures: a log
+                    // cabin or treehouse reads as logs plus leaves, so the
+                    // construction veto is what keeps it standing.
+                    if leaves && !constructed_near(stream, collisions, p, 3) {
                         best = Some((p, total_score));
                     }
                 }

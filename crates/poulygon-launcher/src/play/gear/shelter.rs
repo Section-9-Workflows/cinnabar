@@ -63,6 +63,15 @@ impl Shelter {
         [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]
     }
 
+    /// True when the bot stands in the pit below the entrance landing:
+    /// close horizontally, but more than a step beneath it, so walking
+    /// cannot finish the approach and the fixed climb must dig.
+    pub(super) fn below_entrance(&self, feet: [f32; 3]) -> bool {
+        let approach = self.cell(-1, 0, 0);
+        (feet[0] - (approach[0] as f32 + 0.5)).hypot(feet[2] - (approach[2] as f32 + 0.5)) <= 6.
+            && approach[1] as f32 - feet[1] > 1.6
+    }
+
     /// True when the player is physically inside the shelter vestibule or planned interior cavity.
     pub(super) fn contains(&self, feet: [f32; 3]) -> bool {
         let center = self.center();
@@ -382,7 +391,8 @@ impl Shelter {
                             0.0
                         };
                         let surface_bonus = if mouth[1] >= 60 { -30.0 } else { 0.0 };
-                        let score = score + excavation as f32 * 4. + expandable_bonus + surface_bonus;
+                        let score =
+                            score + excavation as f32 * 4. + expandable_bonus + surface_bonus;
                         if natural && score < best_score {
                             best_score = score;
                             best = Some(site);
@@ -459,8 +469,7 @@ impl Gear {
                 "mouth": mouth,
                 "reason": "Releasing bare underground legacy pit to build a sunlit surface sanctuary"
             }));
-            self.rejected
-                .push((mouth, now + Duration::from_secs(1800)));
+            self.rejected.push((mouth, now + Duration::from_secs(1800)));
             self.shelter = None;
             self.shelter_search = now;
             self.camp.rooms = 0;
@@ -494,6 +503,54 @@ impl Gear {
                 && s.room_clear(stream, collisions)
                 && s.has_door(stream, collisions)
         })
+    }
+
+    /// Run to the prepared refuge under fire. Returns true when this call
+    /// handled the tick: fleeing *to* the door beats fleeing away from the
+    /// mob, and this outranks terrain recovery, which otherwise digs escape
+    /// passages inside bow range. The mouth can perch above the valley
+    /// floor with no walkable ramp, so a blocked route digs a fixed
+    /// recovery up to the refuge centre, as the calm return does.
+    pub(super) fn run_home_under_fire(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        route_blocked: bool,
+    ) -> bool {
+        if !(self.refuge_ready(stream, collisions)
+            && self.refuge_near(feet)
+            && self.can_secure_refuge(stream, collisions, player))
+        {
+            return false;
+        }
+        self.pursue(
+            super::strategy::Objective::SecureShelter,
+            "Run to the prepared refuge under fire",
+        );
+        self.securing_refuge = true;
+        self.refuge_return_until = now + Duration::from_secs(240);
+        let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+        if (route_blocked || self.recovering())
+            && self.recover_ground(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                route_blocked,
+                true,
+                None,
+                fixed_dest,
+                None,
+            )
+        {
+            return true;
+        }
+        self.build_shelter(stream, collisions, player, feet, now);
+        true
     }
     pub(super) fn restore_shelter(&mut self, value: &serde_json::Value) {
         let (Ok(mouth), Ok(inward), Some(dimension)) = (
@@ -653,21 +710,33 @@ impl Gear {
         }
         if !inside {
             super::close(player);
-            if has_door && site.door_open(stream, collisions) == Some(false) {
-                // A closed door blocks navigation until the player is close
-                // enough to open it; approach the outside landing first.
+            if has_door {
+                // A door blocks navigation until the player is close enough
+                // to open it; approach the outside landing first. An open
+                // door is walked through, while a closed or unreadable one
+                // is used from the landing (an unreadable state otherwise
+                // left the bot routing into the closed door forever).
                 let approach = site.cell(-1, 0, 0);
                 let approach = [
                     approach[0] as f32 + 0.5,
                     approach[1] as f32,
                     approach[2] as f32 + 0.5,
                 ];
-                let far = (feet[0] - approach[0]).hypot(feet[2] - approach[2]) > 1.2
-                    || (feet[1] - approach[1]).abs() > 0.3;
-                self.goal = Some(approach);
+                // The mouth perches above the valley floor, so the bot
+                // often stands a step below and beside the landing after
+                // digging up to it; the old 1.2-block window was never
+                // reached and the door was never opened. Interacting
+                // from interaction range is enough to try the door.
+                let far = (feet[0] - approach[0]).hypot(feet[2] - approach[2]) > 2.4
+                    || (feet[1] - approach[1]).abs() > 1.6;
                 if far {
+                    self.goal = Some(approach);
                     self.note("Approaching the shelter entrance before opening it");
+                } else if site.door_open(stream, collisions) == Some(true) {
+                    self.goal = Some(center);
+                    self.note("Moving into shelter before securing entrance");
                 } else {
+                    self.goal = Some(approach);
                     self.use_block = Some((site.mouth, false));
                     self.note("Opening shelter door to return inside");
                 }

@@ -1,7 +1,12 @@
 //! Recover toward verified open ground; excavation alone does not complete recovery.
+mod cuts;
 mod destination;
+mod hide;
+
 use super::{Gear, select_tool, terrain};
 use chunk_pipeline::WorldStream;
+pub(super) use cuts::safe_resource_cut;
+use cuts::{clearable, dry_cut, natural_surroundings, soft_clearable, tree_support};
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use sim::CollisionWorld;
@@ -41,7 +46,11 @@ impl Recovery {
         };
         if (feet[0] - entry[0]).hypot(feet[2] - entry[2]) >= 6.5 {
             if self.active.as_ref().is_some_and(|e| !e.fixed) {
-                tracing::info!(?feet, ?entry, "Swim reached a new shore; clearing terrain recovery");
+                tracing::info!(
+                    ?feet,
+                    ?entry,
+                    "Swim reached a new shore; clearing terrain recovery"
+                );
                 self.active = None;
                 self.step = None;
                 self.clearing = false;
@@ -87,45 +96,19 @@ struct Escape {
     climbed_at: Duration,
 }
 
-fn tree_support(id: &str) -> bool {
-    id.starts_with("minecraft:") && (id.ends_with("_leaves") || id.ends_with("_log"))
-}
-
-fn clearable(id: &str) -> bool {
-    terrain::natural_solid(id)
-        || matches!(id, "minecraft:leaf_litter" | "minecraft:vine")
-        || (id.starts_with("minecraft:") && id.ends_with("_leaves"))
-}
-
-fn soft_clearable(id: &str) -> bool {
-    (id.starts_with("minecraft:") && id.ends_with("_leaves"))
-        || matches!(
-            id,
-            "minecraft:dirt"
-                | "minecraft:grass_block"
-                | "minecraft:grass"
-                | "minecraft:coarse_dirt"
-                | "minecraft:podzol"
-                | "minecraft:rooted_dirt"
-                | "minecraft:sand"
-                | "minecraft:red_sand"
-                | "minecraft:gravel"
-                | "minecraft:clay"
-                | "minecraft:mud"
-                | "minecraft:snow"
-                | "minecraft:snow_layer"
-                | "minecraft:leaf_litter"
-                | "minecraft:vine"
-        )
-}
-
 impl Gear {
     pub fn recovering(&self) -> bool {
         self.recovery.active.is_some()
     }
 
     pub fn emergency_work(&self) -> bool {
+        // Any escape digging counts, including the dig-in and stuck-pocket
+        // breakout: the world gate otherwise skipped the whole drive
+        // while the observer reported a threat, so a bot on a ledge with
+        // mobs below stood frozen, mining nothing, for minutes.
         self.securing_refuge
+            || (self.mine.is_some()
+                && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()
                 && self.mine.is_some())
@@ -146,6 +129,7 @@ impl Gear {
         travelling: bool,
         retreat_goal: Option<[f32; 3]>,
         fixed_destination: Option<[f32; 3]>,
+        work_goal: Option<[f32; 3]>,
     ) -> bool {
         let evading = retreat_goal.is_some();
         // A fixed shelter destination is only meaningful while its refuge is
@@ -185,11 +169,7 @@ impl Gear {
                 && now.saturating_sub(self.recovery.moved_at)
                     >= Duration::from_secs(if evading { 3 } else { 8 }));
         self.recovery.trapped_stalled = cornered_stalled;
-        let active_staircasing = self
-            .recovery
-            .active
-            .as_ref()
-            .is_some_and(|e| e.staircasing);
+        let active_staircasing = self.recovery.active.as_ref().is_some_and(|e| e.staircasing);
         let stone_locked = (self.recovery.visited.len() <= 16 && route_blocked)
             || !self.recovery.rejected_destinations.is_empty()
             || cornered_stalled
@@ -204,8 +184,7 @@ impl Gear {
             } else {
                 soft_clearable(id) || (canopy && tree_support(id))
             };
-            material_ok
-                && (!evading || cornered_stalled || (excavation_safe && soft_clearable(id)))
+            material_ok && (!evading || cornered_stalled || (excavation_safe && soft_clearable(id)))
         };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
@@ -228,12 +207,38 @@ impl Gear {
             recovery.position = Some(feet);
             recovery.moved_at = now;
         }
+        // Expedition patience: on a long committed trip to a far work goal
+        // (for example crossing a ridge to the remembered forest), give the
+        // walking navigator much longer to replan around cliffs before
+        // digging. Digging is the resilient fallback, not the first resort;
+        // short stalls on local work keep the responsive thresholds.
+        let expedition =
+            !evading && work_goal.is_some_and(|g| destination::distance(feet, g) > 24.);
         let circling = now.saturating_sub(recovery.new_ground_at)
-            >= Duration::from_secs(if evading { 20 } else { 30 });
+            >= Duration::from_secs(if evading {
+                20
+            } else if expedition {
+                90
+            } else {
+                30
+            });
         let stalled = now.saturating_sub(recovery.moved_at)
-            >= Duration::from_secs(if evading { 4 } else { 12 });
+            >= Duration::from_secs(if evading {
+                4
+            } else if expedition {
+                30
+            } else {
+                12
+            });
         let stationary = stalled && (route_blocked || evading);
-        if recovery.active.is_none() && (circling || stationary || recovery.requested) {
+        // A fixed refuge destination with a blocked walking route commits
+        // immediately: wandering the hillside kept visiting new cells, so
+        // the circling and stall gates never fired and the bot paced below
+        // its own door until something killed it.
+        let fixed_blocked = fixed_destination.is_some() && route_blocked;
+        if recovery.active.is_none()
+            && (circling || stationary || recovery.requested || fixed_blocked)
+        {
             recovery.requested = false;
             let fixed = fixed_destination.is_some();
             recovery.active = Some(Escape {
@@ -249,11 +254,11 @@ impl Gear {
                 best_y: feet[1],
                 climbed_at: now,
             });
-            if !evading {
-                if let Some(tree) = self.tree.take() {
-                    self.rejected.push((tree, now + Duration::from_secs(120)));
-                }
-            }
+            // Keep the current tree as the committed work goal: recovery is
+            // now steered toward it (see `work_goal` below), so discarding it
+            // here only made the bot pick another unreachable tree afterwards.
+            // A genuinely unreachable tree is still abandoned by the gather
+            // approach timeout once recovery has had its chance.
             self.pickup = None;
             tracing::info!(
                 ?feet,
@@ -282,10 +287,11 @@ impl Gear {
         recovery
             .rejected_destinations
             .retain(|(_, until)| *until > now);
-        let stale_pit_goal = (escape.staircasing || escape.origin[1] < 60.0 || escape.origin_sky < 10)
-            && escape
-                .destination
-                .is_some_and(|goal| goal[1] < 61.0 && feet[1] > goal[1] + 1.0);
+        let stale_pit_goal =
+            (escape.staircasing || escape.origin[1] < 60.0 || escape.origin_sky < 10)
+                && escape
+                    .destination
+                    .is_some_and(|goal| goal[1] < 61.0 && feet[1] > goal[1] + 1.0);
         if !escape.fixed
             && (stale_pit_goal
                 || escape
@@ -308,11 +314,15 @@ impl Gear {
             self.events.push(serde_json::json!({"kind":"recovery_destination_rejected","destination":goal,"reason":"No approach progress; selecting different open ground"}));
         }
         if escape.destination.is_none() {
+            // One committed plan: a threat heading wins, otherwise recovery
+            // exits toward the current work goal (tree or confirmed wood
+            // area) instead of the nearest arbitrary open ground, which
+            // used to strand the bot away from the forest it needed.
             escape.destination = recovery.search.poll(
                 stream,
                 collisions,
                 feet,
-                retreat_goal,
+                retreat_goal.or(work_goal),
                 &recovery.rejected_destinations,
                 &recovery.visited,
                 now,
@@ -342,10 +352,21 @@ impl Gear {
             && destination::usable(stream, collisions, feet);
         let emerged_from_roof = escape.origin_sky < 10 && sky >= 12 && feet[1] >= 60.0;
         let climbed_out_of_pit = escape.origin[1] < 60.0 && feet[1] >= 62.0 && sky >= 12;
-        let popped_to_surface = !escape.fixed
-            && !on_tree
-            && (emerged_from_roof || climbed_out_of_pit)
-            && destination::usable(stream, collisions, feet);
+        // A vertical staircase exit surfaces on a narrow ledge that often
+        // fails the full `usable` check (two reversible walking exits), so
+        // recovery kept escalating toward ever-higher peaks instead of
+        // finishing. Verified standing ground at surface elevation is
+        // enough to end a pit or roof climb.
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let standing_here =
+            crate::play::observer::navigation::standing(&world, feet[0], feet[2], feet[1])
+                .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
+        let popped_to_surface =
+            !escape.fixed && !on_tree && (emerged_from_roof || climbed_out_of_pit) && standing_here;
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
@@ -375,6 +396,9 @@ impl Gear {
             recovery.moved_at = now;
             recovery.position = Some(feet);
             self.next_search = now;
+            // Recovery may have taken minutes; give the kept work goal a
+            // fresh approach window instead of an instant timeout abandon.
+            self.last_progress = now;
             return false;
         }
         if gap + 0.5 < escape.best {
@@ -473,6 +497,27 @@ impl Gear {
                 .filter(|rise| !careful_descent || *rise >= -2)
                 .flat_map(|rise| directions.into_iter().map(move |(x, z)| (rise, x, z)))
                 .collect();
+            // On a spire or cliff edge every shallow landing is open air,
+            // so the bot stood until it fell or died. Only when no shallow
+            // support exists in any direction, offer deeper checked drops
+            // onto verified natural support (never while health is low).
+            let shallow_supported = (-3..=0).any(|rise| {
+                directions.iter().any(|(x, z)| {
+                    terrain::identifier(
+                        stream,
+                        collisions,
+                        [base[0] + x, base[1] + rise, base[2] + z],
+                    )
+                    .is_some_and(support)
+                })
+            });
+            if !shallow_supported && !careful_descent {
+                candidates.extend(
+                    [-4, -5, -6, -7, -8]
+                        .into_iter()
+                        .flat_map(|rise| directions.into_iter().map(move |(x, z)| (rise, x, z))),
+                );
+            }
             if canopy {
                 candidates.extend([(-2, 0, 0), (-3, 0, 0)]);
                 if !careful_descent {
@@ -490,14 +535,16 @@ impl Gear {
                         let up = if rise == 0 {
                             -30.
                         } else if rise == -1
-                            && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(nx, nz)| {
-                                terrain::identifier(
-                                    stream,
-                                    collisions,
-                                    [p[0] + nx, p[1], p[2] + nz],
-                                )
-                                .is_some_and(support)
-                            })
+                            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .into_iter()
+                                .any(|(nx, nz)| {
+                                    terrain::identifier(
+                                        stream,
+                                        collisions,
+                                        [p[0] + nx, p[1], p[2] + nz],
+                                    )
+                                    .is_some_and(support)
+                                })
                         {
                             // If stepping horizontally in a cave, move toward a climbable wall.
                             -6.
@@ -545,8 +592,7 @@ impl Gear {
                 // Never excavate deeper into a cave while underground or climbing out of a pit,
                 // and keep straight uphill staircases climbing toward daylight.
                 let climbing_out = underground || (escape.staircasing && below_surface);
-                let digs_deeper =
-                    (climbing_out || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
+                let digs_deeper = (climbing_out || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
                 let not_closer = !(continue_staircase && rise >= -1)
                     && destination::distance(landing, goal) > gap + 3.5;
                 let ledge_descent = !climbing_out
@@ -559,12 +605,14 @@ impl Gear {
                 // Store the supporting block; the landing is always one block above it.
                 let step = [base[0] + x, base[1] + rise, base[2] + z];
                 // A fixed shelter destination must not be reached by mining
-                // through the refuge shell or its approach.
+                // through the refuge shell. Steps outside the mouth plane
+                // (negative depth) are the hillside approach, though: the
+                // blanket shell radius also covered them, so the climb
+                // stopped two blocks below the door and never finished.
                 if escape.fixed
-                    && self
-                        .shelter
-                        .as_ref()
-                        .is_some_and(|site| site.near_shell(step))
+                    && self.shelter.as_ref().is_some_and(|site| {
+                        site.near_shell(step) && site.local_coords(step).0 >= 0
+                    })
                 {
                     rejections.push((rise, x, z, "near refuge shell"));
                     continue;
@@ -595,12 +643,14 @@ impl Gear {
                 if rise == -1 && !passage.iter().any(|id| id.is_some_and(diggable)) {
                     if clear_level_fallback.is_none()
                         && (step[1]..=base[1] + 1).all(|y| {
-                            world.block_physics([step[0], y, step[2]]).is_ok_and(|sample| {
-                                sample.layers.iter().all(|layer| {
-                                    layer.fluid_height_blocks <= 0.
-                                        && !layer.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                            world
+                                .block_physics([step[0], y, step[2]])
+                                .is_ok_and(|sample| {
+                                    sample.layers.iter().all(|layer| {
+                                        layer.fluid_height_blocks <= 0.
+                                            && !layer.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                                    })
                                 })
-                            })
                         })
                     {
                         clear_level_fallback = Some(step);
@@ -609,9 +659,9 @@ impl Gear {
                     continue;
                 }
                 // Nearby water does not block every exit; check what each cut would expose.
-                let cuts = (step[1] + 1..=top).map(|y| [step[0], y, step[2]]).chain(
-                    (rise == 0).then_some([base[0], base[1] + 2, base[2]]),
-                );
+                let cuts = (step[1] + 1..=top)
+                    .map(|y| [step[0], y, step[2]])
+                    .chain((rise == 0).then_some([base[0], base[1] + 2, base[2]]));
                 if !cuts
                     .filter(|p| {
                         terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
@@ -743,9 +793,8 @@ impl Gear {
         };
         let headroom = [uphill.then_some([approach[0], approach[1] + 2, approach[2]])];
         // Clear eye-level blocks first so overhead uphill blocks are never occluded by the block below them.
-        let mut column: Vec<[i32; 3]> = (step[1] + 1..=top)
-            .map(|y| [step[0], y, step[2]])
-            .collect();
+        let mut column: Vec<[i32; 3]> =
+            (step[1] + 1..=top).map(|y| [step[0], y, step[2]]).collect();
         if uphill {
             column.sort_by_key(|p| (p[1] - (approach[1] + 1)).abs());
         } else {
@@ -824,71 +873,4 @@ impl Gear {
         });
         true
     }
-}
-
-fn dry_cut(world: &impl CollisionWorld, target: [i32; 3]) -> bool {
-    [
-        [0, 0, 0],
-        [1, 0, 0],
-        [-1, 0, 0],
-        [0, 0, 1],
-        [0, 0, -1],
-        [0, 1, 0],
-    ]
-    .into_iter()
-    .all(|d| {
-        world
-            .block_physics([target[0] + d[0], target[1] + d[1], target[2] + d[2]])
-            .is_ok_and(|s| {
-                s.layers.iter().all(|l| {
-                    l.fluid_height_blocks <= 0. && !l.flags.contains(sim::BlockPhysicsFlags::LAVA)
-                })
-            })
-    })
-}
-
-// Protection belongs to the proposed cut, not every possible exit from the player's cell.
-fn natural_surroundings(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    target: [i32; 3],
-) -> bool {
-    (-1..=1).all(|x| {
-        (-1..=1).all(|z| {
-            (-1..=1).all(|y| {
-                terrain::identifier(
-                    stream,
-                    collisions,
-                    [target[0] + x, target[1] + y, target[2] + z],
-                )
-                .is_some_and(|id| {
-                    clearable(id)
-                        || tree_support(id)
-                        || matches!(
-                            id,
-                            "minecraft:air"
-                                | "minecraft:water"
-                                | "minecraft:flowing_water"
-                                | "minecraft:short_grass"
-                                | "minecraft:tallgrass"
-                                | "minecraft:fern"
-                        )
-                })
-            })
-        })
-    })
-}
-
-/// Reuse excavation's fluid and structure checks for resource gathering.
-pub(super) fn safe_resource_cut(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    p: [i32; 3],
-) -> bool {
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(stream.network_id_mode()),
-        stream.current_dimension(),
-    );
-    dry_cut(&world, p) && natural_surroundings(stream, collisions, p)
 }

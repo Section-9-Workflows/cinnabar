@@ -1,0 +1,114 @@
+//! Per-tick interaction driving: aim, visibility and held attack for mining and block use.
+use super::Gear;
+use chunk_pipeline::WorldStream;
+use std::time::Duration;
+
+impl Gear {
+    pub fn drive(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        input: &mut crate::play::input::Input,
+        eye: [f32; 3],
+        rotation: [f32; 2],
+        delta: Duration,
+        in_water: bool,
+        waving: bool,
+    ) {
+        if !self.enabled || in_water {
+            return;
+        }
+        let was_digging = self.digging;
+        self.digging = false;
+        // A player wave owns the arm and the look direction for its brief
+        // greeting; do not clear either here.
+        if !waving {
+            input.attack = Default::default();
+        }
+        if !waving
+            && self.goal.is_none()
+            && !matches!(self.objective, super::strategy::Objective::Escape | super::strategy::Objective::Defend)
+            && !self.status.starts_with("Exploring")
+            && !self.status.starts_with("Looking for clear ground")
+        {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.look = [0.; 2];
+            input.jump = Default::default();
+        }
+        let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
+            return;
+        };
+        let placing = self.use_block.is_some_and(|(_, p)| p);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let aim = if placing {
+            let Some(aim) = super::terrain::top_face(&world, target) else {
+                return;
+            };
+            aim
+        } else {
+            super::terrain::block_center(&world, target)
+        };
+        let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        if distance > super::INTERACTION_DISTANCE {
+            return;
+        }
+        let toward = std::array::from_fn::<_, 3, _>(|i| (aim[i] - eye[i]) / distance.max(0.01));
+        let visible = world
+            .block_interaction_ray_current(
+                sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                sim::Vec3::new(toward[0].into(), toward[1].into(), toward[2].into()),
+                f64::from(super::INTERACTION_DISTANCE),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|hit| {
+                hit.block_pos == target
+                    || (self.use_block.is_some_and(|(_, p)| !p)
+                        && hit.block_pos == [target[0], target[1] + 1, target[2]]
+                        && super::terrain::identifier(stream, collisions, hit.block_pos).is_some_and(super::door))
+                    || (self.mine.is_some()
+                        && !self.mine_exact
+                        && super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(|id| id.ends_with("_leaves")))
+            });
+        if !visible {
+            return;
+        }
+        input.movement = [0.; 2];
+        input.buttons = Default::default();
+        input.jump = Default::default();
+        crate::play::observer::steer(input, rotation, eye, aim, delta);
+        let (sy, cy) = rotation[1].to_radians().sin_cos();
+        let (sp, cp) = rotation[0].to_radians().sin_cos();
+        let ray = world
+            .block_interaction_ray_current(
+                sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                sim::Vec3::new((-sy * cp).into(), (-sp).into(), (cy * cp).into()),
+                4.5,
+            )
+            .ok()
+            .flatten();
+        let held = self.mine.is_some()
+            && ray.is_some_and(|hit| {
+                hit.block_pos == target
+                    || (!self.mine_exact
+                        && super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(|id| id.ends_with("_leaves")))
+            });
+        input.attack = semantic_input::ActionPhase {
+            pressed: held && !was_digging,
+            held,
+            released: !held && was_digging,
+        };
+        self.digging = held;
+    }
+}

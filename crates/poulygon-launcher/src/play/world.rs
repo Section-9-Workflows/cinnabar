@@ -330,10 +330,8 @@ pub fn run(
                         .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
                 );
                 if game.observer.enabled && alive {
-                    let retaliation_target = game
-                        .movement
-                        .retaliation
-                        .active_target(started.elapsed());
+                    let retaliation_target =
+                        game.movement.retaliation.active_target(started.elapsed());
                     game.observer.assess_survival(
                         &game.stream,
                         &resources.collisions,
@@ -379,6 +377,29 @@ pub fn run(
                     game.movement.feet().unwrap_or(game.position),
                     started.elapsed(),
                 );
+                // Personality (deferred): chapter announcements go through
+                // the normal player chat path, but chat stays OFF until the
+                // bot has actually built its monument. Announcements queued
+                // before that point are dropped, not sent; later lines should
+                // be generated from live context, not these static strings.
+                let monument_built = game.gear.campaign.monument_total > 0
+                    && game.gear.campaign.monument_placed >= game.gear.campaign.monument_total;
+                if game.observer.enabled
+                    && game.gear.enabled
+                    && let Some(text) = game.gear.campaign.announcement.take()
+                    && monument_built
+                {
+                    game.ui.open_chat(&mut game.player);
+                    if game.ui.insert_chat_text(&text).is_ok()
+                        && game
+                            .ui
+                            .queue_chat_send(started.elapsed().as_millis() as u64)
+                            .is_ok()
+                    {
+                        tracing::info!(%text, "Campaign chapter announced in realm chat");
+                    }
+                    game.ui.close_chat();
+                }
                 game.gear.access_doors(
                     &game.stream,
                     &resources.collisions,
@@ -413,7 +434,7 @@ pub fn run(
                 && alive
                 && !game.ui.chat_focused()
                 && (!game.observer.escaping || game.gear.emergency_work())
-                && !game.observer.engaging
+                && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
             {
                 game.gear.drive(
@@ -424,6 +445,7 @@ pub fn run(
                     game.rotation,
                     delta,
                     game.movement.in_water(),
+                    game.observer.waving(),
                 );
             }
             if game.playing && !game.ui.chat_focused() {

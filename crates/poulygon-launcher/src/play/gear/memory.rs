@@ -50,6 +50,13 @@ impl Gear {
         self.waiting_craft.is_some() || self.craft_failure.is_some()
     }
 
+    /// A selected tree is a committed trip: gathering abandons it itself
+    /// after seconds without approach progress, so the slower stall
+    /// watchdog must not cancel trips that legitimately take minutes.
+    pub fn gathering_committed(&self) -> bool {
+        self.tree.is_some()
+    }
+
     pub fn shelter_work(&self) -> bool {
         self.status.to_ascii_lowercase().contains("shelter")
     }

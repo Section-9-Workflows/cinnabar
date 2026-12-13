@@ -13,6 +13,21 @@ impl Gear {
     ) {
         self.rejected.retain(|(_, until)| *until > now);
         if let Some(tree) = self.tree {
+            // Safety veto, rechecked every tick: built structures can appear
+            // or be discovered after selection, and this trunk may be part
+            // of a cabin or treehouse rather than a natural tree.
+            if terrain::constructed_near(stream, collisions, tree, 3) {
+                tracing::info!(
+                    ?tree,
+                    "Gathering left a tree beside built structures untouched"
+                );
+                self.rejected.push((tree, now + Duration::from_secs(3600)));
+                self.tree = None;
+                self.tree_swim_bounces = 0;
+                self.next_search = now + Duration::from_secs(5);
+            }
+        }
+        if let Some(tree) = self.tree {
             if !terrain::identifier(stream, collisions, tree).is_some_and(log) {
                 self.tree = None;
                 self.tree_swim_bounces = 0;
@@ -36,7 +51,19 @@ impl Gear {
                     self.best_distance = distance;
                     self.last_progress = now;
                     self.tree_swim_bounces = 0;
-                } else if self.tree_swim_bounces >= 3
+                }
+                // A detour around a gully can hold the direct distance
+                // flat for a minute while the bot genuinely travels; only
+                // a bot that is not moving (or a trip older than five
+                // minutes) has stalled.
+                if (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]) > 5. {
+                    self.tree_anchor = feet;
+                    self.last_progress = now;
+                }
+                let trip_expired =
+                    now.saturating_sub(self.tree_since) > Duration::from_secs(600);
+                if self.tree_swim_bounces >= 3
+                    || trip_expired
                     || now.saturating_sub(self.last_progress) > Duration::from_secs(timeout)
                 {
                     tracing::info!(
@@ -93,6 +120,8 @@ impl Gear {
             self.tree = terrain::tree(stream, collisions, feet, &self.rejected);
             self.best_distance = f32::INFINITY;
             self.last_progress = now;
+            self.tree_anchor = feet;
+            self.tree_since = now;
             self.tree_swim_bounces = 0;
             if let Some(tree) = self.tree {
                 tracing::info!(?tree, ?feet, "Gathering selected tree");

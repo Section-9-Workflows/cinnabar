@@ -169,10 +169,7 @@ impl Progress {
             .as_object()
             .into_iter()
             .flat_map(|m| m.values())
-            .filter(|s| {
-                s["complete"] == true
-                    && s["mouth"][1].as_i64().is_some_and(|y| y >= 60)
-            })
+            .filter(|s| s["complete"] == true && s["mouth"][1].as_i64().is_some_and(|y| y >= 60))
             .max_by_key(|s| {
                 let rooms = s["rooms_planned"].as_u64().unwrap_or(0);
                 let dist = s["mouth"][0].as_i64().unwrap_or(0).abs()
@@ -423,9 +420,12 @@ impl Progress {
             let is_new = !self.data["excavations"][&loc].is_object();
             self.data["excavations"][loc] = event;
             if is_new {
-                let prev = self.data["total_clearances"]
-                    .as_u64()
-                    .unwrap_or_else(|| self.data["excavations"].as_object().map_or(0, |v| v.len() as u64).saturating_sub(1));
+                let prev = self.data["total_clearances"].as_u64().unwrap_or_else(|| {
+                    self.data["excavations"]
+                        .as_object()
+                        .map_or(0, |v| v.len() as u64)
+                        .saturating_sub(1)
+                });
                 self.data["total_clearances"] = json!(prev + 1);
             }
             if let Some(excavations) = self.data["excavations"].as_object_mut() {
@@ -442,10 +442,13 @@ impl Progress {
             }
             self.pending.remove(&(d, p));
             observer.navigation.routes_memory.terrain_changed(p);
+            // Escape digging is not material progress: counting each cleared
+            // passage block as a gain kept the stall watchdog at zero while
+            // the bot dug in place with no retained supplies. Only shelter
+            // excavation (and crafts, inventory and construction above)
+            // resets it; escape success is recorded separately.
             if purpose.starts_with("Excavating shelter;")
                 || purpose.starts_with("Excavating planned home room;")
-                || purpose.starts_with("Clearing an escape passage")
-                || purpose.starts_with("Digging an escape passage")
             {
                 self.gain(now);
             }
@@ -501,7 +504,8 @@ impl Progress {
             && now.saturating_sub(self.last_gain) >= Duration::from_secs(180)
             && !observer.escaping
             && !observer.in_melee
-            && !gear.sheltered();
+            && !gear.sheltered()
+            && !gear.gathering_committed();
         if stalled
             && now >= self.next_reconsider
             && observer.enabled
@@ -558,9 +562,11 @@ impl Progress {
                     + 20 * u64::from(site["complete"] == true),
             )
         };
-        let unique_clearances = self.data["total_clearances"]
-            .as_u64()
-            .unwrap_or_else(|| self.data["excavations"].as_object().map_or(0, |v| v.len() as u64));
+        let unique_clearances = self.data["total_clearances"].as_u64().unwrap_or_else(|| {
+            self.data["excavations"]
+                .as_object()
+                .map_or(0, |v| v.len() as u64)
+        });
         self.data["success"] = json!({"shelter_complete":site["complete"], "readiness_score":score,
             "score_maximum":100,"score_basis":"weapon 20, door 10, table 10, safe food up to 10, intact shelter cells up to 30, closed refuge 20",
             "retained_items":self.data["inventory"],"deaths":self.data["deaths"],

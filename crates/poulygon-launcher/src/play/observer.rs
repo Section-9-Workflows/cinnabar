@@ -27,6 +27,8 @@ pub struct Observer {
     pub excavation_safe: bool,
     recovery_action: bool,
     pub(super) escaping: bool,
+    /// The current flee is driven by a ranged threat; serpentine the path.
+    pub(super) ranged_pressure: bool,
     pub(super) engaging: bool,
     pub(super) in_melee: bool,
     combat_target: Option<u64>,
@@ -42,6 +44,10 @@ pub struct Observer {
     stalled: Duration,
     last_update: Duration,
     last_feet: Option<[f32; 3]>,
+    wave: Option<(i64, Duration)>,
+    wave_held: bool,
+    waved_at: Vec<(i64, Duration)>,
+    next_wave: Duration,
 }
 
 impl Observer {
@@ -71,6 +77,7 @@ impl Observer {
             excavation_safe: false,
             recovery_action: false,
             escaping: false,
+            ranged_pressure: false,
             engaging: false,
             in_melee: false,
             combat_target: None,
@@ -86,13 +93,19 @@ impl Observer {
             stalled: Duration::ZERO,
             last_update: Duration::ZERO,
             last_feet: None,
+            wave: None,
+            wave_held: false,
+            waved_at: Vec::new(),
+            next_wave: Duration::ZERO,
         }
     }
 
+    pub fn waving(&self) -> bool {
+        self.wave.is_some()
+    }
+
     pub fn route_blocked(&self) -> bool {
-        self.navigation.route.is_empty()
-            && !self.navigation.planning()
-            && self.navigation.no_route
+        self.navigation.route.is_empty() && !self.navigation.planning() && self.navigation.no_route
     }
 
     fn block_route(&mut self, now: Duration) {
@@ -218,6 +231,7 @@ impl Observer {
             self.waypoint = None;
         }
         self.escaping = response.is_some();
+        self.ranged_pressure = response.as_ref().is_some_and(|r| r.ranged);
         self.excavation_safe =
             self.survival
                 .can_excavate(stream, &world, feet, elapsed, retaliation_target);
@@ -324,6 +338,83 @@ impl Observer {
             }
             return;
         }
+        // Personality: wave at another player. When a player is 4-14 blocks
+        // away and we are not fighting, fleeing, swimming or mid-mine, stop,
+        // face them and swing the arm three times. The 4-block floor plus a
+        // facing check keeps the swing a greeting: melee only connects
+        // inside attack reach with a targeted actor, far inside 4 blocks.
+        if !in_water {
+            if self.wave.is_none()
+                && escape.is_none()
+                && self.work_target.is_none()
+                && elapsed >= self.next_wave
+            {
+                self.waved_at
+                    .retain(|(_, at)| elapsed.saturating_sub(*at) < Duration::from_secs(300));
+                let candidate = stream
+                    .authority()
+                    .present_remote_players()
+                    .filter(|a| !self.waved_at.iter().any(|(id, _)| *id == a.unique_id))
+                    .map(|a| (a, (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])))
+                    .filter(|(a, d)| {
+                        (4.0..=14.0).contains(d) && (a.position[1] - feet[1]).abs() < 6.
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((actor, _)) = candidate {
+                    self.wave = Some((actor.unique_id, elapsed));
+                    self.wave_held = false;
+                    self.waved_at.push((actor.unique_id, elapsed));
+                    tracing::info!(player = actor.unique_id, "Observer waving at nearby player");
+                }
+            }
+            if let Some((id, started)) = self.wave {
+                let actor = stream
+                    .authority()
+                    .present_remote_players()
+                    .find(|a| a.unique_id == id);
+                let phase = elapsed.saturating_sub(started);
+                let distance =
+                    actor.map(|a| (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]));
+                if actor.is_none()
+                    || phase > Duration::from_millis(1600)
+                    || distance.is_some_and(|d| d > 18.)
+                {
+                    self.wave = None;
+                    self.wave_held = false;
+                    self.next_wave = elapsed + Duration::from_secs(30);
+                    input.attack = ActionPhase::default();
+                } else if let Some(actor) = actor {
+                    steer(
+                        input,
+                        rotation,
+                        eye,
+                        [
+                            actor.position[0],
+                            actor.position[1] + 1.4,
+                            actor.position[2],
+                        ],
+                        delta,
+                    );
+                    let millis = phase.as_millis();
+                    let held = [0_u128, 450, 900]
+                        .into_iter()
+                        .any(|offset| (offset..offset + 180).contains(&millis));
+                    input.attack = ActionPhase {
+                        pressed: held && !self.wave_held,
+                        held,
+                        released: !held && self.wave_held,
+                    };
+                    self.wave_held = held;
+                    let name = stream
+                        .authority()
+                        .actor_display_name(id)
+                        .map(|n| crate::app::terminal(&n))
+                        .unwrap_or_else(|| "player".into());
+                    self.status = format!("Observer: waving at {name} | O manual");
+                    return;
+                }
+            }
+        }
         if in_water {
             if !self.swimming {
                 self.navigation.clear_route();
@@ -392,7 +483,13 @@ impl Observer {
                 && (feet[1] - c.launch[1]).abs() < 1.0
             {
                 // At the checked shoreline launch: step directly into open water toward the opposite shore.
-                steer(input, rotation, eye, [c.water_step[0], eye[1], c.water_step[2]], delta);
+                steer(
+                    input,
+                    rotation,
+                    eye,
+                    [c.water_step[0], eye[1], c.water_step[2]],
+                    delta,
+                );
                 let yaw = (-(c.water_step[0] - feet[0]))
                     .atan2(c.water_step[2] - feet[2])
                     .to_degrees();
@@ -416,7 +513,8 @@ impl Observer {
                     held: self.jumping,
                     released: !self.jumping && was_jumping,
                 };
-                self.status = "Explorer: stepping into water to cross to opposite shore | O manual".into();
+                self.status =
+                    "Explorer: stepping into water to cross to opposite shore | O manual".into();
                 return;
             }
         }
@@ -453,8 +551,22 @@ impl Observer {
         }
         let target = players.iter().find(|a| Some(a.unique_id) == self.target);
         let crossing_launch = self.crossing.map(|c| c.launch);
+        // Run-home precedence: while fleeing (not engaging), a committed
+        // work goal within sprint range — the refuge the gear is securing —
+        // outranks the away-from-mob retreat goal. Running to a door ends
+        // chases that open-ground retreats only prolong.
+        let run_home = escape.as_ref().is_some_and(|e| e.engage.is_none())
+            && self.work_goal.is_some_and(|g| {
+                (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 32. && (g[1] - feet[1]).abs() <= 14.
+            });
         let goal = crossing_launch
-            .or_else(|| escape.as_ref().map(|e| e.goal))
+            .or_else(|| {
+                if run_home {
+                    self.work_goal
+                } else {
+                    escape.as_ref().map(|e| e.goal)
+                }
+            })
             .or(self.work_goal)
             .or_else(|| target.map(|a| a.position));
         let name = target
@@ -472,8 +584,8 @@ impl Observer {
                 self.navigation.clear_route();
             }
         }
-        if let Some(goal) =
-            goal.filter(|_| escape.is_none() && self.work_target.is_none() && crossing_launch.is_none())
+        if let Some(goal) = goal
+            .filter(|_| escape.is_none() && self.work_target.is_none() && crossing_launch.is_none())
         {
             let distance = (goal[0] - eye[0]).hypot(goal[2] - eye[2]);
             let arrival = if self.recovering {
@@ -603,7 +715,27 @@ impl Observer {
                 // Keep travelling toward the checked waypoint while the camera turns.
                 let yaw = (-(next[0] - feet[0])).atan2(next[2] - feet[2]).to_degrees();
                 let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
-                [sin * speed, cos * speed]
+                let mut movement = [sin * speed, cos * speed];
+                if fleeing && self.ranged_pressure {
+                    // Serpentine under arrow fire: alternate a lateral step
+                    // (checked ground, like the melee strafe) so the flee
+                    // path is never a straight line a skeleton can lead.
+                    let side = if (elapsed.as_millis() / 700) % 2 == 0 {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    let strafe = [feet[0] - cos * side * 0.8, feet[2] + sin * side * 0.8];
+                    if navigation::standing(&world, strafe[0], strafe[1], feet[1])
+                        .is_some_and(|p| (p[1] - feet[1]).abs() <= 0.6)
+                    {
+                        movement[0] += -cos * side * 0.9;
+                        movement[1] += sin * side * 0.9;
+                        let len = movement[0].hypot(movement[1]).max(0.01);
+                        movement = [movement[0] / len * speed, movement[1] / len * speed];
+                    }
+                }
+                movement
             } else {
                 [0., speed]
             };
@@ -613,7 +745,14 @@ impl Observer {
                 forward: input.movement[1] > 0.1,
                 backward: input.movement[1] < -0.1,
             };
-            input.sprint.held = fleeing && !descending;
+            // Sprint long work trips too: at 30% faster than walking, a
+            // cross-crater run fits inside the safe daylight window instead
+            // of straddling dusk. Hunger is plentiful on this realm and the
+            // health recovery logic still owns eating.
+            let far_work_goal = self.work_goal.is_some_and(|g| {
+                (g[0] - feet[0]).hypot(g[2] - feet[2]) > 12. && (g[1] - feet[1]).abs() <= 8.
+            });
+            input.sprint.held = (fleeing || far_work_goal) && !descending;
             action = if self.jumping { "jumping" } else { "walking" };
         }
         if self.stalled >= Duration::from_secs(3) {

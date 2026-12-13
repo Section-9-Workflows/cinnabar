@@ -14,6 +14,7 @@ pub struct Survival {
     retreat_origin: Option<[f32; 3]>,
     retreat_started: Option<Duration>,
     ignored_threats: Vec<(u64, Duration)>,
+    threat_memory: Option<(u64, Duration)>,
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
@@ -23,6 +24,8 @@ pub struct Response {
     pub goal: [f32; 3],
     pub changed: bool,
     pub engage: Option<u64>,
+    /// The driving threat shoots, so the flee path should serpentine.
+    pub ranged: bool,
 }
 
 /// Neutral mobs and custom actors require additional evidence before retaliation is safe.
@@ -165,7 +168,12 @@ fn retreat(
         });
         if steps > 0 {
             let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
-            if separation >= length - 0.5 {
+            // Never score a retreat that descends from surface elevation:
+            // fleeing downhill herded the bot into the spawn-crater mob pit
+            // again and again. Level or climbing landings only; the
+            // same-height fallback heading below covers "no candidate".
+            let descends_from_surface = feet[1] >= 62.0 && point[1] < feet[1] - 1.0;
+            if separation >= length - 0.5 && !descends_from_surface {
                 let clearance = safety(point);
                 if clearance + 0.5 >= initial_safety {
                     // Prefer escaping upward into daylight and never herd the player down into caves/ravines.
@@ -355,21 +363,29 @@ impl Survival {
                     || *d < 6.0
             })
             .filter(|(a, d)| {
-                *d < if retaliation_target == Some(a.runtime_id) {
+                // A latched threat keeps a wider exit radius than the entry
+                // radius, so a mob wandering at the boundary cannot toggle
+                // the retreat response (and the gear objective) every tick.
+                let latched = self.threat == Some(a.runtime_id);
+                let limit = if retaliation_target == Some(a.runtime_id) {
                     20.0
                 } else if ranged(a) {
-                    if now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                    if now < self.hurt_until || latched {
                         20.0
                     } else {
                         14.0
                     }
                 } else if self.retreat_origin.is_some() {
                     11.5
-                } else if !armed || now < self.hurt_until || self.threat == Some(a.runtime_id) {
+                } else if !armed || now < self.hurt_until || latched {
                     10.0
                 } else {
                     9.0
-                }
+                };
+                // Ranged threats keep their existing latched limit above:
+                // a wider one would hold a retreat from a skeleton that is
+                // already beyond arrow danger and cannot be out-walked.
+                *d < limit + if latched && !ranged(a) { 4.0 } else { 0.0 }
             })
             .collect();
         let close_count = nearby_threats.iter().filter(|(_, d)| *d < 7.5).count();
@@ -393,6 +409,39 @@ impl Survival {
             };
             score(a, *da).total_cmp(&score(b, *db))
         });
+        // Remember the last threat for a short window. Without this, the
+        // retreat ended after five clear seconds and work resumed toward
+        // the same still-nearby mob, so escape and gathering flipped every
+        // few seconds without either making progress.
+        let mut remembered_only = false;
+        let threat = match threat {
+            Some(found) => {
+                self.threat_memory = Some((found.0.runtime_id, now));
+                Some(found)
+            }
+            None => self.threat_memory.and_then(|(id, seen)| {
+                if now.saturating_sub(seen) >= Duration::from_secs(25) {
+                    return None;
+                }
+                if self
+                    .ignored_threats
+                    .iter()
+                    .any(|(ignored, _)| *ignored == id)
+                {
+                    return None;
+                }
+                let actor = stream
+                    .authority()
+                    .remote_actors()
+                    .find(|a| a.runtime_id == id && is_threat(a))?;
+                let distance = (actor.position[0] - feet[0]).hypot(actor.position[2] - feet[2]);
+                if distance >= 18. || (actor.position[1] - feet[1]).abs() >= 16. {
+                    return None;
+                }
+                remembered_only = true;
+                Some((actor, distance))
+            }),
+        };
         let Some((actor, distance)) = threat else {
             if let Some(origin) = self.retreat_origin {
                 let clear_since = *self.clear_since.get_or_insert(now);
@@ -417,11 +466,13 @@ impl Survival {
                         goal,
                         changed: reached,
                         engage: None,
+                        ranged: false,
                     });
                 }
                 tracing::info!(separation, "Observer completed sustained retreat");
             }
             self.threat = None;
+            self.threat_memory = None;
             self.goal = None;
             self.engaging = false;
             self.retreat_origin = None;
@@ -437,11 +488,20 @@ impl Survival {
         let is_player_attacker =
             is_retaliation && matches!(actor.kind, protocol::ActorKind::Player { .. });
         let hp = health.unwrap_or(0.);
-        let can_engage = armed
+        // Unarmed shove: at high health, one close melee mob gets punched
+        // for knockback separation instead of landing free hits on a
+        // fleeing back. The health gate self-limits it: once hurt, the bot
+        // disengages and runs, so it never trades fists to the death.
+        let unarmed_shove =
+            !armed && !ranged(actor) && hp >= 16. && distance < 2.5 && close_count <= 1;
+        let can_engage = (armed || unarmed_shove)
+            && !remembered_only
             && !creeper
             && !creeper_close
             && close_count <= 2
-            && if is_player_attacker {
+            && if unarmed_shove {
+                true
+            } else if is_player_attacker {
                 hp >= 8. && distance < 10.
             } else if ranged(actor) {
                 hp >= 12. && close_count <= 1 && distance < 11.
@@ -468,15 +528,48 @@ impl Survival {
                 goal: actor.position,
                 changed,
                 engage: self.threat,
+                ranged: ranged(actor),
             });
+        }
+        // Pocket break: a lone melee mob camping the only exit at arm's
+        // length, with no retreat progress for 45 seconds, is ignored for
+        // ten seconds so the bot can sprint past it. It may land one hit;
+        // the eternal standoff it replaces ends in death anyway.
+        let pocketed = self
+            .progress
+            .is_some_and(|(_, at)| now.saturating_sub(at) >= Duration::from_secs(45));
+        if pocketed && !ranged(actor) && !creeper && !self.engaging {
+            tracing::info!(
+                actor = actor.runtime_id,
+                distance,
+                "Observer breaking pocket standoff and sprinting past blocker"
+            );
+            self.ignored_threats
+                .push((actor.runtime_id, now + Duration::from_secs(10)));
+            self.threat = None;
+            self.threat_memory = None;
+            self.retreat_origin = None;
+            self.retreat_started = None;
+            self.clear_since = None;
+            self.progress = None;
+            return None;
         }
         // Break dead-end cave/corridor retreat loops: if we have been retreating for >= 15s
         // without taking any damage and the mob is stuck well outside strike range, ignore it
         // temporarily so terrain escape or normal gathering can resume.
         // Skeletons can shoot up to ~16 blocks, so only ignore ranged threats beyond 18m.
-        let stalemate_distance = if ranged(actor) { 18.0 } else { 8.5 };
+        // Creepers only endanger within fuse range, so a distant stationary
+        // creeper also stalemates: fleeing it forever wedged the bot in a
+        // crater niche while it never closed the distance.
+        let stalemate_distance = if ranged(actor) {
+            18.0
+        } else if creeper {
+            12.0
+        } else {
+            8.5
+        };
         if !is_retaliation
-            && !creeper
+            && (!creeper || distance >= 12.0)
             && now >= self.hurt_until
             && distance >= stalemate_distance
             && self
@@ -492,6 +585,7 @@ impl Survival {
             self.ignored_threats
                 .push((actor.runtime_id, now + Duration::from_secs(45)));
             self.threat = None;
+            self.threat_memory = None;
             self.goal = None;
             self.engaging = false;
             self.retreat_origin = None;
@@ -542,6 +636,7 @@ impl Survival {
             goal: self.goal?,
             changed,
             engage: None,
+            ranged: ranged(actor),
         })
     }
 }

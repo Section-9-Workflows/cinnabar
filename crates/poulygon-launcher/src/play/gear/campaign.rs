@@ -68,6 +68,11 @@ pub struct CampaignPlan {
     pub monument_motif: Option<&'static str>,
     pub monument_placed: usize,
     pub monument_total: usize,
+    /// One-shot realm-chat line set when the campaign advances a chapter.
+    /// Consumed by the play loop, which sends it through the normal player
+    /// chat path; never persisted, so restarts do not repeat it.
+    #[serde(skip)]
+    pub announcement: Option<String>,
     #[serde(skip)]
     next_refresh: Duration,
     #[serde(skip)]
@@ -214,11 +219,8 @@ impl Gear {
             + usize::from(food_ok);
 
         // Chapter 2: Sanctuary & Bed Anchor (5 milestones).
-        let room0_ready = self.camp.rooms >= 1
-            && self
-                .shelter
-                .as_ref()
-                .is_some_and(|s| !s.cavity.is_empty());
+        let room0_ready =
+            self.camp.rooms >= 1 && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty());
         let has_table = self
             .camp
             .owned
@@ -235,10 +237,8 @@ impl Gear {
             + usize::from(has_table)
             + usize::from(has_chest)
             + usize::from(bed_bound);
-        let has_bed_item =
-            count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
-        let has_wool =
-            count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
+        let has_bed_item = count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
+        let has_wool = count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
         let sheep_near = animal_near(stream, feet, "minecraft:sheep", 32.);
         let can_bind_bed = !bed_bound && (has_bed_item || has_wool || sheep_near);
 
@@ -286,10 +286,9 @@ impl Gear {
 
         // Chapter 5: Hillside Monument (cached placed / total from portal.rs).
         let portal = cached_portal;
-        let monument_pending =
-            portal.is_some_and(|(_, placed, total, can_place_more)| {
-                can_place_more && (total == 0 || placed < total)
-            });
+        let monument_pending = portal.is_some_and(|(_, placed, total, can_place_more)| {
+            can_place_more && (total == 0 || placed < total)
+        });
 
         // Chapter 6: Expand & Thrive (4 milestones).
         let expand_done = usize::from(self.camp.rooms >= 2)
@@ -393,7 +392,9 @@ impl Gear {
             Objective::Rest if chapter != Chapter::ExpandSanctuary => {
                 Some("Sheltering for night or healing".into())
             }
-            Objective::SecureShelter if self.securing_refuge && chapter != Chapter::SanctuaryAnchor => {
+            Objective::SecureShelter
+                if self.securing_refuge && chapter != Chapter::SanctuaryAnchor =>
+            {
                 Some("Returning to sanctuary".into())
             }
             _ => None,
@@ -418,11 +419,40 @@ impl Gear {
             Some((_, placed, total, _)) if total > 0 => format!("{placed}/{total}"),
             _ => "0/0".into(),
         };
-        let summary = format!(
-            "KIT:{kit_tag}  HOME:{home_tag}  OUTFIT:{outfit_tag}  MONUMENT:{landmark_tag}"
-        );
+        let summary =
+            format!("KIT:{kit_tag}  HOME:{home_tag}  OUTFIT:{outfit_tag}  MONUMENT:{landmark_tag}");
 
+        // Announce chapter advances in realm chat (once per advance, via
+        // the play loop). The first computed chapter after a restart is
+        // not an advance, so reconnects stay quiet.
+        let announcement =
+            if self.campaign.chapter_total > 0 && chapter.index() > self.campaign.chapter_index {
+                Some(
+                match chapter {
+                    Chapter::StarterKit => "Back at it: gathering my starter kit.",
+                    Chapter::SanctuaryAnchor => {
+                        "Starter kit complete! Now carving a hillside sanctuary and placing a bed."
+                    }
+                    Chapter::ToolsAndHearth => {
+                        "Sanctuary anchored. Forging stone tools and stocking the hearth."
+                    }
+                    Chapter::CraftOutfit => {
+                        "Tools ready. Crafting my signature outfit, piece by piece."
+                    }
+                    Chapter::BuildMonument => {
+                        "Outfit complete! Building the hillside monument next."
+                    }
+                    Chapter::ExpandSanctuary => {
+                        "Monument standing. Expanding the sanctuary into a real home."
+                    }
+                }
+                .to_string(),
+            )
+            } else {
+                self.campaign.announcement.clone()
+            };
         self.campaign = CampaignPlan {
+            announcement,
             chapter,
             chapter_index: chapter.index(),
             chapter_total: CHAPTER_TOTAL,

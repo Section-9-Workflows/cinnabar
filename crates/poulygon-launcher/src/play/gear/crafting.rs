@@ -1,5 +1,5 @@
 //! A finished inventory request is not necessarily a successful craft.
-use super::{Gear, close, count};
+use super::{Gear, close, count, door, planks};
 use player_state::PlayerState;
 use serde_json::json;
 use std::time::Duration;
@@ -79,7 +79,8 @@ impl Gear {
                     .filter(|r| r.request_id == craft.request)
                 {
                     craft.accepted = Some(reply.status == protocol::StackResponseStatus::Accepted);
-                    self.events.push(json!({"kind":"craft_response", "request":craft.request,
+                    self.events
+                        .push(json!({"kind":"craft_response", "request":craft.request,
                         "output":craft.output, "status":format!("{:?}", reply.status)}));
                 }
             }
@@ -123,5 +124,83 @@ impl Gear {
         }
         self.note("Waiting for authoritative craft output; request will not be duplicated");
         true
+    }
+
+    pub(super) fn craft(&mut self, player: &mut PlayerState, wanted: &str, now: Duration) {
+        let recipe = player
+            .inventory
+            .book_recipes(false, true, 0, usize::MAX)
+            .into_iter()
+            .filter(|entry| {
+                entry.craftable
+                    && player
+                        .inventory
+                        .ledger()
+                        .negotiated_item_entry(entry.recipe.recipe().output().network_id)
+                        .is_some_and(|item| {
+                            if wanted == "planks" {
+                                planks(&item.identifier)
+                            } else if wanted == "door" {
+                                door(&item.identifier)
+                            } else {
+                                item.identifier.as_ref() == wanted
+                            }
+                        })
+            })
+            .max_by_key(|entry| {
+                if wanted != "planks" {
+                    return 0;
+                }
+                player
+                    .inventory
+                    .ledger()
+                    .negotiated_item_entry(entry.recipe.recipe().output().network_id)
+                    .map_or(0, |item| count(player, |id| id == item.identifier.as_ref()))
+            });
+        let Some(recipe) = recipe else {
+            self.note(&format!("Waiting for an available {wanted} recipe"));
+            return;
+        };
+        let id = player
+            .inventory
+            .ledger()
+            .negotiated_item_entry(recipe.recipe.recipe().output().network_id)
+            .unwrap()
+            .identifier
+            .to_string();
+        let before = count(player, |name| name == id);
+        match player.inventory.begin_book_craft(&recipe.recipe, false) {
+            Ok(request) => {
+                tracing::info!(request, output = %id, "Craft requested from server recipe");
+                self.events.push(
+                    serde_json::json!({"kind":"craft_requested", "request":request, "output":id}),
+                );
+                self.waiting_craft = Some(Craft::new(request, id, before));
+                self.next_action = now + Duration::from_millis(500);
+                self.note(&format!("Crafting {wanted}"));
+            }
+            Err(error) => {
+                self.next_action = now + Duration::from_secs(5);
+                self.events.push(
+                    serde_json::json!({"kind":"craft_not_submitted","error":format!("{error:?}")}),
+                );
+                self.stop(
+                    player,
+                    &format!("Craft unavailable: {error:?}; recovering inventory"),
+                );
+            }
+        }
+    }
+
+    pub fn used(&mut self, target: [i32; 3], placement: bool, dimension: i32, now: Duration) {
+        self.next_action = now + Duration::from_secs(1);
+        if placement && self.placing_table {
+            self.table = Some([target[0], target[1] + 1, target[2]]);
+            self.table_dimension = Some(dimension);
+            self.table_use_attempts = 0;
+            self.table_unverified_until = now + Duration::from_secs(10);
+        } else if !placement && self.table == Some(target) {
+            self.table_use_attempts = self.table_use_attempts.saturating_add(1);
+        }
     }
 }

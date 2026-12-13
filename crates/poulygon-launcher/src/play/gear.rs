@@ -2,6 +2,7 @@
 mod camp;
 pub(super) mod campaign;
 mod crafting;
+mod drive;
 mod escape;
 mod gather;
 pub(super) mod health;
@@ -41,8 +42,20 @@ pub struct Gear {
     shelter: Option<shelter::Shelter>,
     shelter_search: Duration,
     securing_refuge: bool,
+    /// Latched refuge-return commitment: once the trip home starts it keeps
+    /// priority until the bot is inside or the deadline passes, instead of
+    /// dropping out whenever the distance or light gate flickers.
+    refuge_return_until: Duration,
     pub(super) in_closed_refuge: bool,
     recovery: escape::Recovery,
+    /// Emergency dig-in state: (started, floor elevation to reach).
+    hide: Option<(Duration, f32)>,
+    /// Last tick a threat was present while hiding; the hide expires
+    /// after a quiet interval so the bot climbs out instead of holding
+    /// the shaft until something kills it there.
+    hide_threat_at: Duration,
+    /// Zero-movement tracker for the breakout tunnel: (feet, since).
+    still: Option<([f32; 3], Duration)>,
     digging: bool,
     excavation_safe: bool,
     placing_table: bool,
@@ -51,6 +64,10 @@ pub struct Gear {
     pub use_block: Option<([i32; 3], bool)>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
+    /// Movement anchor for the committed tree trip: real travel during a
+    /// detour counts as progress even when the direct distance is flat.
+    tree_anchor: [f32; 3],
+    tree_since: Duration,
     tree_swim_bounces: u8,
     was_in_water: bool,
     wood_site: Option<(i32, [f32; 3])>,
@@ -59,7 +76,13 @@ pub struct Gear {
     last_progress: Duration,
     table: Option<[i32; 3]>,
     table_dimension: Option<i32>,
+    /// Consecutive failed workbench verifications; a flickering terrain
+    /// read must not discard a table that the scan keeps confirming.
+    table_misses: u8,
     table_use_attempts: u8,
+    /// A freshly placed workbench keeps its candidacy this long while the
+    /// server terrain update catches up; one stale read must not discard it.
+    table_unverified_until: Duration,
     pickup: Option<([f32; 3], Duration)>,
     next_search: Duration,
     next_action: Duration,
@@ -250,21 +273,23 @@ impl Gear {
         self.release_cramped_legacy_refuge(feet, now);
         let armed = count(player, sword) > 0;
         let can_heal = count(player, health::safe_food) > 0
-            || player.facts.hunger().is_some_and(|h| {
-                u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
-            });
+            || player
+                .facts
+                .hunger()
+                .is_some_and(|h| u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9);
         let rest_to_heal = self.health_recovery && can_heal;
         let has_wood = count(player, log) > 0
             || count(player, planks) > 0
             || count(player, |id| id == "minecraft:crafting_table") > 0;
+        // Any committed tree counts, not just one within 22 blocks: the
+        // shelter sprint kept cancelling half-finished cross-country
+        // wood trips at dusk, so the bot never arrived anywhere.
         let finishing_starter_wood = !escaping
             && !armed
             && (self.ready_to_craft_weapon(player)
                 || player.inventory.ledger().window_kind()
                     == Some(protocol::WindowKind::Workbench)
-                || self.tree.is_some_and(|t| {
-                    (t[0] as f32 + 0.5 - feet[0]).hypot(t[2] as f32 + 0.5 - feet[2]) <= 22.0
-                }));
+                || self.tree.is_some());
         let unarmed_refuge_reachable = self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
             let max_dist = if has_wood { 48.0 } else { 20.0 };
@@ -287,6 +312,11 @@ impl Gear {
             })
             && self.can_secure_refuge(stream, collisions, player)
         {
+            // A pocketed bot "moving into shelter" for minutes is walking
+            // nowhere; the breakout tunnel must preempt this branch too.
+            if self.dig_in(stream, collisions, player, feet, now, escaping) {
+                return;
+            }
             if self.sheltered() && self.nourish(stream, player, now, false) {
                 return;
             }
@@ -324,36 +354,50 @@ impl Gear {
         // Finish a committed exit before reconsidering the previous refuge;
         // only return to a closed refuge during darkness, storms or health recovery,
         // and never interrupt work already running safely inside the closed refuge.
+        if self.in_closed_refuge {
+            self.refuge_return_until = Duration::ZERO;
+        }
+        let returning_refuge = now < self.refuge_return_until;
         if !escaping
             && !finishing_starter_wood
             && !self.recovery.leaving_site()
             && self.refuge_ready(stream, collisions)
-            && (prefer_refuge || rest_to_heal)
-            && (if armed {
+            && (prefer_refuge || rest_to_heal || returning_refuge)
+            && (if returning_refuge {
+                true
+            } else if armed {
                 self.refuge_near(feet) || count(player, |id| id.ends_with("_pickaxe")) > 0
             } else {
                 unarmed_refuge_reachable
             })
             && !self.in_closed_refuge
         {
-            let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
+            self.refuge_return_until = now + Duration::from_secs(240);
             self.pursue(
                 Objective::SecureShelter,
                 "Return to the prepared refuge before further work",
             );
             self.securing_refuge = true;
-            let fixed_dest = has_pickaxe.then(|| self.shelter.as_ref().unwrap().center());
-            if (route_blocked || self.recovering())
+            // The refuge centre is the fixed destination with or without a
+            // pickaxe: recovery walks there, and only digs soft ground if
+            // the walking route is truly blocked.
+            let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+            let below_entrance = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.below_entrance(feet));
+            if (route_blocked || below_entrance || self.recovering())
                 && self.recover_ground(
                     stream,
                     collisions,
                     player,
                     feet,
                     now,
-                    route_blocked,
+                    route_blocked || below_entrance,
                     true,
                     None,
                     fixed_dest,
+                    None,
                 )
             {
                 return;
@@ -366,7 +410,41 @@ impl Gear {
             || escaping
             || self.status.starts_with("Looking for clear ground")
             || self.status.starts_with("Exploring");
-        if self.waiting_craft.is_none()
+        // Committed work goal for recovery steering: the selected tree, or
+        // the remembered confirmed wood area when no tree is selected yet
+        // (for example right after respawning in the spawn crater).
+        let work_goal = self
+            .tree
+            .map(|t| [t[0] as f32 + 0.5, t[1] as f32 + 0.5, t[2] as f32 + 0.5])
+            .or_else(|| {
+                self.wood_site
+                    .filter(|(dimension, _)| *dimension == stream.current_dimension())
+                    .map(|(_, site)| site)
+            });
+        // Run-home outranks terrain recovery: while fleeing with a securable
+        // refuge in range, recovery kept digging escape passages in bow
+        // range for minutes because this check sat behind it.
+        if escaping
+            && self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked)
+        {
+            return;
+        }
+        if self.dig_in(stream, collisions, player, feet, now, escaping) {
+            return;
+        }
+        // On open surface, a tree trip belongs to the walking navigator:
+        // its chained partial routes detour around gullies and descend
+        // ridges given time. Terrain recovery kept interrupting those trips
+        // every few seconds and bouncing between plateau edge points, so it
+        // may only preempt surface travel when no such tree is committed
+        // (crater, cave and cliff traps still dig as before). The elevation
+        // window covers ridge-to-valley selections, which tree search
+        // deliberately allows from high ground.
+        let surface_tree_trip = self
+            .tree
+            .is_some_and(|t| (t[1] as f32 - feet[1]).abs() <= 14.);
+        if !surface_tree_trip
+            && self.waiting_craft.is_none()
             && player.inventory.ledger().pending_request_count() == 0
             && player.inventory.ledger().window_kind().is_none()
             && self.recover_ground(
@@ -379,6 +457,7 @@ impl Gear {
                 travelling,
                 retreat_goal,
                 None,
+                work_goal,
             )
         {
             self.pursue(Objective::Escape, "The work route needs a terrain exit");
@@ -386,6 +465,12 @@ impl Gear {
             return;
         }
         if escaping {
+            if self.dig_in(stream, collisions, player, feet, now, true) {
+                return;
+            }
+            if self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked) {
+                return;
+            }
             self.pursue(
                 Objective::Escape,
                 "Threat avoidance takes priority over supplies",
@@ -394,6 +479,13 @@ impl Gear {
                 site.resume();
             }
             self.last_progress = now;
+            // Fleeing is a pause in the tree trip, not a failure of it:
+            // refresh the trip timers so the approach window restarts
+            // when the threat passes instead of expiring mid-flee.
+            if self.tree.is_some() {
+                self.tree_anchor = feet;
+                self.tree_since = now;
+            }
             close(player);
             self.note("Evading hostiles before gathering");
             return;
@@ -408,9 +500,9 @@ impl Gear {
         if !self.jobs.recovering_losses() && self.recover_supplies(stream, player, feet, now) {
             return;
         }
-        let hold_for_craft =
-            player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench)
-                || self.ready_to_craft_weapon(player);
+        let hold_for_craft = player.inventory.ledger().window_kind()
+            == Some(protocol::WindowKind::Workbench)
+            || self.ready_to_craft_weapon(player);
         if (!hold_for_craft || crafting::acutely_starving(player))
             && self.forage(stream, collisions, player, feet, now, false)
         {
@@ -450,7 +542,10 @@ impl Gear {
         }
         if let Some(table) = self.table {
             if let Some(id) = terrain::identifier(stream, collisions, table) {
-                if id != "minecraft:crafting_table" && now >= self.next_action {
+                if id != "minecraft:crafting_table"
+                    && now >= self.next_action
+                    && now >= self.table_unverified_until
+                {
                     self.table = None;
                 }
             }
@@ -511,10 +606,45 @@ impl Gear {
             {
                 return;
             }
-            self.pursue(
-                Objective::Rest,
-                "Use the existing refuge during darkness, storms or recovery",
-            );
+            // Travelling to the refuge is the same commitment as the
+            // SecureShelter branch above; only resting inside it is Rest.
+            // Splitting the trip across both objectives made the recorded
+            // job flip between them whenever `refuge_near` toggled.
+            if self.in_closed_refuge {
+                self.pursue(
+                    Objective::Rest,
+                    "Use the existing refuge during darkness, storms or recovery",
+                );
+            } else {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Use the existing refuge during darkness, storms or recovery",
+                );
+            }
+            // Same perched-mouth problem as the run-home: shelter building
+            // only walks, so a blocked route below the entrance needs the
+            // fixed-destination dig up to the refuge centre.
+            let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+            let below_entrance = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.below_entrance(feet));
+            if (route_blocked || below_entrance || self.recovering())
+                && self.recover_ground(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked || below_entrance,
+                    true,
+                    None,
+                    fixed_dest,
+                    None,
+                )
+            {
+                return;
+            }
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
@@ -544,13 +674,34 @@ impl Gear {
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
         let wanted = if count(player, sword) == 0 {
-            self.pursue(Objective::EquipWeapon, "Keep a weapon before extending the camp");
-            if iron >= 2 { "minecraft:iron_sword" } else if cobble >= 2 { "minecraft:stone_sword" } else { "minecraft:wooden_sword" }
+            self.pursue(
+                Objective::EquipWeapon,
+                "Keep a weapon before extending the camp",
+            );
+            if iron >= 2 {
+                "minecraft:iron_sword"
+            } else if cobble >= 2 {
+                "minecraft:stone_sword"
+            } else {
+                "minecraft:wooden_sword"
+            }
         } else if count(player, |id| id.ends_with("_pickaxe")) == 0 {
-            self.pursue(Objective::ImproveTools, "Prepare a pickaxe before stone excavation");
-            if iron >= 3 { "minecraft:iron_pickaxe" } else if cobble >= 3 { "minecraft:stone_pickaxe" } else { "minecraft:wooden_pickaxe" }
+            self.pursue(
+                Objective::ImproveTools,
+                "Prepare a pickaxe before stone excavation",
+            );
+            if iron >= 3 {
+                "minecraft:iron_pickaxe"
+            } else if cobble >= 3 {
+                "minecraft:stone_pickaxe"
+            } else {
+                "minecraft:wooden_pickaxe"
+            }
         } else if count(player, door) == 0
-            && !self.shelter.as_ref().is_some_and(|s| s.has_door(stream, collisions))
+            && !self
+                .shelter
+                .as_ref()
+                .is_some_and(|s| s.has_door(stream, collisions))
         {
             self.pursue(Objective::SecureShelter, "A reusable refuge needs a door");
             "door"
@@ -562,17 +713,36 @@ impl Gear {
             self.outfit_objective();
             self.next_outfit_craft(player).unwrap()
         } else if refuge && count(player, |id| id.ends_with("_axe")) == 0 {
-            self.pursue(Objective::ImproveTools, "Food and shelter are available; reduce gathering time");
-            if cobble >= 3 { "minecraft:stone_axe" } else { "minecraft:wooden_axe" }
+            self.pursue(
+                Objective::ImproveTools,
+                "Food and shelter are available; reduce gathering time",
+            );
+            if cobble >= 3 {
+                "minecraft:stone_axe"
+            } else {
+                "minecraft:wooden_axe"
+            }
         } else if refuge && count(player, |id| id.ends_with("_shovel")) == 0 {
             self.pursue(Objective::ImproveTools, "Keep a tool for soil excavation");
-            if cobble >= 1 { "minecraft:stone_shovel" } else { "minecraft:wooden_shovel" }
+            if cobble >= 1 {
+                "minecraft:stone_shovel"
+            } else {
+                "minecraft:wooden_shovel"
+            }
         } else {
             if refuge {
-                self.pursue(
-                    Objective::Rest,
-                    "Starter supplies are ready; return to the refuge",
-                );
+                // Same trip as above: SecureShelter until inside, then Rest.
+                if self.in_closed_refuge {
+                    self.pursue(
+                        Objective::Rest,
+                        "Starter supplies are ready; return to the refuge",
+                    );
+                } else {
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Starter supplies are ready; return to the refuge",
+                    );
+                }
             } else {
                 self.pursue(
                     Objective::SecureShelter,
@@ -615,7 +785,11 @@ impl Gear {
         } else {
             2
         };
-        let table_boards = if tables == 0 && self.table.is_none() { 4 } else { 0 };
+        let table_boards = if tables == 0 && self.table.is_none() {
+            4
+        } else {
+            0
+        };
         let stick_boards = if sticks < need_sticks { 2 } else { 0 };
         let head_boards = if wanted == "door" || wanted == "minecraft:shield" {
             6
@@ -627,6 +801,11 @@ impl Gear {
             0
         };
         let need_boards = head_boards + stick_boards + table_boards;
+        // Swords are three rows tall, so they never fit the personal 2x2
+        // grid: a personal-grid attempt waits forever for a recipe the
+        // book cannot offer there. That wait cost a full harvest at the
+        // refuge door. Fall through to the workbench path below, which
+        // crafts and places a table first.
         if logs == 0 && boards < need_boards {
             close(player);
             select_tool(player, "_axe");
@@ -715,83 +894,6 @@ impl Gear {
             self.note("Looking for clear ground for the crafting table");
         }
     }
-
-    fn craft(&mut self, player: &mut PlayerState, wanted: &str, now: Duration) {
-        let recipe = player
-            .inventory
-            .book_recipes(false, true, 0, usize::MAX)
-            .into_iter()
-            .filter(|entry| {
-                entry.craftable
-                    && player
-                        .inventory
-                        .ledger()
-                        .negotiated_item_entry(entry.recipe.recipe().output().network_id)
-                        .is_some_and(|item| {
-                            if wanted == "planks" {
-                                planks(&item.identifier)
-                            } else if wanted == "door" {
-                                door(&item.identifier)
-                            } else {
-                                item.identifier.as_ref() == wanted
-                            }
-                        })
-            })
-            .max_by_key(|entry| {
-                if wanted != "planks" {
-                    return 0;
-                }
-                player
-                    .inventory
-                    .ledger()
-                    .negotiated_item_entry(entry.recipe.recipe().output().network_id)
-                    .map_or(0, |item| count(player, |id| id == item.identifier.as_ref()))
-            });
-        let Some(recipe) = recipe else {
-            self.note(&format!("Waiting for an available {wanted} recipe"));
-            return;
-        };
-        let id = player
-            .inventory
-            .ledger()
-            .negotiated_item_entry(recipe.recipe.recipe().output().network_id)
-            .unwrap()
-            .identifier
-            .to_string();
-        let before = count(player, |name| name == id);
-        match player.inventory.begin_book_craft(&recipe.recipe, false) {
-            Ok(request) => {
-                tracing::info!(request, output = %id, "Craft requested from server recipe");
-                self.events.push(
-                    serde_json::json!({"kind":"craft_requested", "request":request, "output":id}),
-                );
-                self.waiting_craft = Some(crafting::Craft::new(request, id, before));
-                self.next_action = now + Duration::from_millis(500);
-                self.note(&format!("Crafting {wanted}"));
-            }
-            Err(error) => {
-                self.next_action = now + Duration::from_secs(5);
-                self.events.push(
-                    serde_json::json!({"kind":"craft_not_submitted","error":format!("{error:?}")}),
-                );
-                self.stop(
-                    player,
-                    &format!("Craft unavailable: {error:?}; recovering inventory"),
-                );
-            }
-        }
-    }
-
-    pub fn used(&mut self, target: [i32; 3], placement: bool, dimension: i32, now: Duration) {
-        self.next_action = now + Duration::from_secs(1);
-        if placement && self.placing_table {
-            self.table = Some([target[0], target[1] + 1, target[2]]);
-            self.table_dimension = Some(dimension);
-            self.table_use_attempts = 0;
-        } else if !placement && self.table == Some(target) {
-            self.table_use_attempts = self.table_use_attempts.saturating_add(1);
-        }
-    }
 }
 
 impl Gear {
@@ -814,108 +916,5 @@ impl Gear {
             };
         }
         self.status.clone()
-    }
-
-    pub fn drive(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &gameplay::movement::PhysicsCollisionRegistries,
-        input: &mut super::input::Input,
-        eye: [f32; 3],
-        rotation: [f32; 2],
-        delta: Duration,
-        in_water: bool,
-    ) {
-        if !self.enabled || in_water {
-            return;
-        }
-        let was_digging = self.digging;
-        self.digging = false;
-        input.attack = Default::default();
-        if self.goal.is_none()
-            && !matches!(self.objective, Objective::Escape | Objective::Defend)
-            && !self.status.starts_with("Exploring")
-            && !self.status.starts_with("Looking for clear ground")
-        {
-            input.movement = [0.; 2];
-            input.buttons = Default::default();
-            input.look = [0.; 2];
-            input.jump = Default::default();
-        }
-        let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
-            return;
-        };
-        let placing = self.use_block.is_some_and(|(_, p)| p);
-        let world = sim::PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
-        let aim = if placing {
-            let Some(aim) = terrain::top_face(&world, target) else {
-                return;
-            };
-            aim
-        } else {
-            terrain::block_center(&world, target)
-        };
-        let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
-            .iter()
-            .map(|v| v * v)
-            .sum::<f32>()
-            .sqrt();
-        if distance > INTERACTION_DISTANCE {
-            return;
-        }
-        let toward = std::array::from_fn::<_, 3, _>(|i| (aim[i] - eye[i]) / distance.max(0.01));
-        let visible = world
-            .block_interaction_ray_current(
-                sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
-                sim::Vec3::new(toward[0].into(), toward[1].into(), toward[2].into()),
-                f64::from(INTERACTION_DISTANCE),
-            )
-            .ok()
-            .flatten()
-            .is_some_and(|hit| {
-                hit.block_pos == target
-                    || (self.use_block.is_some_and(|(_, p)| !p)
-                        && hit.block_pos == [target[0], target[1] + 1, target[2]]
-                        && terrain::identifier(stream, collisions, hit.block_pos)
-                            .is_some_and(door))
-                    || (self.mine.is_some()
-                        && !self.mine_exact
-                        && terrain::identifier(stream, collisions, hit.block_pos)
-                            .is_some_and(|id| id.ends_with("_leaves")))
-            });
-        if !visible {
-            return;
-        }
-        input.movement = [0.; 2];
-        input.buttons = Default::default();
-        input.jump = Default::default();
-        super::observer::steer(input, rotation, eye, aim, delta);
-        let (sy, cy) = rotation[1].to_radians().sin_cos();
-        let (sp, cp) = rotation[0].to_radians().sin_cos();
-        let ray = world
-            .block_interaction_ray_current(
-                sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
-                sim::Vec3::new((-sy * cp).into(), (-sp).into(), (cy * cp).into()),
-                4.5,
-            )
-            .ok()
-            .flatten();
-        let held = self.mine.is_some()
-            && ray.is_some_and(|hit| {
-                hit.block_pos == target
-                    || (!self.mine_exact
-                        && terrain::identifier(stream, collisions, hit.block_pos)
-                            .is_some_and(|id| id.ends_with("_leaves")))
-            });
-        input.attack = semantic_input::ActionPhase {
-            pressed: held && !was_digging,
-            held,
-            released: !held && was_digging,
-        };
-        self.digging = held;
     }
 }

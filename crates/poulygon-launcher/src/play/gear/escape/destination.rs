@@ -156,12 +156,15 @@ impl Search {
                     0.
                 };
                 let score = if underground {
-                    range + surface_bias + (feet[1] - point[1]).max(0.) * 4.
+                    range
+                        + surface_bias
+                        + (feet[1] - point[1]).max(0.) * 4.
+                        + preferred.map_or(0., |g| distance(g, point) * 0.6)
                 } else {
                     -range
                         + surface_bias
                         + (feet[1] - point[1]).max(0.) * 3.
-                        + preferred.map_or(0., |g| distance(g, point) * 0.2)
+                        + preferred.map_or(0., |g| distance(g, point) * 0.6)
                 };
                 if self.best.is_none_or(|(_, best)| score < best) && eligible(point) {
                     self.best = Some((point, score));
@@ -194,9 +197,9 @@ impl Search {
             // A tiny isolated island (<180 cells) needs an exit OFF the island, unless we're
             // underground and already found a connected walkable ramp all the way up to surface elevation.
             let walks_to_surface = underground
-                && self.best.is_some_and(|(point, _)| {
-                    point[1] >= 62.0 && (feet[1] < 62.0 || cur_sky < 6)
-                });
+                && self
+                    .best
+                    .is_some_and(|(point, _)| point[1] >= 62.0 && (feet[1] < 62.0 || cur_sky < 6));
             if self.walking.len() >= 180 || walks_to_surface {
                 if let Some((point, _)) = self.best.take() {
                     tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");
@@ -220,9 +223,7 @@ impl Search {
                 let p = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
                 if small_island {
                     let key = [x, (p[1] * 16.).round() as i32, z];
-                    if self.seen.contains(&key)
-                        || (feet[0] - p[0]).hypot(feet[2] - p[2]) < 10.
-                    {
+                    if self.seen.contains(&key) || (feet[0] - p[0]).hypot(feet[2] - p[2]) < 10. {
                         continue;
                     }
                 }
@@ -235,7 +236,12 @@ impl Search {
                     } else {
                         80.
                     };
-                    horiz * 1.5 + (64.0 - p[1]).max(0.) * 3.0 + surface_bias
+                    // Steer the crater/cave exit toward the preferred goal
+                    // (forest or refuge heading), not just the nearest rim.
+                    horiz * 1.5
+                        + (64.0 - p[1]).max(0.) * 3.0
+                        + surface_bias
+                        + preferred.map_or(0., |g| distance(g, p) * 0.6)
                 } else {
                     let peak_descent_bias = if feet[1] > 78.0 {
                         (p[1] - 68.0).max(0.) * 2.5
@@ -244,7 +250,7 @@ impl Search {
                     };
                     distance(feet, p)
                         + peak_descent_bias
-                        + preferred.map_or(0., |g| distance(g, p) * 0.2)
+                        + preferred.map_or(0., |g| distance(g, p) * 0.6)
                 };
                 if self.best.is_some_and(|(_, best)| score >= best) || !eligible(p) {
                     continue;
