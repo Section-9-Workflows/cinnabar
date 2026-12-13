@@ -30,9 +30,8 @@ impl Gear {
         now: Duration,
     ) -> bool {
         let weapon = count(player, sword) == 0;
-        let pick = !weapon && count(player, |id| id.ends_with("_pickaxe")) == 0;
-        let door = !weapon
-            && count(player, door) == 0
+        let pick = count(player, |id| id.ends_with("_pickaxe")) == 0;
+        let door = count(player, door) == 0
             && !self
                 .shelter
                 .as_ref()
