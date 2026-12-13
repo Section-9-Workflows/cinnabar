@@ -425,7 +425,8 @@ impl Gear {
         {
             escape.staircasing = true;
         }
-        let below_surface = sky < 12 || (escape.origin[1] < 60.0 && feet[1] < 62.0);
+        let below_surface =
+            (sky < 12 && feet[1] < 72.0) || (escape.origin[1] < 60.0 && feet[1] < 62.0);
         let continue_staircase = escape.staircasing && !escape.fixed && below_surface && !evading;
         self.goal = if continue_staircase {
             Some(feet)

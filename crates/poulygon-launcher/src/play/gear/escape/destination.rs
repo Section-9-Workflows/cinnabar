@@ -235,9 +235,14 @@ impl Search {
                         80.
                     };
                     // Steer the crater/cave exit toward the preferred goal
-                    // (forest or refuge heading), not just the nearest rim.
+                    // (forest or refuge heading), preferring valley exits
+                    // over digging up into high mountain peaks.
+                    let climb_cost = (p[1] - feet[1]).max(0.) * 1.5;
+                    let high_peak_cost = (p[1] - 74.0).max(0.) * 3.0;
                     horiz * 1.5
                         + (64.0 - p[1]).max(0.) * 3.0
+                        + climb_cost
+                        + high_peak_cost
                         + surface_bias
                         + preferred.map_or(0., |g| distance(g, p) * 0.6)
                 } else {
