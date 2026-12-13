@@ -41,28 +41,21 @@ impl Gear {
                     + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
                 .sqrt();
                 let timeout = if distance > 16. {
-                    45
+                    55
                 } else if distance > 10. {
-                    25
+                    30
                 } else {
-                    15
+                    18
                 };
-                if distance < self.best_distance - 0.4 {
+                if distance < self.best_distance - 0.5 {
                     self.best_distance = distance;
                     self.last_progress = now;
+                    self.tree_anchor = feet;
                     self.tree_swim_bounces = 0;
                 }
-                // A detour around a gully can hold the direct distance
-                // flat for a minute while the bot genuinely travels; only
-                // a bot that is not moving (or a trip older than five
-                // minutes) has stalled.
-                if (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]) > 5. {
-                    self.tree_anchor = feet;
-                    self.last_progress = now;
-                }
                 let trip_expired =
-                    now.saturating_sub(self.tree_since) > Duration::from_secs(600);
-                if self.tree_swim_bounces >= 3
+                    now.saturating_sub(self.tree_since) > Duration::from_secs(300);
+                if self.tree_swim_bounces >= 2
                     || trip_expired
                     || now.saturating_sub(self.last_progress) > Duration::from_secs(timeout)
                 {
