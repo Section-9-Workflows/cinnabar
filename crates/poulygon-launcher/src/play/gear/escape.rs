@@ -717,9 +717,13 @@ impl Gear {
             }
             if recovery.step.is_none() {
                 if let Some(step) = clear_level_fallback {
+                    // Remember our current cell briefly so wall-edge unblocking
+                    // cannot ping-pong between two open cells indefinitely.
+                    recovery
+                        .failed_steps
+                        .push(([base[0], base[1] - 1, base[2]], now + Duration::from_secs(20)));
                     recovery.step = Some((step, now + Duration::from_secs(12), base));
                     recovery.moved_at = now;
-                    escape.progress_at = now;
                     tracing::info!(
                         ?step,
                         "Stepping into adjacent open cell to unblock wall-edge stance"
