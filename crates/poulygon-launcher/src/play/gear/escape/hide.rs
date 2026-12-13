@@ -46,8 +46,12 @@ impl Gear {
                 .push(serde_json::json!({"kind":"hide_ended", "position":feet}));
             return false;
         }
+        let has_supplies_to_protect = count(player, super::super::log) > 0
+            || count(player, super::super::planks) > 0
+            || count(player, |id| id.ends_with("_pickaxe")) > 0;
         if threatened
             && self.hide.is_none()
+            && has_supplies_to_protect
             && count(player, sword) == 0
             && feet[1] >= 46.
             && feet[1] < 55.

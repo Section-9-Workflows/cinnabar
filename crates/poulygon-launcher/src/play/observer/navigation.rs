@@ -528,7 +528,12 @@ impl Navigator {
                     continue;
                 }
                 let key = cell(next);
-                if self.require_return && next[1] < 62.0 && passage(world, next, point).is_none() {
+                let surface_to_surface =
+                    point[1] >= 62.0 && search.goal.is_none_or(|g| g[1] >= 62.0);
+                if (self.require_return || surface_to_surface)
+                    && next[1] < 62.0
+                    && passage(world, next, point).is_none()
+                {
                     continue;
                 }
                 let Some(jump) = passage(world, point, next) else {
@@ -555,18 +560,16 @@ impl Navigator {
                 } else {
                     0
                 };
-                let surface_to_surface =
-                    point[1] >= 62.0 && search.goal.is_some_and(|g| g[1] >= 62.0);
                 let terrain_band_cost = if goal.is_none() {
                     if next[1] < 62.0 {
-                        40
+                        200
                     } else if next[1] > 76.0 && next[1] > point[1] {
                         35
                     } else {
                         0
                     }
                 } else if surface_to_surface && next[1] < 62.0 && next[1] < point[1] - 0.1 {
-                    90
+                    450
                 } else {
                     0
                 };
