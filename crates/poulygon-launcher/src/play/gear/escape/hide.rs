@@ -303,11 +303,33 @@ impl Gear {
             candidates.push([base[0] + dx, base[1] + 1, base[2] + dz]);
             candidates.push([base[0] + dx, base[1], base[2] + dz]);
         }
+        let eye = sim::Vec3::new(
+            f64::from(feet[0]),
+            f64::from(feet[1]) + 1.62,
+            f64::from(feet[2]),
+        );
         let target = candidates.into_iter().find(|&p| {
-            terrain::identifier(stream, collisions, p)
+            if !terrain::identifier(stream, collisions, p)
                 .is_some_and(|id| clearable(id) || soft_clearable(id))
-                && lava_free(p)
-                && natural_surroundings(stream, collisions, p)
+                || !lava_free(p)
+                || !natural_surroundings(stream, collisions, p)
+            {
+                return false;
+            }
+            let aim = sim::Vec3::new(p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5);
+            let delta = aim - eye;
+            let dist = delta.length_squared().sqrt();
+            dist > 0.01
+                && dist <= f64::from(super::super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(
+                        eye,
+                        delta * (1.0 / dist),
+                        f64::from(super::super::INTERACTION_DISTANCE),
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == p)
         });
         let Some(cell) = target else {
             return false;
