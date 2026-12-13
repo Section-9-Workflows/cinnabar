@@ -45,6 +45,11 @@ impl Gear {
             if (!open && crosses) || (!self.recovering() && open && !crosses && distance > 1.2) {
                 self.mine = None;
                 self.use_block = Some((p, false));
+                if open {
+                    // Hold position inside while closing the shelter door so we
+                    // do not drift out through the open doorway.
+                    self.goal = None;
+                }
                 if !self.recovering() {
                     self.note(if open {
                         "Closing the entrance behind us"
