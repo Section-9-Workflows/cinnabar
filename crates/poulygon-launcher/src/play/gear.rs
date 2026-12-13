@@ -357,7 +357,7 @@ impl Gear {
         // Finish a committed exit before reconsidering the previous refuge;
         // only return to a closed refuge during darkness, storms or health recovery,
         // and never interrupt work already running safely inside the closed refuge.
-        if self.in_closed_refuge {
+        if self.in_closed_refuge || (!prefer_refuge && !rest_to_heal) {
             self.refuge_return_until = Duration::ZERO;
         }
         let returning_refuge = now < self.refuge_return_until;

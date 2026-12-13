@@ -123,7 +123,9 @@ impl Gear {
         if let Some(tree) = self.tree {
             let obstruction = terrain::tree_obstruction(stream, collisions, feet, tree);
             let target = obstruction.unwrap_or(tree);
-            self.goal = Some(target.map(|v| v as f32 + 0.5));
+            // Keep walking goal anchored on the trunk so transient foliage hits
+            // do not thrash the navigator's route while breaking leaves in reach.
+            self.goal = Some(tree.map(|v| v as f32 + 0.5));
             self.mine = Some(target);
             self.mine_exact = obstruction.is_some();
             self.note(if obstruction.is_some() {
