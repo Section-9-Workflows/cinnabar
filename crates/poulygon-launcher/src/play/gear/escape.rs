@@ -119,7 +119,7 @@ impl Gear {
                 && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()
-                && self.mine.is_some())
+                && (self.mine.is_some() || self.recovery.step.is_some()))
     }
 
     pub fn descending(&self) -> bool {
