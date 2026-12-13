@@ -223,9 +223,12 @@ fn crosses_water(
     if high_y < low_y {
         return false;
     }
-    for (num, den) in [(1, 4), (1, 2), (3, 4)] {
-        let sx = base[0] + (target[0] - base[0]) * num / den;
-        let sz = base[2] + (target[2] - base[2]) * num / den;
+    let dx = (target[0] - base[0]) as f32;
+    let dz = (target[2] - base[2]) as f32;
+    let steps = (dx.hypot(dz) / 2.0).ceil().clamp(2.0, 26.0) as i32;
+    for i in 1..steps {
+        let sx = base[0] + (target[0] - base[0]) * i / steps;
+        let sz = base[2] + (target[2] - base[2]) * i / steps;
         for sy in low_y..=high_y {
             if identifier(stream, collisions, [sx, sy, sz])
                 .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"))
@@ -350,9 +353,10 @@ pub fn tree(
                     if !reachable_footing {
                         continue;
                     }
-                    // Strongly prefer same-shore trees over trunks across a river.
-                    let water_penalty = if h2 >= 36 && crosses_water(stream, collisions, base, p) {
-                        900
+                    // Strongly prefer same-shore trees over trunks across a river
+                    // (exceeds max 52^2 radius score so any same-shore tree wins).
+                    let water_penalty = if h2 >= 9 && crosses_water(stream, collisions, base, p) {
+                        4000
                     } else {
                         0
                     };

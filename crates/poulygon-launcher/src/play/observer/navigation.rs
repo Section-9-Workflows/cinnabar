@@ -629,13 +629,20 @@ impl Navigator {
             }
             let exhausted = search.open.is_empty();
             let best_point = search.nodes[search.best].point;
-            let trapped_island = exhausted
+            let river_blocked = !reached_goal
+                && !self.descend_only
+                && horizontal(feet, best_point) < 4.0
+                && search.goal.is_some_and(|g| {
+                    (g[1] - feet[1]).abs() < 8.0 && horizontal(best_point, g) > 8.0
+                });
+            let trapped_island = (exhausted
                 && !reached_goal
                 && !self.descend_only
                 && (search.expanded < 180
                     || search.goal.is_some_and(|g| {
                         (g[1] - feet[1]).abs() < 8.0 && horizontal(best_point, g) > 8.0
-                    }));
+                    })))
+                || river_blocked;
             if trapped_island && self.pending_crossing.is_none() && now >= self.next_crossing_search
             {
                 self.next_crossing_search = now + Duration::from_secs(3);
