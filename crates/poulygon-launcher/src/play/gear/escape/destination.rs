@@ -194,12 +194,10 @@ impl Search {
                 }
             }
             self.walked = true;
-            // A tiny isolated island (<180 cells) needs an exit OFF the island, unless we're
-            // underground and already found a connected walkable ramp all the way up to surface elevation.
-            let walks_to_surface = underground
-                && self
-                    .best
-                    .is_some_and(|(point, _)| point[1] >= 62.0 && (feet[1] < 62.0 || cur_sky < 6));
+            // A tiny isolated island/ridge (<180 cells) needs an exit OFF the island, unless we're
+            // below surface elevation (y < 62) and found a connected walkable ramp up to y >= 62.
+            let walks_to_surface = feet[1] < 62.0
+                && self.best.is_some_and(|(point, _)| point[1] >= 62.0);
             if self.walking.len() >= 180 || walks_to_surface {
                 if let Some((point, _)) = self.best.take() {
                     tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");
@@ -214,7 +212,7 @@ impl Search {
             }
         }
         // Search a loaded neighbourhood over several frames, without blocking movement ticks.
-        let small_island = !underground && self.walking.len() < 180;
+        let small_island = feet[1] >= 62.0 && self.walking.len() < 180;
         while self.column < 65 * 65 {
             let x = anchor[0] + (self.column % 65) as i32 - 32;
             let z = anchor[2] + (self.column / 65) as i32 - 32;
