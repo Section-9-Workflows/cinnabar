@@ -390,6 +390,56 @@ impl Swim {
                 "Swimming toward a bank | O manual"
             }
         } else {
+            // Check if a solid cave ceiling blocks vertical swimming; if so, swim
+            // horizontally toward open water instead of pinning against the roof forever.
+            let ceiling = Aabb::new(
+                Vec3::new(
+                    f64::from(feet[0]) - 0.28,
+                    f64::from(eye[1]) + 0.08,
+                    f64::from(feet[2]) - 0.28,
+                ),
+                Vec3::new(
+                    f64::from(feet[0]) + 0.28,
+                    f64::from(eye[1]) + 0.55,
+                    f64::from(feet[2]) + 0.28,
+                ),
+            );
+            let roof_blocked = world
+                .collision_boxes(ceiling)
+                .ok()
+                .is_some_and(|q| !q.value.is_empty());
+            if roof_blocked || self.stalled > Duration::from_secs(2) {
+                let dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+                let phase = ((now.as_secs() / 4) as usize) % dirs.len();
+                let open_dir = (0..dirs.len()).find_map(|offset| {
+                    let (dx, dz) = dirs[(phase + offset) % dirs.len()];
+                    let nx = feet[0] + dx as f32;
+                    let nz = feet[2] + dz as f32;
+                    let probe = Aabb::new(
+                        Vec3::new(f64::from(nx) - 0.25, f64::from(feet[1]) + 0.1, f64::from(nz) - 0.25),
+                        Vec3::new(f64::from(nx) + 0.25, f64::from(feet[1]) + 1.65, f64::from(nz) + 0.25),
+                    );
+                    let clear = world
+                        .collision_boxes(probe)
+                        .ok()
+                        .is_some_and(|q| q.value.is_empty());
+                    let safe = world
+                        .block_physics([nx.floor() as i32, feet[1].floor() as i32, nz.floor() as i32])
+                        .ok()
+                        .is_some_and(|s| {
+                            s.layers
+                                .iter()
+                                .all(|l| !l.flags.contains(BlockPhysicsFlags::LAVA))
+                        });
+                    (clear && safe).then_some([nx, eye[1], nz])
+                });
+                if let Some(target) = open_dir {
+                    super::steer(input, rotation, eye, target, delta);
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    return "Swimming out from under cave ceiling | O manual";
+                }
+            }
             input.look[1] =
                 (-20. - rotation[0]).clamp(-60. * delta.as_secs_f32(), 60. * delta.as_secs_f32());
             "Swimming upward; looking for a bank | O manual"

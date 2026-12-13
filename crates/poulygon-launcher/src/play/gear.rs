@@ -252,10 +252,13 @@ impl Gear {
                 self.tree_swim_bounces = self.tree_swim_bounces.saturating_add(1);
             }
             self.was_in_water = true;
-            self.pursue(Objective::Escape, "Reach dry ground before work");
             self.last_progress = now;
             self.recovery.note_water(feet);
             close(player);
+            if self.break_out_of_water(stream, collisions, player, feet, now) {
+                return;
+            }
+            self.pursue(Objective::Escape, "Reach dry ground before work");
             self.note("Swimming to shore before gathering");
             return;
         }

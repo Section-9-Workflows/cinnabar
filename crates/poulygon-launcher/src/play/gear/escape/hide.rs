@@ -1,9 +1,10 @@
-//! Emergency dig-in and stuck-pocket breakout for floor-level respawns.
-use super::cuts::{clearable, soft_clearable};
-use super::super::{Gear, count, sword, terrain};
+//! Emergency dig-in, stuck-pocket breakout, and flooded-cave breakout.
+use super::cuts::{clearable, dry_cut, natural_surroundings, soft_clearable};
+use super::super::{Gear, count, select_tool, sword, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
+use sim::CollisionWorld;
 use std::time::Duration;
 
 impl Gear {
@@ -28,6 +29,8 @@ impl Gear {
             .is_some_and(|(_, floor_y)| feet[1] >= 58. || feet[1] > floor_y + 3.5)
         {
             self.hide = None;
+            self.events
+                .push(serde_json::json!({"kind":"hide_ended", "position":feet}));
         }
         if threatened && self.hide.is_some() {
             self.hide_threat_at = now;
@@ -46,10 +49,11 @@ impl Gear {
         if threatened
             && self.hide.is_none()
             && count(player, sword) == 0
+            && feet[1] >= 46.
             && feet[1] < 55.
             && now >= self.next_action
         {
-            self.hide = Some((now, feet[1] - 3.));
+            self.hide = Some((now, (feet[1] - 3.).max(44.)));
             self.hide_threat_at = now;
             self.events
                 .push(serde_json::json!({"kind":"hide_started", "position":feet}));
@@ -170,8 +174,8 @@ impl Gear {
         // after the threat does.
         if threatened {
             if let Some((started, floor)) = self.hide {
-                if feet[1] <= floor + 0.1 && floor > feet[1] - 6. {
-                    self.hide = Some((started, floor - 2.));
+                if feet[1] <= floor + 0.1 && floor > feet[1] - 6. && floor > 44. {
+                    self.hide = Some((started, (floor - 2.).max(44.)));
                 }
             }
         }
@@ -196,19 +200,37 @@ impl Gear {
             };
             let front = [base[0] + ux, base[2] + uz];
             let below_front = [front[0], base[1] - 1, front[1]];
-            // Only natural ground may be cut: a cobblestone clearance at
-            // depth showed this path could dismantle built structures.
-            if terrain::identifier(stream, collisions, below_front)
-                .is_some_and(|id| clearable(id) || soft_clearable(id))
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let supported_below = (1..=2).any(|dy| {
+                terrain::identifier(stream, collisions, [front[0], base[1] - 1 - dy, front[1]])
+                    .is_some_and(terrain::natural_solid)
+            });
+            // Only cut dry natural ground with verified footing below so dig-in
+            // never breaks into flooded aquifers or deep vertical chasms.
+            if dry_cut(&world, below_front)
+                && supported_below
+                && terrain::identifier(stream, collisions, below_front)
+                    .is_some_and(|id| clearable(id) || soft_clearable(id))
             {
                 self.mine = Some(below_front);
                 self.goal = Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
-            } else {
+            } else if supported_below
+                && terrain::identifier(stream, collisions, below_front) == Some("minecraft:air")
+            {
                 self.goal = Some([
                     front[0] as f32 + 0.5,
                     (base[1] - 1) as f32,
                     front[1] as f32 + 0.5,
                 ]);
+            } else {
+                self.hide = None;
+                self.events
+                    .push(serde_json::json!({"kind":"hide_ended", "position":feet}));
+                return false;
             }
             self.pursue(
                 super::super::strategy::Objective::Escape,
@@ -223,6 +245,83 @@ impl Gear {
             );
             self.note("Hiding in a dug shaft until the threat passes");
         }
+        true
+    }
+
+    /// When wedged underwater under a cave ceiling for >= 15 s with no bank,
+    /// mine directly through the overhead ceiling or side wall to create an air
+    /// pocket and escape instead of floating in place indefinitely.
+    pub(in super::super) fn break_out_of_water(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        match self.still {
+            Some((at, _))
+                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
+                    || (feet[1] - at[1]).abs() > 0.4 =>
+            {
+                self.still = Some((feet, now));
+            }
+            None => self.still = Some((feet, now)),
+            _ => {}
+        }
+        let wedged = self
+            .still
+            .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(15));
+        if !wedged {
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let lava_free = |p: [i32; 3]| {
+            [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]]
+                .into_iter()
+                .all(|d| {
+                    world
+                        .block_physics([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+                        .is_ok_and(|s| {
+                            s.layers
+                                .iter()
+                                .all(|l| !l.flags.contains(sim::BlockPhysicsFlags::LAVA))
+                        })
+                })
+        };
+        let mut candidates = vec![
+            [base[0], base[1] + 2, base[2]],
+            [base[0], base[1] + 1, base[2]],
+        ];
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            candidates.push([base[0] + dx, base[1] + 2, base[2] + dz]);
+            candidates.push([base[0] + dx, base[1] + 1, base[2] + dz]);
+            candidates.push([base[0] + dx, base[1], base[2] + dz]);
+        }
+        let target = candidates.into_iter().find(|&p| {
+            terrain::identifier(stream, collisions, p)
+                .is_some_and(|id| clearable(id) || soft_clearable(id))
+                && lava_free(p)
+                && natural_surroundings(stream, collisions, p)
+        });
+        let Some(cell) = target else {
+            return false;
+        };
+        let is_soil = terrain::identifier(stream, collisions, cell)
+            .is_some_and(|id| id.contains("dirt") || id.contains("grass") || id.contains("sand") || id.contains("gravel"));
+        select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        self.pursue(
+            super::super::strategy::Objective::Escape,
+            "Mining out of a flooded cave pocket",
+        );
+        self.note("Mining out of a flooded cave pocket");
         true
     }
 }

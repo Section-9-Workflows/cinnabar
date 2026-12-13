@@ -15,7 +15,7 @@ impl Gear {
         in_water: bool,
         waving: bool,
     ) {
-        if !self.enabled || in_water {
+        if !self.enabled || (in_water && self.mine.is_none()) {
             return;
         }
         let was_digging = self.digging;
@@ -83,9 +83,11 @@ impl Gear {
         if !visible {
             return;
         }
-        input.movement = [0.; 2];
-        input.buttons = Default::default();
-        input.jump = Default::default();
+        if !in_water {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.jump = Default::default();
+        }
         crate::play::observer::steer(input, rotation, eye, aim, delta);
         let (sy, cy) = rotation[1].to_radians().sin_cos();
         let (sp, cp) = rotation[0].to_radians().sin_cos();

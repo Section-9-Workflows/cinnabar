@@ -93,8 +93,8 @@ impl Gear {
     ) {
         if let Some(table) = self.table {
             let nearby = (table[0] as f32 + 0.5 - feet[0]).hypot(table[2] as f32 + 0.5 - feet[2])
-                <= 20.
-                && (table[1] as f32 - feet[1]).abs() <= 8.;
+                <= 28.
+                && (table[1] as f32 - feet[1]).abs() <= 10.;
             // A newly placed table still needs its server terrain update;
             // keep the candidate through the whole unverified window so a
             // single stale read cannot discard a workbench that is really
