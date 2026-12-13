@@ -166,7 +166,7 @@ impl Gear {
         // Only auto-commit cave escape when genuinely deep or under a dark cave roof (sky < 4),
         // never when briefly passing under a shaded surface tree or hillside overhang (sky = 8..9).
         let in_ravine = !self.in_closed_refuge
-            && (feet[1] < 57.0 || sky < 4)
+            && ((feet[1] < 60.0 && sky < 12) || feet[1] < 57.0 || sky < 4)
             && self.shelter.as_ref().is_none_or(|s| {
                 (s.mouth[1] as f32) < 58.0
                     || (feet[0] - s.mouth[0] as f32).hypot(feet[2] - s.mouth[2] as f32) > 8.0

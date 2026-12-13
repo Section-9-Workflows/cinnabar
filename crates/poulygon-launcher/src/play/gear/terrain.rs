@@ -252,20 +252,18 @@ pub fn tree(
     let mode = stream.network_id_mode();
     let mut best: Option<([i32; 3], i32)> = None;
     let clock = std::time::Instant::now();
-    // Expand in concentric rings so nearby trees are found quickly
-    // instead of scanning 175k blocks. The budget must cover the whole
-    // 52-ring scan on a loaded host: at 4 ms the search stopped after a
-    // few rings and the bot wandered a deforested hillside for hours
-    // without ever selecting a tree. The search runs at most every two
-    // seconds while no tree is committed, so a wider budget is cheap.
-    for radius in 1_i32..=52 {
+    // Expand in concentric rings so nearby trees are found quickly instead
+    // of scanning 200k+ blocks. Beyond radius 48 we step by 2 horizontally so
+    // the scan reaches the 76-block forest belt well within the 25 ms budget.
+    for radius in 1_i32..=76 {
         if best.is_some_and(|(_, s)| radius * radius >= s)
             || clock.elapsed() >= std::time::Duration::from_millis(25)
         {
             break;
         }
-        for x in -radius..=radius {
-            for z in -radius..=radius {
+        let step = if radius > 48 { 2_usize } else { 1_usize };
+        for x in (-radius..=radius).step_by(step) {
+            for z in (-radius..=radius).step_by(step) {
                 if x.abs() != radius && z.abs() != radius {
                     continue;
                 }
@@ -354,9 +352,9 @@ pub fn tree(
                         continue;
                     }
                     // Strongly prefer same-shore trees over trunks across a river
-                    // (exceeds max 52^2 radius score so any same-shore tree wins).
+                    // (exceeds max 76^2 radius score so any same-shore tree wins).
                     let water_penalty = if h2 >= 9 && crosses_water(stream, collisions, base, p) {
-                        4000
+                        10_000
                     } else {
                         0
                     };
