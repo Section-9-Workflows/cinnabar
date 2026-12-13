@@ -36,6 +36,23 @@ impl Gear {
             input.look = [0.; 2];
             input.jump = Default::default();
         }
+        // Direct step-off when perched on a stuck 1x1 pillar/ledge whose safe
+        // drop exceeds normal A* walking height limits.
+        if self.mine.is_none()
+            && self.use_block.is_none()
+            && self.status == "Dropping off a stuck ledge toward the goal"
+        {
+            if let Some(goal) = self.goal {
+                let target = [goal[0], eye[1], goal[2]];
+                crate::play::observer::steer(input, rotation, eye, target, delta);
+                let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();
+                if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 35. {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                }
+            }
+            return;
+        }
         let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
             return;
         };

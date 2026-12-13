@@ -158,11 +158,56 @@ impl Gear {
                 if terrain::identifier(stream, collisions, below_front)
                     == Some("minecraft:air")
                 {
+                    // Pick the safest cardinal drop (prefer water or smallest drop <= 6, never lava).
+                    let mut best_drop: Option<([i32; 2], i32)> = None;
+                    for (dx, dz) in [(ux, uz), (uz, ux), (-uz, -ux), (-ux, -uz)] {
+                        let fx = base[0] + dx;
+                        let fz = base[2] + dz;
+                        let clear_body = [0, 1].into_iter().all(|dy| {
+                            terrain::identifier(stream, collisions, [fx, base[1] + dy, fz])
+                                .is_some_and(|id| id == "minecraft:air")
+                        });
+                        if !clear_body {
+                            continue;
+                        }
+                        let mut landing: Option<i32> = None;
+                        for dy in 1..=8 {
+                            let Some(id) =
+                                terrain::identifier(stream, collisions, [fx, base[1] - dy, fz])
+                            else {
+                                break;
+                            };
+                            if matches!(id, "minecraft:lava" | "minecraft:flowing_lava") {
+                                landing = None;
+                                break;
+                            }
+                            if matches!(id, "minecraft:water" | "minecraft:flowing_water") {
+                                landing = Some(0);
+                                break;
+                            }
+                            if id != "minecraft:air" {
+                                if dy <= 7 {
+                                    landing = Some(dy);
+                                }
+                                break;
+                            }
+                        }
+                        if let Some(cost) = landing {
+                            if best_drop.is_none_or(|(_, best)| cost < best) {
+                                best_drop = Some(([fx, fz], cost));
+                            }
+                        }
+                    }
+                    let drop = best_drop.map(|(p, _)| p).unwrap_or(front);
                     self.goal = Some([
-                        front[0] as f32 + 0.5,
+                        drop[0] as f32 + 0.5,
                         (base[1] - 1) as f32,
-                        front[1] as f32 + 0.5,
+                        drop[1] as f32 + 0.5,
                     ]);
+                    self.pursue(
+                        super::super::strategy::Objective::Escape,
+                        "Dropping off a stuck ledge toward the goal",
+                    );
                     self.note("Dropping off a stuck ledge toward the goal");
                     return true;
                 }
