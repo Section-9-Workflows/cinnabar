@@ -2,7 +2,7 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 
 /// Solid natural terrain that can be excavated without dismantling a structure.
-pub(super) fn natural_solid(id: &str) -> bool {
+pub(in super::super) fn natural_solid(id: &str) -> bool {
     (id.starts_with("minecraft:") && id.ends_with("_ore"))
         || matches!(
             id,
@@ -36,7 +36,7 @@ pub(super) fn shelter_shell_solid(id: &str) -> bool {
 }
 
 /// Blocks that indicate a player-built pen, house, or farm to leave undisturbed.
-pub(super) fn is_constructed(id: &str) -> bool {
+pub(in super::super) fn is_constructed(id: &str) -> bool {
     super::planks(id)
         || super::door(id)
         || id.ends_with("_fence")
@@ -93,7 +93,7 @@ pub(super) fn is_constructed(id: &str) -> bool {
 /// there could dismantle another player's build. Natural terrain almost
 /// never contains these blocks; villages and player bases do, and both are
 /// left alone. The bot's own camp work never goes through this check.
-pub(super) fn constructed_near(
+pub(in super::super) fn constructed_near(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     p: [i32; 3],

@@ -19,6 +19,30 @@ impl Gear {
         }
     }
 
+    pub fn remember_safe_exit(&mut self, value: &Value) {
+        if let (Some(dimension), Ok(position)) = (
+            value["dimension"].as_i64(),
+            serde_json::from_value::<[f32; 3]>(value["position"].clone()),
+        ) {
+            if let Ok(dimension) = i32::try_from(dimension) {
+                if position
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() < 30_000_000.)
+                {
+                    self.safe_exit = Some((dimension, position));
+                }
+            }
+        }
+    }
+
+    pub fn safe_exit_snapshot(&self) -> Value {
+        self.safe_exit
+            .map(|(dimension, position)| {
+                serde_json::json!({"dimension": dimension, "position": position})
+            })
+            .unwrap_or(Value::Null)
+    }
+
     pub fn restore_table(&mut self, value: &Value) {
         // Only the matching dimension may reuse this coordinate.
         if let (Ok(position), Some(dimension)) = (
@@ -66,6 +90,15 @@ impl Gear {
     }
 
     pub fn avoid_danger(&mut self, danger: &[([f32; 3], u32)], now: Duration) {
+        // A learned exit stops being trusted when a recent death lands
+        // beside it; the next successful escape records a new one.
+        if let Some((_, exit)) = self.safe_exit {
+            if danger.iter().any(|(p, _)| {
+                (p[0] - exit[0]).hypot(p[2] - exit[2]) < 8. && (p[1] - exit[1]).abs() < 8.
+            }) {
+                self.safe_exit = None;
+            }
+        }
         if let Some(tree) = self.tree {
             if danger.iter().any(|(p, _)| {
                 (p[0] - tree[0] as f32).hypot(p[2] - tree[2] as f32) < 8.

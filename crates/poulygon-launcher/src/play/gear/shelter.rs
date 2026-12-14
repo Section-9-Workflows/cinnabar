@@ -492,6 +492,30 @@ impl Gear {
         })
     }
 
+    /// Where a return trip should aim: the landing outside the door
+    /// while the bot is outside, the centre once inside. Routing to
+    /// the centre from the hill above the mouth left the bot digging
+    /// around its own door under fire; the landing is the cell the
+    /// door interaction actually starts from.
+    pub(super) fn entry_destination(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let site = self.shelter.as_ref()?;
+        if site.has_door(stream, collisions) && !site.contains(feet) {
+            let approach = site.cell(-1, 0, 0);
+            Some([
+                approach[0] as f32 + 0.5,
+                approach[1] as f32,
+                approach[2] as f32 + 0.5,
+            ])
+        } else {
+            Some(site.center())
+        }
+    }
+
     pub(super) fn refuge_ready(
         &self,
         stream: &WorldStream,
@@ -532,7 +556,7 @@ impl Gear {
         );
         self.securing_refuge = true;
         self.refuge_return_until = now + Duration::from_secs(240);
-        let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+        let fixed_dest = self.entry_destination(stream, collisions, feet);
         if (route_blocked || self.recovering())
             && self.recover_ground(
                 stream,

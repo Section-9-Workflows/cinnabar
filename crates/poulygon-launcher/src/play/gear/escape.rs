@@ -63,6 +63,18 @@ impl Recovery {
         }
     }
 
+    /// Whether the active escape climbed or cut a step recently, so a
+    /// dig-in must not interrupt a working staircase: shaft hides
+    /// started mid-climb in the crater wall are where the bot died,
+    /// while uninterrupted climbs topped out.
+    pub(super) fn climbing_recently(&self, now: Duration) -> bool {
+        self.active.as_ref().is_some_and(|e| {
+            now.saturating_sub(e.climbed_at) < Duration::from_secs(45)
+                || (self.step.is_some()
+                    && now.saturating_sub(e.progress_at) < Duration::from_secs(45))
+        })
+    }
+
     pub(super) fn reconsider(&mut self, now: Duration) {
         // Never abort an actively climbing or cutting escape during the 3-minute no-gain check.
         if self.active.as_ref().is_some_and(|e| {
@@ -309,10 +321,33 @@ impl Gear {
             escape.destination = None;
             recovery.step = None;
         }
+        // Threats that keep sending the bot back into a hide must not
+        // count against the approach window: the clock only runs while
+        // the bot is actually free to walk toward the destination.
+        // While a threat is present, or the last hide ended inside the
+        // quiet window, refresh the window instead of expiring the
+        // goal, so a nine-minute dig-in no longer rejects the next
+        // escape destination the instant the bot surfaces.
+        let threat_holds = evading
+            || now.saturating_sub(self.hide_threat_at) < Duration::from_secs(45);
+        if threat_holds {
+            escape.progress_at = now;
+        }
+        // A barehanded stone staircase cuts one block every several
+        // seconds and pauses while the bot evades, so the surface
+        // twelve-second patience rejected rim destinations faster
+        // than any climb could register progress and the escape
+        // churned between headings without accumulating steps.
+        let patience = if escape.staircasing || escape.origin[1] < 60.0 {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(12)
+        };
         if !escape.fixed
             && escape.destination.is_some()
             && recovery.step.is_none()
-            && now.saturating_sub(escape.progress_at) > Duration::from_secs(12)
+            && !threat_holds
+            && now.saturating_sub(escape.progress_at) > patience
         {
             let goal = escape.destination.take().unwrap();
             recovery
@@ -326,11 +361,21 @@ impl Gear {
             // exits toward the current work goal (tree or confirmed wood
             // area) instead of the nearest arbitrary open ground, which
             // used to strand the bot away from the forest it needed.
+            // From underground, a previously successful exit outranks
+            // the work goal as the search heading: reaching known
+            // survivable ground comes before resuming the expedition.
+            let learned_exit = if feet[1] < 62.0 || sky < 12 {
+                self.safe_exit
+                    .filter(|(d, _)| *d == stream.current_dimension())
+                    .map(|(_, position)| position)
+            } else {
+                None
+            };
             escape.destination = recovery.search.poll(
                 stream,
                 collisions,
                 feet,
-                retreat_goal.or(work_goal),
+                retreat_goal.or(learned_exit).or(work_goal),
                 &recovery.rejected_destinations,
                 &recovery.visited,
                 now,
@@ -385,6 +430,30 @@ impl Gear {
                     && destination::usable(stream, collisions, feet))
         };
         if arrived {
+            // Learn the exit that actually worked: a climb out of the
+            // crater or cave onto lit standing ground becomes the
+            // preferred heading for later escapes, across deaths and
+            // sessions, until a death nearby invalidates it.
+            if !escape.fixed
+                && (escape.origin[1] < 62.0 || escape.origin_sky < 10)
+                && feet[1] >= 62.0
+                && sky >= 12
+            {
+                let dimension = stream.current_dimension();
+                let changed = self.safe_exit.is_none_or(|(d, p)| {
+                    d != dimension
+                        || (p[0] - feet[0]).hypot(p[2] - feet[2]) > 8.
+                        || (p[1] - feet[1]).abs() > 4.
+                });
+                self.safe_exit = Some((dimension, feet));
+                if changed {
+                    self.events.push(serde_json::json!({
+                        "kind": "safe_exit_learned",
+                        "dimension": dimension,
+                        "position": feet,
+                    }));
+                }
+            }
             self.events.push(serde_json::json!({"kind":"recovery_destination_reached","destination":goal,"position":feet,"escaped_origin":escaped_origin}));
             if escape.fixed {
                 tracing::info!(?feet, destination=?goal, "Recovery reached the fixed destination");

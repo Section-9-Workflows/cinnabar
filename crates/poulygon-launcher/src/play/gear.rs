@@ -48,12 +48,39 @@ pub struct Gear {
     refuge_return_until: Duration,
     pub(super) in_closed_refuge: bool,
     recovery: escape::Recovery,
-    /// Emergency dig-in state: (started, floor elevation to reach).
-    hide: Option<(Duration, f32)>,
+    /// Emergency dig-in state: (started, floor elevation to reach,
+    /// floor elevation where the hide began).
+    hide: Option<(Duration, f32, f32)>,
+    /// After a dig-in found no safe step, do not restart it at once:
+    /// hundreds of start/end cycles stole ticks from the working
+    /// staircase and filled the journal without digging anything.
+    hide_retry_at: Duration,
+    /// Stuck-pocket breakout memory: the cell it is trying to leave,
+    /// the heading currently being attempted, headings that already
+    /// failed from this cell, and when the current attempt began.
+    pocket_cell: Option<[i32; 3]>,
+    pocket_dir: Option<(i32, i32)>,
+    pocket_tried: Vec<(i32, i32)>,
+    pocket_attempt_at: Duration,
     /// Last tick a threat was present while hiding; the hide expires
     /// after a quiet interval so the bot climbs out instead of holding
     /// the shaft until something kills it there.
     hide_threat_at: Duration,
+    /// Sideways floor cells tunnelled in this hide to bend the shaft
+    /// out of a follower's line of sight; capped per hide.
+    hide_bend_steps: u8,
+    /// Cell the current bend step was issued from; leaving it counts
+    /// the step, so repeated mining ticks do not burn the cap.
+    hide_bend_from: Option<[i32; 3]>,
+    /// Cell the bot vacated on its last hide step; once the shaft floor
+    /// is reached, the seal plugs this corner behind the bot so nothing
+    /// can chase it down the shaft.
+    hide_last_cell: Option<[i32; 3]>,
+    /// Corner cell chosen for the hide seal, retried until placed or
+    /// abandoned so a blocked aim cannot stall the dig forever.
+    hide_seal_target: Option<[i32; 3]>,
+    hide_seal_tries: u8,
+    hide_sealed: bool,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
     digging: bool,
@@ -64,13 +91,25 @@ pub struct Gear {
     pub use_block: Option<([i32; 3], bool)>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
+    /// Threat interruptions of the current tree trip; a guarded trunk is
+    /// abandoned for another after repeated interruptions.
+    tree_interruptions: u8,
+    was_escaping: bool,
     /// Movement anchor for the committed tree trip: real travel during a
     /// detour counts as progress even when the direct distance is flat.
     tree_anchor: [f32; 3],
     tree_since: Duration,
     tree_swim_bounces: u8,
     was_in_water: bool,
+    /// Swim mode holds through brief dry ticks: bobbing at a pond
+    /// surface flipped in_water every tick, and each flip changed the
+    /// objective and cleared the route, so the bot never swam out.
+    water_until: Duration,
     wood_site: Option<(i32, [f32; 3])>,
+    /// Surface ground this bot has actually reached by escaping the
+    /// crater or a cave. Later escapes prefer this learned exit over
+    /// an untested patch of rim, and deaths nearby invalidate it.
+    safe_exit: Option<(i32, [f32; 3])>,
     rejected: Vec<([i32; 3], Duration)>,
     best_distance: f32,
     last_progress: Duration,
@@ -123,6 +162,13 @@ fn sword(id: &str) -> bool {
 }
 
 impl Gear {
+    /// Whether the bot is currently holding in or tunnelling from a dug
+    /// shaft. The survival assessor uses this to permit a desperate
+    /// unarmed shove inside the shaft, where fleeing is not an option.
+    pub(super) fn hidden(&self) -> bool {
+        self.hide.is_some()
+    }
+
     pub fn relocated(&mut self, player: &mut PlayerState) {
         let mut events = std::mem::take(&mut self.events);
         if self.waiting_craft.is_some() {
@@ -146,6 +192,7 @@ impl Gear {
             table,
             table_dimension,
             wood_site: self.wood_site,
+            safe_exit: self.safe_exit,
             salvage,
             events,
             ..Default::default()
@@ -174,6 +221,7 @@ impl Gear {
             table,
             table_dimension,
             wood_site: self.wood_site,
+            safe_exit: self.safe_exit,
             salvage,
             events,
             ..Default::default()
@@ -247,7 +295,14 @@ impl Gear {
             self.note("Waiting for respawn before gathering");
             return;
         }
-        if in_water {
+        // While hidden in a dug shaft or burrow, brief water contacts in
+        // the tunnel must not hijack the tick: the old swim branch flipped
+        // the objective every two seconds, cleared the route each time,
+        // and left the bot waddling through puddles instead of digging.
+        // The stuck-pocket and bend machinery still mine their way out of
+        // a flooded cell, so the surface swim path is only for open water.
+        if in_water && self.hide.is_none() {
+            self.water_until = now + Duration::from_secs(2);
             if !self.was_in_water && self.tree.is_some() {
                 self.tree_swim_bounces = self.tree_swim_bounces.saturating_add(1);
             }
@@ -258,11 +313,16 @@ impl Gear {
             if self.break_out_of_water(stream, collisions, player, feet, now) {
                 return;
             }
+        }
+        if self.hide.is_none() && (in_water || now < self.water_until) {
+            close(player);
             self.pursue(Objective::Escape, "Reach dry ground before work");
             self.note("Swimming to shore before gathering");
             return;
         }
         self.was_in_water = false;
+        let escaping_edge = escaping && !self.was_escaping;
+        self.was_escaping = escaping;
         self.recovery.check_swim_escape(feet, now);
         if fighting {
             self.pursue(Objective::Defend, "An immediate attacker interrupts work");
@@ -319,7 +379,7 @@ impl Gear {
         {
             // A pocketed bot "moving into shelter" for minutes is walking
             // nowhere; the breakout tunnel must preempt this branch too.
-            if self.dig_in(stream, collisions, player, feet, now, escaping) {
+            if self.dig_in(stream, collisions, player, feet, now, escaping, false, escaping) {
                 return;
             }
             if self.sheltered() && self.nourish(stream, player, now, false) {
@@ -386,7 +446,7 @@ impl Gear {
             // The refuge centre is the fixed destination with or without a
             // pickaxe: recovery walks there, and only digs soft ground if
             // the walking route is truly blocked.
-            let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+            let fixed_dest = self.entry_destination(stream, collisions, feet);
             let below_entrance = self
                 .shelter
                 .as_ref()
@@ -402,6 +462,79 @@ impl Gear {
                     true,
                     None,
                     fixed_dest,
+                    None,
+                )
+            {
+                return;
+            }
+            self.build_shelter(stream, collisions, player, feet, now);
+            return;
+        }
+        // Remembered-home return: a restored shelter may be too far
+        // away for its terrain to be loaded, so the verified-refuge
+        // branch above cannot see it. At dusk, in a storm, or at low
+        // health, travel toward the remembered centre anyway and let
+        // the shelter logic take over as its ground loads. Healthy
+        // daylight expeditions are not recalled.
+        let remembered_home = self.shelter.as_ref().and_then(|site| {
+            let center = site.center();
+            let distance = (feet[0] - center[0]).hypot(feet[2] - center[2]);
+            (site.dimension == stream.current_dimension()
+                && distance > 16.
+                && distance <= 96.
+                && (feet[1] - center[1]).abs() <= 20.)
+                .then_some(center)
+        });
+        // An unarmed bot recalled across the forest in a storm died
+        // twice on the walk home: past a short hop it must arm itself
+        // or dig in first, not run home bare-handed.
+        let unarmed_recall_ok = armed
+            || self.health_fraction.is_some_and(|h| h <= 0.2)
+            || remembered_home.is_some_and(|c| {
+                (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 8.
+            });
+        let go_home = remembered_home.is_some()
+            && !escaping
+            && !finishing_starter_wood
+            && !self.in_closed_refuge
+            && unarmed_recall_ok
+            && ((prefer_refuge
+                && (!armed
+                    || remembered_home.is_some_and(|c| {
+                        (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 32.
+                    })))
+                || self.health_recovery
+                || self.health_fraction.is_some_and(|h| h <= 0.35)
+                // While home is unfinished, a long daylight expedition
+                // with the whole tool kit is how the last two lives
+                // ended: recall past a leash instead of ranging on.
+                || (armed
+                    && self.camp.rooms < 3
+                    && remembered_home.is_some_and(|c| {
+                        (feet[0] - c[0]).hypot(feet[2] - c[2]) > 64.
+                    })));
+        if go_home {
+            self.refuge_return_until = now + Duration::from_secs(240);
+            self.pursue(
+                Objective::SecureShelter,
+                "Return to the remembered refuge before further work",
+            );
+            self.securing_refuge = true;
+            let below_entrance = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.below_entrance(feet));
+            if (route_blocked || below_entrance || self.recovering())
+                && self.recover_ground(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked || below_entrance,
+                    true,
+                    None,
+                    self.entry_destination(stream, collisions, feet),
                     None,
                 )
             {
@@ -434,7 +567,30 @@ impl Gear {
         {
             return;
         }
-        if self.dig_in(stream, collisions, player, feet, now, escaping) {
+        // Night with no sword and no refuge: waiting underground beats
+        // walking to a tree in the dark, which is where most deaths in
+        // the journal happen. Threatened counts as active all night so
+        // the hide holds until dawn instead of ending on a quiet timer.
+        // Armed but far from any refuge, darkness is still lethal on
+        // the long forest routes: wait it out underground instead of
+        // walking home through the mob spawn.
+        let far_from_refuge = self.shelter.as_ref().is_none_or(|site| {
+            let center = site.center();
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.
+        });
+        let night_exposed = prefer_refuge
+            && !finishing_starter_wood
+            && (!armed || far_from_refuge);
+        if self.dig_in(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            escaping || night_exposed,
+            night_exposed,
+            escaping,
+        ) {
             return;
         }
         // On open surface, a tree trip belongs to the walking navigator:
@@ -470,7 +626,23 @@ impl Gear {
             return;
         }
         if escaping {
-            if self.dig_in(stream, collisions, player, feet, now, true) {
+            // A mob camped beside the chosen trunk turns the trip into a
+            // flee-return loop that never harvests. After two interrupted
+            // approaches, reject that trunk and let the scan pick another.
+            if escaping_edge && self.tree.is_some() {
+                self.tree_interruptions = self.tree_interruptions.saturating_add(1);
+                if self.tree_interruptions >= 2 {
+                    if let Some(tree) = self.tree.take() {
+                        tracing::info!(
+                            ?tree,
+                            "Gathering abandoned a threat-guarded tree after repeated interruptions"
+                        );
+                        self.rejected.push((tree, now + Duration::from_secs(180)));
+                    }
+                    self.tree_interruptions = 0;
+                }
+            }
+            if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
                 return;
             }
             if self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked) {
@@ -629,7 +801,7 @@ impl Gear {
             // Same perched-mouth problem as the run-home: shelter building
             // only walks, so a blocked route below the entrance needs the
             // fixed-destination dig up to the refuge centre.
-            let fixed_dest = Some(self.shelter.as_ref().unwrap().center());
+            let fixed_dest = self.entry_destination(stream, collisions, feet);
             let below_entrance = self
                 .shelter
                 .as_ref()
