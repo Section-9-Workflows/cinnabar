@@ -449,10 +449,11 @@ pub fn run(
                     );
                 }
             }
+            let dig_pending = game.gear.adopt_dig_request(game.observer.dig_request);
             if game.playing
                 && alive
                 && !game.ui.chat_focused()
-                && (!game.observer.escaping || game.gear.emergency_work())
+                && (!game.observer.escaping || game.gear.emergency_work() || dig_pending)
                 && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
             {

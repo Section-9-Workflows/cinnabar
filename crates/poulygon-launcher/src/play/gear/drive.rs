@@ -4,6 +4,18 @@ use chunk_pipeline::WorldStream;
 use std::time::Duration;
 
 impl Gear {
+    /// Adopt a route-planned dig target when gear logic chose none this
+    /// frame; returns whether a dig target is pending either way.
+    pub fn adopt_dig_request(&mut self, target: Option<[i32; 3]>) -> bool {
+        if self.mine.is_none() {
+            if let Some(target) = target {
+                self.mine = Some(target);
+                self.mine_exact = true;
+            }
+        }
+        target.is_some()
+    }
+
     pub fn drive(
         &mut self,
         stream: &WorldStream,

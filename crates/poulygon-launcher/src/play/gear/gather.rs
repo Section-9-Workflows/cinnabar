@@ -41,17 +41,26 @@ impl Gear {
                     + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
                 .sqrt();
                 let timeout = if distance > 16. {
-                    55
+                    120
                 } else if distance > 10. {
-                    30
+                    60
                 } else {
-                    18
+                    30
                 };
                 if distance < self.best_distance - 0.5 {
                     self.best_distance = distance;
                     self.last_progress = now;
                     self.tree_anchor = feet;
                     self.tree_swim_bounces = 0;
+                }
+                // Real travel counts as progress even when the direct
+                // distance is flat: a ravine detour can walk forty
+                // blocks toward the far side without closing on the
+                // trunk, and abandoning the trip there throws away
+                // the chained routes that got it around.
+                if (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]) > 4. {
+                    self.last_progress = now;
+                    self.tree_anchor = feet;
                 }
                 let trip_expired =
                     now.saturating_sub(self.tree_since) > Duration::from_secs(300);
@@ -65,7 +74,7 @@ impl Gear {
                         swim_bounces = self.tree_swim_bounces,
                         "Gathering abandoned tree after no approach or harvest progress"
                     );
-                    self.rejected.push((tree, now + Duration::from_secs(600)));
+                    self.rejected.push((tree, now + Duration::from_secs(180)));
                     self.tree = None;
                     self.tree_swim_bounces = 0;
                     let p = feet.map(|v| v.floor() as i32);
@@ -111,6 +120,7 @@ impl Gear {
         if self.tree.is_none() && now >= self.next_search {
             self.next_search = now + Duration::from_secs(2);
             self.tree = terrain::tree(stream, collisions, feet, &self.rejected);
+            self.tree_interruptions = 0;
             self.best_distance = f32::INFINITY;
             self.last_progress = now;
             self.tree_anchor = feet;

@@ -1,4 +1,4 @@
-//! Commit to a local material batch before spending it on starter equipment.
+//! Weapon first, then batch the remaining starter equipment.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,17 +42,27 @@ impl Gear {
         }
         let table =
             self.table.is_none() && count(player, |id| id == "minecraft:crafting_table") == 0;
-        let sticks = u32::from(weapon) + 2 * u32::from(pick);
-        let stick_boards = if count(player, |id| id == "minecraft:stick") < sticks {
-            2
+        let table_boards = if table { 4 } else { 0 };
+        // Arm first: two logs make a table, sticks and a wooden sword.
+        // Waiting for pickaxe and door wood as one batch repeatedly
+        // lost the whole harvest to a death before anything was craft.
+        let boards_needed = if weapon {
+            2 + table_boards
+                + if count(player, |id| id == "minecraft:stick") < 1 {
+                    2
+                } else {
+                    0
+                }
         } else {
-            0
+            3 * u32::from(pick)
+                + 6 * u32::from(door)
+                + table_boards
+                + if count(player, |id| id == "minecraft:stick") < 2 * u32::from(pick) {
+                    2
+                } else {
+                    0
+                }
         };
-        let boards_needed = 2 * u32::from(weapon)
-            + 3 * u32::from(pick)
-            + 6 * u32::from(door)
-            + 4 * u32::from(table)
-            + stick_boards;
         let boards = count(player, planks);
         let logs = count(player, log);
         if self.jobs.starter == Stage::CloseRefuge || boards + logs * 4 < boards_needed {

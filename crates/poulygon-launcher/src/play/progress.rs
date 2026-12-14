@@ -163,24 +163,55 @@ impl Progress {
         if let Ok(camp) = serde_json::from_value(self.data["camp"].clone()) {
             gear.camp = camp;
         }
-        if self.data["site"].is_object() {
+        // A shelter the bot has actually closed itself inside is its
+        // learned home; planned candidates in the shelters map are not.
+        if self.data["home_site"].is_object() {
+            gear.restore_site(&self.data["home_site"]);
+        } else if self.data["site"].is_object() {
             gear.restore_site(&self.data["site"]);
         } else if let Some(best_shelter) = self.data["shelters"]
             .as_object()
             .into_iter()
             .flat_map(|m| m.values())
-            .filter(|s| s["complete"] == true && s["mouth"][1].as_i64().is_some_and(|y| y >= 60))
+            // `complete` also requires the door to have been closed at
+            // the exact snapshot tick, which made a real doored home
+            // unrestorable after most restarts. A cleared room with a
+            // door on the surface is a home worth returning to; prefer
+            // the developed one nearest the learned work area.
+            .filter(|s| {
+                s["door_present"] == true
+                    && s["mouth"][1].as_i64().is_some_and(|y| y >= 60)
+                    && s["known_cells"].as_u64().unwrap_or(0)
+                        == s["required_cells"].as_u64().unwrap_or(0)
+                    && s["clear_cells"].as_u64().unwrap_or(0)
+                        == s["required_cells"].as_u64().unwrap_or(0)
+            })
             .max_by_key(|s| {
                 let rooms = s["rooms_planned"].as_u64().unwrap_or(0);
-                let dist = s["mouth"][0].as_i64().unwrap_or(0).abs()
-                    + s["mouth"][2].as_i64().unwrap_or(0).abs();
-                (rooms, -dist)
+                let cavity = s["cavity"].as_array().map_or(0, Vec::len) as u64;
+                let clear = s["clear_cells"].as_u64().unwrap_or(0);
+                let anchor = ["safe_exit", "wood_site"]
+                    .iter()
+                    .find_map(|key| {
+                        serde_json::from_value::<[f32; 3]>(
+                            self.data[*key]["position"].clone(),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or([0., 0., 0.])
+                    .map(|v| v as i64);
+                let dist = (s["mouth"][0].as_i64().unwrap_or(0) - anchor[0]).abs()
+                    + (s["mouth"][2].as_i64().unwrap_or(0) - anchor[2]).abs();
+                (rooms, cavity, clear, std::cmp::Reverse(dist))
             })
         {
             gear.restore_site(best_shelter);
         }
         gear.restore_table(&self.data["crafting_table"]);
         gear.remember_loss(&self.data["last_loss"]);
+        if self.data["safe_exit"].is_object() {
+            gear.remember_safe_exit(&self.data["safe_exit"]);
+        }
         if self.data["wood_site"].is_object() {
             gear.remember_wood(&self.data["wood_site"]);
         } else if let Some(site) = self.data["excavations"]
@@ -465,6 +496,16 @@ impl Progress {
                 self.data["shelters"][key] = site.clone();
             }
         }
+        // Record home only from lived evidence: the bot stood inside
+        // with the door closed, or the site verified complete.
+        if site.is_object()
+            && (site["complete"] == true || gear.in_closed_refuge)
+            && self.data["home_site"] != site
+        {
+            self.dirty_save = true;
+            self.data["home_site"] = site.clone();
+            self.event(json!({"kind":"home_site_learned","mouth":site["mouth"]}))?;
+        }
         let danger = self.data["danger"]
             .as_object()
             .into_iter()
@@ -500,11 +541,19 @@ impl Progress {
         self.data["jobs"] = serde_json::to_value(&gear.jobs)?;
         self.data["camp"] = serde_json::to_value(&gear.camp)?;
         self.data["campaign"] = serde_json::to_value(&gear.campaign)?;
+        // Survival work is slow by design: a staircase climb, a hide,
+        // or eating back to health can run minutes without a retained
+        // item. Reconsidering then threw away the home site, the wood
+        // site, and the escape destination the bot was committed to.
         let stalled = alive
             && now.saturating_sub(self.last_gain) >= Duration::from_secs(180)
             && !observer.escaping
             && !observer.in_melee
             && !gear.sheltered()
+            && !gear.recovering()
+            && !gear.health_recovery
+            && !gear.status.starts_with("Hiding")
+            && !gear.status.starts_with("Digging in")
             && !gear.gathering_committed();
         if stalled
             && now >= self.next_reconsider
@@ -523,6 +572,7 @@ impl Progress {
             self.next_reconsider = now + Duration::from_secs(180);
         }
         self.data["last_loss"] = gear.loss_snapshot().clone();
+        self.data["safe_exit"] = gear.safe_exit_snapshot();
         self.data["current"] = json!({"time":stamp(),"position":feet,"dimension":dimension,
             "alive":alive,"health":health,"hunger":player.facts.hunger().map(|h| (h.current(),h.maximum())),"phase":phase,"equipment":gear.status,
             "observer_enabled":observer.enabled,"equipment_enabled":gear.enabled,

@@ -210,7 +210,12 @@ impl Gear {
             .is_some_and(|s| s.has_door(stream, collisions));
         let has_door_or_refuge = count(player, door) > 0 || refuge_ready || shelter_has_door;
         let carried_food = count(player, health::safe_food);
-        let food_ok = carried_food > 0 || refuge_ready;
+        // Two emergency rations end the starter food step: insisting
+        // on safe food sent the bot on a 95-block hunt that cost it
+        // every tool it owned. Reserves still want real food later.
+        let food_ok = carried_food > 0
+            || count(player, health::emergency_food) >= 2
+            || refuge_ready;
 
         // Chapter 1: Starter Kit (4 milestones).
         let kit_done = usize::from(has_sword)
