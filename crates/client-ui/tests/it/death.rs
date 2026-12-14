@@ -33,6 +33,7 @@ fn death_rules_hide_without_discarding_reasons_and_reset_per_session() {
                     death: protocol::DeathRules {
                         show_messages: Some(false),
                         immediate_respawn: Some(true),
+                        keep_inventory: None,
                     },
                 },
             ),
@@ -51,6 +52,7 @@ fn death_rules_hide_without_discarding_reasons_and_reset_per_session() {
                     death: protocol::DeathRules {
                         show_messages: Some(true),
                         immediate_respawn: None,
+                        keep_inventory: None,
                     },
                 },
             ),

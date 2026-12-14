@@ -355,6 +355,7 @@ fn death_and_hud_rules_commit_in_one_ui_envelope() {
     let death = protocol::DeathRules {
         show_messages: Some(false),
         immediate_respawn: Some(true),
+        keep_inventory: None,
     };
     authority
         .apply_ordered_event(

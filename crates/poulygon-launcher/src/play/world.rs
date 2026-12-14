@@ -185,6 +185,7 @@ pub fn run(
                         input: None,
                         observer,
                         gear,
+                        keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
@@ -399,6 +400,23 @@ pub fn run(
                         tracing::info!(%text, "Campaign chapter announced in realm chat");
                     }
                     game.ui.close_chat();
+                }
+                // Keep-inventory detection only. The automatic
+                // `/gamerule keepInventory true` request is disabled:
+                // this account holds no operator permission on the
+                // Realm, so every session just logged an unconfirmed
+                // request. If the Realm host enables the rule server-
+                // side, it is still detected and recorded here.
+                if game.observer.enabled && game.gear.enabled && game.playing && alive {
+                    if game.ui.keep_inventory() {
+                        if !game.keep_inventory_settled {
+                            game.keep_inventory_settled = true;
+                            game.gear.events.push(
+                                serde_json::json!({"kind": "keep_inventory_confirmed"}),
+                            );
+                            tracing::info!("Server keeps inventory on death");
+                        }
+                    }
                 }
                 game.gear.access_doors(
                     &game.stream,
@@ -655,6 +673,9 @@ struct Game {
     input: Option<super::input::Input>,
     observer: super::observer::Observer,
     gear: super::gear::Gear,
+    /// One keep-inventory command attempt per session, and whether the
+    /// server's answer (rule broadcast or silence) has been journaled.
+    keep_inventory_settled: bool,
     movement: super::movement::Movement,
     life: super::life::Life,
     playing: bool,

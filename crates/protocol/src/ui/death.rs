@@ -11,15 +11,19 @@ use super::{MAX_CHAT_PARAMETERS, UiEvent, UiPacketError, bounded_text};
 pub struct DeathRules {
     pub show_messages: Option<bool>,
     pub immediate_respawn: Option<bool>,
+    pub keep_inventory: Option<bool>,
 }
 
 impl DeathRules {
     pub const DEFAULT_SHOW_MESSAGES: bool = true;
     pub const DEFAULT_IMMEDIATE_RESPAWN: bool = false;
+    pub const DEFAULT_KEEP_INVENTORY: bool = false;
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.show_messages.is_none() && self.immediate_respawn.is_none()
+        self.show_messages.is_none()
+            && self.immediate_respawn.is_none()
+            && self.keep_inventory.is_none()
     }
 }
 

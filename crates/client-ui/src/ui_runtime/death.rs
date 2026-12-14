@@ -27,6 +27,14 @@ impl UiRuntime {
             .unwrap_or(protocol::DeathRules::DEFAULT_IMMEDIATE_RESPAWN)
     }
 
+    /// Whether the server keeps the local player's inventory on death.
+    pub fn keep_inventory(&self) -> bool {
+        self.session
+            .death_rules
+            .keep_inventory
+            .unwrap_or(protocol::DeathRules::DEFAULT_KEEP_INVENTORY)
+    }
+
     /// Applies only supplied values, preserving unrelated incremental updates.
     pub fn apply_death_rules(&mut self, rules: protocol::DeathRules) {
         if rules.show_messages.is_some() {
@@ -34,6 +42,9 @@ impl UiRuntime {
         }
         if rules.immediate_respawn.is_some() {
             self.session.death_rules.immediate_respawn = rules.immediate_respawn;
+        }
+        if rules.keep_inventory.is_some() {
+            self.session.death_rules.keep_inventory = rules.keep_inventory;
         }
     }
 

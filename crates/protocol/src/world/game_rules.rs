@@ -58,16 +58,18 @@ fn bool_rule(rules: &[impl BooleanRule], name: &str) -> Option<bool> {
     })
 }
 
-/// Reads the native death controller's two boolean game rules.
+/// Reads the native death controller's boolean game rules.
 pub(super) fn death_rules(rules: &[impl BooleanRule]) -> crate::DeathRules {
     crate::DeathRules {
         show_messages: bool_rule(rules, "showdeathmessages"),
         immediate_respawn: bool_rule(rules, "doimmediaterespawn"),
+        keep_inventory: bool_rule(rules, "keepinventory"),
     }
 }
 
 impl crate::DeathRules {
-    /// StartGame defaults: show death reasons and wait for a respawn press.
+    /// StartGame defaults: show death reasons, wait for a respawn press,
+    /// and drop inventory on death.
     pub(crate) fn from_start_game(start_game: &StartGame) -> Self {
         let rules = death_rules(&start_game.settings.rule_data.rules_list);
         Self {
@@ -77,6 +79,7 @@ impl crate::DeathRules {
                     .immediate_respawn
                     .unwrap_or(Self::DEFAULT_IMMEDIATE_RESPAWN),
             ),
+            keep_inventory: Some(rules.keep_inventory.unwrap_or(Self::DEFAULT_KEEP_INVENTORY)),
         }
     }
 }
@@ -138,6 +141,7 @@ mod tests {
             crate::DeathRules {
                 show_messages: Some(false),
                 immediate_respawn: Some(true),
+                keep_inventory: None,
             }
         );
         assert!(death_rules(&[] as &[GameRule]).is_empty());
