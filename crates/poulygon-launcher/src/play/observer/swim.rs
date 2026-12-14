@@ -23,6 +23,51 @@ pub struct Swim {
     last: Option<[f32; 3]>,
     stalled: Duration,
     avoid: Option<[f32; 3]>,
+    /// A natural bank block to mine when no climbable bank exists, so a
+    /// steep-walled pond is a dig problem, not a life sentence. The
+    /// observer revalidates it against the construction veto before
+    /// any mining starts.
+    pub dig: Option<[i32; 3]>,
+}
+
+/// Nearest solid waterline block whose removal opens a step out: solid
+/// at feet level or one above, with clear space over it.
+fn bank_block(world: &impl CollisionWorld, feet: [f32; 3]) -> Option<[i32; 3]> {
+    let base_y = feet[1].floor() as i32;
+    let mut best: Option<([i32; 3], f32)> = None;
+    for dx in -5..=5_i32 {
+        for dz in -5..=5_i32 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let cx = feet[0].floor() as i32 + dx;
+            let cz = feet[2].floor() as i32 + dz;
+            let dist = (dx as f32).hypot(dz as f32);
+            for cy in [base_y, base_y + 1] {
+                let cell = Aabb::new(
+                    Vec3::new(cx as f64, cy as f64, cz as f64),
+                    Vec3::new(cx as f64 + 1., cy as f64 + 1., cz as f64 + 1.),
+                );
+                let solid = world
+                    .collision_boxes(cell)
+                    .is_ok_and(|q| !q.value.is_empty());
+                if !solid {
+                    continue;
+                }
+                let above = Aabb::new(
+                    Vec3::new(cx as f64, cy as f64 + 1., cz as f64),
+                    Vec3::new(cx as f64 + 1., cy as f64 + 2., cz as f64 + 1.),
+                );
+                let clear_above = world
+                    .collision_boxes(above)
+                    .is_ok_and(|q| q.value.is_empty());
+                if clear_above && best.is_none_or(|(_, d)| dist < d) {
+                    best = Some(([cx, cy, cz], dist));
+                }
+            }
+        }
+    }
+    best.map(|(cell, _)| cell)
 }
 
 /// Checks whether stepping from dry `launch` into `(wx, wz)` enters safe open-sky water.
@@ -384,6 +429,35 @@ impl Swim {
                 }
             }
             self.bank = best.map(|(b, _)| b).or(target_shore);
+            // Pin the dig target until its block is gone: the search
+            // runs every second and the bobbing feet kept picking a
+            // different waterline cell, which restarted the mining
+            // each time and no bank block ever broke.
+            self.dig = if self.bank.is_none() && crossing.is_none() {
+                match self.dig {
+                    Some(cell) => {
+                        let aabb = Aabb::new(
+                            Vec3::new(cell[0] as f64, cell[1] as f64, cell[2] as f64),
+                            Vec3::new(
+                                cell[0] as f64 + 1.,
+                                cell[1] as f64 + 1.,
+                                cell[2] as f64 + 1.,
+                            ),
+                        );
+                        if world
+                            .collision_boxes(aabb)
+                            .is_ok_and(|q| !q.value.is_empty())
+                        {
+                            Some(cell)
+                        } else {
+                            bank_block(world, feet)
+                        }
+                    }
+                    None => bank_block(world, feet),
+                }
+            } else {
+                None
+            };
         }
         if let Some(bank) = self.bank.or(target_shore) {
             super::steer(input, rotation, eye, [bank[0], eye[1], bank[2]], delta);
@@ -397,6 +471,18 @@ impl Swim {
             } else {
                 "Swimming toward a bank | O manual"
             }
+        } else if let Some(cell) = self.dig {
+            // Press into the bank wall while the gear drive mines the
+            // pinned block: bobbing in open water kept the aim wandering
+            // off the block and the mining never finished.
+            let target = [cell[0] as f32 + 0.5, eye[1], cell[2] as f32 + 0.5];
+            super::steer(input, rotation, eye, target, delta);
+            let yaw = (-(target[0] - feet[0])).atan2(target[2] - feet[2]).to_degrees();
+            if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 45. {
+                input.movement = [0., 1.];
+                input.buttons.forward = true;
+            }
+            "Swimming into a bank block | O manual"
         } else {
             // Check if a solid cave ceiling blocks vertical swimming; if so, swim
             // horizontally toward open water instead of pinning against the roof forever.

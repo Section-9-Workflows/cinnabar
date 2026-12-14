@@ -9,6 +9,8 @@ use std::{
 type Cell = [i32; 3];
 pub(super) const RADIUS: i32 = 16;
 pub(super) const MAX_DROP: f32 = 2.;
+/// Largest planned fall: three blocks costs no health in vanilla.
+pub(super) const PLANNED_DROP: f32 = 3.;
 const MAX_NODES: usize = 2048;
 const MEMORY_CELLS: usize = 8192;
 
@@ -62,11 +64,25 @@ pub(crate) fn standing(
     z: f32,
     from_y: f32,
 ) -> Option<[f32; 3]> {
+    standing_with_drop(world, x, z, from_y, MAX_DROP)
+}
+
+/// Standing search with a caller-chosen drop limit. The route search
+/// uses a three-block limit: a three-block fall is the largest that
+/// costs no health, and ravine crossings need it as a planned move
+/// rather than an accidental fall.
+pub(crate) fn standing_with_drop(
+    world: &impl CollisionWorld,
+    x: f32,
+    z: f32,
+    from_y: f32,
+    max_drop: f32,
+) -> Option<[f32; 3]> {
     let footprint = body([x, from_y, z], 1.8);
     let column = Aabb::new(
         Vec3::new(
             footprint.min.x,
-            f64::from(from_y - MAX_DROP) - 0.05,
+            f64::from(from_y - max_drop) - 0.05,
             footprint.min.z,
         ),
         Vec3::new(footprint.max.x, f64::from(from_y) + 1.05, footprint.max.z),
@@ -75,7 +91,7 @@ pub(crate) fn standing(
     surfaces.sort_unstable_by(|a, b| b.max.y.total_cmp(&a.max.y));
     for shape in surfaces {
         if shape.max.y > f64::from(from_y) + 1.01
-            || shape.max.y < f64::from(from_y - MAX_DROP) - 0.01
+            || shape.max.y < f64::from(from_y - max_drop) - 0.01
             // A rounded contact with a wall is not support on top of that wall.
             || column.max.x.min(shape.max.x) - column.min.x.max(shape.min.x) <= 0.0001
             || column.max.z.min(shape.max.z) - column.min.z.max(shape.min.z) <= 0.0001
@@ -123,12 +139,32 @@ pub fn passage(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]) -> Opt
     checked_passage(world, from, to).ok()
 }
 
+/// Passage check that also verifies landings up to `max_drop` below.
+pub fn passage_with_drop(
+    world: &impl CollisionWorld,
+    from: [f32; 3],
+    to: [f32; 3],
+    max_drop: f32,
+) -> Option<bool> {
+    checked_passage_inner(world, from, to, max_drop).ok()
+}
+
 fn checked_passage(
     world: &impl CollisionWorld,
     from: [f32; 3],
     to: [f32; 3],
 ) -> Result<bool, &'static str> {
-    let landing = standing(world, to[0], to[2], from[1]).ok_or("no supported landing")?;
+    checked_passage_inner(world, from, to, MAX_DROP)
+}
+
+fn checked_passage_inner(
+    world: &impl CollisionWorld,
+    from: [f32; 3],
+    to: [f32; 3],
+    max_drop: f32,
+) -> Result<bool, &'static str> {
+    let landing =
+        standing_with_drop(world, to[0], to[2], from[1], max_drop).ok_or("no supported landing")?;
     if (landing[1] - to[1]).abs() > 0.12 {
         return Err("landing height changed");
     }
@@ -186,6 +222,138 @@ struct Node {
     point: [f32; 3],
     parent: usize,
     cost: u32,
+    /// Natural blocks that must be mined before this step can be walked.
+    breaks: Vec<Cell>,
+}
+
+/// Blocks the native route may mine through: natural terrain and foliage
+/// only. Constructed blocks are never route material; `dig_candidate`
+/// also vetoes any candidate near them, so another player's build cannot
+/// be tunnelled through or undermined by a planned step.
+pub(super) fn diggable(id: &str) -> bool {
+    super::super::gear::terrain::natural_solid(id)
+        || (id.starts_with("minecraft:") && id.ends_with("_leaves"))
+}
+
+/// Relative price of mining one block by hand: foliage is quick, soil
+/// is moderate, and stone is slow enough that walking around a hill
+/// should usually win over tunnelling through it.
+fn dig_cost(id: Option<&str>) -> u32 {
+    match id {
+        Some(id) if id.ends_with("_leaves") => 15,
+        Some(
+            "minecraft:dirt"
+            | "minecraft:grass_block"
+            | "minecraft:coarse_dirt"
+            | "minecraft:podzol"
+            | "minecraft:rooted_dirt",
+        ) => 30,
+        _ => 90,
+    }
+}
+
+fn solid_ground(id: Option<&str>) -> bool {
+    id.is_some_and(|id| {
+        !matches!(
+            id,
+            "minecraft:air"
+                | "minecraft:water"
+                | "minecraft:flowing_water"
+                | "minecraft:lava"
+                | "minecraft:flowing_lava"
+        ) && !super::super::gear::terrain::is_constructed(id)
+    })
+}
+
+/// Port of the dig-move idea from mature Minecraft pathfinders (a priced
+/// move that removes blocking blocks), written against our own collision
+/// world: step into the neighbouring column at the same height, one up,
+/// or one down once its body cells are cleared of natural blocks.
+fn dig_candidate(
+    world: &sim::PaletteWorld<'_>,
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    point: [f32; 3],
+    dx: i32,
+    dz: i32,
+) -> Option<([f32; 3], Vec<Cell>)> {
+    use sim::CollisionWorld;
+    let nx = point[0].floor() as i32 + dx;
+    let nz = point[2].floor() as i32 + dz;
+    for feet_y in [point[1], point[1] + 1., point[1] - 1.] {
+        let support = [nx, (feet_y - 0.05).floor() as i32, nz];
+        if !solid_ground(super::super::gear::terrain::identifier(
+            stream, collisions, support,
+        )) {
+            continue;
+        }
+        if super::super::gear::terrain::constructed_near(
+            stream,
+            collisions,
+            [nx, support[1] + 1, nz],
+            2,
+        ) {
+            continue;
+        }
+        let mut breaks = Vec::new();
+        let mut feasible = true;
+        for cy in support[1] + 1..=support[1] + 3 {
+            if cy > support[1] + 2 && feet_y <= point[1] {
+                break;
+            }
+            let cell_box = Aabb::new(
+                Vec3::new(nx as f64, cy as f64, nz as f64),
+                Vec3::new(nx as f64 + 1., cy as f64 + 1., nz as f64 + 1.),
+            );
+            let blocking = world
+                .collision_boxes(cell_box)
+                .is_ok_and(|q| q.value.iter().any(|s| obstructs(cell_box, *s)));
+            // Standing body only occupies the two lower cells; the third
+            // is jump-arc headroom for the ascending variant.
+            if cy == support[1] + 3 && !blocking {
+                continue;
+            }
+            if cy <= support[1] + 2 {
+                let wet = world.block_physics([nx, cy, nz]).is_ok_and(|s| {
+                    s.layers.iter().any(|l| l.fluid_height_blocks > 0.)
+                });
+                if wet {
+                    feasible = false;
+                    break;
+                }
+            }
+            if !blocking {
+                continue;
+            }
+            match super::super::gear::terrain::identifier(stream, collisions, [nx, cy, nz]) {
+                Some(id) if diggable(id) => breaks.push([nx, cy, nz]),
+                _ => {
+                    feasible = false;
+                    break;
+                }
+            }
+        }
+        if !feasible || breaks.is_empty() {
+            continue;
+        }
+        // Never mine where fluid or lava would pour into the opening.
+        let dry = breaks.iter().all(|b| {
+            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]].iter().all(|d| {
+                world
+                    .block_physics([b[0] + d[0], b[1] + d[1], b[2] + d[2]])
+                    .is_ok_and(|s| {
+                        s.layers.iter().all(|l| {
+                            l.fluid_height_blocks <= 0.
+                                && !l.flags.contains(BlockPhysicsFlags::LAVA)
+                        })
+                    })
+            })
+        });
+        if dry {
+            return Some(([nx as f32 + 0.5, feet_y, nz as f32 + 0.5], breaks));
+        }
+    }
+    None
 }
 struct Search {
     nodes: Vec<Node>,
@@ -212,6 +380,7 @@ impl Search {
                 point: start,
                 parent: 0,
                 cost: 0,
+                breaks: Vec::new(),
             }],
             seen: HashMap::from([(cell(start), 0)]),
             open: BinaryHeap::from([Reverse((0, 0))]),
@@ -227,14 +396,16 @@ impl Search {
             detour_score: f32::NEG_INFINITY,
         }
     }
-    fn route(&self) -> VecDeque<[f32; 3]> {
+    fn route(&self) -> (VecDeque<[f32; 3]>, VecDeque<Vec<Cell>>) {
         let mut route = VecDeque::new();
+        let mut breaks = VecDeque::new();
         let mut index = self.best;
         while index != 0 {
             route.push_front(self.nodes[index].point);
+            breaks.push_front(self.nodes[index].breaks.clone());
             index = self.nodes[index].parent;
         }
-        route
+        (route, breaks)
     }
 }
 
@@ -245,6 +416,11 @@ pub struct Navigator {
     pub descend_only: bool,
     pub require_return: bool,
     pub route: VecDeque<[f32; 3]>,
+    /// Mine-before-walking blocks, aligned step-for-step with `route`.
+    pub route_breaks: VecDeque<Vec<Cell>>,
+    /// Terrain may be mined through when the caller has judged digging
+    /// safe (no nearby threat, no refuge emergency in progress).
+    pub allow_dig: bool,
     pub destination: Option<[f32; 3]>,
     pub pending_crossing: Option<super::swim::WaterCrossing>,
     pub no_route: bool,
@@ -265,6 +441,7 @@ pub struct Navigator {
 impl Navigator {
     pub fn clear_route(&mut self) {
         self.route.clear();
+        self.route_breaks.clear();
         self.search = None;
         self.destination = None;
         self.retry_at = Duration::ZERO;
@@ -321,6 +498,7 @@ impl Navigator {
     pub fn plan(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
         world: &sim::PaletteWorld<'_>,
         feet: [f32; 3],
         goal: Option<[f32; 3]>,
@@ -374,6 +552,7 @@ impl Navigator {
                     self.last_wait = None;
                     self.no_route = false;
                     self.route.push_back(step);
+                    self.route_breaks.push_back(Vec::new());
                     tracing::info!(
                         position = ?feet,
                         step = ?step,
@@ -426,6 +605,7 @@ impl Navigator {
                     point: center,
                     parent: 0,
                     cost: (horizontal(center, start) * 10.).ceil() as u32,
+                    breaks: Vec::new(),
                 });
                 search.seen.insert(cell(center), 1);
                 search.open = BinaryHeap::from([Reverse((0, 1))]);
@@ -491,7 +671,7 @@ impl Navigator {
                 let score = if let Some(goal) = search.goal {
                     -horizontal(point, goal)
                         - (point[1] - goal[1]).abs() * 0.5
-                        - cost as f32 * 0.005
+                        - cost as f32 * 0.05
                 } else {
                     exploration
                 };
@@ -513,7 +693,20 @@ impl Navigator {
                 break;
             }
             let base = cell(point);
-            for (dx, dz) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+            // Eight walking directions plus, for cardinal moves that are
+            // walled off, a priced dig move through natural blocks. The
+            // swept-body check in `passage` spans the full bounding box
+            // of a diagonal step, so diagonals cannot cut corners.
+            for (dx, dz) in [
+                (0, 1),
+                (1, 0),
+                (0, -1),
+                (-1, 0),
+                (1, 1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+            ] {
                 let x = base[0] + dx;
                 let z = base[2] + dz;
                 if (x - start[0].floor() as i32).abs() > RADIUS
@@ -521,24 +714,42 @@ impl Navigator {
                 {
                     continue;
                 }
-                let Some(next) = standing(world, x as f32 + 0.5, z as f32 + 0.5, point[1]) else {
+                let diagonal = dx != 0 && dz != 0;
+                let mut candidate = standing_with_drop(
+                    world,
+                    x as f32 + 0.5,
+                    z as f32 + 0.5,
+                    point[1],
+                    PLANNED_DROP,
+                )
+                .filter(|next| !(self.descend_only && next[1] > point[1] + 0.01))
+                .and_then(|next| {
+                    passage_with_drop(world, point, next, PLANNED_DROP)
+                        .map(|jump| (next, Vec::new(), jump))
+                });
+                if candidate.is_none() && !diagonal && self.allow_dig && !self.descend_only {
+                    candidate = dig_candidate(world, stream, collisions, point, dx, dz)
+                        .map(|(next, breaks)| (next, breaks, next[1] > point[1] + 0.55));
+                }
+                let Some((next, breaks, jump)) = candidate else {
                     continue;
                 };
-                if self.descend_only && next[1] > point[1] + 0.01 {
-                    continue;
-                }
                 let key = cell(next);
                 let surface_to_surface =
                     point[1] >= 62.0 && search.goal.is_none_or(|g| g[1] >= 62.0);
-                if (self.require_return || surface_to_surface)
+                // A planned three-block drop into a gully at y58+ may
+                // cross toward high ground beyond it; the one-way-drop
+                // veto still guards pit recovery and deeper descents.
+                let gully_crossing = next[1] < point[1] - MAX_DROP
+                    && next[1] >= 58.
+                    && search.goal.is_some_and(|g| g[1] >= 62.);
+                if breaks.is_empty()
                     && next[1] < 62.0
                     && passage(world, next, point).is_none()
+                    && (self.require_return || (surface_to_surface && !gully_crossing))
                 {
                     continue;
                 }
-                let Some(jump) = passage(world, point, next) else {
-                    continue;
-                };
                 let drop = (point[1] - next[1]).max(0.);
                 let visits = self.visits.get(&key).map_or(0, |(n, _)| (*n).min(10));
                 let hazard = self
@@ -574,7 +785,15 @@ impl Navigator {
                     0
                 };
                 let cost = cost
-                    + 10
+                    + if diagonal { 14 } else { 10 }
+                    + breaks
+                        .iter()
+                        .map(|b| {
+                            dig_cost(super::super::gear::terrain::identifier(
+                                stream, collisions, *b,
+                            ))
+                        })
+                        .sum::<u32>()
                     + u32::from(jump) * 8
                     + cave_cost
                     + terrain_band_cost
@@ -592,7 +811,11 @@ impl Navigator {
                     } else {
                         0
                     }
-                    + if goal.is_none() { visits * 4 } else { 0 }
+                    // Revisited cells cost more on goal trips too: without
+                    // this, two ledges facing each other are each the
+                    // other's "closest to goal" node and the bot paces
+                    // between them until the tree trip times out.
+                    + visits * if goal.is_none() { 4 } else { 6 }
                     + hazard
                     // Failed attempts prefer a detour, but do not erase a physically valid exit.
                     + if self.blocked.contains_key(&key) { 80 } else { 0 }
@@ -616,6 +839,7 @@ impl Navigator {
                     point: next,
                     parent: index,
                     cost,
+                    breaks,
                 });
                 search.seen.insert(key, next_index);
                 search.open.push(Reverse((priority, next_index)));
@@ -626,7 +850,13 @@ impl Navigator {
         }
         if finished {
             // A wall can require moving away from the goal before approaching it.
-            let detour = search.best == 0 && search.detour != 0;
+            // A "best" node within two blocks of the start is the same
+            // trap viewed from the other side: the search reached only
+            // the edge of an obstacle, so take the exploration detour
+            // around it instead of pacing at the edge.
+            let detour = (search.best == 0
+                || horizontal(search.nodes[search.best].point, search.nodes[0].point) < 2.)
+                && search.detour != 0;
             if detour {
                 search.best = search.detour;
             }
@@ -670,7 +900,7 @@ impl Navigator {
                     self.pending_crossing = Some(crossing);
                 }
             }
-            self.route = search.route();
+            (self.route, self.route_breaks) = search.route();
             tracing::debug!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
             self.search = None;
             if self.route.is_empty() {

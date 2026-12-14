@@ -353,6 +353,7 @@ pub fn run(
                             |caps| caps.attack_reach,
                         ) as f32,
                         retaliation_target,
+                        game.gear.hidden(),
                     );
                 }
                 game.gear.update(

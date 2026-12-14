@@ -18,6 +18,9 @@ pub struct Survival {
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
+    engage_target: Option<u64>,
+    engage_anchor: [f32; 3],
+    engage_since: Duration,
 }
 
 pub struct Response {
@@ -59,6 +62,7 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
                 | "minecraft:spider"
                 | "minecraft:cave_spider"
                 | "minecraft:zombie_villager"
+                | "minecraft:zombie_villager_v2"
                 | "minecraft:silverfish"
                 | "minecraft:endermite"
                 | "minecraft:slime"
@@ -170,9 +174,11 @@ fn retreat(
             let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
             // Never score a retreat that descends from surface elevation:
             // fleeing downhill herded the bot into the spawn-crater mob pit
-            // again and again. Level or climbing landings only; the
-            // same-height fallback heading below covers "no candidate".
-            let descends_from_surface = feet[1] >= 62.0 && point[1] < feet[1] - 1.0;
+            // again and again. The crater rim itself sits at y57-61, so
+            // the guard starts at 58 rather than the flat-surface 62.
+            // Level or climbing landings only; the same-height fallback
+            // heading below covers "no candidate".
+            let descends_from_surface = feet[1] >= 58.0 && point[1] < feet[1] - 1.0;
             if separation >= length - 0.5 && !descends_from_surface {
                 let clearance = safety(point);
                 if clearance + 0.5 >= initial_safety {
@@ -222,7 +228,7 @@ fn retreat(
                 }
             }
         }
-        if steps >= 6 || seen.len() >= 64 || clock.elapsed() >= Duration::from_millis(2) {
+        if steps >= 12 || seen.len() >= 256 || clock.elapsed() >= Duration::from_millis(2) {
             if clock.elapsed() >= Duration::from_millis(2) {
                 break;
             }
@@ -290,6 +296,7 @@ impl Survival {
         armed: bool,
         dark: bool,
         retaliation_target: Option<u64>,
+        desperate: bool,
     ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
         self.health = health;
@@ -492,8 +499,12 @@ impl Survival {
         // for knockback separation instead of landing free hits on a
         // fleeing back. The health gate self-limits it: once hurt, the bot
         // disengages and runs, so it never trades fists to the death.
+        // Cornered inside its dug shaft there is nowhere to run, so a
+        // hidden bot shoves at any health instead of letting the follower
+        // land free hits while bare hands mine stone at a tenth of a
+        // zombie's walking speed.
         let unarmed_shove =
-            !armed && !ranged(actor) && hp >= 16. && distance < 2.5 && close_count <= 1;
+            !armed && !ranged(actor) && (hp >= 16. || desperate) && distance < 2.5 && close_count <= 1;
         let can_engage = (armed || unarmed_shove)
             && !remembered_only
             && !creeper
@@ -509,6 +520,37 @@ impl Survival {
                 hp >= 8. && distance < 9.0
             };
         if can_engage {
+            // A fight where neither side can land a hit (a trunk or a
+            // leaf wall between the two) froze the bot mid-forest,
+            // swinging at air for minutes. Twenty seconds without
+            // moving is a blocked fight: break it off like a pocket
+            // standoff and let work resume while the mob re-paths.
+            if self.engage_target != Some(actor.runtime_id) {
+                self.engage_target = Some(actor.runtime_id);
+                self.engage_anchor = feet;
+                self.engage_since = now;
+            }
+            if (feet[0] - self.engage_anchor[0]).hypot(feet[2] - self.engage_anchor[2]) > 0.8 {
+                self.engage_anchor = feet;
+                self.engage_since = now;
+            }
+            if now.saturating_sub(self.engage_since) > Duration::from_secs(20) {
+                tracing::info!(
+                    actor = actor.runtime_id,
+                    kind = ?actor.kind,
+                    distance,
+                    "Observer breaking off a blocked fight with no contact"
+                );
+                self.ignored_threats
+                    .push((actor.runtime_id, now + Duration::from_secs(10)));
+                self.threat = None;
+                self.threat_memory = None;
+                self.engaging = false;
+                self.engage_target = None;
+                self.goal = None;
+                self.clear_since = None;
+                return None;
+            }
             let changed = !self.engaging || self.threat != Some(actor.runtime_id);
             self.engaging = true;
             self.retreat_origin = None;
@@ -608,13 +650,38 @@ impl Survival {
         let stalled = self
             .progress
             .is_some_and(|(_, at)| now.saturating_sub(at) > Duration::from_secs(3));
+        // Hold one retreat commitment until it is reached: rebuilding the
+        // goal every two seconds cleared the route each time, so the bot
+        // shuffled in place within the mob's reach instead of sprinting
+        // the full leg away. A new leg is chosen on arrival, or after
+        // eight seconds without progress toward the current one.
+        let goal_reached = self.goal.is_some_and(|g| {
+            (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 3.
+        });
         let recompute = self.engaging
             || self.retreat_origin.is_none()
+            || goal_reached
             || ((!useful_goal || stalled)
-                && now.saturating_sub(self.goal_at) >= Duration::from_secs(2));
+                && now.saturating_sub(self.goal_at) >= Duration::from_secs(8));
         let mut changed = self.engaging || self.retreat_origin.is_none();
         if recompute {
-            let next_goal = retreat(stream, world, feet, actor);
+            let mut next_goal = retreat(stream, world, feet, actor);
+            // A checked exit only a step or two away is reached at once
+            // and replaced, so the bot shuffles within strike range.
+            // Stretch a too-close goal into a full leg directly away
+            // from the attacker; the navigator's partial routes and
+            // dig moves work toward that heading as far as terrain allows.
+            if (next_goal[0] - feet[0]).hypot(next_goal[2] - feet[2]) <= 3. {
+                let away = [feet[0] - actor.position[0], feet[2] - actor.position[2]];
+                let length = away[0].hypot(away[1]);
+                if length > 0.1 {
+                    next_goal = [
+                        feet[0] + away[0] / length * 12.,
+                        feet[1],
+                        feet[2] + away[1] / length * 12.,
+                    ];
+                }
+            }
             let moved = self.goal.is_none_or(|old| {
                 (old[0] - next_goal[0]).hypot(old[2] - next_goal[2]) > 0.5
                     || (old[1] - next_goal[1]).abs() > 0.5

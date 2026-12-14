@@ -25,6 +25,10 @@ pub struct Observer {
     survival: survival::Survival,
     response: Option<survival::Response>,
     pub excavation_safe: bool,
+    /// Next planned route step must mine this natural block before walking.
+    pub dig_request: Option<[i32; 3]>,
+    dig_target: Option<[i32; 3]>,
+    dig_since: Duration,
     recovery_action: bool,
     pub(super) escaping: bool,
     /// The current flee is driven by a ranged threat; serpentine the path.
@@ -75,6 +79,9 @@ impl Observer {
             survival: Default::default(),
             response: None,
             excavation_safe: false,
+            dig_request: None,
+            dig_target: None,
+            dig_since: Duration::ZERO,
             recovery_action: false,
             escaping: false,
             ranged_pressure: false,
@@ -151,6 +158,14 @@ impl Observer {
         self.work_goal = goal;
         self.work_target = target;
         self.recovering = recovering;
+        // Route-level dig moves mine single natural blocks under the
+        // same construction and fluid vetoes as the excavation
+        // machinery. They are allowed whenever the bot is not actively
+        // fleeing: after any hit, the old gate forbade digging for
+        // seconds at a time, so a hurt bot stood before a one-block
+        // wall on its tree route with "no walkable route found".
+        self.navigation.allow_dig =
+            self.excavation_safe || recovery_action || !self.escaping;
         self.navigation.descend_only = descending;
         // Only require a checked return step during pit-escape recovery, not normal exploration or gathering.
         let require_return = self.recovering && !self.escaping;
@@ -177,6 +192,7 @@ impl Observer {
         dark: bool,
         attack_reach: f32,
         retaliation_target: Option<u64>,
+        desperate: bool,
     ) {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
@@ -209,6 +225,7 @@ impl Observer {
             armed,
             dark,
             retaliation_target,
+            desperate,
         );
         self.retreat_goal = response
             .as_ref()
@@ -250,6 +267,7 @@ impl Observer {
         delta: Duration,
         in_water: bool,
     ) {
+        self.dig_request = None;
         input.movement = [0.; 2];
         input.look = [0.; 2];
         input.buttons = MovementButtons::default();
@@ -443,6 +461,16 @@ impl Observer {
                     self.crossing.as_ref(),
                 )
                 .into();
+            if let Some(cell) = self.swim.dig {
+                let diggable = super::gear::terrain::identifier(stream, collisions, cell)
+                    .is_some_and(navigation::diggable)
+                    && !super::gear::terrain::constructed_near(stream, collisions, cell, 2);
+                if diggable {
+                    self.dig_request = Some(cell);
+                    self.status =
+                        "Swimming: mining a natural bank block to climb out | O manual".into();
+                }
+            }
             return;
         }
         if self.swimming {
@@ -616,9 +644,11 @@ impl Observer {
                 && (p[1] - feet[1]).abs() < 0.3
         }) {
             self.navigation.route.pop_front();
+            self.navigation.route_breaks.pop_front();
         }
         self.navigation.plan(
             stream,
+            collisions,
             &world,
             feet,
             goal,
@@ -644,6 +674,62 @@ impl Observer {
             };
             return;
         };
+        // A planned dig step: hold position and let the gear drive mine
+        // the blocking natural block; walking resumes once it is gone.
+        if self
+            .navigation
+            .route_breaks
+            .front()
+            .is_some_and(|b| !b.is_empty())
+        {
+            let remaining: Vec<[i32; 3]> = self.navigation.route_breaks.front().map_or_else(
+                Vec::new,
+                |breaks| {
+                    breaks
+                        .iter()
+                        .copied()
+                        .filter(|p| {
+                            super::gear::terrain::identifier(stream, collisions, *p)
+                                .is_some_and(navigation::diggable)
+                        })
+                        .collect()
+                },
+            );
+            if let Some(target) = remaining.first() {
+                // A block the miner cannot actually hit (occluded,
+                // out of reach, wrong angle) must not hold the route
+                // forever: the stall reset below made this state
+                // permanent. Twenty seconds is several times the
+                // slowest by-hand block on these routes.
+                if self.dig_target != Some(*target) {
+                    self.dig_target = Some(*target);
+                    self.dig_since = elapsed;
+                }
+                if elapsed.saturating_sub(self.dig_since) > Duration::from_secs(20) {
+                    self.dig_target = None;
+                    self.navigation.blocked(elapsed);
+                    self.waypoint = None;
+                    self.status =
+                        "Explorer: dig step timed out; replanning around it | O manual".into();
+                    return;
+                }
+                self.dig_request = Some(*target);
+                self.waypoint = Some(next);
+                self.stalled = Duration::ZERO;
+                self.status = if self.recovering {
+                    "Recovery: mining a natural block blocking the exit | O manual".into()
+                } else if escape.is_some() {
+                    "Survival: mining a natural block blocking the escape | O manual".into()
+                } else {
+                    "Explorer: mining a natural block blocking the route | O manual".into()
+                };
+                return;
+            }
+            if let Some(breaks) = self.navigation.route_breaks.front_mut() {
+                breaks.clear();
+            }
+            self.dig_target = None;
+        }
         let distance = (next[0] - feet[0]).hypot(next[2] - feet[2]);
         if self.waypoint != Some(next) {
             self.waypoint = Some(next);
@@ -669,7 +755,8 @@ impl Observer {
         self.stalled += delta.min(Duration::from_millis(500));
         if facing || fleeing || self.work_target.is_none() {
             let airborne_jump = elapsed < self.jump_until;
-            let passage = navigation::passage(&world, feet, next);
+            let passage =
+                navigation::passage_with_drop(&world, feet, next, navigation::PLANNED_DROP);
             let corner_recovery = passage.is_none()
                 && navigation::standing(&world, feet[0], feet[2], feet[1]).is_none()
                 && navigation::standing(&world, next[0], next[2], next[1]).is_some()

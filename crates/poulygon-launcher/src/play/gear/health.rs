@@ -337,6 +337,10 @@ impl Gear {
             cur * 10 <= max * if self.health_recovery { 9 } else { 7 }
         });
         let carried_food = super::count(player, safe_food);
+        let starving = player.facts.hunger().is_some_and(|h| {
+            u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3
+        });
+        let shelter_center = self.shelter.as_ref().map(|s| s.center());
         let armed = super::count(player, super::sword) > 0;
         // Finish pickaxe + door / shelter kit at the crafting table before wandering off
         // for optional food buffer (acute hunger still triggers foraging immediately).
@@ -352,7 +356,7 @@ impl Gear {
             .map(|(_, n)| *n)
             .sum::<u32>();
         let needs_reserve = reserve && carried_food < 8 + 16u32.saturating_sub(stored);
-        if !hungry && !low_buffer && !needs_reserve {
+        if !hungry && !low_buffer && !needs_reserve && !self.health_recovery {
             return false;
         }
         let objective = if hungry {
@@ -456,17 +460,38 @@ impl Gear {
         } else {
             14.
         };
+        // Home leash: never hunt an animal that would pull the bot
+        // far from its shelter, and if emergency rations already
+        // cover the starter step, stop ranging for a buffer from
+        // out on the leash. A food hunt pulled the bot 95 blocks
+        // back to the crater forest and cost every tool it owned.
+        if let Some(center) = shelter_center {
+            let home_distance = (feet[0] - center[0]).hypot(feet[2] - center[2]);
+            // Past the leash, do not start new hunts at all unless
+            // starving: chained animal chases walked the bot 44
+            // blocks from its shelter into the night forest.
+            if home_distance > 40. && !starving {
+                self.food_animal = None;
+                return false;
+            }
+        }
         let in_range = |a: &&client_world::ActorSnapshot| {
             prey(a)
                 && a.position.iter().all(|v| v.is_finite())
                 && distance(a) < max_hunt_range
                 && (a.position[1] - feet[1]).abs() < 6.
+                && shelter_center.is_none_or(|c| {
+                    (a.position[0] - c[0]).hypot(a.position[2] - c[2]) <= 44.
+                })
         };
-        let starving = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3
-        });
         // Avoid chasing live animals bare-handed unless acutely starving; craft a sword first.
-        let animal = if !(armed || starving) {
+        // A hurt bot is the exception: at half health with no food it
+        // cannot regenerate at all, and passive prey does not fight
+        // back. It sat at 7.5 health through a whole storm because
+        // this gate left it no route to food.
+        let desperate_unarmed = self.health_recovery
+            && self.health_fraction.is_some_and(|h| h <= 0.55);
+        let animal = if !(armed || starving || desperate_unarmed) {
             None
         } else {
             self.food_animal
