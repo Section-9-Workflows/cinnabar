@@ -48,6 +48,8 @@ impl Gear {
                     30
                 };
                 if distance < self.best_distance - 0.5 {
+                    self.tree_travel +=
+                        (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]);
                     self.best_distance = distance;
                     self.last_progress = now;
                     self.tree_anchor = feet;
@@ -58,14 +60,32 @@ impl Gear {
                 // blocks toward the far side without closing on the
                 // trunk, and abandoning the trip there throws away
                 // the chained routes that got it around.
-                if (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]) > 4. {
+                let anchor_travel =
+                    (feet[0] - self.tree_anchor[0]).hypot(feet[2] - self.tree_anchor[2]);
+                if anchor_travel > 4. {
+                    self.tree_travel += anchor_travel;
                     self.last_progress = now;
                     self.tree_anchor = feet;
                 }
-                let trip_expired =
-                    now.saturating_sub(self.tree_since) > Duration::from_secs(300);
+                let trip_expired = now.saturating_sub(self.tree_since) > Duration::from_secs(300);
+                // Orbiting a trunk at a few blocks' distance kept
+                // refreshing the travel credit above, so the trip
+                // never expired and no log was ever cut: close to
+                // the tree for a full minute without reaching it is
+                // an approach failure, not a detour.
+                let stalled_near =
+                    distance < 7. && now.saturating_sub(self.tree_since) > Duration::from_secs(60);
+                // Walking three times the direct distance plus a
+                // margin without arriving means the terrain between
+                // here and the trunk is not passable on foot: pick a
+                // different tree instead of walking the ravine out.
+                let walked_out = distance > 7.
+                    && self.tree_start_distance > 0.
+                    && self.tree_travel > self.tree_start_distance * 3. + 30.;
                 if self.tree_swim_bounces >= 2
                     || trip_expired
+                    || stalled_near
+                    || walked_out
                     || now.saturating_sub(self.last_progress) > Duration::from_secs(timeout)
                 {
                     tracing::info!(
@@ -125,6 +145,10 @@ impl Gear {
             self.last_progress = now;
             self.tree_anchor = feet;
             self.tree_since = now;
+            self.tree_travel = 0.;
+            self.tree_start_distance = self.tree.map_or(0., |tree| {
+                (tree[0] as f32 + 0.5 - feet[0]).hypot(tree[2] as f32 + 0.5 - feet[2])
+            });
             self.tree_swim_bounces = 0;
             if let Some(tree) = self.tree {
                 tracing::info!(?tree, ?feet, "Gathering selected tree");

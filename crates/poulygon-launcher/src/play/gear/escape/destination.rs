@@ -196,8 +196,8 @@ impl Search {
             self.walked = true;
             // A tiny isolated island/ridge (<180 cells) needs an exit OFF the island, unless we're
             // below surface elevation (y < 62) and found a connected walkable ramp up to y >= 62.
-            let walks_to_surface = feet[1] < 62.0
-                && self.best.is_some_and(|(point, _)| point[1] >= 62.0);
+            let walks_to_surface =
+                feet[1] < 62.0 && self.best.is_some_and(|(point, _)| point[1] >= 62.0);
             if self.walking.len() >= 180 || walks_to_surface {
                 if let Some((point, _)) = self.best.take() {
                     tracing::info!(origin=?feet, destination=?point, connected_cells=self.walking.len(), underground, "Recovery chose connected walking terrain");

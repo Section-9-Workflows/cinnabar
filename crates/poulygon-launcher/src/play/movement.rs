@@ -30,6 +30,13 @@ pub struct Movement {
     pub(super) retaliation: retaliation::Retaliation,
     respawn_search: bool,
     respawn_completion: bool,
+    /// When the current respawn started being held for daylight.
+    respawn_hold_since: Option<Duration>,
+    /// The daylight hold is one-shot per death: once its cap has
+    /// expired and the completion packet has gone out, a repeated
+    /// ready-to-spawn event for the same death must not re-arm it,
+    /// or a long night plus storm holds the session dead forever.
+    respawn_hold_spent: bool,
     pub relocated: bool,
 }
 
@@ -91,6 +98,8 @@ impl Movement {
             retaliation: Default::default(),
             respawn_search: false,
             respawn_completion: false,
+            respawn_hold_since: None,
+            respawn_hold_spent: false,
             relocated: false,
         })
     }
@@ -140,6 +149,8 @@ impl Movement {
                 || matches!(control, CommittedControlEvent::LocalActorMove { movement, .. } if movement.teleported);
             match control {
                 CommittedControlEvent::LocalDeath { .. } => {
+                    self.respawn_hold_spent = false;
+                    self.respawn_hold_since = None;
                     if !self.respawn_search {
                         self.ticker.begin_respawn_search(&mut self.physics);
                         self.locomotion.reset();
@@ -242,15 +253,31 @@ impl Movement {
             }
         }
         if self.respawn_completion {
-            match network.send_movement_packet(protocol::respawn_ready_packet(
-                stream.local_player_runtime_id(),
-            )) {
-                Ok(()) => {
-                    self.respawn_completion = false;
-                    tracing::info!("Respawn completion queued before movement");
+            // Do not respawn into the night swarm: a fresh body at
+            // the spawn crater was dead again within a minute, all
+            // night, while waiting on the death screen costs nothing
+            // and dawn burns the undead off. The cap keeps a stuck
+            // clock from holding the session dead forever.
+            let hold_since = *self.respawn_hold_since.get_or_insert(elapsed);
+            let hold = gear.enabled
+                && !self.respawn_hold_spent
+                && environment.prefer_refuge(stream.current_dimension())
+                && elapsed.saturating_sub(hold_since) <= Duration::from_secs(720);
+            if !hold {
+                if environment.prefer_refuge(stream.current_dimension()) {
+                    self.respawn_hold_spent = true;
                 }
-                Err(client_session::PacketSendError::Full(_)) => {}
-                Err(error) => anyhow::bail!("Respawn completion: {error:?}"),
+                self.respawn_hold_since = None;
+                match network.send_movement_packet(protocol::respawn_ready_packet(
+                    stream.local_player_runtime_id(),
+                )) {
+                    Ok(()) => {
+                        self.respawn_completion = false;
+                        tracing::info!("Respawn completion queued before movement");
+                    }
+                    Err(client_session::PacketSendError::Full(_)) => {}
+                    Err(error) => anyhow::bail!("Respawn completion: {error:?}"),
+                }
             }
         }
         let playing = playing && !self.respawn_search && !self.respawn_completion;

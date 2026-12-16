@@ -39,7 +39,10 @@ impl Gear {
         }
         if !waving
             && self.goal.is_none()
-            && !matches!(self.objective, super::strategy::Objective::Escape | super::strategy::Objective::Defend)
+            && !matches!(
+                self.objective,
+                super::strategy::Objective::Escape | super::strategy::Objective::Defend
+            )
             && !self.status.starts_with("Exploring")
             && !self.status.starts_with("Looking for clear ground")
         {
@@ -70,6 +73,26 @@ impl Gear {
         let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
             return;
         };
+        // Final guard at the point of digging, covering every
+        // branch that can set a mine target: a cut that would
+        // hollow out the ground under another player's build
+        // never swings, whatever planned it. The bot's own
+        // shelter cells are exempt, as in the planning checks.
+        if self.mine == Some(target) {
+            let own_cells = self.own_structure_cells();
+            if super::terrain::threatens_structure(stream, collisions, target, &own_cells) {
+                if self.structure_veto_cell != Some(target) {
+                    self.structure_veto_cell = Some(target);
+                    self.events.push(serde_json::json!({
+                        "kind": "structure_guard_veto",
+                        "position": target,
+                    }));
+                }
+                self.mine = None;
+                self.mine_exact = false;
+                return;
+            }
+        }
         let placing = self.use_block.is_some_and(|(_, p)| p);
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
@@ -89,7 +112,9 @@ impl Gear {
             .map(|v| v * v)
             .sum::<f32>()
             .sqrt();
-        if distance > super::INTERACTION_DISTANCE {
+        if distance > super::INTERACTION_DISTANCE
+            && !(self.mine.is_some() && distance <= super::INTERACTION_DISTANCE + 2.5)
+        {
             return;
         }
         let toward = std::array::from_fn::<_, 3, _>(|i| (aim[i] - eye[i]) / distance.max(0.01));
@@ -105,13 +130,28 @@ impl Gear {
                 hit.block_pos == target
                     || (self.use_block.is_some_and(|(_, p)| !p)
                         && hit.block_pos == [target[0], target[1] + 1, target[2]]
-                        && super::terrain::identifier(stream, collisions, hit.block_pos).is_some_and(super::door))
+                        && super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(super::door))
                     || (self.mine.is_some()
                         && !self.mine_exact
                         && super::terrain::identifier(stream, collisions, hit.block_pos)
                             .is_some_and(|id| id.ends_with("_leaves")))
             });
         if !visible {
+            // A route dig step whose block cannot be aimed at from
+            // the current cell froze the bot for minutes: the
+            // observer waits for the dig, the dig waits for a clear
+            // aim, and neither moves. Walk up to the block so the
+            // ray can reach it, as a player would.
+            if self.mine.is_some() && !in_water && distance <= super::INTERACTION_DISTANCE + 2.5 {
+                let target = [aim[0], eye[1], aim[2]];
+                crate::play::observer::steer(input, rotation, eye, target, delta);
+                let yaw = (-(aim[0] - eye[0])).atan2(aim[2] - eye[2]).to_degrees();
+                if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 35. {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                }
+            }
             return;
         }
         if !in_water {

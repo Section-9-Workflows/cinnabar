@@ -111,21 +111,22 @@ impl Mobs {
                         continue;
                     }
                     let geom_key = (rig.rig.0, layer.geometry);
-                    let mesh_opt = self.geometry.entry(geom_key).or_insert_with(|| {
-                        match layer.geometry {
-                            Some(index) => render_model::geometry_from_geometry_index(
-                                catalog.assets(),
-                                index as usize,
-                                render_model::EntityRigId(rig.rig.0),
-                            )
-                            .ok(),
-                            None => render_model::geometry_from_runtime_assets(
-                                catalog.assets(),
-                                rig.rig.0 as usize,
-                            )
-                            .ok(),
-                        }
-                    });
+                    let mesh_opt =
+                        self.geometry
+                            .entry(geom_key)
+                            .or_insert_with(|| match layer.geometry {
+                                Some(index) => render_model::geometry_from_geometry_index(
+                                    catalog.assets(),
+                                    index as usize,
+                                    render_model::EntityRigId(rig.rig.0),
+                                )
+                                .ok(),
+                                None => render_model::geometry_from_runtime_assets(
+                                    catalog.assets(),
+                                    rig.rig.0 as usize,
+                                )
+                                .ok(),
+                            });
                     let Some(mesh) = mesh_opt.as_ref() else {
                         continue;
                     };
@@ -261,7 +262,8 @@ impl Mobs {
                         }
                         if !self.tris.is_empty() {
                             let tri_light = (!layer.ignore_lighting).then_some(lighting);
-                            if let Err(error) = frame.append_triangles(&self.tris, view, tri_light) {
+                            if let Err(error) = frame.append_triangles(&self.tris, view, tri_light)
+                            {
                                 tracing::debug!(actor = actor.runtime_id, %error, "Native mob tris exceed frame capacity");
                             }
                         }
@@ -301,9 +303,10 @@ impl Mobs {
                             let uv_anim = [0.0, 0.0, 1.0, 1.0];
                             let key: LayerKey =
                                 (rig.rig.0, None, texture.source, uv_anim.map(f32::to_bits));
-                            let compiled = self.compiled.entry(key).or_insert_with(|| {
-                                compile_textured_mesh(mesh, texture, uv_anim)
-                            });
+                            let compiled = self
+                                .compiled
+                                .entry(key)
+                                .or_insert_with(|| compile_textured_mesh(mesh, texture, uv_anim));
                             for patch in &compiled.quads {
                                 let Some(Some(bone)) = bones.get(patch.bone) else {
                                     continue;
@@ -338,7 +341,13 @@ impl Mobs {
                 // Unknown pack appearances retain a visible lit silhouette until supported.
                 self.quads.clear();
                 if let Some((min, max)) = actor.bounding_box() {
-                    box_faces(&mut self.quads, min, max, eye, fallback_color(identifier, ""))?;
+                    box_faces(
+                        &mut self.quads,
+                        min,
+                        max,
+                        eye,
+                        fallback_color(identifier, ""),
+                    )?;
                     self.fallback += 1;
                     total_quads = self.quads.len();
                     let _ = frame.append_lit(&self.quads, view, lighting);
@@ -421,11 +430,7 @@ fn extract_quad_corners(v: &[ActorRigVertex]) -> Option<[&ActorRigVertex; 4]> {
     None
 }
 
-fn sample_texel(
-    texture: &ActorTexture,
-    uv: [f32; 2],
-    uv_anim: [f32; 4],
-) -> Option<[u8; 3]> {
+fn sample_texel(texture: &ActorTexture, uv: [f32; 2], uv_anim: [f32; 4]) -> Option<[u8; 3]> {
     let w = usize::from(texture.width);
     let h = usize::from(texture.height);
     if w == 0 || h == 0 || w * h * 4 != texture.rgba8.len() {
@@ -437,8 +442,16 @@ fn sample_texel(
         return None;
     }
     let wrap = uv_anim[0] != 0.0 || uv_anim[1] != 0.0 || uv_anim[2] != 1.0 || uv_anim[3] != 1.0;
-    let u = if wrap { u.rem_euclid(1.0) } else { u.clamp(0.0, 1.0) };
-    let v = if wrap { v.rem_euclid(1.0) } else { v.clamp(0.0, 1.0) };
+    let u = if wrap {
+        u.rem_euclid(1.0)
+    } else {
+        u.clamp(0.0, 1.0)
+    };
+    let v = if wrap {
+        v.rem_euclid(1.0)
+    } else {
+        v.clamp(0.0, 1.0)
+    };
     let x = ((u * w as f32).floor() as usize).min(w - 1);
     let y = ((v * h as f32).floor() as usize).min(h - 1);
     let offset = (y * w + x) * 4;

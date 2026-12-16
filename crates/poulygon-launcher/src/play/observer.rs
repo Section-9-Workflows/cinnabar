@@ -129,8 +129,10 @@ impl Observer {
         recovering: bool,
         descending: bool,
         recovery_action: bool,
+        bold_drop: bool,
     ) {
         self.working = working;
+        self.navigation.bold_drop = bold_drop;
         let prev_recovery_action = self.recovery_action;
         self.recovery_action = recovery_action;
         let recovering = recovering && goal.is_some();
@@ -164,8 +166,7 @@ impl Observer {
         // fleeing: after any hit, the old gate forbade digging for
         // seconds at a time, so a hurt bot stood before a one-block
         // wall on its tree route with "no walkable route found".
-        self.navigation.allow_dig =
-            self.excavation_safe || recovery_action || !self.escaping;
+        self.navigation.allow_dig = self.excavation_safe || recovery_action || !self.escaping;
         self.navigation.descend_only = descending;
         // Only require a checked return step during pit-escape recovery, not normal exploration or gathering.
         let require_return = self.recovering && !self.escaping;
@@ -464,7 +465,13 @@ impl Observer {
             if let Some(cell) = self.swim.dig {
                 let diggable = super::gear::terrain::identifier(stream, collisions, cell)
                     .is_some_and(navigation::diggable)
-                    && !super::gear::terrain::constructed_near(stream, collisions, cell, 2);
+                    && !super::gear::terrain::constructed_near(stream, collisions, cell, 2)
+                    && !super::gear::terrain::threatens_structure(
+                        stream,
+                        collisions,
+                        cell,
+                        &[],
+                    );
                 if diggable {
                     self.dig_request = Some(cell);
                     self.status =
@@ -682,19 +689,20 @@ impl Observer {
             .front()
             .is_some_and(|b| !b.is_empty())
         {
-            let remaining: Vec<[i32; 3]> = self.navigation.route_breaks.front().map_or_else(
-                Vec::new,
-                |breaks| {
-                    breaks
-                        .iter()
-                        .copied()
-                        .filter(|p| {
-                            super::gear::terrain::identifier(stream, collisions, *p)
-                                .is_some_and(navigation::diggable)
-                        })
-                        .collect()
-                },
-            );
+            let remaining: Vec<[i32; 3]> =
+                self.navigation
+                    .route_breaks
+                    .front()
+                    .map_or_else(Vec::new, |breaks| {
+                        breaks
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                super::gear::terrain::identifier(stream, collisions, *p)
+                                    .is_some_and(navigation::diggable)
+                            })
+                            .collect()
+                    });
             if let Some(target) = remaining.first() {
                 // A block the miner cannot actually hit (occluded,
                 // out of reach, wrong angle) must not hold the route
@@ -756,7 +764,7 @@ impl Observer {
         if facing || fleeing || self.work_target.is_none() {
             let airborne_jump = elapsed < self.jump_until;
             let passage =
-                navigation::passage_with_drop(&world, feet, next, navigation::PLANNED_DROP);
+                navigation::passage_with_drop(&world, feet, next, self.navigation.drop_limit());
             let corner_recovery = passage.is_none()
                 && navigation::standing(&world, feet[0], feet[2], feet[1]).is_none()
                 && navigation::standing(&world, next[0], next[2], next[1]).is_some()

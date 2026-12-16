@@ -36,6 +36,8 @@ RUN cat >> Cargo.toml <<'PATCH'
 poulygon = { path = "/engine" }
 PATCH
 RUN sed -i '/^\[patch.crates-io\]$/a crash-handler = { path = "/compat/crash-handler-0.8.1" }\nwindows-link = { path = "/compat/windows-link-0.2.1" }' Cargo.toml
+ARG BUILD_TAG=dev
+ENV POULYGON_BUILD_TAG=$BUILD_TAG
 RUN --mount=type=cache,id=poulygon-win7-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cinnabar-poulygon-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cinnabar-win7-target,target=/target \

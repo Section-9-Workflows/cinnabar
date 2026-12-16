@@ -23,10 +23,15 @@ pub struct Environment {
 
 impl Environment {
     pub fn prefer_refuge(&self, dimension: i32) -> bool {
+        self.is_night(dimension) || (dimension == 0 && self.thunder > 0.5)
+    }
+    /// Night by the world clock alone, without the thunderstorm
+    /// clause: a caller can tell clock darkness from storm darkness.
+    pub fn is_night(&self, dimension: i32) -> bool {
         let phase = environment::visual_world_time(self.clock, self.elapsed)
             .rem_euclid(celestial::DAY_TICKS)
             / celestial::DAY_TICKS;
-        dimension == 0 && ((0.515..0.96).contains(&phase) || self.thunder > 0.5)
+        dimension == 0 && (0.515..0.96).contains(&phase)
     }
     pub fn new(bootstrap: protocol::WorldEnvironmentBootstrap, elapsed: f64) -> Self {
         let mut clock = WorldClock::default();

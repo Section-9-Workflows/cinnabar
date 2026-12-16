@@ -1,6 +1,6 @@
 //! Emergency dig-in, stuck-pocket breakout, and flooded-cave breakout.
-use super::cuts::{clearable, dry_cut, natural_surroundings, soft_clearable};
 use super::super::{Gear, close, count, equip, items, select_tool, sword, terrain};
+use super::cuts::{clearable, dry_cut, natural_surroundings, soft_clearable};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -39,15 +39,25 @@ impl Gear {
             self.hide_last_cell = None;
             None
         };
+        if self
+            .hide
+            .is_some_and(|(_, floor_y, _)| feet[1] <= floor_y + 0.1)
+        {
+            self.hide_at_floor = true;
+        }
         // The shaft floor sits three blocks below the start, so a
         // floor+3.5 cancel left only half a block of headroom: one
         // uphill step while digging in ended the hide and restarted
-        // it every second. Two blocks of rise is a real climb-out.
-        if self
-            .hide
-            .is_some_and(|(_, floor_y, _)| feet[1] > floor_y + 5.)
+        // it every second. Two blocks of rise is a real climb-out,
+        // but only once the floor was actually reached: a hide still
+        // descending on a slope walks up two blocks without leaving.
+        if self.hide_at_floor
+            && self
+                .hide
+                .is_some_and(|(_, floor_y, _)| feet[1] > floor_y + 5.)
         {
             self.hide = None;
+            self.hide_at_floor = false;
             // A follower that drove the bot up out of its shaft is
             // still right there: re-digging the same shaft on the
             // spot ground health away in a hide/re-hide cycle.
@@ -67,9 +77,14 @@ impl Gear {
         // a blocked aim or a follower standing in the cell abandons the
         // seal instead of stalling the dig.
         if self.hide.is_some() && !self.hide_sealed {
-            let at_floor = self
-                .hide
-                .is_some_and(|(_, floor_y, _)| feet[1] <= floor_y + 0.1);
+            // Seal once two blocks down, not only at the floor: the
+            // follower is one staircase step behind, and waiting for
+            // the third dig lost the race at spawn more than once.
+            // The vacated cell is the step just left, so the plug
+            // lands in the staircase behind the bot either way.
+            let at_floor = self.hide.is_some_and(|(_, floor_y, start_floor)| {
+                feet[1] <= floor_y + 0.1 || feet[1] <= start_floor + 1.
+            });
             if at_floor && self.hide_seal_target.is_none() {
                 if let Some(cell) = vacated {
                     self.hide_seal_target = Some(cell);
@@ -89,12 +104,14 @@ impl Gear {
                             | "minecraft:flowing_lava"
                     )
                 });
-                let occupied = stream.authority().remote_actors().filter_map(|a| {
-                    a.bounding_box()
-                }).any(|(min, max)| {
-                    let c = cell.map(|v| v as f32 + 0.5);
-                    (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i])
-                });
+                let occupied = stream
+                    .authority()
+                    .remote_actors()
+                    .filter_map(|a| a.bounding_box())
+                    .any(|(min, max)| {
+                        let c = cell.map(|v| v as f32 + 0.5);
+                        (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i])
+                    });
                 if cell_id != Some("minecraft:air") {
                     // Seal confirmed; keep the cell so the bend guard
                     // keeps steering around the plug instead of mining
@@ -143,23 +160,38 @@ impl Gear {
         // into the waiting swarm every thirty seconds of quiet: the
         // hide becomes a covered burrow toward wood (then food) and
         // only ends when it nears the goal, eats, or heals.
-        let starving = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3
-        });
+        let starving = player
+            .facts
+            .hunger()
+            .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
         let carried_food = count(player, super::super::health::safe_food) > 0;
         let hurt = self.health_fraction.is_some_and(|h| h <= 0.6);
         let burrowing = self.hide.is_some() && starving && !carried_food && hurt;
+        // Hurt and still able to regenerate (hunger near full): stay
+        // under cover until healed instead of climbing out at a third
+        // health into whatever waited at the shaft mouth. The quiet
+        // timer only proves the swarm lost sight, not that it left.
+        // Regen-capable hurt holds until healed; critical hurt that
+        // cannot regenerate (hunger too low) holds only three quiet
+        // minutes for the swarm to wander off, then must break for
+        // food or wood rather than wait in the shaft forever.
+        let healing_hold =
+            self.health_recovery
+                && (player.facts.hunger().is_some_and(|h| {
+                    u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
+                }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
+                    && now.saturating_sub(self.hide_threat_at) < Duration::from_secs(180)));
         // Quiet for half a minute: the swarm has moved on, so leave the
         // shaft and let terrain recovery climb back to the surface.
         if self.hide.is_some()
             && !threatened
             && !burrowing
+            && !healing_hold
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
         {
             self.hide = None;
-            self.events.push(
-                serde_json::json!({"kind":"hide_ended", "reason":"quiet", "position":feet}),
-            );
+            self.events
+                .push(serde_json::json!({"kind":"hide_ended", "reason":"quiet", "position":feet}));
             return false;
         }
         let has_supplies_to_protect = count(player, super::super::log) > 0
@@ -168,16 +200,68 @@ impl Gear {
         // Hiding used to require supplies worth protecting, so a fresh
         // respawn with empty hands never dug in and died in the open.
         // Being hurt or trapped low in the pit is reason enough.
-        let hurt_or_trapped =
-            feet[1] < 55. || self.health_fraction.is_some_and(|h| h <= 0.8);
+        let hurt_or_trapped = feet[1] < 55. || self.health_fraction.is_some_and(|h| h <= 0.8);
         // A working climb normally outranks a shaft, but at critical
         // health one more arrow or bite ends the life before the climb
         // can: immediate cover wins, then the climb resumes when quiet.
         let critical = self.health_fraction.is_some_and(|h| h <= 0.25);
+        // Bare-handed on stone, a shaft takes longer than the swarm
+        // needs to arrive: three crater respawns died mid-dig on the
+        // stone floor. With no pickaxe and no soft soil in any
+        // heading, sprinting for the rim is the better cover.
+        let base = feet.map(|v| v.floor() as i32);
+        let slow_bare_handed = count(player, |id| id.ends_with("_pickaxe")) == 0
+            && ![(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
+                let front = [base[0] + x, base[2] + z];
+                terrain::identifier(stream, collisions, [front[0], base[1] - 1, front[1]])
+                    .is_some_and(soft_clearable)
+                    || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
+                        .is_some_and(soft_clearable)
+            });
+        // Right at its own doorstep a hide is the wrong cover: it dug
+        // a shaft below the entrance, surfaced under the mouth, and
+        // repeated that instead of climbing the last blocks inside.
+        // Within a short climb of the shelter centre, the refuge
+        // branches (entry dig, run-home) own the escape.
+        let at_home_doorstep = self.shelter.as_ref().is_some_and(|site| {
+            let center = site.center();
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 9.
+                && (feet[1] - center[1]).abs() <= 6.
+        });
         if threatened
             && self.hide.is_none()
+            && !at_home_doorstep
+            && !slow_bare_handed
+            // A fresh escape sprints first: starting a shaft while
+            // the mob is already closing means the first block is
+            // still being mined when it arrives. Four seconds of
+            // running buys the distance a dig-in needs, and a threat
+            // that persists past it gets the shaft as before.
+            && (critical
+                || self
+                    .escape_since
+                    .is_none_or(|s| now.saturating_sub(s) >= Duration::from_secs(4)))
+            // No shaft within moments of a landed hit either: one
+            // zombie ground a fleeing bot down over six seconds
+            // while it kept stopping to dig. Distance first.
+            && (critical
+                || self
+                    .hurt_at
+                    .is_none_or(|t| now.saturating_sub(t) >= Duration::from_millis(2500)))
             && (!self.recovery.climbing_recently(now) || critical)
-            && (has_supplies_to_protect || hurt_or_trapped || force)
+            // Unarmed counts as reason enough once a six-second
+            // sprint has not shaken the threat: digging in at once on
+            // open ground trenched slowly at walking pace and the
+            // follower landed free hits, while waiting for the first
+            // hits (health <= 0.8) let the crater swarm converge on a
+            // fresh respawn before it could run.
+            && (has_supplies_to_protect
+                || hurt_or_trapped
+                || force
+                || (count(player, sword) == 0
+                    && self
+                        .escape_since
+                        .is_some_and(|s| now.saturating_sub(s) >= Duration::from_secs(6))))
             // Armed bots fight at healthy HP; below six tenths the
             // survival gates forbid engagement anyway, and an armed bot
             // that cannot fight was left running through the night
@@ -191,12 +275,14 @@ impl Gear {
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
+            self.hide_at_floor = false;
             self.hide_bend_steps = 0;
             self.hide_bend_from = None;
             self.hide_last_cell = None;
             self.hide_seal_target = None;
             self.hide_seal_tries = 0;
             self.hide_sealed = false;
+            self.hide_shuffles = 0;
             self.hide_threat_at = now;
             self.events
                 .push(serde_json::json!({"kind":"hide_started", "position":feet}));
@@ -240,8 +326,8 @@ impl Gear {
             // carried sword is never ground down against stone.
             let home_inside = self.shelter.as_ref().is_some_and(|s| {
                 let c = s.center();
-                let near = (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 4.5
-                    && (feet[1] - c[1]).abs() <= 3.5;
+                let near =
+                    (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 4.5 && (feet[1] - c[1]).abs() <= 3.5;
                 s.contains(feet) || near
             });
             {
@@ -262,9 +348,7 @@ impl Gear {
                     self.pocket_tried.clear();
                     self.pocket_dir = None;
                     self.pocket_attempt_at = now;
-                } else if now.saturating_sub(self.pocket_attempt_at)
-                    > Duration::from_secs(20)
-                {
+                } else if now.saturating_sub(self.pocket_attempt_at) > Duration::from_secs(20) {
                     if let Some(d) = self.pocket_dir {
                         if !self.pocket_tried.contains(&d) {
                             self.pocket_tried.push(d);
@@ -344,11 +428,8 @@ impl Gear {
                         // Walk into the opening as it clears, as the
                         // dig-in steps do; without the goal the bot
                         // idled at the mouth until the next wedge.
-                        self.goal = Some([
-                            ahead[0] as f32 + 0.5,
-                            base[1] as f32,
-                            ahead[1] as f32 + 0.5,
-                        ]);
+                        self.goal =
+                            Some([ahead[0] as f32 + 0.5, base[1] as f32, ahead[1] as f32 + 0.5]);
                         self.pursue(
                             super::super::strategy::Objective::Escape,
                             "Tunnelling out of a stuck pocket",
@@ -360,91 +441,100 @@ impl Gear {
                 // Open air on every side with the ground far below: a
                 // high ledge. Drop diagonally, one mined front-below
                 // block at a time, toward the goal, as the dig-in does.
+                // Try every heading in goal order: the goal face may be
+                // an unmineable structure wall (stone bricks here) with
+                // a mineable block hidden below it, and aiming only at
+                // that face re-chose an unreachable cell forever.
                 let (ux, uz) = if (goal[0] - feet[0]).abs() >= (goal[2] - feet[2]).abs() {
                     ((goal[0] - feet[0]).signum() as i32, 0)
                 } else {
                     (0, (goal[2] - feet[2]).signum() as i32)
                 };
+                for (dx, dz) in dirs {
+                    if self.pocket_tried.contains(&(dx, dz)) {
+                        continue;
+                    }
+                    let front = [base[0] + dx, base[2] + dz];
+                    let below_front = [front[0], base[1] - 1, front[1]];
+                    // A solid block at feet or head height hides the block
+                    // below it from the mining ray, so this branch re-aimed
+                    // at an unreachable cell forever on a ledge. Clear the
+                    // obstructing front block first, as a staircase does.
+                    let front_blocked = [
+                        [front[0], base[1], front[1]],
+                        [front[0], base[1] + 1, front[1]],
+                    ]
+                    .into_iter()
+                    .find(|p| {
+                        terrain::identifier(stream, collisions, *p).is_some_and(|id| {
+                            clearable(id)
+                                || soft_clearable(id)
+                                || (super::super::log(id)
+                                    && !terrain::constructed_near(stream, collisions, *p, 2))
+                        })
+                    });
+                    if let Some(cell) = front_blocked {
+                        self.pocket_dir = Some((dx, dz));
+                        if !home_inside {
+                            close(player);
+                            select_tool(
+                                player,
+                                if terrain::identifier(stream, collisions, cell)
+                                    .is_some_and(soft_clearable)
+                                {
+                                    "_shovel"
+                                } else {
+                                    "_pickaxe"
+                                },
+                            );
+                            self.mine = Some(cell);
+                            self.goal = Some([
+                                front[0] as f32 + 0.5,
+                                base[1] as f32,
+                                front[1] as f32 + 0.5,
+                            ]);
+                            self.pursue(
+                                super::super::strategy::Objective::Escape,
+                                "Dropping off a stuck ledge toward the goal",
+                            );
+                            self.note("Dropping off a stuck ledge toward the goal");
+                            return true;
+                        }
+                    }
+                    if terrain::identifier(stream, collisions, below_front)
+                        .is_some_and(|id| clearable(id) || soft_clearable(id))
+                    {
+                        self.pocket_dir = Some((dx, dz));
+                        if !home_inside {
+                            close(player);
+                            select_tool(
+                                player,
+                                if terrain::identifier(stream, collisions, below_front)
+                                    .is_some_and(soft_clearable)
+                                {
+                                    "_shovel"
+                                } else {
+                                    "_pickaxe"
+                                },
+                            );
+                            self.mine = Some(below_front);
+                            self.goal = Some([
+                                front[0] as f32 + 0.5,
+                                base[1] as f32,
+                                front[1] as f32 + 0.5,
+                            ]);
+                            self.pursue(
+                                super::super::strategy::Objective::Escape,
+                                "Dropping off a stuck ledge toward the goal",
+                            );
+                            self.note("Dropping off a stuck ledge toward the goal");
+                            return true;
+                        }
+                    }
+                }
                 let front = [base[0] + ux, base[2] + uz];
                 let below_front = [front[0], base[1] - 1, front[1]];
-                // A solid block at feet or head height hides the block
-                // below it from the mining ray, so this branch re-aimed
-                // at an unreachable cell forever on a ledge. Clear the
-                // obstructing front block first, as a staircase does.
-                let front_blocked = [
-                    [front[0], base[1], front[1]],
-                    [front[0], base[1] + 1, front[1]],
-                ]
-                .into_iter()
-                .find(|p| {
-                    terrain::identifier(stream, collisions, *p).is_some_and(|id| {
-                        clearable(id)
-                            || soft_clearable(id)
-                            || (super::super::log(id)
-                                && !terrain::constructed_near(stream, collisions, *p, 2))
-                    })
-                });
-                if let Some(cell) = front_blocked {
-                    self.pocket_dir = Some((ux, uz));
-                    if !home_inside {
-                        close(player);
-                        select_tool(
-                            player,
-                            if terrain::identifier(stream, collisions, cell)
-                                .is_some_and(soft_clearable)
-                            {
-                                "_shovel"
-                            } else {
-                                "_pickaxe"
-                            },
-                        );
-                        self.mine = Some(cell);
-                        self.goal = Some([
-                            front[0] as f32 + 0.5,
-                            base[1] as f32,
-                            front[1] as f32 + 0.5,
-                        ]);
-                        self.pursue(
-                            super::super::strategy::Objective::Escape,
-                            "Dropping off a stuck ledge toward the goal",
-                        );
-                        self.note("Dropping off a stuck ledge toward the goal");
-                        return true;
-                    }
-                }
-                if terrain::identifier(stream, collisions, below_front)
-                    .is_some_and(|id| clearable(id) || soft_clearable(id))
-                {
-                    self.pocket_dir = Some((ux, uz));
-                    if !home_inside {
-                        close(player);
-                        select_tool(
-                            player,
-                            if terrain::identifier(stream, collisions, below_front)
-                                .is_some_and(soft_clearable)
-                            {
-                                "_shovel"
-                            } else {
-                                "_pickaxe"
-                            },
-                        );
-                        self.mine = Some(below_front);
-                        self.goal = Some([
-                            front[0] as f32 + 0.5,
-                            base[1] as f32,
-                            front[1] as f32 + 0.5,
-                        ]);
-                        self.pursue(
-                            super::super::strategy::Objective::Escape,
-                            "Dropping off a stuck ledge toward the goal",
-                        );
-                        self.note("Dropping off a stuck ledge toward the goal");
-                        return true;
-                    }
-                }
-                if terrain::identifier(stream, collisions, below_front)
-                    == Some("minecraft:air")
-                {
+                if terrain::identifier(stream, collisions, below_front) == Some("minecraft:air") {
                     // Pick the safest cardinal drop (prefer water or smallest drop <= 6, never lava).
                     let mut best_drop: Option<([i32; 2], i32)> = None;
                     for (dx, dz) in [(ux, uz), (uz, ux), (-uz, -ux), (-ux, -uz)] {
@@ -560,7 +650,17 @@ impl Gear {
             let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
             dirs.sort_by_key(|(x, z)| {
                 let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
-                std::cmp::Reverse((dot * 100.) as i32)
+                // Soft soil clears in a second by hand; stone takes
+                // most of a minute bare-handed and the swarm arrives
+                // first. A soft step in any heading beats a stone step
+                // toward the goal.
+                let front = [base[0] + x, base[2] + z];
+                let soft =
+                    terrain::identifier(stream, collisions, [front[0], base[1] - 1, front[1]])
+                        .is_some_and(soft_clearable)
+                        || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
+                            .is_some_and(soft_clearable);
+                std::cmp::Reverse((dot * 100.) as i32 + if soft { 150 } else { 0 })
             });
             let mut stepped = false;
             for (ux, uz) in dirs {
@@ -584,15 +684,10 @@ impl Gear {
                             | "minecraft:flowing_lava"
                     )
                 });
-                if below_stands
-                    && front_id.is_some_and(|id| clearable(id) || soft_clearable(id))
-                {
+                if below_stands && front_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
                     self.mine = Some(feet_cell);
-                    self.goal = Some([
-                        front[0] as f32 + 0.5,
-                        base[1] as f32,
-                        front[1] as f32 + 0.5,
-                    ]);
+                    self.goal =
+                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     stepped = true;
                     break;
                 }
@@ -609,11 +704,8 @@ impl Gear {
                     .is_some_and(|id| clearable(id) || soft_clearable(id))
                 {
                     self.mine = Some(head_cell);
-                    self.goal = Some([
-                        front[0] as f32 + 0.5,
-                        base[1] as f32,
-                        front[1] as f32 + 0.5,
-                    ]);
+                    self.goal =
+                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     stepped = true;
                     break;
                 }
@@ -621,12 +713,8 @@ impl Gear {
                 // on a steep slope; the drop into the finished notch
                 // stays within the no-damage fall range.
                 let supported_below = (1..=4).any(|dy| {
-                    terrain::identifier(
-                        stream,
-                        collisions,
-                        [front[0], base[1] - 1 - dy, front[1]],
-                    )
-                    .is_some_and(terrain::natural_solid)
+                    terrain::identifier(stream, collisions, [front[0], base[1] - 1 - dy, front[1]])
+                        .is_some_and(terrain::natural_solid)
                 });
                 if !supported_below {
                     continue;
@@ -637,43 +725,46 @@ impl Gear {
                 // stone, which ended every hide with no_step; fall back to
                 // the block names, which name fluids directly.
                 let dry = dry_cut(&world, below_front)
-                    || [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]]
-                        .iter()
-                        .all(|d| {
-                            terrain::identifier(
-                                stream,
-                                collisions,
-                                [
-                                    below_front[0] + d[0],
-                                    below_front[1] + d[1],
-                                    below_front[2] + d[2],
-                                ],
+                    || [
+                        [0, 0, 0],
+                        [1, 0, 0],
+                        [-1, 0, 0],
+                        [0, 1, 0],
+                        [0, 0, 1],
+                        [0, 0, -1],
+                    ]
+                    .iter()
+                    .all(|d| {
+                        terrain::identifier(
+                            stream,
+                            collisions,
+                            [
+                                below_front[0] + d[0],
+                                below_front[1] + d[1],
+                                below_front[2] + d[2],
+                            ],
+                        )
+                        .is_some_and(|id| {
+                            !matches!(
+                                id,
+                                "minecraft:water"
+                                    | "minecraft:flowing_water"
+                                    | "minecraft:lava"
+                                    | "minecraft:flowing_lava"
                             )
-                            .is_some_and(|id| {
-                                !matches!(
-                                    id,
-                                    "minecraft:water"
-                                        | "minecraft:flowing_water"
-                                        | "minecraft:lava"
-                                        | "minecraft:flowing_lava"
-                                )
-                            })
-                        });
+                        })
+                    });
                 if dry
                     && terrain::identifier(stream, collisions, below_front)
                         .is_some_and(|id| clearable(id) || soft_clearable(id))
                 {
                     self.mine = Some(below_front);
-                    self.goal = Some([
-                        front[0] as f32 + 0.5,
-                        base[1] as f32,
-                        front[1] as f32 + 0.5,
-                    ]);
+                    self.goal =
+                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     stepped = true;
                     break;
                 }
-                if terrain::identifier(stream, collisions, below_front) == Some("minecraft:air")
-                {
+                if terrain::identifier(stream, collisions, below_front) == Some("minecraft:air") {
                     self.goal = Some([
                         front[0] as f32 + 0.5,
                         (base[1] - 1) as f32,
@@ -684,6 +775,55 @@ impl Gear {
                 }
             }
             if !stepped {
+                // No legal cut from this cell: on the crater floor
+                // the diggable soil is often one cell away, ringed
+                // by pond water or stone, and ending the hide here
+                // left the bot standing in the open while the swarm
+                // closed. Walk one cell onto diggable soil and let
+                // the step search retry from there; only a hide
+                // that keeps failing gives up as before.
+                if self.hide_shuffles < 6 {
+                    let soil = dirs.iter().find(|&&(ux, uz)| {
+                        let front = [base[0] + ux, base[2] + uz];
+                        let body_clear = [0, 1].iter().all(|dy| {
+                            matches!(
+                                terrain::identifier(
+                                    stream,
+                                    collisions,
+                                    [front[0], base[1] + dy, front[1]],
+                                ),
+                                Some(
+                                    "minecraft:air"
+                                        | "minecraft:short_grass"
+                                        | "minecraft:tallgrass"
+                                        | "minecraft:fern"
+                                        | "minecraft:snow_layer"
+                                )
+                            )
+                        });
+                        body_clear
+                            && terrain::identifier(
+                                stream,
+                                collisions,
+                                [front[0], base[1] - 1, front[1]],
+                            )
+                            .is_some_and(soft_clearable)
+                    });
+                    if let Some(&(ux, uz)) = soil {
+                        self.hide_shuffles = self.hide_shuffles.saturating_add(1);
+                        self.goal = Some([
+                            (base[0] + ux) as f32 + 0.5,
+                            base[1] as f32,
+                            (base[2] + uz) as f32 + 0.5,
+                        ]);
+                        self.pursue(
+                            super::super::strategy::Objective::Escape,
+                            "Seeking diggable ground to dig in",
+                        );
+                        self.note("Seeking diggable ground to dig in");
+                        return true;
+                    }
+                }
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -744,10 +884,7 @@ impl Gear {
             // reaching the target must not hold a starving bot under
             // ground forever: once the surface is quiet, end the hide
             // where it is and let terrain recovery walk the rest.
-            if burrowing
-                && !threatened
-                && self.hide_bend_steps >= bend_budget
-            {
+            if burrowing && !threatened && self.hide_bend_steps >= bend_budget {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -759,8 +896,7 @@ impl Gear {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 dirs.sort_by_key(|(x, z)| {
-                    let dot =
-                        *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
+                    let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
                     std::cmp::Reverse((dot * 100.) as i32)
                 });
                 for (ux, uz) in dirs {
@@ -792,9 +928,7 @@ impl Gear {
                             )
                         )
                     };
-                    let blocked = if feet_id
-                        .is_some_and(|id| clearable(id) || soft_clearable(id))
-                    {
+                    let blocked = if feet_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
                         Some(feet_cell)
                     } else if passable(feet_id)
                         && head_id.is_some_and(|id| clearable(id) || soft_clearable(id))
@@ -808,11 +942,8 @@ impl Gear {
                     } else if !passable(feet_id) || !passable(head_id) {
                         continue;
                     }
-                    self.goal = Some([
-                        front[0] as f32 + 0.5,
-                        base[1] as f32,
-                        front[1] as f32 + 0.5,
-                    ]);
+                    self.goal =
+                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     bent = true;
                     break;
                 }
@@ -840,9 +971,9 @@ impl Gear {
                 // moving, holding here cannot help: end the hide and let
                 // the stuck-pocket breakout above take over.
                 if !threatened
-                    && self
-                        .still
-                        .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(45))
+                    && self.still.is_some_and(|(_, since)| {
+                        now.saturating_sub(since) >= Duration::from_secs(45)
+                    })
                 {
                     self.hide = None;
                     self.hide_retry_at = now + Duration::from_secs(10);
@@ -903,17 +1034,24 @@ impl Gear {
             stream.current_dimension(),
         );
         let lava_free = |p: [i32; 3]| {
-            [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]]
-                .into_iter()
-                .all(|d| {
-                    world
-                        .block_physics([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
-                        .is_ok_and(|s| {
-                            s.layers
-                                .iter()
-                                .all(|l| !l.flags.contains(sim::BlockPhysicsFlags::LAVA))
-                        })
-                })
+            [
+                [0, 0, 0],
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+                [0, 1, 0],
+            ]
+            .into_iter()
+            .all(|d| {
+                world
+                    .block_physics([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+                    .is_ok_and(|s| {
+                        s.layers
+                            .iter()
+                            .all(|l| !l.flags.contains(sim::BlockPhysicsFlags::LAVA))
+                    })
+            })
         };
         let mut candidates = vec![
             [base[0], base[1] + 2, base[2]],
@@ -955,8 +1093,12 @@ impl Gear {
         let Some(cell) = target else {
             return false;
         };
-        let is_soil = terrain::identifier(stream, collisions, cell)
-            .is_some_and(|id| id.contains("dirt") || id.contains("grass") || id.contains("sand") || id.contains("gravel"));
+        let is_soil = terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+            id.contains("dirt")
+                || id.contains("grass")
+                || id.contains("sand")
+                || id.contains("gravel")
+        });
         select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
         self.mine = Some(cell);
         self.mine_exact = true;

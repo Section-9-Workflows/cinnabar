@@ -1,0 +1,1146 @@
+//! Manders brain link: durable spool-first capture plus outbound WebSocket
+//! decision and segment-upload session.
+//!
+//! Every observation, outcome, sites snapshot, and received decision is written
+//! to the bounded local spool FIRST; live WebSocket sends for decisions stay
+//! best-effort so a dead or slow link never stalls the game loop. Sealed 512 KiB
+//! segments are uploaded separately via `spool-v1` and deleted locally ONLY after
+//! the brain confirms durable cloud archive acknowledgement with matching SHA-256.
+
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use flate2::{write::GzEncoder, Compression};
+use sha2::{Digest, Sha256};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::client_tls_with_config;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Connector, Message, WebSocket};
+
+use crate::storage::StorageManager;
+
+const PROTOCOL_VERSION: u32 = 1;
+const SITES_CHECKPOINT_INTERVAL: u32 = 300;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Previous observation, kept so the link can label outcomes
+/// (deaths, gains, shelter transitions) without the game loop
+/// having to know the brain exists.
+#[derive(Default)]
+struct PrevObs {
+    alive: bool,
+    inventory: std::collections::BTreeMap<String, u64>,
+    campaign_summary: String,
+    monument_placed: u64,
+    shelter_closed: bool,
+}
+
+pub struct MandersLink {
+    out: Option<SyncSender<String>>,
+    storage: Arc<StorageManager>,
+    shutdown: Arc<AtomicBool>,
+    done_rx: Option<Receiver<()>>,
+    /// Last decision text from the brain, for status reporting.
+    pub last_decision: Arc<Mutex<Option<String>>>,
+    last_sent: Option<Instant>,
+    session: String,
+    prev: Option<PrevObs>,
+    last_sites_sha: Option<String>,
+    last_sites_id: Option<String>,
+    sites_seq: u64,
+    obs_since_sites_snap: u32,
+}
+
+fn load_config() -> Option<(String, String)> {
+    if let Ok(url) = std::env::var("MANDERS_URL") {
+        if !url.trim().is_empty() {
+            return Some((url, std::env::var("MANDERS_TOKEN").unwrap_or_default()));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(exe.parent()?.join("manders.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((
+        value.get("url")?.as_str()?.to_string(),
+        value
+            .get("token")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    ))
+}
+
+fn client_build_id() -> &'static str {
+    option_env!("POULYGON_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+impl MandersLink {
+    pub fn from_env(storage: Arc<StorageManager>) -> Self {
+        let session = format!(
+            "client-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let Some((url, token)) = load_config() else {
+            return Self {
+                out: None,
+                storage,
+                shutdown,
+                done_rx: None,
+                last_decision: Arc::new(Mutex::new(None)),
+                last_sent: None,
+                session,
+                prev: None,
+                last_sites_sha: None,
+                last_sites_id: None,
+                sites_seq: 0,
+                obs_since_sites_snap: 0,
+            };
+        };
+        let (sender, receiver) = sync_channel::<String>(64);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let decisions = Arc::new(Mutex::new(None));
+        let thread_decisions = Arc::clone(&decisions);
+        let thread_session = session.clone();
+        let thread_storage = Arc::clone(&storage);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let spawned = std::thread::Builder::new()
+            .name("manders-link".into())
+            .spawn(move || {
+                struct DoneSignal(mpsc::Sender<()>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _signal = DoneSignal(done_tx);
+                run_link(
+                    url,
+                    token,
+                    thread_session,
+                    receiver,
+                    thread_decisions,
+                    thread_storage,
+                    thread_shutdown,
+                );
+            })
+            .is_ok();
+        Self {
+            out: Some(sender),
+            storage,
+            shutdown,
+            done_rx: spawned.then_some(done_rx),
+            last_decision: decisions,
+            last_sent: None,
+            session,
+            prev: None,
+            last_sites_sha: None,
+            last_sites_id: None,
+            sites_seq: 0,
+            obs_since_sites_snap: 0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.out.is_some()
+    }
+
+    fn send_live_best_effort(&self, message: &serde_json::Value) {
+        if let Some(out) = &self.out {
+            let _ = out.try_send(message.to_string());
+        }
+    }
+
+    fn record_and_send(&self, mut message: serde_json::Value) -> bool {
+        match self.storage.append_json("observations", message.clone()) {
+            Ok(seq) => {
+                if let Some(obj) = message.as_object_mut() {
+                    obj.insert("seq".into(), serde_json::json!(seq));
+                    obj.insert(
+                        "install_id".into(),
+                        serde_json::json!(self.storage.install_id()),
+                    );
+                    obj.insert("epoch".into(), serde_json::json!(self.storage.epoch()));
+                }
+                self.send_live_best_effort(&message);
+                true
+            }
+            Err(err) => {
+                self.storage
+                    .trigger_stop(&format!("observation spool failed: {err}"));
+                false
+            }
+        }
+    }
+
+    fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
+        self.record_and_send(serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "kind": "outcome",
+            "session": self.session,
+            "t": t,
+            "detail": {"label": label, "data": detail},
+        }))
+    }
+
+    /// Capture observation + derived outcomes durably into local spool FIRST,
+    /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
+    /// map bulk with lossless `sites_snapshot` change/checkpoint events.
+    pub fn observe(&mut self, mut observation: serde_json::Value) {
+        if self.out.is_none() {
+            return;
+        }
+        if self
+            .last_sent
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_sent = Some(Instant::now());
+        let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
+
+        // Lossless sites change-event + periodic checkpoint compaction.
+        // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
+        if let Some(sites) = observation.get("sites").cloned() {
+            if sites.is_object() {
+                let canonical = serde_json::to_vec(&sites).unwrap_or_default();
+                let mut h = Sha256::new();
+                h.update(&canonical);
+                let sha = format!("{:x}", h.finalize());
+                self.obs_since_sites_snap = self.obs_since_sites_snap.saturating_add(1);
+                let need_snap = self.last_sites_sha.as_deref() != Some(sha.as_str())
+                    || self.obs_since_sites_snap >= SITES_CHECKPOINT_INTERVAL
+                    || self.last_sites_id.is_none();
+                if need_snap {
+                    self.sites_seq = self.sites_seq.saturating_add(1);
+                    let sites_id = format!("{}:s{}", self.storage.epoch(), self.sites_seq);
+                    let snap_msg = serde_json::json!({
+                        "v": PROTOCOL_VERSION,
+                        "kind": "sites_snapshot",
+                        "session": self.session,
+                        "t": t,
+                        "sites_id": sites_id,
+                        "sites": sites,
+                    });
+                    if !self.record_and_send(snap_msg) {
+                        return;
+                    }
+                    self.last_sites_sha = Some(sha);
+                    self.last_sites_id = Some(sites_id);
+                    self.obs_since_sites_snap = 0;
+                }
+                let compact_sites = serde_json::json!({
+                    "spawn": sites.get("spawn").cloned().unwrap_or(serde_json::Value::Null),
+                    "home": sites.get("home").cloned().unwrap_or(serde_json::Value::Null),
+                    "exit": sites.get("exit").cloned().unwrap_or(serde_json::Value::Null),
+                    "_sites_id": self.last_sites_id,
+                });
+                observation["sites"] = compact_sites;
+            }
+        }
+
+        let current = PrevObs {
+            alive: observation
+                .get("alive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            inventory: observation
+                .get("inventory")
+                .and_then(|v| v.as_object())
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|(id, n)| (id.clone(), n.as_u64().unwrap_or(0)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            campaign_summary: observation
+                .get("campaign")
+                .and_then(|c| c.get("summary"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            monument_placed: observation
+                .get("campaign")
+                .and_then(|c| c.get("monument_placed"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            shelter_closed: observation
+                .get("shelter_closed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        };
+        if let Some(prev) = &self.prev {
+            if prev.alive && !current.alive && !self.outcome(t, "death", serde_json::json!({})) {
+                return;
+            }
+            if !prev.alive && current.alive && !self.outcome(t, "respawned", serde_json::json!({}))
+            {
+                return;
+            }
+            if prev.alive && current.alive {
+                let gained: Vec<(&String, u64)> = current
+                    .inventory
+                    .iter()
+                    .filter_map(|(id, n)| {
+                        let was = prev.inventory.get(id).copied().unwrap_or(0);
+                        (*n > was).then_some((id, n - was))
+                    })
+                    .collect();
+                if !gained.is_empty() {
+                    let items: serde_json::Map<String, serde_json::Value> = gained
+                        .iter()
+                        .map(|(id, n)| (id.to_string(), serde_json::json!(n)))
+                        .collect();
+                    if !self.outcome(t, "items_gained", serde_json::Value::Object(items)) {
+                        return;
+                    }
+                    if gained.iter().any(|(id, _)| id.ends_with("_sword"))
+                        && !self.outcome(t, "weapon_gained", serde_json::json!({}))
+                    {
+                        return;
+                    }
+                    if gained.iter().any(|(id, _)| id.ends_with("_pickaxe"))
+                        && !self.outcome(t, "tool_gained", serde_json::json!({}))
+                    {
+                        return;
+                    }
+                }
+            }
+            if !prev.shelter_closed
+                && current.shelter_closed
+                && !self.outcome(t, "shelter_closed", serde_json::json!({}))
+            {
+                return;
+            }
+            if prev.shelter_closed
+                && !current.shelter_closed
+                && !self.outcome(t, "shelter_left", serde_json::json!({}))
+            {
+                return;
+            }
+            if current.campaign_summary != prev.campaign_summary
+                && !current.campaign_summary.is_empty()
+                && !self.outcome(
+                    t,
+                    "campaign_changed",
+                    serde_json::json!({"summary": current.campaign_summary}),
+                )
+            {
+                return;
+            }
+            if current.monument_placed > prev.monument_placed
+                && !self.outcome(
+                    t,
+                    "monument_placed",
+                    serde_json::json!({"placed": current.monument_placed}),
+                )
+            {
+                return;
+            }
+        }
+        let mut message = observation;
+        message["v"] = serde_json::json!(PROTOCOL_VERSION);
+        message["kind"] = serde_json::json!("observation");
+        message["session"] = serde_json::json!(self.session);
+        // Update `prev` ONLY after durable spool capture succeeds so transitions
+        // are never lost if a write fails.
+        if self.record_and_send(message) {
+            self.prev = Some(current);
+        }
+    }
+
+    /// Latest brain decision as (candidate, mode, expires_in_ms),
+    /// parsed fresh each call. The caller applies drive-mode
+    /// decisions only to candidates it offered.
+    pub fn decision(&self) -> Option<(String, String, u64)> {
+        let text = self.last_decision.lock().ok()?.clone()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some((
+            value.get("candidate")?.as_str()?.to_string(),
+            value
+                .get("mode")
+                .and_then(|m| m.as_str())
+                .unwrap_or("shadow")
+                .to_string(),
+            value
+                .get("expires_in_ms")
+                .and_then(|e| e.as_u64())
+                .unwrap_or(1500),
+        ))
+    }
+}
+
+fn log_link_event(storage: &StorageManager, last_msg: &mut Option<(String, u64)>, message: &str) {
+    if let Some((prev, count)) = last_msg {
+        if prev == message {
+            *count += 1;
+            if *count % 20 != 0 {
+                return;
+            }
+            let _ = storage.append_log_line(
+                "link_log",
+                &format!("{message} (repeated {} times)", *count),
+            );
+            return;
+        }
+    }
+    *last_msg = Some((message.to_owned(), 1));
+    let _ = storage.append_log_line("link_log", message);
+}
+
+fn encode_segment_message(
+    session: &str,
+    seg: &crate::storage::ReadySegment,
+) -> Result<String, String> {
+    let raw =
+        std::fs::read(&seg.path).map_err(|e| format!("read segment {}: {e}", seg.segment_id))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw)
+        .map_err(|e| format!("gzip segment {}: {e}", seg.segment_id))?;
+    let gz = encoder
+        .finish()
+        .map_err(|e| format!("finish gzip {}: {e}", seg.segment_id))?;
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(&gz);
+    Ok(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "kind": "segment",
+        "session": session,
+        "segment_id": seg.segment_id,
+        "install_id": seg.install_id,
+        "epoch": seg.epoch,
+        "stream": seg.stream,
+        "first_seq": seg.first_seq,
+        "last_seq": seg.last_seq,
+        "record_count": seg.record_count,
+        "raw_sha256": seg.raw_sha256,
+        "encoding": "gzip+base64",
+        "data": data_b64,
+    })
+    .to_string())
+}
+
+impl Drop for MandersLink {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.out.take());
+        // Review 10 #1 + Review 11 #1/#2: bound link shutdown wait inside the shared 15 s
+        // shutdown deadline (capped at 3 s) and record incomplete producer status on timeout.
+        if let Some(rx) = self.done_rx.take() {
+            let wait = self
+                .storage
+                .shutdown_remaining_capped(Duration::from_secs(3));
+            if matches!(rx.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout)) {
+                self.storage
+                    .record_producer_incomplete("manders_link_timeout");
+            }
+        }
+    }
+}
+
+fn run_link(
+    url: String,
+    token: String,
+    session: String,
+    receiver: Receiver<String>,
+    decisions: Arc<Mutex<Option<String>>>,
+    storage: Arc<StorageManager>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut last_log = None;
+    while !shutdown.load(Ordering::Acquire) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session_loop(
+                &url,
+                &token,
+                &session,
+                &receiver,
+                &decisions,
+                &storage,
+                &shutdown,
+                &mut last_log,
+            )
+        }));
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match result {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => {
+                log_link_event(&storage, &mut last_log, &format!("session ended: {error}"));
+            }
+            Err(_) => {
+                log_link_event(&storage, &mut last_log, "link panicked");
+            }
+        }
+        storage.seal_due_nonblocking();
+        for _ in 0..25 {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn connect(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let request = url
+        .into_client_request()
+        .map_err(|e| format!("bad MANDERS_URL: {e}"))?;
+    let uri = request.uri().clone();
+    let host = uri.host().ok_or("MANDERS_URL has no host")?.to_string();
+    let secure = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    // S5: use generous timeout during TLS + WebSocket handshake; tighten to 250ms only afterwards.
+    stream
+        .set_read_timeout(Some(CONNECT_TIMEOUT))
+        .map_err(|e| format!("set handshake read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(IO_WRITE_TIMEOUT))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    let connector = if secure {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Some(Connector::Rustls(Arc::new(config)))
+    } else {
+        None
+    };
+    let (mut socket, _response) =
+        client_tls_with_config(request, stream, Some(WebSocketConfig::default()), connector)
+            .map_err(|e| format!("websocket handshake: {e}"))?;
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(s) => {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        MaybeTlsStream::Rustls(s) => {
+            let _ = s
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        _ => {}
+    }
+    Ok(socket)
+}
+
+fn send_hello(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    token: &str,
+    session: &str,
+) -> Result<(), String> {
+    let hello = serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "kind": "hello",
+        "session": session,
+        "token": token,
+        "client_build": client_build_id(),
+        "rule_version": "static-v1",
+        "model_hint": null,
+        "capabilities": ["arm_first", "relocate", "return_home", "enter_shelter",
+            "hide", "hunt", "eat", "fight", "flee", "wait", "work", "spool-v1"],
+    });
+    socket
+        .send(Message::text(hello.to_string()))
+        .map_err(|e| format!("send hello: {e}"))?;
+    Ok(())
+}
+
+fn session_loop(
+    url: &str,
+    token: &str,
+    session: &str,
+    receiver: &Receiver<String>,
+    decisions: &Arc<Mutex<Option<String>>>,
+    storage: &Arc<StorageManager>,
+    shutdown: &Arc<AtomicBool>,
+    last_log: &mut Option<(String, u64)>,
+) -> Result<(), String> {
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut socket = connect(url)?;
+    // Review 10 #1: recheck shutdown immediately after connect() so a late-returning
+    // DNS/TCP/TLS attempt writes nothing after the main thread has moved on to final seal.
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    send_hello(&mut socket, token, session)?;
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    log_link_event(storage, last_log, &format!("connected to {url}"));
+
+    let mut last_heartbeat = Instant::now();
+    let mut last_seal_check = Instant::now();
+    let mut spool_v1 = false;
+    let mut in_flight_seg: Option<(String, Instant)> = None;
+    let mut upload_backoff_until = Instant::now();
+    let mut upload_backoff_secs = 2u64;
+
+    while !shutdown.load(Ordering::Acquire) {
+        loop {
+            match receiver.try_recv() {
+                Ok(text) => {
+                    socket
+                        .send(Message::text(text))
+                        .map_err(|e| format!("send live: {e}"))?;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if last_seal_check.elapsed() >= Duration::from_secs(5) {
+            last_seal_check = Instant::now();
+            storage.seal_due_nonblocking();
+            // Continuous console/supervisor capture on the existing 5 s tick
+            // (no new scheduler): tail active logs and import rotated logs
+            // into launch_logs; sealed segments upload below as usual.
+            if spool_v1 {
+                if let Err(err) =
+                    storage.poll_launch_log_tails(crate::storage::TAIL_POLL_MAX_BYTES, false)
+                {
+                    log_link_event(storage, last_log, &format!("launch log tail failed: {err}"));
+                }
+                if let Err(err) = import_survival_logs(storage, 1) {
+                    log_link_event(
+                        storage,
+                        last_log,
+                        &format!("launch log import failed: {err}"),
+                    );
+                }
+                let _ = storage.reap_acknowledged_launch_logs();
+            }
+        }
+        // Upload one sealed segment at a time when server supports spool-v1.
+        if spool_v1 && in_flight_seg.is_none() && Instant::now() >= upload_backoff_until {
+            if let Some(seg) = storage.list_ready_segments().into_iter().next() {
+                let payload = encode_segment_message(session, &seg)?;
+                socket
+                    .send(Message::text(payload))
+                    .map_err(|e| format!("send segment {}: {e}", seg.segment_id))?;
+                in_flight_seg = Some((seg.segment_id, Instant::now()));
+            }
+        }
+        if let Some((ref sid, sent_at)) = in_flight_seg {
+            if sent_at.elapsed() >= Duration::from_secs(45) {
+                return Err(format!("segment ack timeout for {sid}"));
+            }
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(20) {
+            last_heartbeat = Instant::now();
+            let heartbeat = serde_json::json!({
+                "v": PROTOCOL_VERSION, "kind": "heartbeat", "session": session,
+            });
+            socket
+                .send(Message::text(heartbeat.to_string()))
+                .map_err(|e| format!("send heartbeat: {e}"))?;
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let text: &str = &text;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                    match value.get("kind").and_then(|k| k.as_str()) {
+                        Some("welcome") => {
+                            spool_v1 = value
+                                .get("capabilities")
+                                .and_then(|c| c.as_array())
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|v| v.as_str() == Some("spool-v1"))
+                                });
+                        }
+                        Some("decision") => {
+                            if shutdown.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let _ = storage.append_json("decisions", value.clone());
+                            if let Ok(mut slot) = decisions.lock() {
+                                *slot = Some(text.to_string());
+                            }
+                        }
+                        Some("segment_ack") => {
+                            let sid = value
+                                .get("segment_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let status = value
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let ack_sha = value
+                                .get("sha256")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if in_flight_seg.as_ref().is_some_and(|(cur, _)| cur == sid) {
+                                in_flight_seg = None;
+                            }
+                            if status == "archived" {
+                                match storage.acknowledge_segment(sid, ack_sha) {
+                                    Ok(true) => {
+                                        upload_backoff_secs = 2;
+                                    }
+                                    Ok(false) => {
+                                        log_link_event(
+                                            storage,
+                                            last_log,
+                                            &format!("ack hash mismatch ignored for {sid}"),
+                                        );
+                                        upload_backoff_until = Instant::now()
+                                            + Duration::from_secs(upload_backoff_secs);
+                                        upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                    }
+                                    Err(err) => {
+                                        log_link_event(
+                                            storage,
+                                            last_log,
+                                            &format!("ack delete failed for {sid}: {err}"),
+                                        );
+                                        upload_backoff_until = Instant::now()
+                                            + Duration::from_secs(upload_backoff_secs);
+                                        upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                    }
+                                }
+                            } else if status == "rejected" || status == "conflict" {
+                                let reason = value
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(status);
+                                let _ = storage.quarantine_segment(sid, reason);
+                                log_link_event(
+                                    storage,
+                                    last_log,
+                                    &format!("segment {sid} quarantined ({status}: {reason})"),
+                                );
+                                upload_backoff_secs = 2;
+                            } else {
+                                log_link_event(
+                                    storage,
+                                    last_log,
+                                    &format!("segment {sid} not archived ({status}); retrying"),
+                                );
+                                upload_backoff_until =
+                                    Instant::now() + Duration::from_secs(upload_backoff_secs);
+                                upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Message::Close(_)) => return Err("brain closed the session".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(format!("read: {error}")),
+        }
+        let _ = socket.flush();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn upload_one_segment(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    session: &str,
+    storage: &Arc<StorageManager>,
+    seg: &crate::storage::ReadySegment,
+) -> anyhow::Result<bool> {
+    let payload = encode_segment_message(session, seg).map_err(anyhow::Error::msg)?;
+    socket
+        .send(Message::text(payload))
+        .map_err(|e| anyhow::anyhow!("send segment {}: {e}", seg.segment_id))?;
+    let _ = socket.flush();
+    let ack_deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < ack_deadline {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if value.get("kind").and_then(|k| k.as_str()) == Some("segment_ack")
+                        && value.get("segment_id").and_then(|v| v.as_str())
+                            == Some(seg.segment_id.as_str())
+                    {
+                        let status = value
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let sha = value
+                            .get("sha256")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if status == "archived"
+                            && storage.acknowledge_segment(&seg.segment_id, sha)?
+                        {
+                            return Ok(true);
+                        }
+                        if status == "rejected" || status == "conflict" {
+                            let reason = value
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(status);
+                            let _ = storage.quarantine_segment(&seg.segment_id, reason);
+                            return Ok(false);
+                        }
+                        anyhow::bail!("Segment {} returned status={status}", seg.segment_id);
+                    }
+                }
+            }
+            Ok(Message::Close(_)) => anyhow::bail!("Brain closed during segment upload"),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => anyhow::bail!("Read ack failed: {e}"),
+        }
+    }
+    anyhow::bail!("Timed out waiting for ack on {}", seg.segment_id)
+}
+
+/// Import up to `max_files` rotated `survival-logs` files into the spool,
+/// skipping any prefix already sealed by active-log tailing. Persists the
+/// import manifest; never deletes a source (deletion needs brain acks).
+/// Returns how many files were newly imported (link-only retries of an
+/// already-imported file do not count). A record whose link is missing or
+/// fails keeps its raw evidence (sha256, length, mtime) in the manifest
+/// with `link_state: "unresolved"` and does not consume the per-pass
+/// limit, so later files still import in the same pass.
+fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyhow::Result<usize> {
+    let mut imports = storage.load_launch_log_imports();
+    let mut done = 0usize;
+    let mut imported = 0usize;
+    for path in storage.list_survival_logs() {
+        if done >= max_files {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        // Cheap skip: same name, length and mtime already imported.
+        let Some((file_len, mtime)) = crate::storage::StorageManager::launch_log_file_stat(&path)
+        else {
+            continue;
+        };
+        if let Some(rec) = imports.get(&name).cloned() {
+            if rec.file_len == file_len
+                && rec.file_len > 0
+                && (rec.file_mtime_secs - mtime).abs() < 0.001
+            {
+                if rec.link_emitted {
+                    continue;
+                }
+                // Only the link record is missing: retry it alone from the
+                // stored hash, without re-importing the file's lines. A
+                // legacy record may carry no source_id: compute it from
+                // the file instead of leaving the link permanently stuck.
+                let mut rec = rec;
+                if rec.source_id.is_empty() {
+                    rec.source_id = storage.launch_log_source_id(&path, &name);
+                }
+                let linked = if rec.source_id.is_empty() {
+                    false
+                } else {
+                    match storage.import_source_link(
+                        &rec.source_id,
+                        &name,
+                        rec.file_len,
+                        &rec.sha256,
+                    ) {
+                        Ok(link_segs) => {
+                            rec.segments.extend(link_segs);
+                            rec.link_emitted = true;
+                            rec.link_state = "emitted".to_owned();
+                            true
+                        }
+                        Err(err) => {
+                            rec.link_state = "unresolved".to_owned();
+                            let _ = storage.append_log_line(
+                                "link_log",
+                                &format!("launch log source link retry failed for {name}: {err}"),
+                            );
+                            false
+                        }
+                    }
+                };
+                if !linked && rec.link_state.is_empty() {
+                    rec.link_state = "unresolved".to_owned();
+                }
+                imports.insert(name, rec);
+                storage.save_launch_log_imports(&imports)?;
+                // A failed or uncomputable link is retained above as raw
+                // evidence with an explicit unresolved state, but it must
+                // not consume this pass's limit: later files still import.
+                if linked {
+                    done += 1;
+                }
+                continue;
+            }
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        let file_sha = format!("{:x}", h.finalize());
+        if let Some(rec) = imports.get(&name).cloned() {
+            if rec.sha256 == file_sha {
+                if rec.link_emitted {
+                    continue;
+                }
+                // Same content under a new mtime: refresh the stat fields
+                // and retry the missing link alone.
+                let mut rec = rec;
+                rec.file_len = bytes.len() as u64;
+                rec.file_mtime_secs = mtime;
+                if rec.source_id.is_empty() {
+                    rec.source_id = storage.launch_log_source_id(&path, &name);
+                }
+                let linked = if rec.source_id.is_empty() {
+                    false
+                } else {
+                    match storage.import_source_link(
+                        &rec.source_id,
+                        &name,
+                        rec.file_len,
+                        &rec.sha256,
+                    ) {
+                        Ok(link_segs) => {
+                            rec.segments.extend(link_segs);
+                            rec.link_emitted = true;
+                            rec.link_state = "emitted".to_owned();
+                            true
+                        }
+                        Err(err) => {
+                            rec.link_state = "unresolved".to_owned();
+                            let _ = storage.append_log_line(
+                                "link_log",
+                                &format!("launch log source link retry failed for {name}: {err}"),
+                            );
+                            false
+                        }
+                    }
+                };
+                if !linked && rec.link_state.is_empty() {
+                    rec.link_state = "unresolved".to_owned();
+                }
+                imports.insert(name, rec);
+                storage.save_launch_log_imports(&imports)?;
+                if linked {
+                    done += 1;
+                }
+                continue;
+            }
+        }
+        let rec = if let Some((covered_end, prior_segs, prior_archived, prior_source)) =
+            storage.tail_coverage_for_rotated(&path)
+        {
+            let source_id = if prior_source.is_empty() {
+                storage.launch_log_source_id(&path, &name)
+            } else {
+                prior_source
+            };
+            let (range_segs, end) =
+                storage.import_launch_log_range(&path, &name, &source_id, covered_end)?;
+            if end != bytes.len() as u64 {
+                anyhow::bail!(
+                    "rotated log {name} coverage ends at {end}, file is {}",
+                    bytes.len()
+                );
+            }
+            let mut segs = prior_segs;
+            segs.extend(range_segs);
+            crate::storage::LaunchLogImportRecord {
+                sha256: file_sha,
+                segments: segs,
+                archived_segments: prior_archived,
+                source_id,
+                file_len: bytes.len() as u64,
+                file_mtime_secs: mtime,
+                link_emitted: false,
+                link_state: "unresolved".to_owned(),
+            }
+        } else {
+            let (sha, segs) = storage.import_one_launch_log(&path)?;
+            crate::storage::LaunchLogImportRecord {
+                source_id: storage.launch_log_source_id(&path, &name),
+                sha256: sha,
+                segments: segs,
+                archived_segments: std::collections::BTreeSet::new(),
+                file_len: bytes.len() as u64,
+                file_mtime_secs: mtime,
+                link_emitted: false,
+                link_state: "unresolved".to_owned(),
+            }
+        };
+        // Link the rotated filename to its generation before any future
+        // cleanup could run; v6 itself never deletes the source. A failed
+        // link stays `unresolved` with the evidence above; the file itself
+        // was imported, so it counts, and its link is retried on a later
+        // pass without consuming that pass's limit.
+        let mut rec = rec;
+        if rec.source_id.is_empty() {
+            rec.source_id = storage.launch_log_source_id(&path, &name);
+        }
+        if !rec.source_id.is_empty() {
+            match storage.import_source_link(&rec.source_id, &name, rec.file_len, &rec.sha256) {
+                Ok(link_segs) => {
+                    rec.segments.extend(link_segs);
+                    rec.link_emitted = true;
+                    rec.link_state = "emitted".to_owned();
+                }
+                Err(err) => {
+                    rec.link_state = "unresolved".to_owned();
+                    let _ = storage.append_log_line(
+                        "link_log",
+                        &format!("launch log source link failed for {name}: {err}"),
+                    );
+                }
+            }
+        }
+        imports.insert(name, rec);
+        storage.save_launch_log_imports(&imports)?;
+        done += 1;
+        imported += 1;
+    }
+    Ok(imported)
+}
+
+/// Standalone upload-only drain used by `poulygon-realms upload-spool` during
+/// storage hold. Connects FIRST before importing any `survival-logs` file (C2),
+/// drains existing ready segments, then imports and uploads survival logs one
+/// file at a time with persistent import-manifest deduplication (C1/C2).
+pub fn upload_spool_once(
+    storage: &Arc<StorageManager>,
+    max_duration: Duration,
+) -> anyhow::Result<usize> {
+    let (url, token) =
+        load_config().ok_or_else(|| anyhow::anyhow!("Manders URL/token not configured"))?;
+    storage.seal_for_drain()?;
+
+    // C2: Connect and verify spool-v1 BEFORE importing any survival-logs file.
+    let session = format!("spool-drain-{}", storage.epoch());
+    let mut socket = connect(&url).map_err(anyhow::Error::msg)?;
+    send_hello(&mut socket, &token, &session).map_err(anyhow::Error::msg)?;
+
+    let deadline = Instant::now() + max_duration;
+    let mut spool_v1 = false;
+    while Instant::now() < deadline {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if value.get("kind").and_then(|k| k.as_str()) == Some("welcome") {
+                        spool_v1 = value
+                            .get("capabilities")
+                            .and_then(|c| c.as_array())
+                            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("spool-v1")));
+                        break;
+                    }
+                }
+            }
+            Ok(Message::Close(_)) => anyhow::bail!("Brain closed connection before welcome"),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => anyhow::bail!("Read welcome failed: {e}"),
+        }
+    }
+    if !spool_v1 {
+        anyhow::bail!("Brain does not advertise spool-v1; keeping local segments intact");
+    }
+    // Drain first: upload durable spool segments already on disk before
+    // importing anything new, so a cap/reserve hold can still make progress.
+    // A failed import afterwards must not stop the drain.
+    let mut archived = 0usize;
+    for seg in storage.list_ready_segments() {
+        if Instant::now() >= deadline {
+            return Ok(archived);
+        }
+        if upload_one_segment(&mut socket, &session, storage, &seg)? {
+            archived += 1;
+        }
+    }
+    // `upload-spool` never runs `play()`, so no tracing subscriber exists
+    // here: drain failures go to the spool's own link_log stream instead.
+    if let Err(err) = storage.poll_launch_log_tails(4 * 1024 * 1024, true) {
+        let _ = storage.append_log_line(
+            "link_log",
+            &format!("launch log tail during drain failed: {err}"),
+        );
+    }
+    if let Err(err) = import_survival_logs(storage, 4) {
+        let _ = storage.append_log_line(
+            "link_log",
+            &format!("launch log import during drain failed: {err}"),
+        );
+    }
+    for seg in storage.list_ready_segments() {
+        if Instant::now() >= deadline {
+            return Ok(archived);
+        }
+        if upload_one_segment(&mut socket, &session, storage, &seg)? {
+            archived += 1;
+        }
+    }
+
+    // Import any remaining rotated logs through the manifest-deduped
+    // importer until none are left or the deadline passes, draining after
+    // each batch. There is no second whole-file import path: it ignored
+    // tail coverage, used a different source_id, wrote no link record and
+    // stopped the drain on error. Sources are never deleted here; v6+
+    // retention is bounded by the aggregate cap/hold, not silent cleanup.
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match import_survival_logs(storage, 4) {
+            Ok(0) => break,
+            Ok(_) => {
+                for seg in storage.list_ready_segments() {
+                    if Instant::now() >= deadline {
+                        return Ok(archived);
+                    }
+                    if upload_one_segment(&mut socket, &session, storage, &seg)? {
+                        archived += 1;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = storage.append_log_line(
+                    "link_log",
+                    &format!("launch log import during drain failed: {err}"),
+                );
+                break;
+            }
+        }
+    }
+    Ok(archived)
+}

@@ -130,9 +130,7 @@ impl Gear {
                 self.events
                     .push(serde_json::json!({"kind":"home_blocked","reason":reason}));
             }
-            if now.saturating_sub(self.camp.blocked_at.unwrap_or(now))
-                < Duration::from_secs(180)
-            {
+            if now.saturating_sub(self.camp.blocked_at.unwrap_or(now)) < Duration::from_secs(180) {
                 // Defer to food, tools or rest instead of parking the player.
                 return false;
             }
@@ -150,8 +148,8 @@ impl Gear {
             Objective::BuildHome,
             "Expand the verified home without opening its enclosure",
         );
-        let needs_room = self.camp.rooms == 0
-            || self.shelter.as_ref().is_some_and(|s| s.cavity.is_empty());
+        let needs_room =
+            self.camp.rooms == 0 || self.shelter.as_ref().is_some_and(|s| s.cavity.is_empty());
         if needs_room {
             self.camp.rooms = 0;
             if !self.plan_room(stream, collisions, 0, now) {
@@ -229,6 +227,9 @@ impl Gear {
             ) {
                 return true;
             }
+            if self.clear_fixture_cell(stream, collisions, player, table_pos) {
+                return true;
+            }
             self.place_owned(
                 stream,
                 collisions,
@@ -256,7 +257,12 @@ impl Gear {
         }
         // Chapter 3: Tools & Hearth — iron/stone tools, furnace, torches, cooking, and stores.
         let iron = super::count(player, |id| id == "minecraft:iron_ingot")
-            + self.camp.stored.get("minecraft:iron_ingot").copied().unwrap_or(0);
+            + self
+                .camp
+                .stored
+                .get("minecraft:iron_ingot")
+                .copied()
+                .unwrap_or(0);
         if iron >= 2 {
             for (tool, req) in [("minecraft:iron_sword", 2), ("minecraft:iron_pickaxe", 3)] {
                 if iron >= req && super::count(player, |id| id == tool) == 0 {
@@ -280,7 +286,12 @@ impl Gear {
             }
         }
         let cobble = super::count(player, |id| id == "minecraft:cobblestone")
-            + self.camp.stored.get("minecraft:cobblestone").copied().unwrap_or(0);
+            + self
+                .camp
+                .stored
+                .get("minecraft:cobblestone")
+                .copied()
+                .unwrap_or(0);
         if cobble >= 3 {
             for tool in [
                 "minecraft:stone_sword",
@@ -491,7 +502,54 @@ impl Gear {
         ) {
             return true;
         }
+        if self.clear_fixture_cell(stream, collisions, player, p) {
+            return true;
+        }
         self.place_owned(stream, collisions, player, p, feet, id, now);
+        true
+    }
+
+    /// A fixture cell the room excavation never cleared (a block at
+    /// the planned table or chest spot) left placement reporting
+    /// "not confirmed empty" forever. Mine natural solid out of the
+    /// cell, but only when the cell is a planned cavity cell: shell
+    /// blocks beside the cavity are the enclosure, and clearing one
+    /// of those would invalidate the whole site.
+    fn clear_fixture_cell(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        p: [i32; 3],
+    ) -> bool {
+        if !self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| site.cavity.contains(&p))
+        {
+            return false;
+        }
+        let Some(id) = terrain::identifier(stream, collisions, p) else {
+            return false;
+        };
+        if id == "minecraft:air" || !terrain::natural_solid(id) {
+            return false;
+        }
+        select_tool(
+            player,
+            if matches!(
+                id,
+                "minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt"
+            ) {
+                "_shovel"
+            } else {
+                "_pickaxe"
+            },
+        );
+        self.mine = Some(p);
+        self.mine_exact = true;
+        self.goal = Some(p.map(|v| v as f32 + 0.5));
+        self.note("Clearing the fixture cell before placement");
         true
     }
 
@@ -585,8 +643,7 @@ impl Gear {
                     "mouth": mouth,
                     "reason": "Legacy refuge cannot fit an interior chamber; seeking an expandable hillside"
                 }));
-                self.rejected
-                    .push((mouth, now + Duration::from_secs(1800)));
+                self.rejected.push((mouth, now + Duration::from_secs(1800)));
                 self.shelter = None;
                 self.shelter_search = now;
                 self.camp.blocked = None;
@@ -731,8 +788,10 @@ impl Gear {
         let (_, d_max, a_min, a_max, _) = site.room_bounds().unwrap_or((3, 5, -1, 1, 3));
         let p = site.cell((d_max - 1).max(2), 0, (a_min + a_max) / 2);
         if terrain::identifier(stream, collisions, p) != Some("minecraft:bed") {
-            let has_bed = super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
-            let has_wool = super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
+            let has_bed =
+                super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
+            let has_wool =
+                super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
             let sheep_near = stream.authority().remote_actors().any(|a| {
                 super::health::prey(a)
                     && matches!(&a.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")

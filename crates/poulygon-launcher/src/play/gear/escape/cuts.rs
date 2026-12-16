@@ -63,27 +63,42 @@ pub(super) fn natural_surroundings(
     collisions: &PhysicsCollisionRegistries,
     target: [i32; 3],
 ) -> bool {
+    natural_surroundings_exempt(stream, collisions, target, &[])
+}
+
+/// As above, but the bot's own shelter cells (its door, its placed
+/// fixtures, its cavity) do not count as protected structures: the
+/// safeguard exists for other players' builds, and beside its own
+/// door it rejected every recovery climb into the refuge.
+pub(super) fn natural_surroundings_exempt(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> bool {
+    // A cut can be surrounded by natural blocks on every side
+    // and still hollow out the ground under a build above it.
+    if terrain::threatens_structure(stream, collisions, target, exempt) {
+        return false;
+    }
     (-1..=1).all(|x| {
         (-1..=1).all(|z| {
             (-1..=1).all(|y| {
-                terrain::identifier(
-                    stream,
-                    collisions,
-                    [target[0] + x, target[1] + y, target[2] + z],
-                )
-                .is_some_and(|id| {
-                    clearable(id)
-                        || tree_support(id)
-                        || matches!(
-                            id,
-                            "minecraft:air"
-                                | "minecraft:water"
-                                | "minecraft:flowing_water"
-                                | "minecraft:short_grass"
-                                | "minecraft:tallgrass"
-                                | "minecraft:fern"
-                        )
-                })
+                let cell = [target[0] + x, target[1] + y, target[2] + z];
+                exempt.contains(&cell)
+                    || terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                        clearable(id)
+                            || tree_support(id)
+                            || matches!(
+                                id,
+                                "minecraft:air"
+                                    | "minecraft:water"
+                                    | "minecraft:flowing_water"
+                                    | "minecraft:short_grass"
+                                    | "minecraft:tallgrass"
+                                    | "minecraft:fern"
+                            )
+                    })
             })
         })
     })

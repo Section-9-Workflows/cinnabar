@@ -301,8 +301,16 @@ impl Props {
                         );
                         push_box(
                             &mut self.lit_quads,
-                            [rel[0] - half - 0.01, rel[1] - half * 0.3, rel[2] - half - 0.01],
-                            [rel[0] + half + 0.01, rel[1] + half * 0.3, rel[2] + half + 0.01],
+                            [
+                                rel[0] - half - 0.01,
+                                rel[1] - half * 0.3,
+                                rel[2] - half - 0.01,
+                            ],
+                            [
+                                rel[0] + half + 0.01,
+                                rel[1] + half * 0.3,
+                                rel[2] + half + 0.01,
+                            ],
                             [236, 232, 224, 255],
                         );
                     }
@@ -323,45 +331,114 @@ impl Props {
         for detail in &self.local_details {
             match *detail {
                 LocalDetail::Chest(p) => {
-                    let [x, y, z] = [p[0] as f32 - eye[0], p[1] as f32 - eye[1], p[2] as f32 - eye[2]];
+                    let [x, y, z] = [
+                        p[0] as f32 - eye[0],
+                        p[1] as f32 - eye[1],
+                        p[2] as f32 - eye[2],
+                    ];
                     // Warm oak chest body (0.875 wide) + dark lid seam + golden front latch!
-                    push_box(&mut self.lit_quads, [x + 0.06, y, z + 0.06], [x + 0.94, y + 0.88, z + 0.94], [156, 108, 48, 255]);
-                    push_box(&mut self.lit_quads, [x + 0.05, y + 0.56, z + 0.05], [x + 0.95, y + 0.62, z + 0.95], [58, 38, 18, 255]);
-                    push_box(&mut self.glow_quads, [x + 0.43, y + 0.46, z + 0.03], [x + 0.57, y + 0.68, z + 0.97], [244, 206, 84, 255]);
-                    push_box(&mut self.glow_quads, [x + 0.03, y + 0.46, z + 0.43], [x + 0.97, y + 0.68, z + 0.57], [244, 206, 84, 255]);
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.06, y, z + 0.06],
+                        [x + 0.94, y + 0.88, z + 0.94],
+                        [156, 108, 48, 255],
+                    );
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.05, y + 0.56, z + 0.05],
+                        [x + 0.95, y + 0.62, z + 0.95],
+                        [58, 38, 18, 255],
+                    );
+                    push_box(
+                        &mut self.glow_quads,
+                        [x + 0.43, y + 0.46, z + 0.03],
+                        [x + 0.57, y + 0.68, z + 0.97],
+                        [244, 206, 84, 255],
+                    );
+                    push_box(
+                        &mut self.glow_quads,
+                        [x + 0.03, y + 0.46, z + 0.43],
+                        [x + 0.97, y + 0.68, z + 0.57],
+                        [244, 206, 84, 255],
+                    );
                 }
                 LocalDetail::Bed(p) => {
-                    let [x, y, z] = [p[0] as f32 - eye[0], p[1] as f32 - eye[1], p[2] as f32 - eye[2]];
+                    let [x, y, z] = [
+                        p[0] as f32 - eye[0],
+                        p[1] as f32 - eye[1],
+                        p[2] as f32 - eye[2],
+                    ];
                     // Wooden bedframe + bright crimson quilt + crisp white pillow top accent!
-                    push_box(&mut self.lit_quads, [x + 0.02, y, z + 0.02], [x + 0.98, y + 0.22, z + 0.98], [134, 96, 54, 255]);
-                    push_box(&mut self.lit_quads, [x + 0.02, y + 0.22, z + 0.02], [x + 0.98, y + 0.56, z + 0.98], [192, 42, 42, 255]);
-                    push_box(&mut self.lit_quads, [x + 0.12, y + 0.56, z + 0.12], [x + 0.88, y + 0.62, z + 0.46], [242, 240, 234, 255]);
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.02, y, z + 0.02],
+                        [x + 0.98, y + 0.22, z + 0.98],
+                        [134, 96, 54, 255],
+                    );
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.02, y + 0.22, z + 0.02],
+                        [x + 0.98, y + 0.56, z + 0.98],
+                        [192, 42, 42, 255],
+                    );
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.12, y + 0.56, z + 0.12],
+                        [x + 0.88, y + 0.62, z + 0.46],
+                        [242, 240, 234, 255],
+                    );
                 }
                 LocalDetail::CraftingTable(p) => {
-                    let [x, y, z] = [p[0] as f32 - eye[0], p[1] as f32 - eye[1], p[2] as f32 - eye[2]];
+                    let [x, y, z] = [
+                        p[0] as f32 - eye[0],
+                        p[1] as f32 - eye[1],
+                        p[2] as f32 - eye[2],
+                    ];
                     // Crisp dark 3x3 crafting grid lines on top + metallic tool silhouettes on sides!
                     let y_top = y + 1.006;
                     let grid_col = [68, 42, 22, 255];
                     for offset in [0.32, 0.64] {
-                        let _ = push_quad(&mut self.lit_quads, [
-                            [x + 0.08, y_top, z + offset],
-                            [x + 0.92, y_top, z + offset],
-                            [x + 0.92, y_top, z + offset + 0.05],
-                            [x + 0.08, y_top, z + offset + 0.05],
-                        ], grid_col);
-                        let _ = push_quad(&mut self.lit_quads, [
-                            [x + offset, y_top, z + 0.08],
-                            [x + offset + 0.05, y_top, z + 0.08],
-                            [x + offset + 0.05, y_top, z + 0.92],
-                            [x + offset, y_top, z + 0.92],
-                        ], grid_col);
+                        let _ = push_quad(
+                            &mut self.lit_quads,
+                            [
+                                [x + 0.08, y_top, z + offset],
+                                [x + 0.92, y_top, z + offset],
+                                [x + 0.92, y_top, z + offset + 0.05],
+                                [x + 0.08, y_top, z + offset + 0.05],
+                            ],
+                            grid_col,
+                        );
+                        let _ = push_quad(
+                            &mut self.lit_quads,
+                            [
+                                [x + offset, y_top, z + 0.08],
+                                [x + offset + 0.05, y_top, z + 0.08],
+                                [x + offset + 0.05, y_top, z + 0.92],
+                                [x + offset, y_top, z + 0.92],
+                            ],
+                            grid_col,
+                        );
                     }
                     // Bright metallic saw/tool emblem strip wrapping upper side band
-                    push_box(&mut self.lit_quads, [x - 0.006, y + 0.62, z + 0.18], [x + 1.006, y + 0.84, z + 0.36], [190, 198, 208, 255]);
-                    push_box(&mut self.lit_quads, [x + 0.18, y + 0.62, z - 0.006], [x + 0.36, y + 0.84, z + 1.006], [190, 198, 208, 255]);
+                    push_box(
+                        &mut self.lit_quads,
+                        [x - 0.006, y + 0.62, z + 0.18],
+                        [x + 1.006, y + 0.84, z + 0.36],
+                        [190, 198, 208, 255],
+                    );
+                    push_box(
+                        &mut self.lit_quads,
+                        [x + 0.18, y + 0.62, z - 0.006],
+                        [x + 0.36, y + 0.84, z + 1.006],
+                        [190, 198, 208, 255],
+                    );
                 }
                 LocalDetail::Torch(p) => {
-                    let [x, y, z] = [p[0] as f32 + 0.5 - eye[0], p[1] as f32 + 0.66 - eye[1], p[2] as f32 + 0.5 - eye[2]];
+                    let [x, y, z] = [
+                        p[0] as f32 + 0.5 - eye[0],
+                        p[1] as f32 + 0.66 - eye[1],
+                        p[2] as f32 + 0.5 - eye[2],
+                    ];
                     let phase = time * 8.0 + (p[0] * 7 + p[2] * 13) as f32;
                     let flicker = phase.sin() * 0.025;
                     let ember_h = ((time * 1.4 + (p[0] ^ p[2]) as f32).fract()) * 0.28;
@@ -377,7 +454,11 @@ impl Props {
                     );
                     push_rotated_box(
                         &mut self.glow_quads,
-                        [x + phase.cos() * 0.04, y + 0.14 + ember_h, z + phase.sin() * 0.04],
+                        [
+                            x + phase.cos() * 0.04,
+                            y + 0.14 + ember_h,
+                            z + phase.sin() * 0.04,
+                        ],
                         [0.035, 0.035, 0.035],
                         c,
                         s,
@@ -429,21 +510,46 @@ fn item_color(id: &str) -> ([u8; 4], bool) {
         ([252, 206, 68, 255], true)
     } else if id.contains("iron") {
         ([216, 224, 234, 255], false)
-    } else if id.contains("beef") || id.contains("pork") || id.contains("mutton") || id.contains("apple") {
+    } else if id.contains("beef")
+        || id.contains("pork")
+        || id.contains("mutton")
+        || id.contains("apple")
+    {
         ([206, 72, 64, 255], false)
     } else if id.contains("bread") || id.contains("wheat") {
         ([222, 178, 84, 255], false)
-    } else if id.contains("log") || id.contains("plank") || id.contains("stick") || id.contains("door") || id.contains("crafting") || id.contains("chest") || id.contains("wooden_") {
+    } else if id.contains("log")
+        || id.contains("plank")
+        || id.contains("stick")
+        || id.contains("door")
+        || id.contains("crafting")
+        || id.contains("chest")
+        || id.contains("wooden_")
+    {
         ([178, 134, 78, 255], false)
-    } else if id.contains("cobble") || id.contains("stone") || id.contains("diorite") || id.contains("granite") || id.contains("andesite") || id.contains("furnace") {
+    } else if id.contains("cobble")
+        || id.contains("stone")
+        || id.contains("diorite")
+        || id.contains("granite")
+        || id.contains("andesite")
+        || id.contains("furnace")
+    {
         ([150, 154, 158, 255], false)
     } else if id.contains("coal") || id.contains("charcoal") {
         ([46, 46, 52, 255], false)
-    } else if id.contains("wool") || id.contains("bone") || id.contains("feather") || id.contains("string") {
+    } else if id.contains("wool")
+        || id.contains("bone")
+        || id.contains("feather")
+        || id.contains("string")
+    {
         ([236, 234, 224, 255], false)
     } else if id.contains("leather") || id.contains("dirt") {
         ([146, 92, 54, 255], false)
-    } else if id.contains("sapling") || id.contains("seed") || id.contains("leaf") || id.contains("rotten") {
+    } else if id.contains("sapling")
+        || id.contains("seed")
+        || id.contains("leaf")
+        || id.contains("rotten")
+    {
         ([92, 156, 66, 255], false)
     } else {
         ([218, 198, 146, 255], false)
@@ -487,12 +593,42 @@ fn push_rotated_box(
         ]
     };
     let faces = [
-        [rot(-hx, -hy, -hz), rot(hx, -hy, -hz), rot(hx, hy, -hz), rot(-hx, hy, -hz)],
-        [rot(hx, -hy, hz), rot(-hx, -hy, hz), rot(-hx, hy, hz), rot(hx, hy, hz)],
-        [rot(-hx, -hy, hz), rot(-hx, -hy, -hz), rot(-hx, hy, -hz), rot(-hx, hy, hz)],
-        [rot(hx, -hy, -hz), rot(hx, -hy, hz), rot(hx, hy, hz), rot(hx, hy, -hz)],
-        [rot(-hx, hy, -hz), rot(hx, hy, -hz), rot(hx, hy, hz), rot(-hx, hy, hz)],
-        [rot(-hx, -hy, hz), rot(hx, -hy, hz), rot(hx, -hy, -hz), rot(-hx, -hy, -hz)],
+        [
+            rot(-hx, -hy, -hz),
+            rot(hx, -hy, -hz),
+            rot(hx, hy, -hz),
+            rot(-hx, hy, -hz),
+        ],
+        [
+            rot(hx, -hy, hz),
+            rot(-hx, -hy, hz),
+            rot(-hx, hy, hz),
+            rot(hx, hy, hz),
+        ],
+        [
+            rot(-hx, -hy, hz),
+            rot(-hx, -hy, -hz),
+            rot(-hx, hy, -hz),
+            rot(-hx, hy, hz),
+        ],
+        [
+            rot(hx, -hy, -hz),
+            rot(hx, -hy, hz),
+            rot(hx, hy, hz),
+            rot(hx, hy, -hz),
+        ],
+        [
+            rot(-hx, hy, -hz),
+            rot(hx, hy, -hz),
+            rot(hx, hy, hz),
+            rot(-hx, hy, hz),
+        ],
+        [
+            rot(-hx, -hy, hz),
+            rot(hx, -hy, hz),
+            rot(hx, -hy, -hz),
+            rot(-hx, -hy, -hz),
+        ],
     ];
     for pts in faces {
         let _ = push_quad(out, pts, color);

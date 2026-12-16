@@ -45,10 +45,15 @@ first-run = { path = "../first-run", default-features = false }
 launcher = { path = "../launcher" }
 launcher-host = { path = "../launcher-host" }
 libc = "0.2"
+base64 = "0.22"
+flate2 = "1.1"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["signal"] }
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = "0.23"
+webpki-roots = "0.26"
 
 [lints]
 workspace = true

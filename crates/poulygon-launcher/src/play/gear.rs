@@ -9,6 +9,7 @@ pub(super) mod health;
 mod hotbar;
 mod memory;
 mod outfit;
+mod repair;
 use hotbar::{close, equip, select_tool, tool_tier};
 mod salvage;
 mod starter;
@@ -51,6 +52,11 @@ pub struct Gear {
     /// Emergency dig-in state: (started, floor elevation to reach,
     /// floor elevation where the hide began).
     hide: Option<(Duration, f32, f32)>,
+    /// Whether the current hide ever reached its shaft floor. A hide
+    /// that is still descending must not cancel as "climbed out" when
+    /// the slope walks it two blocks up: on the crater rim that ended
+    /// hides within seconds, over and over, at the swarm's feet.
+    hide_at_floor: bool,
     /// After a dig-in found no safe step, do not restart it at once:
     /// hundreds of start/end cycles stole ticks from the working
     /// staircase and filled the journal without digging anything.
@@ -81,6 +87,16 @@ pub struct Gear {
     hide_seal_target: Option<[i32; 3]>,
     hide_seal_tries: u8,
     hide_sealed: bool,
+    /// Sideways shuffles this hide has spent walking to diggable
+    /// soil after a no-step tick; capped so a hide ringed by water
+    /// or caves still gives up instead of pacing in the open.
+    hide_shuffles: u8,
+    /// Last cell the structure guard vetoed, so the journal
+    /// records each protected spot once instead of every tick.
+    structure_veto_cell: Option<[i32; 3]>,
+    /// Active repair of an excavation that broke beside
+    /// another player's structure.
+    repair: Option<repair::Repair>,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
     digging: bool,
@@ -95,9 +111,25 @@ pub struct Gear {
     /// abandoned for another after repeated interruptions.
     tree_interruptions: u8,
     was_escaping: bool,
+    /// When the current escape began; an unarmed bot sprints first
+    /// and only digs in once the run has not shaken the threat.
+    escape_since: Option<Duration>,
+    /// Last tick a mob was inside melee reach; contact flickers as the
+    /// mob crosses the reach boundary, and each flicker flipped the
+    /// objective between Defend and Escape (digging instead of hitting).
+    last_melee: Duration,
+    /// When health last dropped: a mob that just landed a hit is
+    /// already in range, so a shaft started now is mined under fire.
+    hurt_at: Option<Duration>,
     /// Movement anchor for the committed tree trip: real travel during a
     /// detour counts as progress even when the direct distance is flat.
     tree_anchor: [f32; 3],
+    /// Distance walked on the current tree trip and the straight-line
+    /// distance when it was chosen: a detour that walks several times
+    /// the direct distance along a ravine is a failed approach, not
+    /// progress, however long it keeps moving.
+    tree_travel: f32,
+    tree_start_distance: f32,
     tree_since: Duration,
     tree_swim_bounces: u8,
     was_in_water: bool,
@@ -105,6 +137,25 @@ pub struct Gear {
     /// surface flipped in_water every tick, and each flip changed the
     /// objective and cleared the route, so the bot never swam out.
     water_until: Duration,
+    /// Centre of a cluster of recent deaths: a mob nest the bot keeps
+    /// respawning into. While the bot is inside it, local escapes and
+    /// dig-ins only feed the swarm; it relocates to known safer ground
+    /// instead. Derived from the persisted danger journal each cycle,
+    /// so it survives the death resets that rebuild this state.
+    death_nest: Option<[f32; 3]>,
+    /// Whether the bot already reached safer ground for the marked
+    /// nest: relocation must not re-engage (and re-report) every time
+    /// the bot wanders back within range of its own doorstep.
+    death_nest_reached: bool,
+    /// Current relocation leg: a fixed waypoint toward safer ground.
+    /// Recomputing it from the bot's feet every tick kept it a full
+    /// leg ahead forever, and each shift cleared the walking route.
+    death_nest_goal: Option<[f32; 3]>,
+    /// Latest drive-mode choice from the Manders brain: a candidate
+    /// id plus the elapsed time it stops being valid. The brain only
+    /// picks among candidates this gear offered, and the local
+    /// branches below still run the skills and the safety vetoes.
+    pub brain_choice: Option<(String, Duration)>,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -254,6 +305,186 @@ impl Gear {
         close(player);
         self.note(message);
     }
+    /// Final relocation goal for a marked nest: safer ground,
+    /// left radially first, travelled in fixed reachable legs.
+    fn nest_goal(&mut self, nest: [f32; 3], feet: [f32; 3], nest_distance: f32) -> [f32; 3] {
+        let clear_of_nest = |p: [f32; 3]| (p[0] - nest[0]).hypot(p[2] - nest[2]) > 40.;
+        let goal = self
+            .shelter
+            .as_ref()
+            .map(|site| site.center())
+            .filter(|center| clear_of_nest(*center))
+            .or_else(|| {
+                self.safe_exit
+                    .map(|(_, position)| position)
+                    .filter(|position| clear_of_nest(*position))
+            })
+            .or_else(|| {
+                self.wood_site
+                    .map(|(_, position)| position)
+                    .filter(|position| clear_of_nest(*position))
+            })
+            .unwrap_or_else(|| {
+                // Snap the fallback heading to eight compass
+                // points: recomputing it from the bot's exact
+                // position every tick swung the goal (and
+                // cleared the route) whenever it crossed the
+                // nest centre.
+                let away = [feet[0] - nest[0], feet[2] - nest[2]];
+                let length = away[0].hypot(away[1]);
+                let direction = if length > 1. {
+                    let angle = (away[1]).atan2(away[0]);
+                    let snapped =
+                        (angle / (std::f32::consts::PI / 4.)).round() * (std::f32::consts::PI / 4.);
+                    [snapped.cos(), snapped.sin()]
+                } else {
+                    [-0.7, 0.7]
+                };
+                [
+                    nest[0] + direction[0] * 80.,
+                    feet[1],
+                    nest[2] + direction[1] * 80.,
+                ]
+            });
+        // Leave radially first: from inside the nest, the
+        // direct line to the shelter crosses the whole death
+        // cluster, and the bot died crossing it. Head straight
+        // away from the centre until clear of the cluster,
+        // then turn toward the real goal.
+        let goal = if nest_distance <= 30. {
+            let away = [feet[0] - nest[0], feet[2] - nest[2]];
+            let length = away[0].hypot(away[1]);
+            let direction = if length > 1. {
+                [away[0] / length, away[1] / length]
+            } else {
+                let toward = [goal[0] - nest[0], goal[2] - nest[2]];
+                let toward_length = toward[0].hypot(toward[1]).max(0.1);
+                [toward[0] / toward_length, toward[1] / toward_length]
+            };
+            [
+                nest[0] + direction[0] * 42.,
+                goal[1],
+                nest[2] + direction[1] * 42.,
+            ]
+        } else {
+            goal
+        };
+        // Travel in reachable legs: the route search only
+        // spans a small radius, so a goal eighty blocks out
+        // never completes a search and the bot shuffles at
+        // the rim on partial routes. A fixed waypoint a leg
+        // away completes, then the next leg is chosen.
+        let leg = self.death_nest_goal.filter(|waypoint| {
+            (feet[0] - waypoint[0]).hypot(feet[2] - waypoint[2]) > 6.
+                && (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
+                    < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.
+        });
+        let goal = match leg {
+            Some(waypoint) => waypoint,
+            None if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 24. => {
+                let toward = [goal[0] - feet[0], goal[2] - feet[2]];
+                let length = toward[0].hypot(toward[1]).max(0.1);
+                let waypoint = [
+                    feet[0] + toward[0] / length * 24.,
+                    goal[1],
+                    feet[2] + toward[1] / length * 24.,
+                ];
+                self.death_nest_goal = Some(waypoint);
+                waypoint
+            }
+            None => {
+                self.death_nest_goal = None;
+                goal
+            }
+        };
+        goal
+    }
+
+    /// Seconds since the gear last recorded material progress.
+    /// The brain keys its unproductive-wandering rule on this: the
+    /// bot can move for minutes without gaining anything.
+    pub fn progress_age(&self, now: Duration) -> u64 {
+        now.saturating_sub(self.last_progress).as_secs()
+    }
+
+    /// Candidate options offered to the Manders brain this tick.
+    /// `continue` always comes first and means the local rules keep
+    /// their own choice; the rest are the flip-prone decisions the
+    /// brain is learning to rank. Execution stays in this gear: the
+    /// brain only names an option id from this list.
+    /// Cells of the bot's own refuge: its door, fixtures and
+    /// cavity. They are placed blocks, but not another player's
+    /// structure, so structure checks exempt them.
+    pub(super) fn own_structure_cells(&self) -> Vec<[i32; 3]> {
+        match &self.shelter {
+            Some(site) => site
+                .cavity
+                .iter()
+                .copied()
+                .chain([
+                    site.mouth,
+                    [site.mouth[0], site.mouth[1] + 1, site.mouth[2]],
+                ])
+                .chain(self.camp.owned.iter().map(|(p, _)| *p))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn manders_candidates(&mut self, feet: [f32; 3]) -> Vec<serde_json::Value> {
+        let mut out = vec![serde_json::json!({
+            "id": "continue",
+            "reason": self.objective_reason,
+            "goal": self.goal,
+        })];
+        if let Some(site) = &self.shelter {
+            if !self.in_closed_refuge && !site.contains(feet) {
+                out.push(serde_json::json!({
+                    "id": "return_home",
+                    "reason": "Return to the remembered refuge",
+                    "goal": site.center(),
+                }));
+            }
+        }
+        let mut relocate_offered = false;
+        if let Some(nest) = self.death_nest {
+            let nest_distance = (feet[0] - nest[0]).hypot(feet[2] - nest[2]);
+            if !self.death_nest_reached && nest_distance <= 64. {
+                let goal = self.nest_goal(nest, feet, nest_distance);
+                out.push(serde_json::json!({
+                    "id": "relocate",
+                    "reason": "Leave the death nest for safer ground",
+                    "goal": goal,
+                }));
+                relocate_offered = true;
+            }
+        }
+        // The learned exit is the one gap in the built crater
+        // ring a previous life actually walked out of. Offering
+        // it as the relocate goal lets the brain break a stalled
+        // home trip by leaving the crater first, instead of
+        // pacing the shelter-side wall.
+        if !relocate_offered {
+            if let Some((_, exit)) = self.safe_exit {
+                if (feet[0] - exit[0]).hypot(feet[2] - exit[2]) > 12. {
+                    out.push(serde_json::json!({
+                        "id": "relocate",
+                        "reason": "Head for the learned exit from the crater",
+                        "goal": exit,
+                    }));
+                }
+            }
+        }
+        if self.hide.is_none() {
+            out.push(serde_json::json!({
+                "id": "hide",
+                "reason": "Dig in and seal against the swarm",
+                "goal": null,
+            }));
+        }
+        out
+    }
+
     pub fn update(
         &mut self,
         stream: &WorldStream,
@@ -314,16 +545,51 @@ impl Gear {
                 return;
             }
         }
-        if self.hide.is_none() && (in_water || now < self.water_until) {
+        // Inside a death nest the pond shore must not hijack the
+        // escape: bobbing in and out of the crater pond flipped the
+        // objective to dry ground every few seconds, and each flip
+        // cleared the relocation route, so the bot shuffled at the
+        // shore for an hour of daylight. The swim steering still
+        // moves it; the relocation below keeps the goal.
+        let in_death_nest = self.death_nest.is_some_and(|nest| {
+            !self.death_nest_reached && (feet[0] - nest[0]).hypot(feet[2] - nest[2]) <= 48.
+        });
+        if self.hide.is_none() && !in_death_nest && (in_water || now < self.water_until) {
             close(player);
             self.pursue(Objective::Escape, "Reach dry ground before work");
             self.note("Swimming to shore before gathering");
             return;
         }
         self.was_in_water = false;
+        // Keep the stillness tracker current every tick (the dig-in
+        // breakout also maintains it): entry and work branches use
+        // it to notice a walking route that plans forever and never
+        // moves the bot.
+        match self.still {
+            Some((at, _))
+                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
+                    || (feet[1] - at[1]).abs() > 0.4 =>
+            {
+                self.still = Some((feet, now));
+            }
+            None => self.still = Some((feet, now)),
+            _ => {}
+        }
         let escaping_edge = escaping && !self.was_escaping;
         self.was_escaping = escaping;
+        if escaping_edge {
+            self.escape_since = Some(now);
+        } else if !escaping {
+            self.escape_since = None;
+        }
         self.recovery.check_swim_escape(feet, now);
+        if fighting {
+            self.last_melee = now;
+        }
+        let fighting = fighting
+            || (escaping
+                && self.last_melee != Duration::ZERO
+                && now.saturating_sub(self.last_melee) < Duration::from_secs(3));
         if fighting {
             self.pursue(Objective::Defend, "An immediate attacker interrupts work");
             close(player);
@@ -331,9 +597,139 @@ impl Gear {
             self.note("Fighting before gathering");
             return;
         }
+        // Repairing an accidental structure encounter outranks
+        // every ordinary choice: seal the breach first.
+        if self.repair_active(stream, collisions, player, feet, now) {
+            return;
+        }
+        // Manders drive choice: the brain picked one of the offered
+        // candidates. Local skills still execute it; an active fight
+        // above and a closed refuge still take precedence, because
+        // hide is itself the critical-health cover skill. Anything
+        // the brain did not or cannot pick leaves the rules untouched.
+        let brain = self
+            .brain_choice
+            .as_ref()
+            .filter(|(_, until)| now <= *until)
+            .map(|(id, _)| id.clone());
+        match brain.as_deref() {
+            Some("return_home") if !self.in_closed_refuge => {
+                let inside = self
+                    .shelter
+                    .as_ref()
+                    .map(|site| site.contains(feet))
+                    .unwrap_or(true);
+                if !inside {
+                    self.securing_refuge = true;
+                    self.pursue(Objective::SecureShelter, "Brain choice: return home");
+                    self.note("Brain choice: return home");
+                    self.build_shelter(stream, collisions, player, feet, now);
+                    return;
+                }
+            }
+            Some("hide") if self.hide.is_none() => {
+                if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
+                    return;
+                }
+            }
+            Some("relocate")
+                if (self.death_nest.is_none() || self.death_nest_reached)
+                    // A bot wedged on wall vines never moves, so
+                    // returning here every tick starves the
+                    // stuck-pocket breakout below that can mine
+                    // or step it free. Yield after twenty seconds.
+                    && !self.still.is_some_and(|(_, since)| {
+                        now.saturating_sub(since) > Duration::from_secs(20)
+                    }) =>
+            {
+                if let Some(exit) = self
+                    .safe_exit
+                    .filter(|(d, _)| *d == stream.current_dimension())
+                    .map(|(_, p)| p)
+                {
+                    if (feet[0] - exit[0]).hypot(feet[2] - exit[2]) > 3. {
+                        self.goal = Some(exit);
+                        self.pursue(
+                            Objective::Escape,
+                            "Brain choice: head for the learned exit",
+                        );
+                        self.note("Brain choice: head for the learned exit");
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let brain_relocate = brain.as_deref() == Some("relocate");
+        // Death-nest breakout: repeated deaths in one small area mean
+        // the local swarm re-converges faster than any shaft or retreat
+        // leg can break it, and every respawn lands back inside it.
+        // A human leaves: one committed sprint to known safer ground
+        // (the remembered refuge, a learned exit, the wood site), with
+        // no gathering, digging in, or shelter work on the way. Critical
+        // health still falls through to the cover logic below.
+        if let Some(nest) = self.death_nest {
+            let nest_distance = (feet[0] - nest[0]).hypot(feet[2] - nest[2]);
+            // Yield when the route is getting nowhere: this block
+            // returns every tick, so a waypoint the planner cannot
+            // reach would starve the stuck-pocket breakout and the
+            // dig-in forever, and the bot stood at a crater knob for
+            // minutes doing nothing. Twenty still seconds hands the
+            // tick back to the normal escape machinery.
+            let relocation_stalled = self
+                .still
+                .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(20));
+            // In daylight at full health the nest is survivable long
+            // enough to arm: undead burn, and a sword makes every
+            // later trip safer. Relocation then waits for an actual
+            // threat, real damage, or darkness and storms.
+            let arm_first =
+                !prefer_refuge && !escaping && self.health_fraction.is_none_or(|h| h > 0.8);
+            if nest_distance <= 48.
+                && (!arm_first || brain_relocate)
+                && !relocation_stalled
+                && !self.death_nest_reached
+                && !self.in_closed_refuge
+                && self.hide.is_none()
+                && self.health_fraction.is_none_or(|h| h > 0.25)
+            {
+                let goal = self.nest_goal(nest, feet, nest_distance);
+                if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 10. {
+                    self.goal = Some(goal);
+                    self.pursue(Objective::Escape, "Leaving the death nest for safer ground");
+                    self.note("Leaving the death nest for safer ground");
+                    return;
+                }
+                self.death_nest_reached = true;
+                self.death_nest_goal = None;
+            }
+        }
         // Reconcile completed crafts before a higher-priority job can keep bypassing them.
         let settling_craft = self.settle_craft(player, stream.local_player_runtime_id(), now);
         self.release_cramped_legacy_refuge(feet, now);
+        // Keep the best sword and pickaxe in the hotbar before any
+        // threat branch can return: a sword crafted into the backpack
+        // during an escape never reached the hotbar, so the survival
+        // layer read the bot as unarmed and would not fight a zombie
+        // standing on it.
+        let backpack_tool = [
+            items(player)
+                .filter(|(_, id, _)| sword(id))
+                .max_by_key(|(_, id, _)| tool_tier(id))
+                .map(|(slot, _, _)| slot),
+            items(player)
+                .filter(|(_, id, _)| id.ends_with("_pickaxe"))
+                .max_by_key(|(_, id, _)| tool_tier(id))
+                .map(|(slot, _, _)| slot),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&slot| slot >= protocol::HOTBAR_SLOT_COUNT);
+        if let Some(slot) = backpack_tool {
+            equip(player, slot, stream.local_player_runtime_id());
+            self.note("Keeping primary weapon and tools ready in the hotbar");
+            return;
+        }
         let armed = count(player, sword) > 0;
         let can_heal = count(player, health::safe_food) > 0
             || player
@@ -341,9 +737,6 @@ impl Gear {
                 .hunger()
                 .is_some_and(|h| u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9);
         let rest_to_heal = self.health_recovery && can_heal;
-        let has_wood = count(player, log) > 0
-            || count(player, planks) > 0
-            || count(player, |id| id == "minecraft:crafting_table") > 0;
         // Finish a close-by tree or ready weapon craft at dusk, but do not
         // cancel night shelter sprints for a far-away tree while unarmed.
         let near_tree = self.tree.is_some_and(|t| {
@@ -355,6 +748,9 @@ impl Gear {
                 || player.inventory.ledger().window_kind()
                     == Some(protocol::WindowKind::Workbench)
                 || near_tree);
+        let has_wood = count(player, log) > 0
+            || count(player, planks) > 0
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
         let unarmed_refuge_reachable = self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();
             let max_dist = if has_wood { 48.0 } else { 20.0 };
@@ -379,10 +775,16 @@ impl Gear {
         {
             // A pocketed bot "moving into shelter" for minutes is walking
             // nowhere; the breakout tunnel must preempt this branch too.
-            if self.dig_in(stream, collisions, player, feet, now, escaping, false, escaping) {
+            if self.dig_in(
+                stream, collisions, player, feet, now, escaping, false, escaping,
+            ) {
                 return;
             }
-            if self.sheltered() && self.nourish(stream, player, now, false) {
+            // Eat before door work when hurt: gating this on
+            // already being sheltered starved a wounded bot at its
+            // own doorstep, beef in hand, while the entry sequence
+            // looped. Nourish itself declines when fed and full.
+            if self.nourish(stream, player, now, false) {
                 return;
             }
             self.pursue(
@@ -390,6 +792,36 @@ impl Gear {
                 "Close the available refuge before further exposure",
             );
             self.securing_refuge = true;
+            // Doorstep stall: the walking route to the mouth can churn
+            // with no route front while a skeleton shoots from the
+            // treeline, and the bot died standing five blocks from its
+            // open door. If it has not moved in twelve seconds within
+            // reach of the mouth, the recovery walker takes the fixed
+            // entry route (approach landing, then the door sequence
+            // above) instead of waiting on the planner.
+            let entry_stalled = self.shelter.as_ref().is_some_and(|site| {
+                let center = site.center();
+                !site.contains(feet) && (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 12.
+            }) && self
+                .still
+                .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(12));
+            if entry_stalled {
+                let fixed_dest = self.entry_destination(stream, collisions, feet);
+                if self.recover_ground(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked,
+                    true,
+                    None,
+                    fixed_dest,
+                    None,
+                ) {
+                    return;
+                }
+            }
             self.build_shelter(stream, collisions, player, feet, now);
             return;
         }
@@ -407,12 +839,56 @@ impl Gear {
             && self.waiting_craft.is_none()
             && player.inventory.ledger().pending_request_count() == 0
         {
-            self.pursue(
-                Objective::SecureShelter,
-                "Build a local refuge with the available supplies",
-            );
+            // With the door broken the refuge is not "ready", so the
+            // ready-refuge entry recovery never runs and entry is a
+            // walking route: from the back of the hill that route
+            // plans forever through the shelter wall. If the bot is
+            // outside its own site and has not moved for half a
+            // minute, dig/walk the fixed entry route instead.
+            let entry_stalled = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| !site.contains(feet))
+                && (route_blocked
+                    || self.still.is_some_and(|(_, since)| {
+                        now.saturating_sub(since) > Duration::from_secs(30)
+                    }));
+            if entry_stalled {
+                let fixed_dest = self.entry_destination(stream, collisions, feet);
+                let below_entrance = self
+                    .shelter
+                    .as_ref()
+                    .is_some_and(|site| site.below_entrance(feet));
+                if self.recover_ground(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked || below_entrance,
+                    true,
+                    None,
+                    fixed_dest,
+                    None,
+                ) {
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Build a local refuge with the available supplies",
+                    );
+                    return;
+                }
+            }
+            // Claim the objective only once a site exists: claiming
+            // it before the search, then falling through to forage,
+            // emitted shelter and food objectives on alternating
+            // lines of the same tick (hundreds of flips a minute)
+            // while the bot stood at a berry bush in the open.
             self.build_shelter(stream, collisions, player, feet, now);
             if self.shelter.is_some() {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Build a local refuge with the available supplies",
+                );
                 return;
             }
         }
@@ -487,12 +963,26 @@ impl Gear {
         });
         // An unarmed bot recalled across the forest in a storm died
         // twice on the walk home: past a short hop it must arm itself
-        // or dig in first, not run home bare-handed.
+        // or dig in first, not run home bare-handed. A hurt bot close
+        // to home is the exception: at half health it flipped between
+        // hunting in the open and running home on every animal
+        // sighting, and made neither trip.
         let unarmed_recall_ok = armed
             || self.health_fraction.is_some_and(|h| h <= 0.2)
             || remembered_home.is_some_and(|c| {
                 (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 8.
-            });
+            })
+            || (self.health_fraction.is_some_and(|h| h <= 0.5)
+                && remembered_home.is_some_and(|c| {
+                    (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 32.
+                }))
+            // The daylight leash below also recalls unarmed bots:
+            // ranging far from an unfinished home in fair weather is
+            // how recent lives drifted back into the spawn crater.
+            || (!prefer_refuge
+                && remembered_home.is_some_and(|c| {
+                    (feet[0] - c[0]).hypot(feet[2] - c[2]) > 64.
+                }));
         let go_home = remembered_home.is_some()
             && !escaping
             && !finishing_starter_wood
@@ -508,8 +998,10 @@ impl Gear {
                 // While home is unfinished, a long daylight expedition
                 // with the whole tool kit is how the last two lives
                 // ended: recall past a leash instead of ranging on.
-                || (armed
-                    && self.camp.rooms < 3
+                // Unarmed daylight ranging ended the same way, so the
+                // leash applies there too; storms and darkness keep
+                // the stricter gates above.
+                || (self.camp.rooms < 3
                     && remembered_home.is_some_and(|c| {
                         (feet[0] - c[0]).hypot(feet[2] - c[2]) > 64.
                     })));
@@ -578,9 +1070,7 @@ impl Gear {
             let center = site.center();
             (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.
         });
-        let night_exposed = prefer_refuge
-            && !finishing_starter_wood
-            && (!armed || far_from_refuge);
+        let night_exposed = prefer_refuge && !finishing_starter_wood && (!armed || far_from_refuge);
         if self.dig_in(
             stream,
             collisions,
@@ -680,7 +1170,14 @@ impl Gear {
         let hold_for_craft = player.inventory.ledger().window_kind()
             == Some(protocol::WindowKind::Workbench)
             || self.ready_to_craft_weapon(player);
+        // No hunting from inside a closed refuge: at the door
+        // threshold the closed-inside flag flickers, and the hunt
+        // and the return-to-refuge branches claimed the objective
+        // on alternate ticks (hundreds of flips a minute) while the
+        // bot stood in its own doorway. Camp and bed work own any
+        // deliberate exit through the door.
         if (!hold_for_craft || crafting::acutely_starving(player))
+            && !self.in_closed_refuge
             && self.forage(stream, collisions, player, feet, now, false)
         {
             return;
@@ -754,29 +1251,17 @@ impl Gear {
                 "Confirmed survival supplies"
             );
         }
-        let backpack_tool = [
-            items(player)
-                .filter(|(_, id, _)| sword(id))
-                .max_by_key(|(_, id, _)| tool_tier(id))
-                .map(|(slot, _, _)| slot),
-            items(player)
-                .filter(|(_, id, _)| id.ends_with("_pickaxe"))
-                .max_by_key(|(_, id, _)| tool_tier(id))
-                .map(|(slot, _, _)| slot),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|&slot| slot >= protocol::HOTBAR_SLOT_COUNT);
-        if let Some(slot) = backpack_tool {
-            equip(player, slot, stream.local_player_runtime_id());
-            self.note("Keeping primary weapon and tools ready in the hotbar");
-            return;
-        }
         if self.equip_outfit(stream, player, now) {
             return;
         }
         let refuge = self.refuge_near(feet) && self.refuge_ready(stream, collisions);
-        if refuge && (prefer_refuge || rest_to_heal) {
+        // Hurt beside a ready refuge goes inside to heal: food-first
+        // arbitration left it hunting below its own door at half
+        // health, in the open, while the closed room sat two blocks
+        // above it.
+        if refuge
+            && (prefer_refuge || rest_to_heal || (self.health_recovery && !self.in_closed_refuge))
+        {
             if self.in_closed_refuge
                 && !rest_to_heal
                 && self.excavate_interior_while_sheltered(stream, collisions, player, now)
@@ -806,7 +1291,17 @@ impl Gear {
                 .shelter
                 .as_ref()
                 .is_some_and(|site| site.below_entrance(feet));
-            if (route_blocked || below_entrance || self.recovering())
+            // Already inside the cavity there is no ground to recover:
+            // the closed door keeps the walking route "blocked", so
+            // recovery was invoked every tick, arrived instantly at
+            // the room centre, and flooded the journal with reached
+            // events while the camp work below never got a tick.
+            let inside = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.contains(feet));
+            if !inside
+                && (route_blocked || below_entrance || self.recovering())
                 && self.recover_ground(
                     stream,
                     collisions,
@@ -830,6 +1325,7 @@ impl Gear {
             return;
         }
         if refuge
+            && !self.in_closed_refuge
             && ((armed && has_pickaxe)
                 || (count(player, health::safe_food) == 0 && self.health_recovery))
             && self.forage(stream, collisions, player, feet, now, true)

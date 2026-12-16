@@ -107,6 +107,42 @@ pub(in super::super) fn constructed_near(
     })
 }
 
+/// True when removing the natural block at `p` could threaten
+/// a player-built structure. Two shapes count:
+///
+/// - Undermining: a constructed block in the columns within
+///   two blocks horizontally and up to twelve blocks above
+///   the cut. Sideways-only checks let a tunnel hollow out
+///   the ground beneath a build while never touching a
+///   constructed block itself.
+/// - Buried builds: a base can sit beside or below the cut
+///   with only dirt between it and the tunnel, its entrance
+///   a small protrusion far above. Near the cut's own level
+///   the scan widens to three blocks horizontally, and it
+///   reaches six blocks down, so a dig cannot hollow the
+///   envelope around an underground room or break through
+///   its roof from above.
+///
+/// The bot's own shelter cells pass through `exempt`, as with
+/// the surroundings check.
+pub(in super::super) fn threatens_structure(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> bool {
+    (-6..=12).any(|dy| {
+        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
+        (-radius..=radius).any(|x| {
+            (-radius..=radius).any(|z| {
+                let cell = [p[0] + x, p[1] + dy, p[2] + z];
+                !exempt.contains(&cell)
+                    && identifier(stream, collisions, cell).is_some_and(is_constructed)
+            })
+        })
+    })
+}
+
 /// Choose a clear walkable standing spot adjacent to `target` (never overlapping `target`'s cell)
 /// with line-of-sight to the top face of `[target[0], target[1] - 1, target[2]]`.
 pub(super) fn stand_beside(

@@ -171,10 +171,16 @@ fn source(
 }
 
 impl Gear {
-    pub fn observe_health(&mut self, health: Option<f32>) {
+    pub fn observe_health(&mut self, health: Option<f32>, now: Duration) {
         let Some(health) = health.filter(|v| v.is_finite()) else {
             return;
         };
+        if self
+            .health_fraction
+            .is_some_and(|previous| health < previous - 0.001)
+        {
+            self.hurt_at = Some(now);
+        }
         self.health_fraction = Some(health);
         let previous = self.health_recovery;
         if health <= 0.65 && health > 0. {
@@ -337,9 +343,10 @@ impl Gear {
             cur * 10 <= max * if self.health_recovery { 9 } else { 7 }
         });
         let carried_food = super::count(player, safe_food);
-        let starving = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3
-        });
+        let starving = player
+            .facts
+            .hunger()
+            .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
         let shelter_center = self.shelter.as_ref().map(|s| s.center());
         let armed = super::count(player, super::sword) > 0;
         // Finish pickaxe + door / shelter kit at the crafting table before wandering off
@@ -355,8 +362,16 @@ impl Gear {
             .filter(|(id, _)| reserve_food(id))
             .map(|(_, n)| *n)
             .sum::<u32>();
+        // A finished room without a bed is the other supply hunt:
+        // every death resets the bot to the eastern spawn, so three
+        // wool for a bed anchor outweighs food it does not yet need.
+        // The bed logic used to wait for wool to arrive by accident.
+        let bed_hunt = self.shelter.is_some()
+            && self.camp.rooms >= 1
+            && !self.camp.bed_registered
+            && super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") < 3;
         let needs_reserve = reserve && carried_food < 8 + 16u32.saturating_sub(stored);
-        if !hungry && !low_buffer && !needs_reserve && !self.health_recovery {
+        if !hungry && !low_buffer && !needs_reserve && !self.health_recovery && !bed_hunt {
             return false;
         }
         let objective = if hungry {
@@ -370,22 +385,39 @@ impl Gear {
         let mut drops = Vec::new();
         stream.authority().dropped_items_into(0., &mut drops);
         let want_leather = super::outfit::needs_leather(player);
-        if let Some(drop) = drops
-            .iter()
-            .filter(|d| {
-                d.item
-                    .identifier
-                    .as_deref()
-                    .is_some_and(|id| safe_food(id) || (want_leather && id == "minecraft:leather"))
-                    && (d.position[1] - feet[1]).abs() < 4.
-                    && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
-            })
-            .min_by(|a, b| {
-                let distance = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
-                distance(a.position).total_cmp(&distance(b.position))
-            })
+        if let Some(drop) =
+            drops
+                .iter()
+                .filter(|d| {
+                    d.item.identifier.as_deref().is_some_and(|id| {
+                        safe_food(id) || (want_leather && id == "minecraft:leather")
+                    }) && (d.position[1] - feet[1]).abs() < 4.
+                        && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
+                        && !self.rejected.iter().any(|(point, _)| {
+                            *point
+                                == [
+                                    d.position[0].floor() as i32,
+                                    d.position[1].floor() as i32,
+                                    d.position[2].floor() as i32,
+                                ]
+                        })
+                })
+                .min_by(|a, b| {
+                    let distance = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
+                    distance(a.position).total_cmp(&distance(b.position))
+                })
         {
-            self.pickup = Some((drop.position, now + Duration::from_secs(5)));
+            // Commit to the walk: five seconds expired mid-route, the
+            // goal flipped back to work, and the same drop re-triggered
+            // on the next scan, flipping every twenty seconds without
+            // ever being collected. Keep an existing deadline for the
+            // same drop instead of refreshing it forever.
+            let same = self.pickup.is_some_and(|(point, _)| {
+                (point[0] - drop.position[0]).hypot(point[2] - drop.position[2]) < 1.
+            });
+            if !same {
+                self.pickup = Some((drop.position, now + Duration::from_secs(25)));
+            }
         }
         if let Some(target) = self.food_target {
             if source(stream, collisions, target).is_none() {
@@ -444,13 +476,26 @@ impl Gear {
             self.last_progress = now;
         }
         if let Some((point, until)) = self.pickup {
-            if now < until {
+            let still_there = drops
+                .iter()
+                .any(|d| (d.position[0] - point[0]).hypot(d.position[2] - point[2]) < 2.);
+            if !still_there {
+                // Collected (or despawned): stop walking to the point.
+                self.pickup = None;
+            } else if now < until {
                 self.goal = Some(point);
                 self.pursue(objective, "Collect an observed food drop");
                 self.note("Recovery: collecting nearby food");
                 return true;
+            } else {
+                // A full committed walk did not reach it: reject the
+                // cell so the same unreachable drop cannot re-trigger.
+                self.rejected.push((
+                    point.map(|v| v.floor() as i32),
+                    now + Duration::from_secs(120),
+                ));
+                self.pickup = None;
             }
-            self.pickup = None;
         }
         let distance = |a: &client_world::ActorSnapshot| {
             (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
@@ -480,18 +525,17 @@ impl Gear {
                 && a.position.iter().all(|v| v.is_finite())
                 && distance(a) < max_hunt_range
                 && (a.position[1] - feet[1]).abs() < 6.
-                && shelter_center.is_none_or(|c| {
-                    (a.position[0] - c[0]).hypot(a.position[2] - c[2]) <= 44.
-                })
+                && shelter_center
+                    .is_none_or(|c| (a.position[0] - c[0]).hypot(a.position[2] - c[2]) <= 44.)
         };
         // Avoid chasing live animals bare-handed unless acutely starving; craft a sword first.
         // A hurt bot is the exception: at half health with no food it
         // cannot regenerate at all, and passive prey does not fight
         // back. It sat at 7.5 health through a whole storm because
         // this gate left it no route to food.
-        let desperate_unarmed = self.health_recovery
-            && self.health_fraction.is_some_and(|h| h <= 0.55);
-        let animal = if !(armed || starving || desperate_unarmed) {
+        let desperate_unarmed =
+            self.health_recovery && self.health_fraction.is_some_and(|h| h <= 0.55);
+        let animal = if !(armed || starving || desperate_unarmed || bed_hunt) {
             None
         } else {
             self.food_animal
@@ -510,13 +554,26 @@ impl Gear {
                                     &x.kind,
                                     protocol::ActorKind::Entity { identifier }
                                         if identifier.as_ref() == "minecraft:cow"
-                                )
-                            {
+                                ) {
                                 -6.0
                             } else {
                                 0.0
                             };
-                            distance(x) + f32::from(prey_priority(x)) * 8.0 + cow_bonus
+                            // For the bed anchor, sheep outrank food prey.
+                            let sheep_bonus = if bed_hunt
+                                && matches!(
+                                    &x.kind,
+                                    protocol::ActorKind::Entity { identifier }
+                                        if identifier.as_ref() == "minecraft:sheep"
+                                ) {
+                                -12.0
+                            } else {
+                                0.0
+                            };
+                            distance(x)
+                                + f32::from(prey_priority(x)) * 8.0
+                                + cow_bonus
+                                + sheep_bonus
                         };
                         score(a).total_cmp(&score(b))
                     });

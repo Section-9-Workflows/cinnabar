@@ -6,7 +6,7 @@ mod hide;
 use super::{Gear, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
-use cuts::{clearable, dry_cut, natural_surroundings, soft_clearable, tree_support};
+use cuts::{clearable, dry_cut, natural_surroundings_exempt, soft_clearable, tree_support};
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use sim::CollisionWorld;
@@ -127,8 +127,7 @@ impl Gear {
         // while the observer reported a threat, so a bot on a ledge with
         // mobs below stood frozen, mining nothing, for minutes.
         self.securing_refuge
-            || (self.mine.is_some()
-                && matches!(self.objective, super::strategy::Objective::Escape))
+            || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()
                 && (self.mine.is_some() || self.recovery.step.is_some()))
@@ -161,6 +160,13 @@ impl Gear {
         } else {
             false
         };
+        // Cells of the bot's own refuge: its door and fixtures are
+        // placed blocks, but they are not another player's structure,
+        // so cuts beside them may proceed (the cuts themselves still
+        // only ever remove natural blocks).
+        let own_cells = self.own_structure_cells();
+        let surroundings_ok =
+            |target: [i32; 3]| natural_surroundings_exempt(stream, collisions, target, &own_cells);
         let base = feet.map(|v| v.floor() as i32);
         let floor = terrain::identifier(stream, collisions, [base[0], base[1] - 1, base[2]]);
         let on_tree = floor.is_some_and(tree_support);
@@ -291,7 +297,12 @@ impl Gear {
         let Some(escape) = &mut recovery.active else {
             return false;
         };
-        if escape.fixed && (!fixed_refuge_ready || fixed_destination.is_none()) {
+        // Only a refuge that stopped being ready cancels a fixed
+        // climb. Other gear branches call recovery without a fixed
+        // destination on alternating ticks (route_blocked flickers),
+        // and treating that as abandonment cleared the climb step
+        // every two seconds so it was re-chosen forever.
+        if escape.fixed && !fixed_refuge_ready {
             recovery.active = None;
             recovery.step = None;
             recovery.clearing = false;
@@ -328,8 +339,8 @@ impl Gear {
         // quiet window, refresh the window instead of expiring the
         // goal, so a nine-minute dig-in no longer rejects the next
         // escape destination the instant the bot surfaces.
-        let threat_holds = evading
-            || now.saturating_sub(self.hide_threat_at) < Duration::from_secs(45);
+        let threat_holds =
+            evading || now.saturating_sub(self.hide_threat_at) < Duration::from_secs(45);
         if threat_holds {
             escape.progress_at = now;
         }
@@ -338,7 +349,14 @@ impl Gear {
         // twelve-second patience rejected rim destinations faster
         // than any climb could register progress and the escape
         // churned between headings without accumulating steps.
-        let patience = if escape.staircasing || escape.origin[1] < 60.0 {
+        // Rim destinations sit above the crater floor, so their
+        // approaches are mined climbs too even when the escape did
+        // not start underground: they get the same patience before
+        // the destination is churned for the next rim point.
+        let uphill = escape
+            .destination
+            .is_some_and(|goal| goal[1] > feet[1] + 1.0);
+        let patience = if escape.staircasing || escape.origin[1] < 60.0 || uphill {
             Duration::from_secs(45)
         } else {
             Duration::from_secs(12)
@@ -364,7 +382,17 @@ impl Gear {
             // From underground, a previously successful exit outranks
             // the work goal as the search heading: reaching known
             // survivable ground comes before resuming the expedition.
-            let learned_exit = if feet[1] < 62.0 || sky < 12 {
+            // The spawn crater is ringed with built stone brick,
+            // so tunnelling out is vetoed and the only way out is
+            // the opening a previous life walked through. That
+            // learned exit only outranked the work goal from
+            // underground; at the surface the walker kept picking
+            // rim points on the work-goal side and churning them.
+            // Once destinations here start being rejected, the
+            // exit that worked before wins at the surface too.
+            let learned_exit = if feet[1] < 62.0 || sky < 12
+                || !recovery.rejected_destinations.is_empty()
+            {
                 self.safe_exit
                     .filter(|(d, _)| *d == stream.current_dimension())
                     .map(|(_, position)| position)
@@ -688,9 +716,10 @@ impl Gear {
                 // blanket shell radius also covered them, so the climb
                 // stopped two blocks below the door and never finished.
                 if escape.fixed
-                    && self.shelter.as_ref().is_some_and(|site| {
-                        site.near_shell(step) && site.local_coords(step).0 >= 0
-                    })
+                    && self
+                        .shelter
+                        .as_ref()
+                        .is_some_and(|site| site.near_shell(step) && site.local_coords(step).0 >= 0)
                 {
                     rejections.push((rise, x, z, "near refuge shell"));
                     continue;
@@ -744,7 +773,7 @@ impl Gear {
                     .filter(|p| {
                         terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                     })
-                    .all(|p| dry_cut(&world, p) && natural_surroundings(stream, collisions, p))
+                    .all(|p| dry_cut(&world, p) && surroundings_ok(p))
                 {
                     rejections.push((rise, x, z, "cut borders fluid or protected terrain"));
                     continue;
@@ -788,9 +817,10 @@ impl Gear {
                 if let Some(step) = clear_level_fallback {
                     // Remember our current cell briefly so wall-edge unblocking
                     // cannot ping-pong between two open cells indefinitely.
-                    recovery
-                        .failed_steps
-                        .push(([base[0], base[1] - 1, base[2]], now + Duration::from_secs(20)));
+                    recovery.failed_steps.push((
+                        [base[0], base[1] - 1, base[2]],
+                        now + Duration::from_secs(20),
+                    ));
                     recovery.step = Some((step, now + Duration::from_secs(12), base));
                     recovery.moved_at = now;
                     tracing::info!(
@@ -861,6 +891,9 @@ impl Gear {
             return true;
         };
         if !terrain::identifier(stream, collisions, step).is_some_and(support) {
+            recovery
+                .failed_steps
+                .push((step, now + Duration::from_secs(20)));
             recovery.step = None;
             self.note("Escape terrain changed; choosing another route");
             return true;
@@ -888,6 +921,12 @@ impl Gear {
                 continue;
             }
             if !id.is_some_and(diggable) {
+                // Remember the rejection: selection re-offered the
+                // same step every two seconds forever when execution
+                // dropped it without a ban.
+                recovery
+                    .failed_steps
+                    .push((step, now + Duration::from_secs(120)));
                 recovery.step = None;
                 self.note("Escaping repeated routes; seeking a safe exit");
                 return true;
@@ -897,7 +936,7 @@ impl Gear {
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            if !dry_cut(&world, target) || !natural_surroundings(stream, collisions, target) {
+            if !dry_cut(&world, target) || !surroundings_ok(target) {
                 recovery
                     .failed_steps
                     .push((step, now + Duration::from_secs(120)));

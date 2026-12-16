@@ -8,18 +8,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
     path::Path,
-    sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_EXCAVATIONS: usize = 512;
 
 pub struct Progress {
-    journal: BufWriter<File>,
-    saver: mpsc::SyncSender<Vec<u8>>,
+    storage: Arc<crate::storage::StorageManager>,
+    saver: Option<mpsc::SyncSender<Vec<u8>>>,
+    saver_done_rx: Option<mpsc::Receiver<()>>,
     data: Value,
     pending: BTreeMap<(i32, [i32; 3]), (String, String)>,
     next_sample: Duration,
@@ -50,7 +49,11 @@ pub fn location(dimension: i32, p: [i32; 3]) -> String {
 }
 
 impl Progress {
-    pub fn open(root: &Path, target: &str) -> Result<Self> {
+    pub fn open(
+        root: &Path,
+        target: &str,
+        storage: Arc<crate::storage::StorageManager>,
+    ) -> Result<Self> {
         let key = format!("{:x}", Sha256::digest(target.as_bytes()));
         let directory = root.join("progress").join(&key);
         std::fs::create_dir_all(&directory)?;
@@ -90,12 +93,6 @@ impl Progress {
             data["strategies"] = json!({});
             data["accounting_revision"] = json!(2);
         }
-        let journal = BufWriter::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(directory.join("events.jsonl"))?,
-        );
         // Trim any legacy unbounded excavations/routes before starting.
         let prev_total = data["total_clearances"].as_u64().unwrap_or(0);
         let mut new_total = None;
@@ -115,22 +112,30 @@ impl Progress {
         if let Some(total) = new_total {
             data["total_clearances"] = json!(total);
         }
-        let (saver, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        let save_dir = directory;
+        let (saver, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let save_path = directory.join("current.json");
+        let saver_storage = Arc::clone(&storage);
         std::thread::Builder::new()
             .name("poulygon-progress-save".into())
             .spawn(move || {
+                struct DoneSignal(mpsc::Sender<()>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _signal = DoneSignal(done_tx);
                 while let Ok(bytes) = rx.recv() {
-                    if let Ok(mut file) = tempfile::NamedTempFile::new_in(&save_dir) {
-                        if file.write_all(&bytes).is_ok() {
-                            let _ = file.persist(save_dir.join("current.json"));
-                        }
+                    if let Err(err) = saver_storage.write_state_file_atomic(&save_path, &bytes) {
+                        saver_storage.trigger_stop(&format!("current.json save failed: {err}"));
                     }
                 }
             })?;
         let mut result = Self {
-            journal,
-            saver,
+            storage,
+            saver: Some(saver),
+            saver_done_rx: Some(done_rx),
             data,
             pending: BTreeMap::new(),
             next_sample: Duration::ZERO,
@@ -150,9 +155,7 @@ impl Progress {
 
     fn event(&mut self, mut event: Value) -> Result<()> {
         event["time"] = json!(stamp());
-        serde_json::to_writer(&mut self.journal, &event)?;
-        self.journal.write_all(b"\n")?;
-        self.journal.flush()?;
+        self.storage.append_json("events", event)?;
         Ok(())
     }
 
@@ -193,10 +196,7 @@ impl Progress {
                 let anchor = ["safe_exit", "wood_site"]
                     .iter()
                     .find_map(|key| {
-                        serde_json::from_value::<[f32; 3]>(
-                            self.data[*key]["position"].clone(),
-                        )
-                        .ok()
+                        serde_json::from_value::<[f32; 3]>(self.data[*key]["position"].clone()).ok()
                     })
                     .unwrap_or([0., 0., 0.])
                     .map(|v| v as i64);
@@ -227,6 +227,88 @@ impl Progress {
         {
             gear.remember_wood(site);
         }
+    }
+
+    /// Compact world knowledge for the Manders dashboard map:
+    /// learned shelters, the wood site, the crater exit, death
+    /// cells, protected-structure vetoes and a sample of the
+    /// bot's own excavation cells.
+    pub fn map_sites(&self) -> serde_json::Value {
+        let position_of = |v: &serde_json::Value| {
+            v.get("position")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        };
+        let shelters: Vec<serde_json::Value> = self
+            .data["shelters"]
+            .as_object()
+            .map(|entries| {
+                entries
+                    .values()
+                    .filter_map(|s| {
+                        s.get("mouth")
+                            .or_else(|| s.get("position"))
+                            .cloned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut deaths: Vec<serde_json::Value> = self
+            .data["danger"]
+            .as_object()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(key, v)| {
+                        let count = v["deaths"].as_u64()?;
+                        if count == 0 {
+                            return None;
+                        }
+                        let mut parts = key.splitn(2, ':');
+                        let _dimension = parts.next()?;
+                        let nums: Vec<i64> = parts
+                            .next()?
+                            .split(',')
+                            .filter_map(|n| n.parse().ok())
+                            .collect();
+                        (nums.len() == 3).then(|| json!([nums[0], nums[1], nums[2], count]))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A thousand-plus historical death cells would bury the
+        // map; keep the worst repeat offenders.
+        deaths.sort_by_key(|v| std::cmp::Reverse(v[3].as_u64().unwrap_or(0)));
+        deaths.truncate(120);
+        let mut digs: Vec<(u64, serde_json::Value)> = self
+            .data["excavations"]
+            .as_object()
+            .map(|entries| {
+                entries
+                    .values()
+                    .filter_map(|e| {
+                        Some((
+                            e["time"].as_u64().unwrap_or(0),
+                            e["position"].clone(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        digs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let digs: Vec<serde_json::Value> =
+            digs.into_iter().take(250).map(|(_, p)| p).collect();
+        json!({
+            "shelters": shelters,
+            "wood": position_of(&self.data["wood_site"]),
+            "exit": position_of(&self.data["safe_exit"]),
+            "home": position_of(&self.data["home_site"]),
+            "spawn": self.data["spawn_point"],
+            "deaths": deaths,
+            "vetoes": self.data["guard_vetoes"],
+            "repairs": self.data["repairs"],
+            "digs": digs,
+        })
     }
 
     pub fn restore_routes(&self, observer: &mut Observer) {
@@ -275,6 +357,8 @@ impl Progress {
                 tracing::error!(%error, "Survival progress could not be saved");
                 self.last_error = Some(text);
             }
+            self.storage
+                .trigger_stop(&format!("progress sample failed: {error}"));
         } else {
             self.last_error = None;
         }
@@ -299,6 +383,30 @@ impl Progress {
                 Some("construction_confirmed" | "stored_supplies_observed")
             ) {
                 self.gain(now);
+            }
+            if event["kind"] == "structure_guard_veto" {
+                let mut vetoes: Vec<serde_json::Value> =
+                    serde_json::from_value(self.data["guard_vetoes"].clone())
+                        .unwrap_or_default();
+                vetoes.push(json!({"position": event["position"], "time": stamp()}));
+                let total = vetoes.len();
+                self.data["guard_vetoes"] =
+                    json!(vetoes[total.saturating_sub(100)..].to_vec());
+            }
+            if event["kind"] == "structure_encountered"
+                || event["kind"] == "structure_repaired"
+            {
+                let mut repairs: Vec<serde_json::Value> =
+                    serde_json::from_value(self.data["repairs"].clone())
+                        .unwrap_or_default();
+                repairs.push(json!({
+                    "position": event["position"],
+                    "kind": event["kind"],
+                    "reason": event["reason"],
+                    "time": stamp(),
+                }));
+                let total = repairs.len();
+                self.data["repairs"] = json!(repairs[total.saturating_sub(50)..].to_vec());
             }
             if event["kind"] == "recovery_destination_reached" {
                 self.data["last_escape_success"] = json!(stamp());
@@ -348,10 +456,19 @@ impl Progress {
                     "inventory_before":self.data["inventory"]}))?;
             } else {
                 self.event(json!({"kind":"alive","dimension":dimension,"position":feet}))?;
+                // Where this life began is the working spawn
+                // point for the dashboard map until a bed spawn
+                // is registered (handled below).
+                self.data["spawn_point"] = json!(feet.map(|n| n.floor() as i32));
                 // Give this life a fresh work attempt without crediting respawn as progress.
                 self.next_reconsider = now + Duration::from_secs(180);
             }
             self.alive = Some(alive);
+        }
+        if let Some((spawn_dimension, spawn_cell)) = stream.authority().personal_spawn() {
+            if spawn_dimension == dimension {
+                self.data["spawn_point"] = json!(spawn_cell);
+            }
         }
         if now < self.next_sample {
             return Ok(());
@@ -473,6 +590,59 @@ impl Progress {
             }
             self.pending.remove(&(d, p));
             observer.navigation.routes_memory.terrain_changed(p);
+            // Encounter check: the block just cleared may have
+            // been the last dirt between the bot's dig and
+            // another player's build (a base walled in natural-
+            // looking material slips past every pre-cut scan).
+            // If constructed blocks sit beside the new opening,
+            // hand the gear the local pocket of cleared cells
+            // and let it seal the breach and back out.
+            {
+                let own = gear.own_structure_cells();
+                let mut anchor: Option<[i32; 3]> = None;
+                'scan: for dx in -2..=2 {
+                    for dy in -2..=2 {
+                        for dz in -2..=2 {
+                            let cell = [p[0] + dx, p[1] + dy, p[2] + dz];
+                            if !own.contains(&cell)
+                                && gear::terrain::identifier(stream, collisions, cell)
+                                    .is_some_and(gear::terrain::is_constructed)
+                            {
+                                anchor = Some(cell);
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if let Some(anchor) = anchor {
+                    let mut cells: Vec<[i32; 3]> = self
+                        .data["excavations"]
+                        .as_object()
+                        .map(|entries| {
+                            entries
+                                .values()
+                                .filter(|e| e["dimension"].as_i64() == Some(i64::from(d)))
+                                .filter_map(|e| {
+                                    let pos = e["position"].as_array()?;
+                                    let q = [
+                                        pos.first()?.as_i64()? as i32,
+                                        pos.get(1)?.as_i64()? as i32,
+                                        pos.get(2)?.as_i64()? as i32,
+                                    ];
+                                    ((q[0] - p[0]).abs() <= 4
+                                        && (q[1] - p[1]).abs() <= 4
+                                        && (q[2] - p[2]).abs() <= 4)
+                                        .then_some(q)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    cells.push(p);
+                    cells.sort_unstable();
+                    cells.dedup();
+                    gear.begin_repair(cells, anchor, now);
+                }
+            }
             // Escape digging is not material progress: counting each cleared
             // passage block as a gain kept the stall watchdog at zero while
             // the bot dug in place with no retained supplies. Only shelter
@@ -506,13 +676,16 @@ impl Progress {
             self.data["home_site"] = site.clone();
             self.event(json!({"kind":"home_site_learned","mouth":site["mouth"]}))?;
         }
+        // An hour of danger memory: a good long life must not erase
+        // the spawn-crater nest, or the next respawn walks back into
+        // it with no record that it is a death trap.
         let danger = self.data["danger"]
             .as_object()
             .into_iter()
             .flat_map(|v| v.values())
             .filter(|v| {
                 v["dimension"] == dimension
-                    && stamp().saturating_sub(v["time"].as_u64().unwrap_or(0)) < 900
+                    && stamp().saturating_sub(v["time"].as_u64().unwrap_or(0)) < 3600
             })
             .filter_map(|v| {
                 Some((
@@ -630,10 +803,55 @@ impl Progress {
         Ok(())
     }
 
+    /// Flush final `current.json` and wait for the saver thread to exit strictly within
+    /// the shared shutdown deadline (capped at 3 s, Review 11 #1/#2). Idempotent.
+    pub fn flush_final(&mut self) -> Result<()> {
+        let Some(saver) = self.saver.take() else {
+            return Ok(());
+        };
+        let global_deadline = self.storage.begin_shutdown();
+        let step_deadline = (Instant::now() + Duration::from_secs(3)).min(global_deadline);
+        let mut incomplete = false;
+        if let Ok(mut msg) = serde_json::to_vec(&self.data) {
+            loop {
+                match saver.try_send(msg) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        if Instant::now() >= step_deadline {
+                            incomplete = true;
+                            break;
+                        }
+                        msg = returned;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        incomplete = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping `saver` lets the background saver thread exit after completing queued work.
+        drop(saver);
+        if let Some(done_rx) = self.saver_done_rx.take() {
+            let wait = step_deadline.saturating_duration_since(Instant::now());
+            if matches!(done_rx.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout)) {
+                incomplete = true;
+            }
+        }
+        if incomplete {
+            self.storage
+                .record_producer_incomplete("progress_saver_timeout");
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         // Compact JSON + non-blocking background writer eliminates 100+ ms render-thread disk stalls.
-        let bytes = serde_json::to_vec(&self.data)?;
-        let _ = self.saver.try_send(bytes);
+        if let Some(ref saver) = self.saver {
+            let bytes = serde_json::to_vec(&self.data)?;
+            let _ = saver.try_send(bytes);
+        }
         Ok(())
     }
 
@@ -650,5 +868,11 @@ impl Progress {
     fn gain(&mut self, now: Duration) {
         self.last_gain = now;
         self.data["last_material_progress"] = json!(stamp());
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        let _ = self.flush_final();
     }
 }

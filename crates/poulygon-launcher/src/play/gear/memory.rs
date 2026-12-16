@@ -112,6 +112,76 @@ impl Gear {
                 self.note("Leaving a gathering site near a recent death");
             }
         }
+        // Four or more recent deaths in one small area is a nest, not
+        // bad luck: mark its centre so the update loop relocates out
+        // of it instead of feeding it another respawn.
+        let mut nest: Option<[f32; 3]> = None;
+        let mut nest_deaths = 3_u32;
+        for (center, _) in danger {
+            let mut deaths = 0_u32;
+            let mut weighted = [0_f32; 3];
+            for (position, count) in danger {
+                if (position[0] - center[0]).hypot(position[2] - center[2]) < 28.
+                    && (position[1] - center[1]).abs() < 12.
+                {
+                    deaths += count;
+                    for axis in 0..3 {
+                        weighted[axis] += position[axis] * (*count as f32);
+                    }
+                }
+            }
+            if deaths > nest_deaths {
+                nest_deaths = deaths;
+                if deaths > 0 {
+                    nest = Some(weighted.map(|value| value / deaths as f32));
+                }
+            }
+        }
+        // Stickiness: with two lethal areas on the map (the spawn
+        // crater and a doorstep the bot kept dying on), the "biggest
+        // cluster" title swapped every cycle and the objective flipped
+        // between relocating and running home. A marked nest keeps
+        // its title until its deaths age out or another cluster
+        // clearly outgrows it.
+        if nest.is_some() {
+            if let Some(old) = self.death_nest {
+                let old_deaths = danger
+                    .iter()
+                    .filter(|(position, _)| {
+                        (position[0] - old[0]).hypot(position[2] - old[2]) < 28.
+                            && (position[1] - old[1]).abs() < 12.
+                    })
+                    .map(|(_, count)| count)
+                    .sum::<u32>();
+                if old_deaths >= 4 && nest_deaths < old_deaths + 2 {
+                    nest = Some(old);
+                    nest_deaths = old_deaths;
+                }
+            }
+        }
+        if let Some(center) = nest {
+            let moved = self
+                .death_nest
+                .is_none_or(|old| (old[0] - center[0]).hypot(old[2] - center[2]) > 4.);
+            if moved {
+                self.events.push(serde_json::json!({
+                    "kind": "death_nest_detected",
+                    "position": center,
+                    "deaths": nest_deaths,
+                }));
+                // A genuinely new nest re-arms the breakout; the same
+                // centre re-derived each cycle must not.
+                self.death_nest_reached = false;
+                self.death_nest_goal = None;
+            }
+            self.death_nest = Some(center);
+        } else {
+            // The cluster aged out of the danger journal: the area is
+            // no longer marked, so normal work may use it again.
+            self.death_nest = None;
+            self.death_nest_reached = false;
+            self.death_nest_goal = None;
+        }
     }
 
     pub fn abandon_unproductive_site(

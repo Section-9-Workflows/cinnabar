@@ -43,9 +43,7 @@ impl super::Movement {
             .is_some_and(super::super::gear::door);
         let matches_expected = expected.is_none_or(|p| {
             hit.block_pos == p
-                || (!placement
-                    && hit_is_door
-                    && hit.block_pos == [p[0], p[1] + 1, p[2]])
+                || (!placement && hit_is_door && hit.block_pos == [p[0], p[1] + 1, p[2]])
         });
         if !matches_expected || (placement && hit.face != 1) {
             return Ok(false);

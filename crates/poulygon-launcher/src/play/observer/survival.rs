@@ -450,11 +450,29 @@ impl Survival {
             }),
         };
         let Some((actor, distance)) = threat else {
-            if let Some(origin) = self.retreat_origin {
+            // A fight clears the retreat origin, so without this the
+            // first tick with no visible threat (a leaf wall, a turn)
+            // dropped the whole escape and cleared the route; the mob
+            // was visible again next tick and work/escape/defend
+            // flipped every second without any of them progressing.
+            // Hold the last response through a sustained clear window
+            // whatever the previous response was.
+            if self.retreat_origin.is_some() || self.threat.is_some() {
+                let origin = self.retreat_origin.unwrap_or(feet);
                 let clear_since = *self.clear_since.get_or_insert(now);
                 let separation = (feet[0] - origin[0]).hypot(feet[2] - origin[2]);
                 if now.saturating_sub(clear_since) < Duration::from_secs(5) || now < self.hurt_until
                 {
+                    if self.engaging {
+                        if let (Some(id), Some(goal)) = (self.threat, self.goal) {
+                            return Some(Response {
+                                goal,
+                                changed: false,
+                                engage: Some(id),
+                                ranged: false,
+                            });
+                        }
+                    }
                     // Require sustained cover and no recent damage before resuming supplies.
                     let mut goal = self.goal?;
                     let reached = (goal[0] - feet[0]).hypot(goal[2] - feet[2]) < 3.0;
@@ -503,8 +521,25 @@ impl Survival {
         // hidden bot shoves at any health instead of letting the follower
         // land free hits while bare hands mine stone at a tenth of a
         // zombie's walking speed.
-        let unarmed_shove =
-            !armed && !ranged(actor) && (hp >= 16. || desperate) && distance < 2.5 && close_count <= 1;
+        // A fight already under way keeps a wider exit radius than
+        // the entry radius: a mob hovering at the boundary used to
+        // toggle engage/retreat (and the gear objective) every tick.
+        let engage_latched = self.engaging && self.engage_target == Some(actor.runtime_id);
+        // The bare-handed shove started full-health fights against
+        // zombies at spawn: fists need twenty hits while the zombie
+        // needs seven, so the trade was lost again and again. Only
+        // desperation (no way to dig or run) still starts one.
+        // The shove also requires the mob on the same floor: a zombie
+        // standing at the shaft mouth, two blocks above the hidden bot,
+        // triggered it every few seconds, and each Defend tick pulled
+        // the bot out of its dig to punch at air. Once the follower
+        // drops to the shaft floor it is level and the shove applies.
+        let unarmed_shove = !armed
+            && !ranged(actor)
+            && desperate
+            && (actor.position[1] - feet[1]).abs() <= 1.0
+            && distance < if engage_latched { 3.5 } else { 2.5 }
+            && close_count <= 1;
         let can_engage = (armed || unarmed_shove)
             && !remembered_only
             && !creeper
@@ -513,11 +548,16 @@ impl Survival {
             && if unarmed_shove {
                 true
             } else if is_player_attacker {
-                hp >= 8. && distance < 10.
+                hp >= 8. && distance < if engage_latched { 12. } else { 10. }
             } else if ranged(actor) {
-                hp >= 12. && close_count <= 1 && distance < 11.
+                hp >= 12. && close_count <= 1 && distance < if engage_latched { 14. } else { 11. }
             } else {
-                hp >= 8. && distance < 9.0
+                // A lone melee mob is fought through a hit: dropping
+                // the fight at eight health let a doorstep zombie
+                // toggle engage/retreat on every landed blow, so the
+                // sword never finished it.
+                let hp_gate = if close_count <= 1 { 6. } else { 8. };
+                hp >= hp_gate && distance < if engage_latched { 12.5 } else { 9.0 }
             };
         if can_engage {
             // A fight where neither side can land a hit (a trunk or a
@@ -655,9 +695,9 @@ impl Survival {
         // shuffled in place within the mob's reach instead of sprinting
         // the full leg away. A new leg is chosen on arrival, or after
         // eight seconds without progress toward the current one.
-        let goal_reached = self.goal.is_some_and(|g| {
-            (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 3.
-        });
+        let goal_reached = self
+            .goal
+            .is_some_and(|g| (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 3.);
         let recompute = self.engaging
             || self.retreat_origin.is_none()
             || goal_reached

@@ -144,7 +144,8 @@ impl Retaliation {
                         .iter()
                         .any(|&(sid, sspawn, _)| sid == id && sspawn == spawn);
                     if (hurt && dist <= 10.0) || (swung && dist <= 6.0) {
-                        self.target = Some((id, spawn, life, until.max(now + RETALIATION_DURATION)));
+                        self.target =
+                            Some((id, spawn, life, until.max(now + RETALIATION_DURATION)));
                     }
                 }
             } else {

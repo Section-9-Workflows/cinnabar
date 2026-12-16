@@ -99,24 +99,32 @@ pub(crate) fn standing_with_drop(
             continue;
         }
         let p = [x, shape.max.y as f32, z];
-        world
-            .ensure_movement_origin(Vec3::new(x.into(), shape.max.y + 0.05, z.into()))
-            .ok()?;
-        let bounds = body(p, 1.8);
+        // A bad candidate (the top of a door panel is a collision
+        // surface, for one) must not abort the whole search: the
+        // floor below it is the standing surface the route needs.
+        // Skipping the candidate keeps unknown terrain rejected,
+        // because no candidate then succeeds.
         if world
-            .collision_boxes(bounds)
-            .ok()?
-            .value
-            .iter()
-            .any(|s| obstructs(bounds, *s))
+            .ensure_movement_origin(Vec3::new(x.into(), shape.max.y + 0.05, z.into()))
+            .is_err()
         {
+            continue;
+        }
+        let bounds = body(p, 1.8);
+        let Ok(collisions) = world.collision_boxes(bounds) else {
+            continue;
+        };
+        if collisions.value.iter().any(|s| obstructs(bounds, *s)) {
             continue;
         }
         let mut unsafe_material = false;
         for bx in (footprint.min.x.floor() as i32)..=(footprint.max.x.floor() as i32) {
             for bz in (footprint.min.z.floor() as i32)..=(footprint.max.z.floor() as i32) {
                 for by in ((p[1] - 0.05).floor() as i32)..=((p[1] + 1.79).floor() as i32) {
-                    let sample = world.block_physics([bx, by, bz]).ok()?;
+                    let Ok(sample) = world.block_physics([bx, by, bz]) else {
+                        unsafe_material = true;
+                        break;
+                    };
                     unsafe_material |= sample.layers.iter().any(|f| {
                         (f.fluid_height_blocks > 0.
                             && f64::from(by) + f.fluid_height_blocks > f64::from(p[1]) + 0.02)
@@ -269,6 +277,9 @@ fn solid_ground(id: Option<&str>) -> bool {
 /// move that removes blocking blocks), written against our own collision
 /// world: step into the neighbouring column at the same height, one up,
 /// or one down once its body cells are cleared of natural blocks.
+/// Dig-candidate failure buckets, reported with the search
+/// counters: [support, constructed veto, body wet/infeasible,
+/// nothing diggable blocking, cut not dry].
 fn dig_candidate(
     world: &sim::PaletteWorld<'_>,
     stream: &chunk_pipeline::WorldStream,
@@ -276,15 +287,21 @@ fn dig_candidate(
     point: [f32; 3],
     dx: i32,
     dz: i32,
+    fail: &mut [usize; 5],
+    support_samples: &mut Vec<String>,
 ) -> Option<([f32; 3], Vec<Cell>)> {
     use sim::CollisionWorld;
     let nx = point[0].floor() as i32 + dx;
     let nz = point[2].floor() as i32 + dz;
     for feet_y in [point[1], point[1] + 1., point[1] - 1.] {
         let support = [nx, (feet_y - 0.05).floor() as i32, nz];
-        if !solid_ground(super::super::gear::terrain::identifier(
-            stream, collisions, support,
-        )) {
+        let support_id = super::super::gear::terrain::identifier(stream, collisions, support);
+        if !solid_ground(support_id) {
+            fail[0] += 1;
+            let sample = format!("{support:?}={support_id:?}");
+            if support_samples.len() < 5 && !support_samples.contains(&sample) {
+                support_samples.push(sample);
+            }
             continue;
         }
         if super::super::gear::terrain::constructed_near(
@@ -293,6 +310,18 @@ fn dig_candidate(
             [nx, support[1] + 1, nz],
             2,
         ) {
+            fail[1] += 1;
+            continue;
+        }
+        // Nor may the planned cut undermine a build standing
+        // above the column it opens.
+        if super::super::gear::terrain::threatens_structure(
+            stream,
+            collisions,
+            [nx, support[1] + 1, nz],
+            &[],
+        ) {
+            fail[1] += 1;
             continue;
         }
         let mut breaks = Vec::new();
@@ -314,9 +343,9 @@ fn dig_candidate(
                 continue;
             }
             if cy <= support[1] + 2 {
-                let wet = world.block_physics([nx, cy, nz]).is_ok_and(|s| {
-                    s.layers.iter().any(|l| l.fluid_height_blocks > 0.)
-                });
+                let wet = world
+                    .block_physics([nx, cy, nz])
+                    .is_ok_and(|s| s.layers.iter().any(|l| l.fluid_height_blocks > 0.));
                 if wet {
                     feasible = false;
                     break;
@@ -334,24 +363,28 @@ fn dig_candidate(
             }
         }
         if !feasible || breaks.is_empty() {
+            fail[if feasible { 3 } else { 2 }] += 1;
             continue;
         }
         // Never mine where fluid or lava would pour into the opening.
         let dry = breaks.iter().all(|b| {
-            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]].iter().all(|d| {
-                world
-                    .block_physics([b[0] + d[0], b[1] + d[1], b[2] + d[2]])
-                    .is_ok_and(|s| {
-                        s.layers.iter().all(|l| {
-                            l.fluid_height_blocks <= 0.
-                                && !l.flags.contains(BlockPhysicsFlags::LAVA)
+            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]]
+                .iter()
+                .all(|d| {
+                    world
+                        .block_physics([b[0] + d[0], b[1] + d[1], b[2] + d[2]])
+                        .is_ok_and(|s| {
+                            s.layers.iter().all(|l| {
+                                l.fluid_height_blocks <= 0.
+                                    && !l.flags.contains(BlockPhysicsFlags::LAVA)
+                            })
                         })
-                    })
-            })
+                })
         });
         if dry {
             return Some(([nx as f32 + 0.5, feet_y, nz as f32 + 0.5], breaks));
         }
+        fail[4] += 1;
     }
     None
 }
@@ -367,6 +400,13 @@ struct Search {
     detour: usize,
     detour_score: f32,
     expanded: usize,
+    /// Why neighbour candidates died in this search, so a closed
+    /// pocket reports which check sealed it instead of a bare
+    /// expanded-node count.
+    fail_standing: usize,
+    fail_passage: usize,
+    dig_fail: [usize; 5],
+    support_samples: Vec<String>,
 }
 impl Search {
     fn new(
@@ -392,6 +432,10 @@ impl Search {
                 -horizontal(start, g) - (start[1] - g[1]).abs() * 0.5
             }),
             expanded: 0,
+            fail_standing: 0,
+            fail_passage: 0,
+            dig_fail: [0; 5],
+            support_samples: Vec::new(),
             detour: 0,
             detour_score: f32::NEG_INFINITY,
         }
@@ -414,6 +458,11 @@ pub struct Navigator {
     pub routes_memory: super::routes::Routes,
     pub danger: Vec<([f32; 3], u32)>,
     pub descend_only: bool,
+    /// At high health a five-block drop costs two hearts and is
+    /// a normal human exit from a wall top; at low health the
+    /// usual three-block no-damage limit applies. Set by the
+    /// observer from the player's health each work-goal update.
+    pub bold_drop: bool,
     pub require_return: bool,
     pub route: VecDeque<[f32; 3]>,
     /// Mine-before-walking blocks, aligned step-for-step with `route`.
@@ -433,12 +482,31 @@ pub struct Navigator {
     retry_at: Duration,
     pub routes: u64,
     pub recoveries: u64,
+    /// Counters from the most recently finished search, carried
+    /// into the minute progress report: a pocket whose search
+    /// expands a handful of nodes is closed terrain, while a
+    /// wide search that still routes one step is a scoring stall.
+    last_expanded: usize,
+    last_route_len: usize,
+    last_reached: bool,
+    last_fail_standing: usize,
+    last_fail_passage: usize,
+    last_dig_fail: [usize; 5],
+    last_support_samples: Vec<String>,
     pub distance: f64,
     previous: Option<[f32; 3]>,
     next_report: Duration,
     last_wait: Option<String>,
 }
 impl Navigator {
+    /// Deepest fall a route may plan right now.
+    pub fn drop_limit(&self) -> f32 {
+        if self.bold_drop {
+            5.
+        } else {
+            PLANNED_DROP
+        }
+    }
     pub fn clear_route(&mut self) {
         self.route.clear();
         self.route_breaks.clear();
@@ -479,7 +547,10 @@ impl Navigator {
         }
         if now >= self.next_report {
             tracing::info!(distance_m = self.distance as u64, visited = self.visits.len(), routes = self.routes,
-                recoveries = self.recoveries, remaining = self.route.len(), position = ?feet, "Observer navigation progress");
+                recoveries = self.recoveries, remaining = self.route.len(), expanded = self.last_expanded,
+                routed = self.last_route_len, reached = self.last_reached, fail_standing = self.last_fail_standing,
+                fail_passage = self.last_fail_passage, dig_fail = ?self.last_dig_fail,
+                support_samples = ?self.last_support_samples, position = ?feet, "Observer navigation progress");
             self.next_report = now + Duration::from_secs(60);
         }
     }
@@ -511,8 +582,17 @@ impl Navigator {
         }
         self.blocked.retain(|_, expiry| *expiry > now);
         if self.search.is_none() {
+            // The server rests the bot on thin passable cover
+            // (snow and similar) that the collision registry does
+            // not collide with, so the feet can sit ~0.17 above
+            // the highest collision top. Accepting only surfaces
+            // within 0.15 rejected every start on such ground and
+            // the corner fallback looped without ever searching.
             let Some(start) = standing(world, feet[0], feet[2], feet[1])
-                .filter(|s| (s[1] - feet[1]).abs() <= 0.15)
+                .filter(|s| {
+                    (s[1] - feet[1]).abs() <= 0.15
+                        || (feet[1] - s[1] > 0. && feet[1] - s[1] <= 0.3)
+                })
             else {
                 // When perched on a corner or overhang edge where `feet` itself fails clearance,
                 // step directly onto the nearest adjacent verified floor so the player never freezes.
@@ -538,7 +618,15 @@ impl Navigator {
                         feet[1],
                     )
                     .filter(|p| {
-                        (p[1] - feet[1]).abs() <= 1.05 && !self.blocked.contains_key(&cell(*p))
+                        // The bot's own cell centre is within the
+                        // route-follow arrival radius, so a step
+                        // there is consumed without any movement
+                        // and re-chosen forever: on a crater knob
+                        // the bot looped on one corner for hours.
+                        // A corner step must actually move the bot.
+                        (p[1] - feet[1]).abs() <= 1.05
+                            && horizontal(*p, feet) > super::ARRIVAL_DISTANCE * 2.
+                            && !self.blocked.contains_key(&cell(*p))
                     })
                 })
                 .min_by(|a, b| {
@@ -612,6 +700,7 @@ impl Navigator {
             }
             self.search = Some(search);
         }
+        let drop_limit = self.drop_limit();
         let search = self.search.as_mut().unwrap();
         let goal_in_daylight = search.goal.is_none_or(|g| {
             stream
@@ -669,9 +758,7 @@ impl Navigator {
                     search.detour_score = exploration;
                 }
                 let score = if let Some(goal) = search.goal {
-                    -horizontal(point, goal)
-                        - (point[1] - goal[1]).abs() * 0.5
-                        - cost as f32 * 0.05
+                    -horizontal(point, goal) - (point[1] - goal[1]).abs() * 0.5 - cost as f32 * 0.05
                 } else {
                     exploration
                 };
@@ -715,21 +802,39 @@ impl Navigator {
                     continue;
                 }
                 let diagonal = dx != 0 && dz != 0;
-                let mut candidate = standing_with_drop(
+                let standing_next = standing_with_drop(
                     world,
                     x as f32 + 0.5,
                     z as f32 + 0.5,
                     point[1],
-                    PLANNED_DROP,
+                    drop_limit,
                 )
-                .filter(|next| !(self.descend_only && next[1] > point[1] + 0.01))
-                .and_then(|next| {
-                    passage_with_drop(world, point, next, PLANNED_DROP)
-                        .map(|jump| (next, Vec::new(), jump))
-                });
+                .filter(|next| !(self.descend_only && next[1] > point[1] + 0.01));
+                let mut candidate = match standing_next {
+                    Some(next) => match passage_with_drop(world, point, next, drop_limit) {
+                        Some(jump) => Some((next, Vec::new(), jump)),
+                        None => {
+                            search.fail_passage += 1;
+                            None
+                        }
+                    },
+                    None => {
+                        search.fail_standing += 1;
+                        None
+                    }
+                };
                 if candidate.is_none() && !diagonal && self.allow_dig && !self.descend_only {
-                    candidate = dig_candidate(world, stream, collisions, point, dx, dz)
-                        .map(|(next, breaks)| (next, breaks, next[1] > point[1] + 0.55));
+                    candidate = dig_candidate(
+                        world,
+                        stream,
+                        collisions,
+                        point,
+                        dx,
+                        dz,
+                        &mut search.dig_fail,
+                        &mut search.support_samples,
+                    )
+                    .map(|(next, breaks)| (next, breaks, next[1] > point[1] + 0.55));
                 }
                 let Some((next, breaks, jump)) = candidate else {
                     continue;
@@ -901,6 +1006,13 @@ impl Navigator {
                 }
             }
             (self.route, self.route_breaks) = search.route();
+            self.last_expanded = search.expanded;
+            self.last_route_len = self.route.len();
+            self.last_reached = reached_goal;
+            self.last_fail_standing = search.fail_standing;
+            self.last_fail_passage = search.fail_passage;
+            self.last_dig_fail = search.dig_fail;
+            self.last_support_samples = search.support_samples.clone();
             tracing::debug!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
             self.search = None;
             if self.route.is_empty() {

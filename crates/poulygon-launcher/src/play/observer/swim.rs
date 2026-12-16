@@ -124,7 +124,13 @@ pub(super) fn safe_water_step(
 /// Counts walkable dry cells reachable within a small radius from `shore` (capped at 32)
 /// so crossings prefer real mainland over 1-block rocks.
 fn shore_area(world: &impl CollisionWorld, shore: [f32; 3]) -> usize {
-    let key = |p: [f32; 3]| [p[0].floor() as i32, (p[1] * 4.).round() as i32, p[2].floor() as i32];
+    let key = |p: [f32; 3]| {
+        [
+            p[0].floor() as i32,
+            (p[1] * 4.).round() as i32,
+            p[2].floor() as i32,
+        ]
+    };
     let mut seen = HashSet::from([key(shore)]);
     let mut queue = VecDeque::from([shore]);
     while let Some(point) = queue.pop_front() {
@@ -178,8 +184,16 @@ fn open_water_corridor(world: &impl CollisionWorld, from: [f32; 3], to: [f32; 3]
             }
         }
         let probe = Aabb::new(
-            Vec3::new(f64::from(x) - 0.3, f64::from(from[1]) + 0.25, f64::from(z) - 0.3),
-            Vec3::new(f64::from(x) + 0.3, f64::from(from[1]) + 1.85, f64::from(z) + 0.3),
+            Vec3::new(
+                f64::from(x) - 0.3,
+                f64::from(from[1]) + 0.25,
+                f64::from(z) - 0.3,
+            ),
+            Vec3::new(
+                f64::from(x) + 0.3,
+                f64::from(from[1]) + 1.85,
+                f64::from(z) + 0.3,
+            ),
         );
         if world
             .collision_boxes(probe)
@@ -368,7 +382,8 @@ impl Swim {
                     let angle = step as f32 * std::f32::consts::TAU / 32.;
                     let x = (feet[0] + angle.sin() * radius as f32).floor() + 0.5;
                     let z = (feet[2] + angle.cos() * radius as f32).floor() + 0.5;
-                    let Some(bank) = super::navigation::standing(world, x, z, feet[1] + 0.35) else {
+                    let Some(bank) = super::navigation::standing(world, x, z, feet[1] + 0.35)
+                    else {
                         continue;
                     };
                     // Require a bank low enough to climb directly from floating water height.
@@ -477,7 +492,9 @@ impl Swim {
             // off the block and the mining never finished.
             let target = [cell[0] as f32 + 0.5, eye[1], cell[2] as f32 + 0.5];
             super::steer(input, rotation, eye, target, delta);
-            let yaw = (-(target[0] - feet[0])).atan2(target[2] - feet[2]).to_degrees();
+            let yaw = (-(target[0] - feet[0]))
+                .atan2(target[2] - feet[2])
+                .to_degrees();
             if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 45. {
                 input.movement = [0., 1.];
                 input.buttons.forward = true;
@@ -510,15 +527,27 @@ impl Swim {
                     let nx = feet[0] + dx as f32;
                     let nz = feet[2] + dz as f32;
                     let probe = Aabb::new(
-                        Vec3::new(f64::from(nx) - 0.25, f64::from(feet[1]) + 0.1, f64::from(nz) - 0.25),
-                        Vec3::new(f64::from(nx) + 0.25, f64::from(feet[1]) + 1.65, f64::from(nz) + 0.25),
+                        Vec3::new(
+                            f64::from(nx) - 0.25,
+                            f64::from(feet[1]) + 0.1,
+                            f64::from(nz) - 0.25,
+                        ),
+                        Vec3::new(
+                            f64::from(nx) + 0.25,
+                            f64::from(feet[1]) + 1.65,
+                            f64::from(nz) + 0.25,
+                        ),
                     );
                     let clear = world
                         .collision_boxes(probe)
                         .ok()
                         .is_some_and(|q| q.value.is_empty());
                     let safe = world
-                        .block_physics([nx.floor() as i32, feet[1].floor() as i32, nz.floor() as i32])
+                        .block_physics([
+                            nx.floor() as i32,
+                            feet[1].floor() as i32,
+                            nz.floor() as i32,
+                        ])
                         .ok()
                         .is_some_and(|s| {
                             s.layers

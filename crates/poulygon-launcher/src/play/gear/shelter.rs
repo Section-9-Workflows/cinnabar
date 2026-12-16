@@ -757,7 +757,38 @@ impl Gear {
                     self.goal = Some(approach);
                     self.note("Approaching the shelter entrance before opening it");
                 } else if site.door_open(stream, collisions) == Some(true) {
-                    self.goal = Some(center);
+                    // Stage the crossing: doorway cell first, then
+                    // the neck. A single route from the landing to
+                    // the centre stalls the planner at the open
+                    // door panel, and the bot shuffles outside
+                    // while the plan churns.
+                    let mouth_point = [
+                        site.mouth[0] as f32 + 0.5,
+                        site.mouth[1] as f32,
+                        site.mouth[2] as f32 + 0.5,
+                    ];
+                    let in_doorway = (feet[0] - mouth_point[0]).hypot(feet[2] - mouth_point[2]) < 0.9;
+                    if !in_doorway {
+                        self.goal = Some(mouth_point);
+                        self.note("Stepping through the open shelter doorway");
+                        return;
+                    }
+                    // Aim at the first cell inside the mouth, not the
+                    // room centre: the full route through two doors
+                    // never planned, and the bot stood at the open
+                    // doorstep while the planner churned. From the
+                    // neck, the centre route is short.
+                    let neck = site.cell(1, 0, 0);
+                    let neck_point = [neck[0] as f32 + 0.5, neck[1] as f32, neck[2] as f32 + 0.5];
+                    // Already standing in the neck: continue to the
+                    // centre from here.
+                    self.goal = Some(
+                        if (feet[0] - neck_point[0]).hypot(feet[2] - neck_point[2]) < 0.9 {
+                            center
+                        } else {
+                            neck_point
+                        },
+                    );
                     self.note("Moving into shelter before securing entrance");
                 } else {
                     self.goal = Some(approach);

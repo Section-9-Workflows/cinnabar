@@ -70,15 +70,16 @@ fn worn_state(player: &PlayerState, target: InventoryTarget) -> (bool, bool, u8)
     match ledger.gear_slot_state(target) {
         Some(PlayerInventorySlot::Empty) => (true, true, 0),
         Some(PlayerInventorySlot::Present(stack)) => {
-            let tier = ledger
-                .negotiated_item_entry(stack.network_id)
-                .map_or(0, |entry| match target {
-                    InventoryTarget::Armor(_) => {
-                        armor_piece(&entry.identifier).map_or(0, |(_, tier)| tier)
-                    }
-                    InventoryTarget::Offhand => offhand_tier(&entry.identifier),
-                    _ => 0,
-                });
+            let tier =
+                ledger
+                    .negotiated_item_entry(stack.network_id)
+                    .map_or(0, |entry| match target {
+                        InventoryTarget::Armor(_) => {
+                            armor_piece(&entry.identifier).map_or(0, |(_, tier)| tier)
+                        }
+                        InventoryTarget::Offhand => offhand_tier(&entry.identifier),
+                        _ => 0,
+                    });
             (true, false, tier)
         }
         _ => (false, false, 0),

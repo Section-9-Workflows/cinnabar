@@ -14,6 +14,7 @@ const HELP: &str = "Poulygon native Bedrock client
   poulygon-realms play <address>       Connect using the native console client
   poulygon-realms observe [address]    Follow nearby players, or use the saved Realm
   poulygon-realms status               Show the saved selection without connecting
+  poulygon-realms upload-spool         Upload sealed local spool segments and report hold state
 
 Use a Microsoft/Xbox account with access to the Bedrock Realm.
 On Linux, play needs an active console and device access. Windows opens a game window.
@@ -56,7 +57,14 @@ pub async fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "{error:#}");
-            std::process::ExitCode::FAILURE
+            if error
+                .downcast_ref::<crate::storage::StorageHoldError>()
+                .is_some()
+            {
+                std::process::ExitCode::from(crate::storage::STORAGE_HOLD_EXIT_CODE)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }
@@ -69,7 +77,7 @@ async fn run() -> Result<()> {
     let command = args[0].as_str();
     if !matches!(
         command,
-        "setup" | "login" | "list" | "select" | "status" | "play" | "observe"
+        "setup" | "login" | "list" | "select" | "status" | "play" | "observe" | "upload-spool"
     ) || (command == "observe" && args.len() > 2)
         || (command != "observe"
             && args.len()
@@ -88,7 +96,70 @@ async fn run() -> Result<()> {
     if command == "status" {
         return show_selection(&state);
     }
-    let mut core = Core::start(&state, command == "observe").await?;
+    if command == "upload-spool" {
+        let storage = crate::storage::StorageManager::open_for_drain(&state)?;
+        let _lock = lock;
+        match crate::play::upload_spool_once(&storage, Duration::from_secs(180)) {
+            Ok(count) => {
+                let snap = storage.snapshot();
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Uploaded {count} segments; ready={} used={}MiB/{}MiB avail={}MiB",
+                    snap.ready_segments,
+                    snap.used_bytes / 1_048_576,
+                    snap.cap_bytes / 1_048_576,
+                    snap.avail_bytes / 1_048_576
+                );
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "Spool upload incomplete: {err:#}");
+            }
+        }
+        if storage.can_resume()? {
+            return Ok(());
+        }
+        let snap = storage.snapshot();
+        return Err(crate::storage::StorageHoldError {
+            reason: snap.stop_reason.unwrap_or_else(|| {
+                format!(
+                    "above resume threshold: used={}MiB/{}MiB avail={}MiB reserve={}MiB",
+                    snap.used_bytes / 1_048_576,
+                    snap.cap_bytes / 1_048_576,
+                    snap.avail_bytes / 1_048_576,
+                    snap.reserve_bytes / 1_048_576
+                )
+            }),
+        }
+        .into());
+    }
+    struct StorageSealGuard(Option<std::sync::Arc<crate::storage::StorageManager>>);
+    impl Drop for StorageSealGuard {
+        fn drop(&mut self) {
+            if let Some(mgr) = self.0.take() {
+                let _ = mgr.final_seal();
+            }
+        }
+    }
+    let storage = if matches!(command, "play" | "observe") {
+        let mgr = crate::storage::StorageManager::open(&state)?;
+        if mgr.stop_requested() {
+            let snap = mgr.snapshot();
+            let _ = mgr.final_seal();
+            return Err(crate::storage::StorageHoldError {
+                reason: snap
+                    .stop_reason
+                    .unwrap_or_else(|| "disk cap or reserve reached before launch".into()),
+            }
+            .into());
+        }
+        Some(mgr)
+    } else {
+        None
+    };
+    // Declared BEFORE `core` so on any early exit before play::run, Rust drops `core`
+    // (stopping bedrock-core and joining core-stderr-spool) BEFORE final `final_seal()`.
+    let _storage_guard = StorageSealGuard(storage.clone());
+    let mut core = Core::start(&state, command == "observe", storage.clone()).await?;
     authenticate(&mut core).await?;
     if command == "login" {
         return Ok(());
@@ -119,7 +190,15 @@ async fn run() -> Result<()> {
         bridge::connect_target(core.path(), &target)
             .await
             .context("Select game server")?;
-        return crate::play::run(core, state, lock, address, command == "observe").await;
+        return crate::play::run(
+            core,
+            state,
+            lock,
+            address,
+            command == "observe",
+            storage.context("Storage manager required for play/observe")?,
+        )
+        .await;
     }
     let realms = bridge::list_realms(core.path())
         .await

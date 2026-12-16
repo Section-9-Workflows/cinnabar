@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{File, OpenOptions},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::Instant,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -13,10 +15,17 @@ pub struct Core {
     child: Child,
     directory: tempfile::TempDir,
     log: PathBuf,
+    storage: Option<Arc<crate::storage::StorageManager>>,
+    stderr_done_rx: Option<mpsc::Receiver<()>>,
+    stopped: bool,
 }
 
 impl Core {
-    pub async fn start(state: &Path, skip_resource_packs: bool) -> Result<Self> {
+    pub async fn start(
+        state: &Path,
+        skip_resource_packs: bool,
+        storage: Option<Arc<crate::storage::StorageManager>>,
+    ) -> Result<Self> {
         let executable = core_executable()?;
         // A short private directory keeps the Unix sockets inside their owning directory.
         #[cfg(unix)]
@@ -28,7 +37,6 @@ impl Core {
         #[cfg(windows)]
         launcher::accounts::private_directory(directory.path())?;
         let log = state.join("core.log");
-        let stderr = open_log(&log)?;
         let mut command = Command::new(&executable);
         #[cfg(windows)]
         {
@@ -38,7 +46,12 @@ impl Core {
         if skip_resource_packs {
             command.arg("-skip-resource-packs");
         }
-        let child = command
+        let stderr_cfg = if storage.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::from(open_log(&log)?)
+        };
+        let mut child = command
             .arg("-socket-dir")
             .arg(directory.path())
             .arg("-auth-cache")
@@ -46,13 +59,54 @@ impl Core {
             .arg("-control-status")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(stderr)
+            .stderr(stderr_cfg)
             .spawn()
             .with_context(|| format!("Start {}", executable.display()))?;
+        let stderr_done_rx = if let (Some(storage_ref), Some(stderr)) = (&storage, child.stderr.take()) {
+            let thread_storage = Arc::clone(storage_ref);
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("core-stderr-spool".into())
+                .spawn(move || {
+                    struct DoneSignal(mpsc::Sender<()>);
+                    impl Drop for DoneSignal {
+                        fn drop(&mut self) {
+                            let _ = self.0.send(());
+                        }
+                    }
+                    let _signal = DoneSignal(done_tx);
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = Vec::with_capacity(256);
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&buf).into_owned();
+                                // Apply bounded backpressure on the background pipe reader instead
+                                // of dropping bursts; failures record exact unavailable seq ranges.
+                                let _ = thread_storage.append_log_line_backpressured(
+                                    "core_log",
+                                    &line,
+                                    Duration::from_millis(500),
+                                );
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| done_rx)
+        } else {
+            None
+        };
         let mut core = Self {
             child,
             directory,
             log,
+            storage,
+            stderr_done_rx,
+            stopped: false,
         };
         let started = Instant::now();
         while !bridge::control_endpoint_path(core.path()).exists() {
@@ -78,18 +132,72 @@ impl Core {
         }
         Ok(())
     }
+
+    /// Stop `bedrock-core` gracefully and drain `core-stderr-spool` strictly inside the
+    /// shared shutdown deadline (capped at 4 s, Review 11 #1/#2). Records incomplete
+    /// producer status if either child reap or stderr drain exceeds its budget.
+    pub fn stop_and_drain(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        let global_deadline = self
+            .storage
+            .as_ref()
+            .map(|s| s.begin_shutdown())
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(6));
+        let step_deadline = (Instant::now() + Duration::from_secs(4)).min(global_deadline);
+        let graceful_deadline = (Instant::now() + Duration::from_millis(2500)).min(step_deadline);
+
+        // EOF asks the upstream lifeline to stop its services and flush credential updates.
+        drop(self.child.stdin.take());
+        let mut killed = false;
+        let mut exited = false;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => {
+                    let now = Instant::now();
+                    if !killed && now >= graceful_deadline {
+                        let _ = self.child.kill();
+                        killed = true;
+                    }
+                    if now >= step_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => {
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!("Could not reap the Realm helper: {error}\n"),
+                    );
+                    break;
+                }
+            }
+        }
+        if !exited {
+            if let Some(ref storage) = self.storage {
+                storage.record_producer_incomplete("core_exit_timeout");
+            }
+        }
+        if let Some(rx) = self.stderr_done_rx.take() {
+            let wait = step_deadline.saturating_duration_since(Instant::now());
+            if matches!(rx.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout)) {
+                if let Some(ref storage) = self.storage {
+                    storage.record_producer_incomplete("core_stderr_timeout");
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        // EOF asks the upstream lifeline to stop its services and flush credential updates.
-        drop(self.child.stdin.take());
-        if let Err(error) = self.child.wait() {
-            let _ = std::io::Write::write_fmt(
-                &mut std::io::stderr(),
-                format_args!("Could not reap the Realm helper: {error}\n"),
-            );
-        }
+        self.stop_and_drain();
     }
 }
 

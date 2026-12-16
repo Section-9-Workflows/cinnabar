@@ -232,7 +232,10 @@ fn build_plan(
         plan.push(([crest[0], crest[1] + 2, crest[2]], Material::Stone));
         plan.push(([crest[0], crest[1] + 3, crest[2]], Material::Torch));
         for (dx, dz) in [(-1, 0), (1, 0)] {
-            plan.push(([crest[0] + dx, crest[1] + 1, crest[2] + dz], Material::Torch));
+            plan.push((
+                [crest[0] + dx, crest[1] + 1, crest[2] + dz],
+                Material::Torch,
+            ));
         }
     }
 
@@ -278,7 +281,8 @@ impl Gear {
                         let below = [p[0], p[1] - 1, p[2]];
                         let supported = terrain::identifier(stream, collisions, below)
                             .is_some_and(terrain::shelter_shell_solid);
-                        if supported && terrain::stand_beside(stream, collisions, p, center).is_some()
+                        if supported
+                            && terrain::stand_beside(stream, collisions, p, center).is_some()
                         {
                             can_place_more = true;
                         }

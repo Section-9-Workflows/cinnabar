@@ -217,6 +217,8 @@ impl Routes {
         let mut queue = VecDeque::from([(start, feet)]);
         let mut seen = HashSet::from([start]);
         let mut expanded = 0_usize;
+        // Best partial chain seen, for the fallback below.
+        let mut best: Option<([f32; 3], f32)> = None;
         while let Some((cell, first)) = queue.pop_front() {
             expanded += 1;
             if expanded > 128 {
@@ -230,7 +232,26 @@ impl Routes {
                 if distance(e.to, goal) < 2. && navigation::passage(world, feet, first).is_some() {
                     return Some(first);
                 }
+                let d = distance(e.to, goal);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((first, d));
+                }
                 queue.push_back((key(e.to), first));
+            }
+        }
+        // No remembered route reaches the goal, but a partial
+        // chain can still be the only way out of a walled area:
+        // the life that escaped the spawn crater walked east
+        // through the ring opening before turning for the
+        // shelter, and requiring a complete chain to the shelter
+        // discarded that exit. Follow the best partial chain
+        // when it closes real distance on the goal; the free
+        // search takes over where memory ends.
+        if let Some((first, d)) = best {
+            if d + 2. < distance(feet, goal)
+                && navigation::passage(world, feet, first).is_some()
+            {
+                return Some(first);
             }
         }
         None

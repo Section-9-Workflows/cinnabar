@@ -213,9 +213,8 @@ impl Gear {
         // Two emergency rations end the starter food step: insisting
         // on safe food sent the bot on a 95-block hunt that cost it
         // every tool it owned. Reserves still want real food later.
-        let food_ok = carried_food > 0
-            || count(player, health::emergency_food) >= 2
-            || refuge_ready;
+        let food_ok =
+            carried_food > 0 || count(player, health::emergency_food) >= 2 || refuge_ready;
 
         // Chapter 1: Starter Kit (4 milestones).
         let kit_done = usize::from(has_sword)

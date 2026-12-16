@@ -112,7 +112,15 @@ impl Gear {
                     ) {
                         return true;
                     }
-                    self.place_owned(stream, collisions, player, p, feet, "minecraft:cobblestone", now);
+                    self.place_owned(
+                        stream,
+                        collisions,
+                        player,
+                        p,
+                        feet,
+                        "minecraft:cobblestone",
+                        now,
+                    );
                     return true;
                 }
             }
@@ -131,7 +139,15 @@ impl Gear {
             ) {
                 return true;
             }
-            self.place_owned(stream, collisions, player, lamp, feet, "minecraft:torch", now);
+            self.place_owned(
+                stream,
+                collisions,
+                player,
+                lamp,
+                feet,
+                "minecraft:torch",
+                now,
+            );
             return true;
         }
         if !terrain::identifier(stream, collisions, entrance).is_some_and(super::super::door) {

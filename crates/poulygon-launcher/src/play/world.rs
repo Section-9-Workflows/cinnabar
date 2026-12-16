@@ -27,6 +27,7 @@ pub fn run(
     stopped: &AtomicBool,
     observe: bool,
     progress: super::progress::Progress,
+    storage: Arc<crate::storage::StorageManager>,
 ) -> Result<()> {
     let mut audio = super::audio::Audio::open(&resources)?;
     let mut skin_report = None;
@@ -41,7 +42,7 @@ pub fn run(
     let mut previous = started;
     let mut report = started;
     let mut omitted_effects = [0_u64; 4];
-    while !stopped.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) && !storage.stop_requested() {
         timings.begin();
         core.check_running()?;
         let now = Instant::now();
@@ -185,6 +186,8 @@ pub fn run(
                         input: None,
                         observer,
                         gear,
+                        manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
+                        storage: Arc::clone(&storage),
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
                         props: Default::default(),
@@ -329,6 +332,7 @@ pub fn run(
                         .hud()
                         .health()
                         .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+                    started.elapsed(),
                 );
                 if game.observer.enabled && alive {
                     let retaliation_target =
@@ -367,7 +371,12 @@ pub fn run(
                     game.observer.escaping,
                     game.observer.excavation_safe,
                     game.observer.retreat_goal,
-                    game.observer.in_melee,
+                    // Defend only when the survival layer actually
+                    // chose to fight: mere reach contact while it is
+                    // retreating flipped the objective between Defend
+                    // and dig-in on every zombie step, and the bot
+                    // died doing neither.
+                    game.observer.in_melee && game.observer.engaging,
                     game.observer.route_blocked(),
                     game.environment
                         .prefer_refuge(game.stream.current_dimension()),
@@ -379,6 +388,76 @@ pub fn run(
                     game.movement.feet().unwrap_or(game.position),
                     started.elapsed(),
                 );
+                if game.manders.enabled() {
+                    // Shadow observation for the Manders brain: the
+                    // current local objective is offered as the sole
+                    // candidate until candidate generation is
+                    // extracted; local rules keep driving. Inventory
+                    // and campaign fields mirror the progress journal
+                    // so the dashboard shows what the HUD shows.
+                    let objective = game.gear.objective.id();
+                    let candidates = game
+                        .gear
+                        .manders_candidates(game.movement.feet().unwrap_or(game.position));
+                    let ledger = game.player.inventory.ledger();
+                    let mut inventory = std::collections::BTreeMap::<String, u32>::new();
+                    for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
+                        if let Some(stack) = ledger.backing_stack(slot) {
+                            let id = ledger
+                                .negotiated_item_entry(stack.network_id)
+                                .map(|entry| entry.identifier.to_string())
+                                .unwrap_or_else(|| format!("network_id:{}", stack.network_id));
+                            *inventory.entry(id).or_default() += u32::from(stack.count);
+                        }
+                    }
+                    let storage_snap = game.storage.snapshot();
+                    game.manders.observe(serde_json::json!({
+                        "t": started.elapsed().as_secs_f64(),
+                        "position": game.movement.feet().unwrap_or(game.position),
+                        "alive": alive,
+                        "health": game.ui.hud().health()
+                            .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
+                        "hunger": game.player.facts.hunger()
+                            .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
+                        "night": game.environment
+                            .is_night(game.stream.current_dimension()),
+                        "storm": game.environment
+                            .prefer_refuge(game.stream.current_dimension())
+                            && !game.environment
+                                .is_night(game.stream.current_dimension()),
+                        "objective": objective,
+                        "objective_reason": game.gear.objective_reason,
+                        "progress_age_seconds": game.gear.progress_age(started.elapsed()),
+                        "equipment": game.gear.status,
+                        "navigation": game.observer.status,
+                        "inventory": inventory,
+                        "players_online": game.stream.authority().player_list_usernames(),
+                        "shelter_closed": game.gear.in_closed_refuge,
+                        "campaign": serde_json::to_value(&game.gear.campaign)
+                            .unwrap_or(serde_json::Value::Null),
+                        "candidates": candidates,
+                        "sites": game.progress.map_sites(),
+                        "storage": {
+                            "pressure": storage_snap.pressure.as_str(),
+                            "used_bytes": storage_snap.used_bytes,
+                            "cap_bytes": storage_snap.cap_bytes,
+                            "avail_bytes": storage_snap.avail_bytes,
+                            "reserve_bytes": storage_snap.reserve_bytes,
+                            "ready_segments": storage_snap.ready_segments,
+                            "quarantined_segments": storage_snap.quarantined_segments,
+                        },
+                    }));
+                    // Drive-mode brain decisions apply from the next
+                    // tick, only to a candidate the gear just offered.
+                    if let Some((candidate, mode, expires_ms)) = game.manders.decision() {
+                        if mode == "drive" {
+                            game.gear.brain_choice = Some((
+                                candidate,
+                                started.elapsed() + std::time::Duration::from_millis(expires_ms),
+                            ));
+                        }
+                    }
+                }
                 // Personality (deferred): chapter announcements go through
                 // the normal player chat path, but chat stays OFF until the
                 // bot has actually built its monument. Announcements queued
@@ -412,9 +491,9 @@ pub fn run(
                     if game.ui.keep_inventory() {
                         if !game.keep_inventory_settled {
                             game.keep_inventory_settled = true;
-                            game.gear.events.push(
-                                serde_json::json!({"kind": "keep_inventory_confirmed"}),
-                            );
+                            game.gear
+                                .events
+                                .push(serde_json::json!({"kind": "keep_inventory_confirmed"}));
                             tracing::info!("Server keeps inventory on death");
                         }
                     }
@@ -431,6 +510,9 @@ pub fn run(
                     game.gear.recovering(),
                     game.gear.descending(),
                     game.gear.emergency_work(),
+                    game.ui.hud().health().is_some_and(|h| {
+                        f32::from(h.current()) / f32::from(h.maximum()).max(1.) >= 0.8
+                    }),
                 );
             }
 
@@ -633,7 +715,7 @@ pub fn run(
             }
             timings.mark("mesh_and_reports");
             if !game.draw(&resources.collisions, started.elapsed())? {
-                return Ok(());
+                break;
             }
             timings.mark("draw");
             if !game.playing
@@ -651,6 +733,20 @@ pub fn run(
         timings.mark("network_flush");
         timings.report();
         std::thread::sleep(Duration::from_millis(8));
+    }
+    if let Some(ref mut game) = game {
+        let _ = game.progress.flush_final();
+    }
+    // Drop Game (and pre-bootstrap Progress) before returning so Progress saver and
+    // MandersLink stop under the shared 15 s shutdown deadline before play.rs runs final_seal.
+    drop(game);
+    drop(progress);
+    if storage.stop_requested() {
+        let snap = storage.snapshot();
+        let reason = snap
+            .stop_reason
+            .unwrap_or_else(|| "storage cap or free-space reserve reached".into());
+        return Err(crate::storage::StorageHoldError { reason }.into());
     }
     Ok(())
 }
@@ -675,6 +771,9 @@ struct Game {
     input: Option<super::input::Input>,
     observer: super::observer::Observer,
     gear: super::gear::Gear,
+    /// Remote Manders brain link; inert unless MANDERS_URL is set.
+    manders: super::manders::MandersLink,
+    storage: Arc<crate::storage::StorageManager>,
     /// One keep-inventory command attempt per session, and whether the
     /// server's answer (rule broadcast or silence) has been journaled.
     keep_inventory_settled: bool,
@@ -856,7 +955,7 @@ impl Game {
             .player
             .inventory
             .selected_hotbar_slot(self.player.facts.player_game_mode());
-        let status: String = if !self.text_error.is_empty() {
+        let mut status: String = if !self.text_error.is_empty() {
             self.text_error.clone()
         } else if self.life.dead() {
             self.life.status(&self.ui)
@@ -879,6 +978,13 @@ impl Game {
         } else {
             String::new()
         };
+        if self.storage.pressure() == crate::storage::Pressure::Warn {
+            status = if status.is_empty() {
+                "Storage warn".into()
+            } else {
+                format!("Storage warn | {status}")
+            };
+        }
         let (goal_header, goal_step, goal_summary, goal_paused) =
             if self.gear.enabled && self.text_error.is_empty() {
                 let (step, paused) = self.gear.campaign.hud_step(&status);

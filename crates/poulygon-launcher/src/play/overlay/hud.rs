@@ -227,7 +227,15 @@ impl Overlay {
                 &slot.name
             };
             let length = (label.chars().count() as f32 * 12.).min(w - 32.);
-            self.text(label, (w - length) * 0.5, h - 73., w - 16., 0.75, WHITE, true)?;
+            self.text(
+                label,
+                (w - length) * 0.5,
+                h - 73.,
+                w - 16.,
+                0.75,
+                WHITE,
+                true,
+            )?;
         }
         for (i, badge) in hud.outfit.iter().enumerate() {
             if badge.label == '\0' {
@@ -239,7 +247,8 @@ impl Overlay {
             self.quads.push(rect(x, y, 20., 23., border)?);
             self.quads.push(rect(x + 2., y + 2., 16., 19., DARK)?);
             if badge.worn {
-                self.quads.push(rect(x + 2., y + 18., 16., 3., badge.color)?);
+                self.quads
+                    .push(rect(x + 2., y + 18., 16., 3., badge.color)?);
             }
             let mut buf = [0u8; 4];
             let label = badge.label.encode_utf8(&mut buf);
