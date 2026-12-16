@@ -182,7 +182,7 @@ pub(super) fn load_or_create_install_id(spool_dir: &Path) -> Result<String> {
             return Ok(trimmed.to_owned());
         }
     }
-    let id = format!("irix-{}", make_random_hex(6));
+    let id = format!("install-{}", make_random_hex(6));
     let mut tmp = tempfile::NamedTempFile::new_in(spool_dir)?;
     tmp.write_all(id.as_bytes())?;
     tmp.write_all(b"\n")?;

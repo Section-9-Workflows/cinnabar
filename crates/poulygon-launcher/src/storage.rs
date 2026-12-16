@@ -42,8 +42,7 @@ use writer::{SpoolWriterLoop, WriterCmd};
 /// mode (drain spool via `upload-spool`) instead of relaunching or stopping forever.
 pub const STORAGE_HOLD_EXIT_CODE: u8 = 75;
 
-/// Total bot-managed byte cap derived from irix capacity (100 GiB disk,
-/// ~15.3 GiB free, ~1.1 GiB pre-cutover legacy files untouched on disk).
+/// Total cap for bot-managed bytes on disk.
 pub const DEFAULT_CAP_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 /// Minimum free-space reserve on the host filesystem: max(10 GiB, 10% of volume).
 pub const MIN_RESERVE_BYTES: u64 = 10 * 1024 * 1024 * 1024;

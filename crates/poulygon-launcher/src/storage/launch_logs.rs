@@ -229,11 +229,10 @@ fn record_logical<'a>(
 /// Stable per-generation source ID: install + logical name + generation +
 /// head hash + launch identity. The launch identity is the spool epoch
 /// (client run ID) for active files and the rotated filename stamp for
-/// finished files. File creation time is never part of the ID: on irix
-/// every console file reports the same creation time because Windows
-/// gives a recreated file its predecessor's creation time after the
-/// supervisor's rename-and-relaunch, so identical contents from a later
-/// launch would collapse into one ID.
+/// finished files. File creation time is never part of the ID, because
+/// Windows can give a new file the creation time of a deleted file
+/// with the same name. Two launches can then share a creation time,
+/// so that value cannot keep their IDs apart.
 fn make_source_id(
     install_id: &str,
     logical: &str,
@@ -504,8 +503,9 @@ impl StorageManager {
     }
 
     /// Tail coverage already sealed for a rotated file, if its head hash
-    /// matches a known generation of the same logical log. Creation time
-    /// is not compared: it is identical across launches on irix. Returns
+    /// matches a known generation of the same logical log. The code does
+    /// not compare creation time, because Windows can reuse that time
+    /// across launches. Returns
     /// (covered_end, covering segment ids, archived ids, source_id).
     ///
     /// A generation is claimed by at most one rotated filename, persisted
