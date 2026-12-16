@@ -38,10 +38,12 @@ impl Drop for Cancellation {
     }
 }
 
+pub use manders::DrainOutcome;
+
 pub fn upload_spool_once(
     storage: &Arc<crate::storage::StorageManager>,
     max_duration: std::time::Duration,
-) -> Result<usize> {
+) -> Result<DrainOutcome> {
     manders::upload_spool_once(storage, max_duration)
 }
 

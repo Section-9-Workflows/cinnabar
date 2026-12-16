@@ -386,6 +386,7 @@ impl SpoolWriterLoop {
     fn seal_due(&mut self, force: bool) -> Result<()> {
         if force {
             self.release_shutdown_reserve();
+            let _ = self.emit_pending_startup_events();
             let _ = self.emit_pending_gaps();
         }
         let due: Vec<String> = self
@@ -422,11 +423,9 @@ impl SpoolWriterLoop {
         self.release_shutdown_reserve();
         let mut unclean_reasons = self.shared.producer_incomplete_reasons();
 
-        if self.shared.track_lifecycle {
-            let startup_ok = self.emit_pending_startup_events();
-            if !startup_ok || self.shared.has_pending_startup_events() {
-                unclean_reasons.push("pending_startup_events".into());
-            }
+        let startup_ok = self.emit_pending_startup_events();
+        if !startup_ok || self.shared.has_pending_startup_events() {
+            unclean_reasons.push("pending_startup_events".into());
         }
         let gaps_ok = self.emit_pending_gaps();
         if !gaps_ok || self.shared.has_pending_gaps() {
@@ -599,9 +598,7 @@ impl SpoolWriterLoop {
                 }
                 Ok(WriterCmd::FlushPendingState) => {
                     if !self.epoch_finalized {
-                        if self.shared.track_lifecycle {
-                            let _ = self.emit_pending_startup_events();
-                        }
+                        let _ = self.emit_pending_startup_events();
                         let _ = self.emit_pending_gaps();
                     }
                 }
@@ -650,11 +647,23 @@ impl SpoolWriterLoop {
                         let mut raw = serde_json::to_vec(&val)?;
                         raw.push(b'\n');
                         let mut seg_ids = Vec::new();
-                        if let Some(sealed) = self
-                            .write_line("launch_logs", seq, &raw)
-                            .map_err(WriteFailure::into_error)?
-                        {
-                            seg_ids.push(sealed);
+                        match self.write_line("launch_logs", seq, &raw) {
+                            Ok(Some(sealed)) => seg_ids.push(sealed),
+                            Ok(None) => {}
+                            Err(failure) => {
+                                let availability = failure.availability();
+                                let err = failure.into_error();
+                                self.shared.record_drop_gap(
+                                    "launch_logs",
+                                    seq,
+                                    availability,
+                                    &format!(
+                                        "launch log link write failed: {err}; source file is kept and will be retried"
+                                    ),
+                                );
+                                self.shared.persist_pending_gaps_if_dirty();
+                                return Err(err);
+                            }
                         }
                         if let Some(sealed) = self.seal_stream("launch_logs")? {
                             seg_ids.push(sealed);
@@ -697,11 +706,23 @@ impl SpoolWriterLoop {
                             });
                             let mut raw = serde_json::to_vec(&val)?;
                             raw.push(b'\n');
-                            if let Some(sealed) = self
-                                .write_line("launch_logs", seq, &raw)
-                                .map_err(WriteFailure::into_error)?
-                            {
-                                seg_ids.push(sealed);
+                            match self.write_line("launch_logs", seq, &raw) {
+                                Ok(Some(sealed)) => seg_ids.push(sealed),
+                                Ok(None) => {}
+                                Err(failure) => {
+                                    let availability = failure.availability();
+                                    let err = failure.into_error();
+                                    self.shared.record_drop_gap(
+                                        "launch_logs",
+                                        seq,
+                                        availability,
+                                        &format!(
+                                            "launch log import write failed: {err}; source file is kept and will be retried"
+                                        ),
+                                    );
+                                    self.shared.persist_pending_gaps_if_dirty();
+                                    return Err(err);
+                                }
                             }
                         }
                         if let Some(sealed) = self.seal_stream("launch_logs")? {

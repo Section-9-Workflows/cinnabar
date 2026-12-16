@@ -8,8 +8,9 @@ use std::{
 };
 
 use super::{
-    STOP_CAP_PCT, STOP_FREE_MARGIN_BYTES, WARN_CAP_PCT, WARN_FREE_MARGIN_BYTES,
-    disk::{alloc_round, dir_allocated_bytes, disk_space, scan_bot_usage, sync_dir},
+    SHUTDOWN_RESERVE_BYTES, STOP_CAP_PCT, STOP_FREE_MARGIN_BYTES, WARN_CAP_PCT,
+    WARN_FREE_MARGIN_BYTES,
+    disk::{alloc_round, dir_allocated_bytes, disk_space, sync_dir},
 };
 
 #[derive(Debug)]
@@ -238,22 +239,55 @@ impl StartupEventState {
     }
 }
 
-pub(super) fn load_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+/// Load a small saved state file. Only a missing file counts as empty: a read
+/// error fails the open so nothing overwrites the saved state, and a parse
+/// error moves the file aside under an `.unreadable-<epoch>` name and continues.
+pub(super) fn load_json_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    epoch: &str,
+) -> anyhow::Result<Option<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(anyhow::anyhow!("read saved state {}: {err}", path.display()));
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            let aside = path.with_file_name(format!(
+                "{}.unreadable-{}",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+                epoch
+            ));
+            std::fs::rename(path, &aside).map_err(|rename_err| {
+                anyhow::anyhow!(
+                    "saved state {} is unreadable ({err}) and cannot be moved aside: {rename_err}",
+                    path.display()
+                )
+            })?;
+            eprintln!(
+                "Saved state {} could not be parsed ({err}); moved to {} and continuing without it",
+                path.display(),
+                aside.display()
+            );
+            Ok(None)
+        }
+    }
 }
 
-/// Atomically write or remove a small metadata file under `spool/` ONLY within
-/// the hard `cap_bytes` and `reserve_bytes` budget. Returns `Some((old_alloc, new_alloc, avail))`
-/// when disk state changed (or `Ok(true)` semantics via `Option`).
+/// Atomically write or remove a small metadata file under `spool/`. These
+/// files hold a few KB, so the policy cap and reserve do not apply: a write is
+/// refused only when it needs more than the shutdown reserve, or when free
+/// space cannot cover it plus that reserve. This can exceed policy by at most
+/// about 8 MiB. Returns `Some((old_alloc, new_alloc, avail))` when disk state
+/// changed (or `Ok(true)` semantics via `Option`).
 pub(super) fn write_spool_meta_within_budget(
     state_dir: &Path,
     spool_dir: &Path,
     filename: &str,
     payload: Option<&[u8]>,
-    cap_bytes: u64,
-    reserve_bytes: u64,
 ) -> Option<(u64, u64, u64)> {
     let path = spool_dir.join(filename);
     let old_alloc = dir_allocated_bytes(&path);
@@ -273,10 +307,8 @@ pub(super) fn write_spool_meta_within_budget(
             let Ok((_, avail)) = disk_space(state_dir) else {
                 return None;
             };
-            let used_now = scan_bot_usage(state_dir);
             let need = alloc_round(bytes.len() as u64).saturating_mul(2);
-            if used_now.saturating_add(need) > cap_bytes
-                || avail.saturating_sub(need) < reserve_bytes
+            if need > SHUTDOWN_RESERVE_BYTES || avail < need.saturating_add(SHUTDOWN_RESERVE_BYTES)
             {
                 return None;
             }

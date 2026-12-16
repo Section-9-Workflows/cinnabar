@@ -99,13 +99,17 @@ async fn run() -> Result<()> {
     if command == "upload-spool" {
         let storage = crate::storage::StorageManager::open_for_drain(&state)?;
         let _lock = lock;
+        let mut drain_complete = false;
         match crate::play::upload_spool_once(&storage, Duration::from_secs(180)) {
-            Ok(count) => {
+            Ok(outcome) => {
+                drain_complete = outcome.complete;
                 let snap = storage.snapshot();
                 let _ = writeln!(
                     std::io::stdout(),
-                    "Uploaded {count} segments; ready={} used={}MiB/{}MiB avail={}MiB",
+                    "Uploaded {} segments; ready={} quarantined={} used={}MiB/{}MiB avail={}MiB",
+                    outcome.archived,
                     snap.ready_segments,
+                    outcome.quarantined,
                     snap.used_bytes / 1_048_576,
                     snap.cap_bytes / 1_048_576,
                     snap.avail_bytes / 1_048_576
@@ -115,12 +119,34 @@ async fn run() -> Result<()> {
                 let _ = writeln!(std::io::stderr(), "Spool upload incomplete: {err:#}");
             }
         }
+        // Judge completeness before this seal: it can create a new ready file
+        // after the last upload, and that file is safe on disk for next time.
+        // In drain mode the seal does not touch epoch state.
+        if let Err(err) = storage.final_seal() {
+            drain_complete = false;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Final seal after spool drain failed: {err:#}"
+            );
+        }
         if storage.can_resume()? {
             return Ok(());
         }
+        if drain_complete && storage.fresh_pressure()? == crate::storage::Pressure::Normal {
+            return Ok(());
+        }
         let snap = storage.snapshot();
-        return Err(crate::storage::StorageHoldError {
-            reason: snap.stop_reason.unwrap_or_else(|| {
+        let reason = if drain_complete {
+            format!(
+                "drain complete but disk pressure is not normal: {} bytes in use cannot be freed by uploading (used={}MiB/{}MiB avail={}MiB reserve={}MiB)",
+                snap.used_bytes,
+                snap.used_bytes / 1_048_576,
+                snap.cap_bytes / 1_048_576,
+                snap.avail_bytes / 1_048_576,
+                snap.reserve_bytes / 1_048_576
+            )
+        } else {
+            snap.stop_reason.unwrap_or_else(|| {
                 format!(
                     "above resume threshold: used={}MiB/{}MiB avail={}MiB reserve={}MiB",
                     snap.used_bytes / 1_048_576,
@@ -128,9 +154,9 @@ async fn run() -> Result<()> {
                     snap.avail_bytes / 1_048_576,
                     snap.reserve_bytes / 1_048_576
                 )
-            }),
-        }
-        .into());
+            })
+        };
+        return Err(crate::storage::StorageHoldError { reason }.into());
     }
     struct StorageSealGuard(Option<std::sync::Arc<crate::storage::StorageManager>>);
     impl Drop for StorageSealGuard {

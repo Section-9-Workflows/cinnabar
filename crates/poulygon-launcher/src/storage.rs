@@ -248,13 +248,8 @@ impl SharedState {
             self.gaps_dirty.store(false, Ordering::Release);
             state.all_combined()
         };
-        let (state_dir, spool_dir, cap_bytes, reserve_bytes) = match self.budget.lock() {
-            Ok(b) => (
-                b.state_dir.clone(),
-                b.spool_dir.clone(),
-                b.cap_bytes,
-                b.reserve_bytes,
-            ),
+        let (state_dir, spool_dir) = match self.budget.lock() {
+            Ok(b) => (b.state_dir.clone(), b.spool_dir.clone()),
             Err(_) => {
                 self.gaps_dirty.store(true, Ordering::Release);
                 return false;
@@ -274,8 +269,6 @@ impl SharedState {
             &spool_dir,
             "pending_gaps.json",
             encoded.as_deref(),
-            cap_bytes,
-            reserve_bytes,
         ));
         if !ok {
             self.gaps_dirty.store(true, Ordering::Release);
@@ -313,13 +306,8 @@ impl SharedState {
                 .unwrap_or_else(|e| e.into_inner());
             st.all_combined()
         };
-        let (state_dir, spool_dir, cap_bytes, reserve_bytes) = match self.budget.lock() {
-            Ok(b) => (
-                b.state_dir.clone(),
-                b.spool_dir.clone(),
-                b.cap_bytes,
-                b.reserve_bytes,
-            ),
+        let (state_dir, spool_dir) = match self.budget.lock() {
+            Ok(b) => (b.state_dir.clone(), b.spool_dir.clone()),
             Err(_) => return false,
         };
         let encoded = if combined.is_empty() {
@@ -335,8 +323,6 @@ impl SharedState {
             &spool_dir,
             "pending_startup_events.json",
             encoded.as_deref(),
-            cap_bytes,
-            reserve_bytes,
         ))
     }
 
@@ -345,13 +331,8 @@ impl SharedState {
         clean_close: bool,
         unclean_reasons: &[String],
     ) -> bool {
-        let (state_dir, spool_dir, cap_bytes, reserve_bytes) = match self.budget.lock() {
-            Ok(b) => (
-                b.state_dir.clone(),
-                b.spool_dir.clone(),
-                b.cap_bytes,
-                b.reserve_bytes,
-            ),
+        let (state_dir, spool_dir) = match self.budget.lock() {
+            Ok(b) => (b.state_dir.clone(), b.spool_dir.clone()),
             Err(_) => return false,
         };
         let state = EpochState {
@@ -369,8 +350,6 @@ impl SharedState {
             &spool_dir,
             "epoch_state.json",
             Some(&bytes),
-            cap_bytes,
-            reserve_bytes,
         ))
     }
 
@@ -486,12 +465,19 @@ impl StorageManager {
         launcher::accounts::private_directory(&spool_dir)?;
 
         let install_id = load_or_create_install_id(&spool_dir)?;
+        let epoch = format!("run-{}-{}", now_secs() as u64, make_random_hex(4));
         let prior_epoch_state: Option<EpochState> = if track_lifecycle {
-            load_json_file(&spool_dir.join("epoch_state.json"))
+            load_json_file(&spool_dir.join("epoch_state.json"), &epoch)?
         } else {
             None
         };
-        let epoch = format!("run-{}-{}", now_secs() as u64, make_random_hex(4));
+        // Load the remaining saved state before recovery changes any file, so
+        // a later load failure cannot strand truncation events in memory.
+        let loaded_gaps =
+            load_json_file::<Vec<GapWindow>>(&spool_dir.join("pending_gaps.json"), &epoch)?;
+        let loaded_startup_events: Vec<serde_json::Value> =
+            load_json_file(&spool_dir.join("pending_startup_events.json"), &epoch)?
+                .unwrap_or_default();
         let recovery = recover_open_segments(&spool_dir, &install_id, &epoch)?;
 
         let shutdown_reserve_path = spool_dir.join(".shutdown_reserve");
@@ -524,34 +510,32 @@ impl StorageManager {
         let quarantined_count = count_dir_matching(&spool_dir.join("quarantine"), Some(".ready"));
 
         let mut initial_gap_state = GapState::default();
-        if let Some(loaded) = load_json_file::<Vec<GapWindow>>(&spool_dir.join("pending_gaps.json"))
-        {
+        if let Some(loaded) = loaded_gaps {
             initial_gap_state.merge_back(loaded);
         }
 
-        let (initial_startup, drain_recovery_events) = if track_lifecycle {
-            let mut list: Vec<serde_json::Value> =
-                load_json_file(&spool_dir.join("pending_startup_events.json")).unwrap_or_default();
+        let initial_startup = {
+            let mut list = loaded_startup_events;
             let truncation_count = recovery.truncation_events.len();
             list.extend(recovery.truncation_events);
-            list.push(serde_json::json!({
-                "kind": "spool_epoch_open",
-                "opened_epoch": epoch,
-                "prior_epoch": prior_epoch_state.as_ref().map(|s| s.epoch.as_str()),
-                "prior_clean_close": prior_epoch_state.as_ref().map(|s| s.clean_close),
-                "prior_unclean_reasons": prior_epoch_state.as_ref().map(|s| &s.unclean_reasons),
-                "prior_stream_last_seq": prior_epoch_state.as_ref().map(|s| &s.stream_last_seq),
-                "recovered_open_segments": recovery.recovered_segments,
-                "recovered_truncation_events": truncation_count,
-                "unobservable_loss_windows": [
-                    "records_in_writer_queue_at_hard_kill",
-                    "records_written_to_open_after_last_sync_at_power_loss",
-                ],
-                "opened_at": now_secs(),
-            }));
-            (list, Vec::new())
-        } else {
-            (Vec::new(), recovery.truncation_events)
+            if track_lifecycle {
+                list.push(serde_json::json!({
+                    "kind": "spool_epoch_open",
+                    "opened_epoch": epoch,
+                    "prior_epoch": prior_epoch_state.as_ref().map(|s| s.epoch.as_str()),
+                    "prior_clean_close": prior_epoch_state.as_ref().map(|s| s.clean_close),
+                    "prior_unclean_reasons": prior_epoch_state.as_ref().map(|s| &s.unclean_reasons),
+                    "prior_stream_last_seq": prior_epoch_state.as_ref().map(|s| &s.stream_last_seq),
+                    "recovered_open_segments": recovery.recovered_segments,
+                    "recovered_truncation_events": truncation_count,
+                    "unobservable_loss_windows": [
+                        "records_in_writer_queue_at_hard_kill",
+                        "records_written_to_open_after_last_sync_at_power_loss",
+                    ],
+                    "opened_at": now_secs(),
+                }));
+            }
+            list
         };
 
         let shared = Arc::new(SharedState {
@@ -592,9 +576,11 @@ impl StorageManager {
             stop_flag: AtomicBool::new(final_pressure == Pressure::Stop),
         });
 
-        // Persist startup lifecycle events BEFORE overwriting epoch_state.json so an
-        // unclean prior run is never hidden by a second crash during a storage hold.
-        if track_lifecycle && shared.persist_startup_events_within_budget() {
+        // Save startup events before use in both modes. In game mode this also
+        // runs BEFORE overwriting epoch_state.json so an unclean prior run is
+        // never hidden by a second crash during a storage hold; drain mode
+        // never touches epoch_state.json.
+        if shared.persist_startup_events_within_budget() && track_lifecycle {
             let _ = shared.write_epoch_state_within_budget(false, &[]);
         }
 
@@ -616,9 +602,6 @@ impl StorageManager {
             shared,
             writer_tx: tx,
         });
-        for ev in drain_recovery_events {
-            let _ = mgr.append_json("events", ev);
-        }
         let _ = mgr.writer_tx.try_send(WriterCmd::FlushPendingState);
         Ok(mgr)
     }
@@ -643,6 +626,22 @@ impl StorageManager {
         }
         self.shared.publish_metrics(&b, p);
         Ok(ok)
+    }
+
+    /// Measure current pressure from a fresh disk scan.
+    pub fn fresh_pressure(&self) -> Result<Pressure> {
+        let mut b = self
+            .shared
+            .budget
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
+        let (_, avail) = disk_space(&b.state_dir)?;
+        b.last_avail_bytes = avail;
+        b.last_space_check = Instant::now();
+        b.used_bytes = scan_bot_usage(&b.state_dir);
+        let p = compute_pressure(b.used_bytes, b.cap_bytes, avail, b.reserve_bytes);
+        self.shared.publish_metrics(&b, p);
+        Ok(p)
     }
 
     pub fn install_id(&self) -> String {
@@ -1005,7 +1004,28 @@ impl StorageManager {
             tmp.write_all(bytes)?;
             tmp.flush()?;
             tmp.as_file().sync_all()?;
-            tmp.persist(path).map_err(|e| e.error)?;
+            // On Windows a reader can briefly block replacement (errors 5 and
+            // 32). Retry only `persist`, keeping the same temporary file, for
+            // 50, 100 and then 200 ms (350 ms total). The budget lock is not
+            // held here and the reservation stays until the cleanup below.
+            let mut delays_ms = [50_u64, 100, 200].into_iter();
+            loop {
+                match tmp.persist(path) {
+                    Ok(_) => break,
+                    Err(err) => {
+                        let persist_err = err.error;
+                        tmp = err.file;
+                        let retryable =
+                            cfg!(windows) && matches!(persist_err.raw_os_error(), Some(5 | 32));
+                        match (retryable, delays_ms.next()) {
+                            (true, Some(delay)) => {
+                                std::thread::sleep(Duration::from_millis(delay));
+                            }
+                            _ => return Err(persist_err.into()),
+                        }
+                    }
+                }
+            }
             sync_dir(parent);
             Ok(())
         })();

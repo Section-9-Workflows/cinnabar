@@ -801,13 +801,27 @@ fn session_loop(
     Ok(())
 }
 
+/// Outcome of one segment upload attempt. `Skipped` means the brain did not
+/// archive this segment this time; the caller skips its stream for the rest
+/// of the attempt and carries on with the others.
+enum SegmentUpload {
+    Archived,
+    Quarantined,
+    Skipped,
+}
+
 fn upload_one_segment(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
     session: &str,
     storage: &Arc<StorageManager>,
     seg: &crate::storage::ReadySegment,
-) -> anyhow::Result<bool> {
-    let payload = encode_segment_message(session, seg).map_err(anyhow::Error::msg)?;
+) -> anyhow::Result<SegmentUpload> {
+    // A local read failure (for example a locked file) skips this stream for
+    // the rest of the attempt; the segment stays ready on disk.
+    let payload = match encode_segment_message(session, seg) {
+        Ok(payload) => payload,
+        Err(_) => return Ok(SegmentUpload::Skipped),
+    };
     socket
         .send(Message::text(payload))
         .map_err(|e| anyhow::anyhow!("send segment {}: {e}", seg.segment_id))?;
@@ -829,10 +843,15 @@ fn upload_one_segment(
                             .get("sha256")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        if status == "archived"
-                            && storage.acknowledge_segment(&seg.segment_id, sha)?
-                        {
-                            return Ok(true);
+                        if status == "archived" {
+                            // A failed delete after acknowledgement (for
+                            // example a locked file) skips this stream; the
+                            // segment stays ready and the drain is incomplete.
+                            match storage.acknowledge_segment(&seg.segment_id, sha) {
+                                Ok(true) => return Ok(SegmentUpload::Archived),
+                                Ok(false) => {}
+                                Err(_) => return Ok(SegmentUpload::Skipped),
+                            }
                         }
                         if status == "rejected" || status == "conflict" {
                             let reason = value
@@ -840,9 +859,12 @@ fn upload_one_segment(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(status);
                             let _ = storage.quarantine_segment(&seg.segment_id, reason);
-                            return Ok(false);
+                            return Ok(SegmentUpload::Quarantined);
                         }
-                        anyhow::bail!("Segment {} returned status={status}", seg.segment_id);
+                        // Any other status means this segment was not archived
+                        // this time. It stays ready on disk; the caller skips
+                        // its stream and continues with the other streams.
+                        return Ok(SegmentUpload::Skipped);
                     }
                 }
             }
@@ -856,7 +878,9 @@ fn upload_one_segment(
             Err(e) => anyhow::bail!("Read ack failed: {e}"),
         }
     }
-    anyhow::bail!("Timed out waiting for ack on {}", seg.segment_id)
+    // No acknowledgement arrived in time. The segment stays ready on disk and
+    // its stream is skipped for the rest of this attempt.
+    Ok(SegmentUpload::Skipped)
 }
 
 /// Import up to `max_files` rotated `survival-logs` files into the spool,
@@ -1067,6 +1091,54 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
     Ok(imported)
 }
 
+/// Result of one `upload-spool` drain attempt. `complete` is true only when
+/// the attempt did not hit the deadline, no segment was skipped, no tail or
+/// rotated-log import failed, no source link is left unresolved, and no ready
+/// segment remains. Quarantined segments are kept on disk and reported, but
+/// they do not block completeness.
+pub struct DrainOutcome {
+    pub archived: usize,
+    pub complete: bool,
+    pub quarantined: usize,
+}
+
+struct DrainProgress {
+    archived: usize,
+    quarantined: usize,
+    skipped_streams: std::collections::HashSet<String>,
+    skipped_any: bool,
+    deadline_hit: bool,
+}
+
+impl DrainProgress {
+    fn upload_ready(
+        &mut self,
+        socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+        session: &str,
+        storage: &Arc<StorageManager>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        for seg in storage.list_ready_segments() {
+            if Instant::now() >= deadline {
+                self.deadline_hit = true;
+                return Ok(());
+            }
+            if self.skipped_streams.contains(&seg.stream) {
+                continue;
+            }
+            match upload_one_segment(socket, session, storage, &seg)? {
+                SegmentUpload::Archived => self.archived += 1,
+                SegmentUpload::Quarantined => self.quarantined += 1,
+                SegmentUpload::Skipped => {
+                    self.skipped_any = true;
+                    self.skipped_streams.insert(seg.stream.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Standalone upload-only drain used by `poulygon-realms upload-spool` during
 /// storage hold. Connects FIRST before importing any `survival-logs` file (C2),
 /// drains existing ready segments, then imports and uploads survival logs one
@@ -1074,7 +1146,7 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
 pub fn upload_spool_once(
     storage: &Arc<StorageManager>,
     max_duration: Duration,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<DrainOutcome> {
     let (url, token) =
         load_config().ok_or_else(|| anyhow::anyhow!("Manders URL/token not configured"))?;
     storage.seal_for_drain()?;
@@ -1115,61 +1187,56 @@ pub fn upload_spool_once(
     // Drain first: upload durable spool segments already on disk before
     // importing anything new, so a cap/reserve hold can still make progress.
     // A failed import afterwards must not stop the drain.
-    let mut archived = 0usize;
-    for seg in storage.list_ready_segments() {
-        if Instant::now() >= deadline {
-            return Ok(archived);
-        }
-        if upload_one_segment(&mut socket, &session, storage, &seg)? {
-            archived += 1;
-        }
-    }
+    let mut progress = DrainProgress {
+        archived: 0,
+        quarantined: 0,
+        skipped_streams: std::collections::HashSet::new(),
+        skipped_any: false,
+        deadline_hit: false,
+    };
+    let mut import_failed = false;
+    progress.upload_ready(&mut socket, &session, storage, deadline)?;
     // `upload-spool` never runs `play()`, so no tracing subscriber exists
     // here: drain failures go to the spool's own link_log stream instead.
     if let Err(err) = storage.poll_launch_log_tails(4 * 1024 * 1024, true) {
+        import_failed = true;
         let _ = storage.append_log_line(
             "link_log",
             &format!("launch log tail during drain failed: {err}"),
         );
     }
     if let Err(err) = import_survival_logs(storage, 4) {
+        import_failed = true;
         let _ = storage.append_log_line(
             "link_log",
             &format!("launch log import during drain failed: {err}"),
         );
     }
-    for seg in storage.list_ready_segments() {
-        if Instant::now() >= deadline {
-            return Ok(archived);
-        }
-        if upload_one_segment(&mut socket, &session, storage, &seg)? {
-            archived += 1;
-        }
-    }
+    progress.upload_ready(&mut socket, &session, storage, deadline)?;
 
     // Import any remaining rotated logs through the manifest-deduped
     // importer until none are left or the deadline passes, draining after
-    // each batch. There is no second whole-file import path: it ignored
-    // tail coverage, used a different source_id, wrote no link record and
-    // stopped the drain on error. Sources are never deleted here; v6+
-    // retention is bounded by the aggregate cap/hold, not silent cleanup.
+    // each batch. A pass that imports no new file can still have written
+    // link records, so upload after it too before stopping. There is no
+    // second whole-file import path: it ignored tail coverage, used a
+    // different source_id, wrote no link record and stopped the drain on
+    // error. Sources are never deleted here; v6+ retention is bounded by
+    // the aggregate cap/hold, not silent cleanup.
     loop {
         if Instant::now() >= deadline {
+            progress.deadline_hit = true;
             break;
         }
         match import_survival_logs(storage, 4) {
-            Ok(0) => break,
+            Ok(0) => {
+                progress.upload_ready(&mut socket, &session, storage, deadline)?;
+                break;
+            }
             Ok(_) => {
-                for seg in storage.list_ready_segments() {
-                    if Instant::now() >= deadline {
-                        return Ok(archived);
-                    }
-                    if upload_one_segment(&mut socket, &session, storage, &seg)? {
-                        archived += 1;
-                    }
-                }
+                progress.upload_ready(&mut socket, &session, storage, deadline)?;
             }
             Err(err) => {
+                import_failed = true;
                 let _ = storage.append_log_line(
                     "link_log",
                     &format!("launch log import during drain failed: {err}"),
@@ -1178,5 +1245,18 @@ pub fn upload_spool_once(
             }
         }
     }
-    Ok(archived)
+    let link_unresolved = storage
+        .load_launch_log_imports()
+        .values()
+        .any(|rec| !rec.link_emitted);
+    let complete = !progress.deadline_hit
+        && !progress.skipped_any
+        && !import_failed
+        && !link_unresolved
+        && storage.list_ready_segments().is_empty();
+    Ok(DrainOutcome {
+        archived: progress.archived,
+        complete,
+        quarantined: progress.quarantined,
+    })
 }

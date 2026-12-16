@@ -293,8 +293,10 @@ pub(super) fn recover_open_segments(
         let sha = format!("{:x}", hasher.finalize());
 
         if truncated > 0 {
-            let mut f = OpenOptions::new().write(true).truncate(true).open(&path)?;
-            f.write_all(&raw)?;
+            // Shorten in place without truncating first, so a second failure
+            // during recovery cannot empty a file that still holds good records.
+            let f = OpenOptions::new().write(true).open(&path)?;
+            f.set_len(keep_len as u64)?;
             f.sync_all()?;
         }
         let ready_name =
