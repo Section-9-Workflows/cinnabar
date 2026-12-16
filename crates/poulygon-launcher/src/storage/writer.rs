@@ -1,22 +1,21 @@
 //! Dedicated background spool writer thread owning all segment file handles,
 //! periodic `sync_all()` calls, sealing, lifecycle records, and durable gap markers.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::{atomic::Ordering, mpsc, Arc},
+    sync::{Arc, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
 use super::{
-    compute_pressure,
-    disk::{alloc_round, dir_allocated_bytes, disk_space, now_secs, sync_dir},
-    state::{GapWindow, AVAILABILITY_UNAVAILABLE, AVAILABILITY_UNCONFIRMED},
-    Pressure, SharedState, SEGMENT_MAX_AGE, SEGMENT_MAX_BYTES, SYNC_INTERVAL,
+    Pressure, SEGMENT_MAX_AGE, SEGMENT_MAX_BYTES, SYNC_INTERVAL, SharedState, compute_pressure,
+    disk::{alloc_round, dir_allocated_bytes, disk_space, now_secs, parse_ready_filename, sync_dir},
+    state::{AVAILABILITY_UNAVAILABLE, AVAILABILITY_UNCONFIRMED, GapWindow},
 };
 
 pub(super) struct OpenSegment {
@@ -29,6 +28,24 @@ pub(super) struct OpenSegment {
     hasher: Sha256,
     opened_at: Instant,
     last_sync: Instant,
+}
+
+/// One sealed spool segment plus the exact source byte range it covers.
+/// `start..end` is empty for link/proof records, which cover no source bytes.
+#[derive(Clone, Debug)]
+pub struct SealedSegment {
+    pub segment_id: String,
+    pub segment_sha256: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn sealed_sha(segment_id: &str) -> String {
+    segment_id
+        .strip_suffix(".ready")
+        .and_then(|s| s.rsplit("__").next())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 pub(super) enum WriterCmd {
@@ -54,7 +71,7 @@ pub(super) enum WriterCmd {
         source_id: String,
         lines: Vec<String>,
         byte_ranges: Vec<(u64, u64)>,
-        reply: mpsc::Sender<Result<Vec<String>>>,
+        reply: mpsc::Sender<Result<Vec<SealedSegment>>>,
     },
     /// Seal one `launch_log_source_link` record for a rotated file.
     ImportLink {
@@ -64,7 +81,12 @@ pub(super) enum WriterCmd {
         launch_id: String,
         file_len: u64,
         file_sha256: String,
-        reply: mpsc::Sender<Result<Vec<String>>>,
+        reply: mpsc::Sender<Result<Vec<SealedSegment>>>,
+    },
+    /// Seal one `launch_log_proof` record in the same `launch_logs` stream.
+    ImportProof {
+        value: serde_json::Value,
+        reply: mpsc::Sender<Result<Vec<SealedSegment>>>,
     },
 }
 
@@ -628,7 +650,7 @@ impl SpoolWriterLoop {
                         let _ = reply.send(Err(anyhow::anyhow!("spool closed for shutdown")));
                         continue;
                     }
-                    let res = (|| -> Result<Vec<String>> {
+                    let res = (|| -> Result<Vec<SealedSegment>> {
                         let _ = self.seal_stream("launch_logs")?;
                         let seq = self.shared.next_seq("launch_logs");
                         let val = serde_json::json!({
@@ -646,9 +668,18 @@ impl SpoolWriterLoop {
                         });
                         let mut raw = serde_json::to_vec(&val)?;
                         raw.push(b'\n');
-                        let mut seg_ids = Vec::new();
+                        let mut seg_ids: Vec<SealedSegment> = Vec::new();
+                        let push_sealed = |sealed: String, seg_ids: &mut Vec<SealedSegment>| {
+                            let sha = sealed_sha(&sealed);
+                            seg_ids.push(SealedSegment {
+                                segment_id: sealed,
+                                segment_sha256: sha,
+                                start: 0,
+                                end: 0,
+                            });
+                        };
                         match self.write_line("launch_logs", seq, &raw) {
-                            Ok(Some(sealed)) => seg_ids.push(sealed),
+                            Ok(Some(sealed)) => push_sealed(sealed, &mut seg_ids),
                             Ok(None) => {}
                             Err(failure) => {
                                 let availability = failure.availability();
@@ -666,9 +697,71 @@ impl SpoolWriterLoop {
                             }
                         }
                         if let Some(sealed) = self.seal_stream("launch_logs")? {
-                            seg_ids.push(sealed);
+                            push_sealed(sealed, &mut seg_ids);
                         }
                         Ok(seg_ids)
+                    })();
+                    let _ = reply.send(res);
+                }
+                Ok(WriterCmd::ImportProof { value, reply }) => {
+                    if self.epoch_finalized {
+                        let _ = reply.send(Err(anyhow::anyhow!("spool closed for shutdown")));
+                        continue;
+                    }
+                    let res = (|| -> Result<Vec<SealedSegment>> {
+                        let _ = self.seal_stream("launch_logs")?;
+                        let seq = self.shared.next_seq("launch_logs");
+                        let mut val = value;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("kind".into(), serde_json::json!("launch_log_proof"));
+                            obj.insert(
+                                "install_id".into(),
+                                serde_json::json!(self.shared.install_id),
+                            );
+                            obj.insert("epoch".into(), serde_json::json!(self.shared.epoch));
+                            obj.insert("stream".into(), serde_json::json!("launch_logs"));
+                            obj.insert("seq".into(), serde_json::json!(seq));
+                            obj.insert("captured_at".into(), serde_json::json!(now_secs()));
+                        }
+                        let mut raw = serde_json::to_vec(&val)?;
+                        raw.push(b'\n');
+                        let mut out: Vec<SealedSegment> = Vec::new();
+                        match self.write_line("launch_logs", seq, &raw) {
+                            Ok(Some(sealed)) => {
+                                let sha = sealed_sha(&sealed);
+                                out.push(SealedSegment {
+                                    segment_id: sealed,
+                                    segment_sha256: sha,
+                                    start: 0,
+                                    end: 0,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(failure) => {
+                                let availability = failure.availability();
+                                let err = failure.into_error();
+                                self.shared.record_drop_gap(
+                                    "launch_logs",
+                                    seq,
+                                    availability,
+                                    &format!(
+                                        "launch log proof write failed: {err}; source file is kept"
+                                    ),
+                                );
+                                self.shared.persist_pending_gaps_if_dirty();
+                                return Err(err);
+                            }
+                        }
+                        if let Some(sealed) = self.seal_stream("launch_logs")? {
+                            let sha = sealed_sha(&sealed);
+                            out.push(SealedSegment {
+                                segment_id: sealed,
+                                segment_sha256: sha,
+                                start: 0,
+                                end: 0,
+                            });
+                        }
+                        Ok(out)
                     })();
                     let _ = reply.send(res);
                 }
@@ -683,10 +776,46 @@ impl SpoolWriterLoop {
                         let _ = reply.send(Err(anyhow::anyhow!("spool closed for shutdown")));
                         continue;
                     }
-                    let res = (|| -> Result<Vec<String>> {
+                    let res = (|| -> Result<Vec<SealedSegment>> {
                         // Seal any prior open launch_logs segment so this file owns clean segments.
                         let _ = self.seal_stream("launch_logs")?;
-                        let mut seg_ids = Vec::new();
+                        let mut seg_ids: Vec<SealedSegment> = Vec::new();
+                        // Lines not yet assigned to a sealed segment, each
+                        // with its spool sequence number. A seal returned
+                        // by `write_line` may cover only earlier lines
+                        // (sealed before the current line was written), so
+                        // assignment is by sequence: the sealed name's
+                        // `last_seq` decides which lines it covers.
+                        let mut unassigned: Vec<(u64, u64, u64)> = Vec::new();
+                        let assign_sealed = |sealed: String,
+                                                 unassigned: &mut Vec<(u64, u64, u64)>,
+                                                 seg_ids: &mut Vec<SealedSegment>|
+                         -> Result<()> {
+                            let last_seq = parse_ready_filename(&sealed)
+                                .map(|(_, _, _, last, _, _)| last)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("unparsable sealed segment name: {sealed}")
+                                })?;
+                            let split = unassigned
+                                .iter()
+                                .position(|(seq, _, _)| *seq > last_seq)
+                                .unwrap_or(unassigned.len());
+                            let covered: Vec<(u64, u64, u64)> =
+                                unassigned.drain(..split).collect();
+                            if covered.is_empty() {
+                                bail!("sealed segment {sealed} covers no imported line");
+                            }
+                            let start = covered.first().map(|r| r.1).unwrap_or(0);
+                            let end = covered.last().map(|r| r.2).unwrap_or(0);
+                            let sha = sealed_sha(&sealed);
+                            seg_ids.push(SealedSegment {
+                                segment_id: sealed,
+                                segment_sha256: sha,
+                                start,
+                                end,
+                            });
+                            Ok(())
+                        };
                         for (idx, text) in lines.iter().enumerate() {
                             let seq = self.shared.next_seq("launch_logs");
                             let (byte_start, byte_end) =
@@ -706,8 +835,11 @@ impl SpoolWriterLoop {
                             });
                             let mut raw = serde_json::to_vec(&val)?;
                             raw.push(b'\n');
+                            unassigned.push((seq, byte_start, byte_end));
                             match self.write_line("launch_logs", seq, &raw) {
-                                Ok(Some(sealed)) => seg_ids.push(sealed),
+                                Ok(Some(sealed)) => {
+                                    assign_sealed(sealed, &mut unassigned, &mut seg_ids)?;
+                                }
                                 Ok(None) => {}
                                 Err(failure) => {
                                     let availability = failure.availability();
@@ -726,7 +858,13 @@ impl SpoolWriterLoop {
                             }
                         }
                         if let Some(sealed) = self.seal_stream("launch_logs")? {
-                            seg_ids.push(sealed);
+                            assign_sealed(sealed, &mut unassigned, &mut seg_ids)?;
+                        }
+                        if !unassigned.is_empty() {
+                            bail!(
+                                "launch log import left {} line(s) without a sealed segment; source file is kept",
+                                unassigned.len()
+                            );
                         }
                         Ok(seg_ids)
                     })();

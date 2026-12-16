@@ -13,11 +13,80 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
-use super::{compute_pressure, disk::dir_allocated_bytes, writer::WriterCmd, StorageManager};
+static MISSING_IMPORT_MANIFEST_LOGGED: AtomicBool = AtomicBool::new(false);
+static MISSING_TAIL_STATE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+use super::{
+    StorageManager, compute_pressure,
+    disk::dir_allocated_bytes,
+    writer::{SealedSegment, WriterCmd},
+};
+
+/// Maximum range entries kept per file before it is marked `unprovable`.
+pub const MAX_RANGES_PER_FILE: usize = 1024;
+/// Maximum serialized bytes of one `launch_log_proof` record. A proof
+/// larger than this is never sealed; the file stays `unprovable` and its
+/// source is retained.
+pub const MAX_PROOF_BYTES: usize = 1024 * 1024;
+
+/// Hash-matched remote object acknowledgement retained as durable proof.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RemoteObjectAck {
+    pub bucket: String,
+    pub object: String,
+    pub generation: String,
+}
+
+impl RemoteObjectAck {
+    /// Complete only when every field the brain returned is present.
+    pub fn is_complete(&self) -> bool {
+        !self.bucket.is_empty() && !self.object.is_empty() && !self.generation.is_empty()
+    }
+}
+
+/// Exact raw byte-range evidence for one sealed segment, recorded before
+/// that segment can be sent. `line_ending` is `crlf`, `lf` or `none` for
+/// the final line in the range; each spool record keeps its own range.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct LaunchLogRange {
+    pub source_id: String,
+    #[serde(default)]
+    pub generation: u64,
+    pub start: u64,
+    pub end: u64,
+    /// SHA-256 of the raw source bytes `[start, end)`.
+    pub sha256: String,
+    pub segment_id: String,
+    pub segment_sha256: String,
+    #[serde(default)]
+    pub line_ending: String,
+    #[serde(default)]
+    pub utf8_valid: bool,
+    #[serde(default)]
+    pub ack: Option<RemoteObjectAck>,
+}
+
+/// Fixed-size replacement for a proven file's range list, kept only after
+/// the remote proof manifest record is itself acknowledged.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct CompactProof {
+    pub file_name: String,
+    pub source_id: String,
+    pub volume_serial: u64,
+    pub file_index: u64,
+    pub file_len: u64,
+    pub sha256: String,
+    pub proof_segment_id: String,
+    pub proof_segment_sha256: String,
+    pub proof_ack: RemoteObjectAck,
+}
 
 /// Bytes of file head hashed to recognise a file generation across rotation.
 const HEAD_BYTES: u64 = 8192;
@@ -28,7 +97,7 @@ pub const TAIL_BATCH_BYTES: u64 = 64 * 1024;
 /// Or once this many seconds elapsed since the last tail flush.
 pub const TAIL_BATCH_SECS: f64 = 60.0;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct LaunchLogImportRecord {
     pub sha256: String,
     pub segments: Vec<String>,
@@ -51,6 +120,30 @@ pub struct LaunchLogImportRecord {
     /// is retried without blocking later files.
     #[serde(default)]
     pub link_state: String,
+    /// Part A range evidence. Empty for legacy records, which stay
+    /// `unknown` and are never treated as proven.
+    #[serde(default)]
+    pub ranges: Vec<LaunchLogRange>,
+    /// `unknown`, `collecting`, `proof_emitted`, `compacted` or
+    /// `unprovable`. Empty means a legacy `unknown` record.
+    #[serde(default)]
+    pub proof_state: String,
+    #[serde(default)]
+    pub link_segment_id: String,
+    #[serde(default)]
+    pub link_segment_sha256: String,
+    #[serde(default)]
+    pub link_ack: Option<RemoteObjectAck>,
+    #[serde(default)]
+    pub volume_serial: u64,
+    #[serde(default)]
+    pub file_index: u64,
+    #[serde(default)]
+    pub proof_segment_id: String,
+    #[serde(default)]
+    pub proof_segment_sha256: String,
+    #[serde(default)]
+    pub compact: Option<CompactProof>,
 }
 
 /// Durable tail coverage for one logical active log (e.g. `game-launch.stderr.log`).
@@ -104,6 +197,14 @@ pub struct LaunchTailRecord {
     pub segments: Vec<String>,
     #[serde(default)]
     pub archived_segments: BTreeSet<String>,
+    /// Part A range evidence sealed for this generation, carried into the
+    /// rotated file's import record at rotation.
+    #[serde(default)]
+    pub ranges: Vec<LaunchLogRange>,
+    /// Set when range evidence exceeded the bound or was otherwise
+    /// unusable; the source file is kept and uploading continues.
+    #[serde(default)]
+    pub proof_unprovable: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -119,6 +220,141 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     format!("{:x}", h.finalize())
+}
+
+fn line_ending_of(raw: &[u8]) -> &'static str {
+    if raw.ends_with(b"\r\n") {
+        "crlf"
+    } else if raw.ends_with(b"\n") {
+        "lf"
+    } else {
+        "none"
+    }
+}
+
+/// Build one range entry per sealed segment from the exact raw bytes.
+fn build_ranges(
+    raw: &[u8],
+    raw_base: u64,
+    sealed: &[SealedSegment],
+    source_id: &str,
+    generation: u64,
+) -> Vec<LaunchLogRange> {
+    sealed
+        .iter()
+        .filter(|s| s.end > s.start)
+        .map(|s| {
+            let lo = s.start.saturating_sub(raw_base) as usize;
+            let hi = s.end.saturating_sub(raw_base) as usize;
+            let slice = raw.get(lo..hi).unwrap_or(&[]);
+            LaunchLogRange {
+                source_id: source_id.to_owned(),
+                generation,
+                start: s.start,
+                end: s.end,
+                sha256: sha256_hex(slice),
+                segment_id: s.segment_id.clone(),
+                segment_sha256: s.segment_sha256.clone(),
+                line_ending: line_ending_of(slice).to_owned(),
+                utf8_valid: std::str::from_utf8(slice).is_ok(),
+                ack: None,
+            }
+        })
+        .collect()
+}
+
+/// Volume serial and file index for a source file, when the platform
+/// exposes them. Unix uses device and inode as the equivalent pair.
+pub fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some((meta.dev(), meta.ino()));
+    }
+    #[cfg(windows)]
+    {
+        // `volume_serial_number()`/`file_index()` are unstable in the
+        // pinned toolchain, so declare the Win32 call directly, as
+        // `storage/disk.rs` does for `GetDiskFreeSpaceExW`.
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct FileTime {
+            dwLowDateTime: u32,
+            dwHighDateTime: u32,
+        }
+        #[repr(C)]
+        #[allow(non_snake_case, dead_code)]
+        struct ByHandleFileInformation {
+            dwFileAttributes: u32,
+            ftCreationTime: FileTime,
+            ftLastAccessTime: FileTime,
+            ftLastWriteTime: FileTime,
+            dwVolumeSerialNumber: u32,
+            nFileSizeHigh: u32,
+            nFileSizeLow: u32,
+            nNumberOfLinks: u32,
+            nFileIndexHigh: u32,
+            nFileIndexLow: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                hFile: *mut std::ffi::c_void,
+                lpFileInformation: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let _ = meta;
+        let file = std::fs::File::open(path).ok()?;
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let file_index =
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        return Some((u64::from(info.dwVolumeSerialNumber), file_index));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Sorted, de-duplicated ranges, or `None` on any gap, overlap, mixed
+/// source, invalid UTF-8, unknown ending or missing acknowledgement.
+fn proven_ranges(rec: &LaunchLogImportRecord) -> Option<Vec<LaunchLogRange>> {
+    if rec.ranges.is_empty() || rec.ranges.len() > MAX_RANGES_PER_FILE {
+        return None;
+    }
+    let mut ranges = rec.ranges.clone();
+    ranges.sort_by_key(|r| (r.start, r.end));
+    ranges.dedup_by(|a, b| {
+        a.start == b.start && a.end == b.end && a.sha256 == b.sha256 && a.source_id == b.source_id
+    });
+    let mut expect = 0u64;
+    for r in &ranges {
+        if r.start != expect || r.end <= r.start || r.source_id != rec.source_id {
+            return None;
+        }
+        if !r.utf8_valid || !matches!(r.line_ending.as_str(), "crlf" | "lf" | "none") {
+            return None;
+        }
+        match &r.ack {
+            Some(ack)
+                if ack.is_complete()
+                    && !r.segment_id.is_empty()
+                    && !r.segment_sha256.is_empty() => {}
+            _ => return None,
+        }
+        expect = r.end;
+    }
+    if expect != rec.file_len {
+        return None;
+    }
+    Some(ranges)
 }
 
 /// Split raw bytes into complete newline-terminated lines with exact ranges.
@@ -271,6 +507,13 @@ fn rotated_stamp(file_name: &str) -> String {
     file_name.to_owned()
 }
 
+/// Outcome of one proof attempt: whether a proof was sealed, and
+/// if so whether its manifest record was saved.
+enum ProofAttempt {
+    BeforeSeal,
+    Sealed(bool),
+}
+
 fn install_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -279,25 +522,156 @@ fn install_dir() -> Option<PathBuf> {
 }
 
 impl StorageManager {
-    pub(super) fn record_archived_launch_log_segment(&self, segment_id: &str) {
-        let mut imports = self.load_launch_log_imports();
+    fn spool_path(&self, name: &str) -> Option<PathBuf> {
+        self.shared
+            .budget
+            .lock()
+            .ok()
+            .map(|b| b.spool_dir.join(name))
+    }
+
+    /// Non-deadlocking state load shared by the import manifest and the
+    /// tail state. Missing starts empty (proof is never inferred from
+    /// absence; files are re-imported in full with new evidence). Corrupt
+    /// is renamed to a unique sibling, kept, and starts empty; if the
+    /// rename fails this pass is skipped. Unreadable skips this pass and
+    /// changes nothing.
+    fn load_state_file_checked<T>(
+        &self,
+        file_name: &str,
+        label: &str,
+        missing_logged: &'static AtomicBool,
+    ) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
+        let path = self
+            .spool_path(file_name)
+            .context("storage lock poisoned")?;
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let corrupt_name =
+                        format!("{file_name}.corrupt-{stamp}-{}", std::process::id());
+                    let corrupt_path = path.with_file_name(&corrupt_name);
+                    std::fs::rename(&path, &corrupt_path).map_err(|rename_err| {
+                        anyhow::anyhow!(
+                            "{label} is corrupt ({err}) and could not be moved aside ({rename_err}); skipping this pass and changing nothing"
+                        )
+                    })?;
+                    let _ = self.append_log_line(
+                        "link_log",
+                        &format!(
+                            "{label} was corrupt ({err}); kept as {corrupt_name} and restarted empty, so sources will be re-imported in full"
+                        ),
+                    );
+                    Ok(T::default())
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !missing_logged.swap(true, Ordering::AcqRel) {
+                    let _ = self.append_log_line(
+                        "link_log",
+                        &format!(
+                            "{label} is missing; starting empty, so sources will be re-imported in full"
+                        ),
+                    );
+                }
+                Ok(T::default())
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "{label} is unreadable: {e}; skipping this pass and changing nothing"
+            )),
+        }
+    }
+
+    pub fn load_launch_log_imports_checked(
+        &self,
+    ) -> Result<BTreeMap<String, LaunchLogImportRecord>> {
+        self.load_state_file_checked(
+            "launch_log_imports.json",
+            "launch log import manifest",
+            &MISSING_IMPORT_MANIFEST_LOGGED,
+        )
+    }
+
+    /// Tail-state load with the same rule as the import manifest.
+    pub fn load_launch_tail_state_checked(&self) -> Result<LaunchTailState> {
+        self.load_state_file_checked(
+            "launch_tail_state.json",
+            "launch tail state",
+            &MISSING_TAIL_STATE_LOGGED,
+        )
+    }
+
+    /// Record a hash-matched remote acknowledgement durably. The caller
+    /// saves this evidence before removing the `.ready` segment; on any
+    /// error here the caller still removes that segment (the data is in
+    /// GCS) but the range stays unacknowledged, so its file stays
+    /// unproven and its local source is retained.
+    pub(super) fn record_archived_launch_log_segment(
+        &self,
+        segment_id: &str,
+        ack: &RemoteObjectAck,
+    ) -> Result<()> {
+        let mut imports = self.load_launch_log_imports_checked()?;
         let mut changed = false;
-        for rec in imports.values_mut() {
+        for (_name, rec) in imports.iter_mut() {
+            let mut touched = false;
             if rec.segments.iter().any(|s| s == segment_id)
                 && rec.archived_segments.insert(segment_id.to_owned())
             {
+                touched = true;
+            }
+            for range in rec.ranges.iter_mut() {
+                if range.segment_id == segment_id {
+                    range.ack = Some(ack.clone());
+                    touched = true;
+                }
+            }
+            if rec.link_segment_id == segment_id && !rec.link_segment_id.is_empty() {
+                rec.link_ack = Some(ack.clone());
+                touched = true;
+            }
+            // The proof manifest record itself was acknowledged: compact.
+            if rec.proof_segment_id == segment_id
+                && !rec.proof_segment_id.is_empty()
+                && rec.proof_state == "proof_emitted"
+            {
+                if let Some(compact) = rec.compact.take() {
+                    let mut compact = compact;
+                    compact.proof_ack = ack.clone();
+                    rec.compact = Some(compact);
+                    rec.ranges.clear();
+                    rec.segments.clear();
+                    rec.archived_segments.clear();
+                    rec.proof_state = "compacted".to_owned();
+                    touched = true;
+                }
+            }
+            if touched {
                 changed = true;
             }
         }
         if changed {
-            let _ = self.save_launch_log_imports(&imports);
+            self.save_launch_log_imports(&imports)?;
         }
-        let mut tails = self.load_launch_tail_state();
+        let mut tails = self.load_launch_tail_state_checked()?;
         let mut tail_changed = false;
         for rec in tails.active.values_mut().chain(tails.retired.iter_mut()) {
+            for range in rec.ranges.iter_mut() {
+                if range.segment_id == segment_id {
+                    range.ack = Some(ack.clone());
+                    tail_changed = true;
+                }
+            }
             if rec.pending_segments.iter().any(|s| s == segment_id) {
                 rec.pending_segments.retain(|s| s != segment_id);
-                // Also drop any legacy v5 segment references for this ID.
                 rec.segments.retain(|s| s != segment_id);
                 if rec.pending_segments.is_empty() && rec.segments.is_empty() {
                     rec.archived_through = rec.covered_end;
@@ -312,19 +686,206 @@ impl StorageManager {
             }
         }
         if tail_changed {
-            let _ = self.save_launch_tail_state(&tails);
+            self.save_launch_tail_state(&tails)?;
         }
+        Ok(())
     }
 
-    pub fn load_launch_log_imports(&self) -> BTreeMap<String, LaunchLogImportRecord> {
+    /// Whether a sealed segment is still in the spool. A segment in
+    /// quarantine or already removed after an archived ACK is no
+    /// longer in the spool; on an unreadable budget lock the segment
+    /// is treated as present so no duplicate proof is sealed.
+    fn proof_segment_in_spool(&self, segment_id: &str) -> bool {
+        if segment_id.is_empty() {
+            return false;
+        }
         let Ok(b) = self.shared.budget.lock() else {
-            return BTreeMap::new();
+            return true;
         };
-        let path = b.spool_dir.join("launch_log_imports.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        b.spool_dir.join(segment_id).exists()
+    }
+
+    /// Verify one file end to end and, when proven, seal its remote
+    /// proof manifest into the existing `launch_logs` stream. Any gap,
+    /// corrupt evidence or invalid UTF-8 keeps the file unproven. A
+    /// `proof_emitted` record is accepted only when its earlier proof
+    /// segment is gone from the spool, so a lost or incomplete proof
+    /// ACK is re-emitted rather than treated as proven; compaction
+    /// still requires the new proof's own complete ACK.
+    fn try_emit_proof(&self, name: &str) -> ProofAttempt {
+        let Ok(mut imports) = self.load_launch_log_imports_checked() else {
+            return ProofAttempt::BeforeSeal;
+        };
+        let Some(rec) = imports.get(name).cloned() else {
+            return ProofAttempt::BeforeSeal;
+        };
+        if rec.proof_state != "collecting"
+            && !(rec.proof_state == "proof_emitted"
+                && !self.proof_segment_in_spool(&rec.proof_segment_id))
+        {
+            return ProofAttempt::BeforeSeal;
+        }
+        let Some(ranges) = proven_ranges(&rec) else {
+            return ProofAttempt::BeforeSeal;
+        };
+        let Some(link_ack) = rec.link_ack.clone() else {
+            return ProofAttempt::BeforeSeal;
+        };
+        if rec.link_segment_id.is_empty() || rec.link_segment_sha256.is_empty() {
+            return ProofAttempt::BeforeSeal;
+        }
+        // Read the file once and reproduce every range hash plus the
+        // full-file hash through that single read.
+        let Some(dir) = install_dir() else {
+            return ProofAttempt::BeforeSeal;
+        };
+        let path = dir.join("survival-logs").join(name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return ProofAttempt::BeforeSeal;
+        };
+        if bytes.len() as u64 != rec.file_len || sha256_hex(&bytes) != rec.sha256 {
+            return ProofAttempt::BeforeSeal;
+        }
+        for r in &ranges {
+            let slice = bytes.get(r.start as usize..r.end as usize).unwrap_or(&[]);
+            if slice.len() as u64 != r.end - r.start || sha256_hex(slice) != r.sha256 {
+                return ProofAttempt::BeforeSeal;
+            }
+        }
+        let (volume_serial, file_index) = match file_identity(&path) {
+            Some(id) => id,
+            None => return ProofAttempt::BeforeSeal,
+        };
+        if rec.volume_serial != 0
+            && (rec.volume_serial != volume_serial || rec.file_index != file_index)
+        {
+            return ProofAttempt::BeforeSeal;
+        }
+        let value = serde_json::json!({
+            "file": name,
+            "source_id": rec.source_id,
+            "volume_serial": volume_serial,
+            "file_index": file_index,
+            "file_len": rec.file_len,
+            "file_sha256": rec.sha256,
+            "ranges": ranges.iter().map(|r| serde_json::json!({
+                "source_id": r.source_id, "generation": r.generation,
+                "start": r.start, "end": r.end, "sha256": r.sha256,
+                "segment_id": r.segment_id, "segment_sha256": r.segment_sha256,
+                "line_ending": r.line_ending, "utf8_valid": r.utf8_valid,
+                "ack": r.ack,
+            })).collect::<Vec<_>>(),
+            "link": {"segment_id": rec.link_segment_id, "segment_sha256": rec.link_segment_sha256, "ack": link_ack},
+        });
+        // Refuse to seal a proof the brain would reject for size. It can
+        // never shrink, so the file stays unprovable and retained.
+        let proof_len = serde_json::to_vec(&value).map(|b| b.len()).unwrap_or(usize::MAX);
+        if proof_len > MAX_PROOF_BYTES {
+            if let Some(entry) = imports.get_mut(name) {
+                entry.proof_state = "unprovable".to_owned();
+                entry.ranges.clear();
+                let _ = self.save_launch_log_imports(&imports);
+            }
+            let _ = self.append_log_line(
+                "link_log",
+                &format!(
+                    "launch log proof for {name} is {proof_len} bytes over the {MAX_PROOF_BYTES} limit; not sealed and source retained unprovable"
+                ),
+            );
+            return ProofAttempt::BeforeSeal;
+        }
+        let Ok(sealed) = self.import_proof(value) else {
+            return ProofAttempt::BeforeSeal;
+        };
+        let Some(proof) = sealed.into_iter().next() else {
+            return ProofAttempt::BeforeSeal;
+        };
+        if let Some(entry) = imports.get_mut(name) {
+            entry.volume_serial = volume_serial;
+            entry.file_index = file_index;
+            entry.proof_segment_id = proof.segment_id.clone();
+            entry.proof_segment_sha256 = proof.segment_sha256.clone();
+            entry.proof_state = "proof_emitted".to_owned();
+            // Stage the compact entry now; it replaces the range list
+            // only when the proof segment itself is acknowledged.
+            entry.compact = Some(CompactProof {
+                file_name: name.to_owned(),
+                source_id: entry.source_id.clone(),
+                volume_serial,
+                file_index,
+                file_len: entry.file_len,
+                sha256: entry.sha256.clone(),
+                proof_segment_id: proof.segment_id,
+                proof_segment_sha256: proof.segment_sha256,
+                proof_ack: RemoteObjectAck {
+                    bucket: String::new(),
+                    object: String::new(),
+                    generation: String::new(),
+                },
+            });
+            // The proof is sealed from here, even if this save fails.
+            // A failed save leaves the on-disk record unchanged; the
+            // caller has already recorded this file as attempted for
+            // this run, so it is retried only by the next launcher run
+            // (a duplicate seal in GCS is harmless).
+            return ProofAttempt::Sealed(self.save_launch_log_imports(&imports).is_ok());
+        }
+        ProofAttempt::Sealed(false)
+    }
+
+    /// Emit at most one due proof per pass. Due records are a
+    /// `collecting` record whose ranges and link are completely
+    /// acknowledged, and a `proof_emitted` record whose proof segment
+    /// is no longer in the spool (its ACK was lost, incomplete or
+    /// the segment was quarantined, so it stays unproven until a new
+    /// proof's own ACK compacts it). Each file name is recorded in
+    /// `proof_attempted` before its attempt and is never tried again
+    /// in this run; a failure before sealing continues to the next
+    /// due file, so one bad file cannot starve later files. Called
+    /// on the existing import pass tick, without any new scheduler
+    /// and never from the ACK path itself.
+    pub fn emit_one_due_proof(&self) -> bool {
+        let Ok(imports) = self.load_launch_log_imports_checked() else {
+            return false;
+        };
+        for (name, rec) in &imports {
+            let due = match rec.proof_state.as_str() {
+                "collecting" => rec.link_ack.is_some() && proven_ranges(rec).is_some(),
+                "proof_emitted" => {
+                    !rec.proof_segment_id.is_empty()
+                        && rec.link_ack.is_some()
+                        && proven_ranges(rec).is_some()
+                        && !self.proof_segment_in_spool(&rec.proof_segment_id)
+                }
+                _ => false,
+            };
+            if !due {
+                continue;
+            }
+            {
+                let Ok(mut attempted) = self.proof_attempted.lock() else {
+                    return false;
+                };
+                if !attempted.insert(name.clone()) {
+                    continue;
+                }
+            }
+            match self.try_emit_proof(name) {
+                ProofAttempt::Sealed(saved) => return saved,
+                ProofAttempt::BeforeSeal => continue,
+            }
+        }
+        false
+    }
+
+    /// Seal one remote proof manifest record in the `launch_logs` stream.
+    pub fn import_proof(&self, value: serde_json::Value) -> Result<Vec<SealedSegment>> {
+        let (tx, rx) = mpsc::channel();
+        self.writer_tx
+            .send(WriterCmd::ImportProof { value, reply: tx })
+            .map_err(|_| anyhow::anyhow!("spool writer thread exited"))?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("timed out importing launch log proof"))?
     }
 
     pub fn save_launch_log_imports(
@@ -340,17 +901,6 @@ impl StorageManager {
             .join("launch_log_imports.json");
         let bytes = serde_json::to_vec(map)?;
         self.write_state_file_atomic(&path, &bytes)
-    }
-
-    pub fn load_launch_tail_state(&self) -> LaunchTailState {
-        let Ok(b) = self.shared.budget.lock() else {
-            return LaunchTailState::default();
-        };
-        let path = b.spool_dir.join("launch_tail_state.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
     }
 
     pub fn save_launch_tail_state(&self, state: &LaunchTailState) -> Result<()> {
@@ -382,14 +932,19 @@ impl StorageManager {
     }
 
     /// Send pre-split lines to the spool writer; Ok only if all sealed (C1/C2).
+    /// Range evidence is built from `raw` (the exact bytes at `raw_base`)
+    /// before the returned segments can be sent anywhere.
     fn import_lines(
         &self,
         file_name: String,
         source_id: String,
         lines: Vec<(String, (u64, u64))>,
-    ) -> Result<Vec<String>> {
+        raw: &[u8],
+        raw_base: u64,
+        generation: u64,
+    ) -> Result<(Vec<String>, Vec<LaunchLogRange>)> {
         if lines.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let byte_ranges: Vec<(u64, u64)> = lines.iter().map(|(_, r)| *r).collect();
         let texts: Vec<String> = lines.into_iter().map(|(t, _)| t).collect();
@@ -397,14 +952,18 @@ impl StorageManager {
         self.writer_tx
             .send(WriterCmd::ImportFile {
                 file_name,
-                source_id,
+                source_id: source_id.clone(),
                 lines: texts,
                 byte_ranges,
                 reply: tx,
             })
             .map_err(|_| anyhow::anyhow!("spool writer thread exited"))?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow::anyhow!("timed out importing launch log"))?
+        let sealed = rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("timed out importing launch log"))??;
+        let ids = sealed.iter().map(|s| s.segment_id.clone()).collect();
+        let ranges = build_ranges(raw, raw_base, &sealed, &source_id, generation);
+        Ok((ids, ranges))
     }
 
     /// Stable source ID for a finished (rotated) file at `path`. The
@@ -437,7 +996,7 @@ impl StorageManager {
         file_name: &str,
         file_len: u64,
         file_sha256: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<SealedSegment>> {
         let (tx, rx) = mpsc::channel();
         self.writer_tx
             .send(WriterCmd::ImportLink {
@@ -455,7 +1014,10 @@ impl StorageManager {
 
     /// Import ONE `survival-logs` file atomically: returns `Ok((sha256, segment_ids))`
     /// ONLY if EVERY line was appended and sealed cleanly (C1/C2).
-    pub fn import_one_launch_log(&self, path: &Path) -> Result<(String, Vec<String>)> {
+    pub fn import_one_launch_log(
+        &self,
+        path: &Path,
+    ) -> Result<(String, Vec<String>, Vec<LaunchLogRange>)> {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -466,7 +1028,7 @@ impl StorageManager {
         // Rotated files are finished: keep the final partial line too.
         let lines = split_lines_allow_partial(&bytes, 0);
         if lines.is_empty() {
-            return Ok((file_sha, Vec::new()));
+            return Ok((file_sha, Vec::new(), Vec::new()));
         }
         let head_len = (bytes.len() as u64).min(HEAD_BYTES) as usize;
         let source_id = make_source_id(
@@ -476,8 +1038,8 @@ impl StorageManager {
             &sha256_hex(&bytes[..head_len]),
             &rotated_stamp(&name),
         );
-        let segs = self.import_lines(name, source_id, lines)?;
-        Ok((file_sha, segs))
+        let (segs, ranges) = self.import_lines(name, source_id, lines, &bytes, 0, 0)?;
+        Ok((file_sha, segs, ranges))
     }
 
     /// Import the byte range [start, len) of a rotated file, including a
@@ -488,18 +1050,27 @@ impl StorageManager {
         display_name: &str,
         source_id: &str,
         start: u64,
-    ) -> Result<(Vec<String>, u64)> {
+        generation: u64,
+    ) -> Result<(Vec<String>, Vec<LaunchLogRange>, u64)> {
         let bytes = std::fs::read(path)?;
         if start as usize >= bytes.len() {
-            return Ok((Vec::new(), bytes.len() as u64));
+            return Ok((Vec::new(), Vec::new(), bytes.len() as u64));
         }
         let lines = split_lines_allow_partial(&bytes[start as usize..], start);
         if lines.is_empty() {
-            return Ok((Vec::new(), start));
+            return Ok((Vec::new(), Vec::new(), start));
         }
         let end = bytes.len() as u64;
-        let segs = self.import_lines(display_name.to_owned(), source_id.to_owned(), lines)?;
-        Ok((segs, end))
+        let raw = bytes[start as usize..].to_vec();
+        let (segs, ranges) = self.import_lines(
+            display_name.to_owned(),
+            source_id.to_owned(),
+            lines,
+            &raw,
+            start,
+            generation,
+        )?;
+        Ok((segs, ranges, end))
     }
 
     /// Tail coverage already sealed for a rotated file, if its head hash
@@ -514,10 +1085,19 @@ impl StorageManager {
     /// must also match: equal (integer nanoseconds, which a rename
     /// preserves) when the file is fully covered, and not earlier than the
     /// generation's last poll when the file has grown past the coverage.
+    #[allow(clippy::type_complexity)]
     pub fn tail_coverage_for_rotated(
         &self,
         path: &Path,
-    ) -> Option<(u64, Vec<String>, std::collections::BTreeSet<String>, String)> {
+    ) -> Option<(
+        u64,
+        Vec<String>,
+        std::collections::BTreeSet<String>,
+        String,
+        Vec<LaunchLogRange>,
+        bool,
+        u64,
+    )> {
         let name = path.file_name()?.to_str()?;
         let logical = LOGICAL_LOGS
             .iter()
@@ -526,14 +1106,14 @@ impl StorageManager {
         let bytes = std::fs::read(path).ok()?;
         let file_nanos = file_mtime_nanos(path);
         let file_len = bytes.len() as u64;
-        let mut state = self.load_launch_tail_state();
+        let mut state = self.load_launch_tail_state_checked().ok()?;
         // Candidate order: retired generations (oldest first), then active.
         let mut order: Vec<(bool, usize)> = (0..state.retired.len()).map(|i| (false, i)).collect();
         if state.active.contains_key(logical) {
             order.push((true, 0));
         }
         for (is_active, idx) in order {
-            let (covered_end, segs, archived, source_id, claim) = {
+            let (covered_end, segs, archived, source_id, claim, ranges, unprovable, generation) = {
                 let rec = if is_active {
                     &state.active[logical]
                 } else {
@@ -571,6 +1151,9 @@ impl StorageManager {
                     rec.archived_segments.clone(),
                     rec.source_id.clone(),
                     rec.claimed_by.is_empty(),
+                    rec.ranges.clone(),
+                    rec.proof_unprovable,
+                    rec.generation,
                 )
             };
             if claim {
@@ -587,7 +1170,15 @@ impl StorageManager {
                 }
                 let _ = self.save_launch_tail_state(&state);
             }
-            return Some((covered_end, segs, archived, source_id));
+            return Some((
+                covered_end,
+                segs,
+                archived,
+                source_id,
+                ranges,
+                unprovable,
+                generation,
+            ));
         }
         None
     }
@@ -623,7 +1214,7 @@ impl StorageManager {
             if fh.read_exact(&mut head).is_err() {
                 continue;
             }
-            let mut state = self.load_launch_tail_state();
+            let mut state = self.load_launch_tail_state_checked()?;
             let mut rec = state.active.get(logical).cloned().unwrap_or_default();
             let created = file_created_secs(&path);
             let mtime = file_mtime_secs(&path);
@@ -675,6 +1266,8 @@ impl StorageManager {
                     pending_segments: Vec::new(),
                     segments: Vec::new(),
                     archived_segments: BTreeSet::new(),
+                    ranges: Vec::new(),
+                    proof_unprovable: false,
                 };
                 state.active.insert(logical.to_owned(), rec.clone());
                 self.save_launch_tail_state(&state)?;
@@ -737,11 +1330,29 @@ impl StorageManager {
             } else {
                 rec.source_id.clone()
             };
-            let segs = self.import_lines(logical.to_owned(), source_id, lines)?;
-            let mut state = self.load_launch_tail_state();
+            let generation = rec.generation;
+            let (segs, new_ranges) = self.import_lines(
+                logical.to_owned(),
+                source_id,
+                lines,
+                &slice,
+                rec.covered_end,
+                generation,
+            )?;
+            let mut state = self.load_launch_tail_state_checked()?;
             let entry = state.active.entry(logical.to_owned()).or_default();
             entry.covered_end = consumed_end;
             entry.pending_segments.extend(segs);
+            if !entry.proof_unprovable {
+                entry.ranges.extend(new_ranges);
+                // Bounded proof evidence: past the cap the file stays
+                // retained and unprovable while uploading continues.
+                let invalid = entry.ranges.iter().any(|r| !r.utf8_valid);
+                if entry.ranges.len() > MAX_RANGES_PER_FILE || invalid {
+                    entry.ranges.clear();
+                    entry.proof_unprovable = true;
+                }
+            }
             entry.last_flush_secs = now;
             entry.file_mtime_secs = mtime;
             entry.file_mtime_nanos = mtime_nanos;

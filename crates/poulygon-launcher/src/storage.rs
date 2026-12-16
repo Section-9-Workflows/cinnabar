@@ -10,32 +10,36 @@ mod launch_logs;
 mod log_sink;
 mod state;
 mod writer;
-pub use launch_logs::{LaunchLogImportRecord, TAIL_POLL_MAX_BYTES};
+pub use launch_logs::{
+    CompactProof, LaunchLogImportRecord, LaunchLogRange, MAX_PROOF_BYTES, MAX_RANGES_PER_FILE,
+    RemoteObjectAck, TAIL_POLL_MAX_BYTES, file_identity as launch_log_file_identity,
+};
 pub use log_sink::SpoolLogSink;
 pub use state::{Pressure, ReadySegment, StorageHoldError, StorageSnapshot};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use disk::{
     alloc_round, count_dir_matching, dir_allocated_bytes, disk_space, load_or_create_install_id,
     make_random_hex, now_secs, parse_ready_filename, recover_open_segments, scan_bot_usage,
     sync_dir,
 };
 use state::{
-    compute_pressure, load_json_file, write_spool_meta_within_budget, EpochState, GapState,
-    GapWindow, StartupEventState, AVAILABILITY_UNAVAILABLE,
+    AVAILABILITY_UNAVAILABLE, EpochState, GapState, GapWindow, StartupEventState, compute_pressure,
+    load_json_file, write_spool_meta_within_budget,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
 };
+pub use writer::SealedSegment;
 use writer::{SpoolWriterLoop, WriterCmd};
 
 /// Dedicated process exit code telling the survival supervisor to enter hold
@@ -104,6 +108,11 @@ pub(super) struct SharedState {
 pub struct StorageManager {
     shared: Arc<SharedState>,
     writer_tx: SyncSender<WriterCmd>,
+    /// Launch-log files already given a proof attempt in this run. A
+    /// name is recorded before its attempt, so one bad file or a failed
+    /// manifest save cannot reseal on every import pass; the next
+    /// launcher run retries.
+    proof_attempted: Mutex<BTreeSet<String>>,
 }
 
 impl SharedState {
@@ -601,6 +610,7 @@ impl StorageManager {
         let mgr = Arc::new(Self {
             shared,
             writer_tx: tx,
+            proof_attempted: Mutex::new(BTreeSet::new()),
         });
         let _ = mgr.writer_tx.try_send(WriterCmd::FlushPendingState);
         Ok(mgr)
@@ -916,13 +926,47 @@ impl StorageManager {
         out
     }
 
-    /// Delete a local `.ready` segment ONLY after remote archive ACK with matching SHA-256.
-    pub fn acknowledge_segment(&self, segment_id: &str, ack_sha256: &str) -> Result<bool> {
+    /// For `launch_logs`, save the hash-matched remote object
+    /// acknowledgement durably before removing the local `.ready` file.
+    /// If that evidence cannot be saved, or its fields are missing, the
+    /// segment is still removed once the brain archived it with a
+    /// matching SHA: the data is already in GCS, and keeping the segment
+    /// would block every later stream. The range then stays
+    /// unacknowledged, so its file stays unproven and its local source
+    /// is retained. The failure is logged once to `link_log`.
+    pub fn acknowledge_segment_with_ack(
+        &self,
+        segment_id: &str,
+        ack_sha256: &str,
+        ack: Option<&launch_logs::RemoteObjectAck>,
+    ) -> Result<bool> {
         let Some((_, stream, _, _, _, expected_sha)) = parse_ready_filename(segment_id) else {
             return Ok(false);
         };
         if !expected_sha.eq_ignore_ascii_case(ack_sha256) {
             return Ok(false);
+        }
+        if stream == "launch_logs" {
+            match ack.filter(|a| a.is_complete()) {
+                Some(ack) => {
+                    if let Err(err) = self.record_archived_launch_log_segment(segment_id, ack) {
+                        let _ = self.append_log_line(
+                            "link_log",
+                            &format!(
+                                "launch log ack evidence for {segment_id} could not be saved ({err}); segment removed as archived, range stays unacknowledged and source retained"
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    let _ = self.append_log_line(
+                        "link_log",
+                        &format!(
+                            "launch log ack for {segment_id} is missing bucket/object/generation; segment removed as archived, range stays unacknowledged and source retained"
+                        ),
+                    );
+                }
+            }
         }
         let removed = {
             let mut b = self
@@ -953,10 +997,6 @@ impl StorageManager {
                 Err(e) => return Err(e.into()),
             }
         };
-        // S1: persist confirmed `archived` status for any launch_logs segment across sessions.
-        if removed && stream == "launch_logs" {
-            self.record_archived_launch_log_segment(segment_id);
-        }
         Ok(removed)
     }
 

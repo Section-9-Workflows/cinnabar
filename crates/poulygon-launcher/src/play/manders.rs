@@ -10,12 +10,12 @@
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use flate2::{write::GzEncoder, Compression};
+use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::client_tls_with_config;
@@ -417,6 +417,29 @@ impl MandersLink {
     }
 }
 
+/// Remote object acknowledgement from a `segment_ack`, when complete.
+/// `generation` may arrive as a JSON string or number.
+fn remote_ack_of(value: &serde_json::Value) -> Option<crate::storage::RemoteObjectAck> {
+    let text = |key: &str| match value.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let ack = crate::storage::RemoteObjectAck {
+        bucket: text("bucket"),
+        object: text("object"),
+        generation: text("generation"),
+    };
+    ack.is_complete().then_some(ack)
+}
+
+/// Accepted archive status: `archived`, with `duplicate: true` on a
+/// repeat (there is no `duplicate` status). Only this, with a matching
+/// SHA, is proof; `conflict`/`retry_later` are not.
+fn ack_is_archived(_value: &serde_json::Value, status: &str) -> bool {
+    status == "archived"
+}
+
 fn log_link_event(storage: &StorageManager, last_msg: &mut Option<(String, u64)>, message: &str) {
     if let Some((prev, count)) = last_msg {
         if prev == message {
@@ -733,8 +756,13 @@ fn session_loop(
                             if in_flight_seg.as_ref().is_some_and(|(cur, _)| cur == sid) {
                                 in_flight_seg = None;
                             }
-                            if status == "archived" {
-                                match storage.acknowledge_segment(sid, ack_sha) {
+                            if ack_is_archived(&value, status) {
+                                let remote_ack = remote_ack_of(&value);
+                                match storage.acknowledge_segment_with_ack(
+                                    sid,
+                                    ack_sha,
+                                    remote_ack.as_ref(),
+                                ) {
                                     Ok(true) => {
                                         upload_backoff_secs = 2;
                                     }
@@ -843,11 +871,16 @@ fn upload_one_segment(
                             .get("sha256")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        if status == "archived" {
+                        if ack_is_archived(&value, status) {
                             // A failed delete after acknowledgement (for
                             // example a locked file) skips this stream; the
                             // segment stays ready and the drain is incomplete.
-                            match storage.acknowledge_segment(&seg.segment_id, sha) {
+                            let remote_ack = remote_ack_of(&value);
+                            match storage.acknowledge_segment_with_ack(
+                                &seg.segment_id,
+                                sha,
+                                remote_ack.as_ref(),
+                            ) {
                                 Ok(true) => return Ok(SegmentUpload::Archived),
                                 Ok(false) => {}
                                 Err(_) => return Ok(SegmentUpload::Skipped),
@@ -883,6 +916,18 @@ fn upload_one_segment(
     Ok(SegmentUpload::Skipped)
 }
 
+fn note_link_segment(
+    rec: &mut crate::storage::LaunchLogImportRecord,
+    sealed: &[crate::storage::SealedSegment],
+) {
+    rec.segments
+        .extend(sealed.iter().map(|s| s.segment_id.clone()));
+    if let Some(first) = sealed.first() {
+        rec.link_segment_id = first.segment_id.clone();
+        rec.link_segment_sha256 = first.segment_sha256.clone();
+    }
+}
+
 /// Import up to `max_files` rotated `survival-logs` files into the spool,
 /// skipping any prefix already sealed by active-log tailing. Persists the
 /// import manifest; never deletes a source (deletion needs brain acks).
@@ -890,9 +935,14 @@ fn upload_one_segment(
 /// already-imported file do not count). A record whose link is missing or
 /// fails keeps its raw evidence (sha256, length, mtime) in the manifest
 /// with `link_state: "unresolved"` and does not consume the per-pass
-/// limit, so later files still import in the same pass.
+/// limit, so later files still import in the same pass. At the end of
+/// the pass, at most one due remote proof is emitted for a `collecting`
+/// record whose ranges and link are completely acknowledged, so a proof
+/// that failed once is retried on this existing tick.
 fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyhow::Result<usize> {
-    let mut imports = storage.load_launch_log_imports();
+    // Missing starts empty and corrupt is moved aside by the loader, so
+    // capture can always proceed; unreadable skips this pass unchanged.
+    let mut imports = storage.load_launch_log_imports_checked()?;
     let mut done = 0usize;
     let mut imported = 0usize;
     for path in storage.list_survival_logs() {
@@ -933,7 +983,7 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
                         &rec.sha256,
                     ) {
                         Ok(link_segs) => {
-                            rec.segments.extend(link_segs);
+                            note_link_segment(&mut rec, &link_segs);
                             rec.link_emitted = true;
                             rec.link_state = "emitted".to_owned();
                             true
@@ -991,7 +1041,7 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
                         &rec.sha256,
                     ) {
                         Ok(link_segs) => {
-                            rec.segments.extend(link_segs);
+                            note_link_segment(&mut rec, &link_segs);
                             rec.link_emitted = true;
                             rec.link_state = "emitted".to_owned();
                             true
@@ -1017,16 +1067,30 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
                 continue;
             }
         }
-        let rec = if let Some((covered_end, prior_segs, prior_archived, prior_source)) =
-            storage.tail_coverage_for_rotated(&path)
+        let (volume_serial, file_index) =
+            crate::storage::launch_log_file_identity(&path).unwrap_or((0, 0));
+        let rec = if let Some((
+            covered_end,
+            prior_segs,
+            prior_archived,
+            prior_source,
+            prior_ranges,
+            prior_unprovable,
+            prior_generation,
+        )) = storage.tail_coverage_for_rotated(&path)
         {
             let source_id = if prior_source.is_empty() {
                 storage.launch_log_source_id(&path, &name)
             } else {
                 prior_source
             };
-            let (range_segs, end) =
-                storage.import_launch_log_range(&path, &name, &source_id, covered_end)?;
+            let (range_segs, mut ranges, end) = storage.import_launch_log_range(
+                &path,
+                &name,
+                &source_id,
+                covered_end,
+                prior_generation,
+            )?;
             if end != bytes.len() as u64 {
                 anyhow::bail!(
                     "rotated log {name} coverage ends at {end}, file is {}",
@@ -1035,6 +1099,15 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
             }
             let mut segs = prior_segs;
             segs.extend(range_segs);
+            // Carry tail proof across rotation, then add the remainder.
+            let mut all_ranges = prior_ranges;
+            all_ranges.append(&mut ranges);
+            let unprovable = prior_unprovable
+                || all_ranges.len() > crate::storage::MAX_RANGES_PER_FILE
+                || all_ranges.iter().any(|r| !r.utf8_valid);
+            if unprovable {
+                all_ranges.clear();
+            }
             crate::storage::LaunchLogImportRecord {
                 sha256: file_sha,
                 segments: segs,
@@ -1044,9 +1117,20 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
                 file_mtime_secs: mtime,
                 link_emitted: false,
                 link_state: "unresolved".to_owned(),
+                proof_state: if unprovable {
+                    "unprovable".to_owned()
+                } else {
+                    "collecting".to_owned()
+                },
+                ranges: all_ranges,
+                volume_serial,
+                file_index,
+                ..Default::default()
             }
         } else {
-            let (sha, segs) = storage.import_one_launch_log(&path)?;
+            let (sha, segs, ranges) = storage.import_one_launch_log(&path)?;
+            let unprovable = ranges.len() > crate::storage::MAX_RANGES_PER_FILE
+                || ranges.iter().any(|r| !r.utf8_valid);
             crate::storage::LaunchLogImportRecord {
                 source_id: storage.launch_log_source_id(&path, &name),
                 sha256: sha,
@@ -1056,6 +1140,15 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
                 file_mtime_secs: mtime,
                 link_emitted: false,
                 link_state: "unresolved".to_owned(),
+                proof_state: if unprovable {
+                    "unprovable".to_owned()
+                } else {
+                    "collecting".to_owned()
+                },
+                ranges: if unprovable { Vec::new() } else { ranges },
+                volume_serial,
+                file_index,
+                ..Default::default()
             }
         };
         // Link the rotated filename to its generation before any future
@@ -1070,7 +1163,7 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
         if !rec.source_id.is_empty() {
             match storage.import_source_link(&rec.source_id, &name, rec.file_len, &rec.sha256) {
                 Ok(link_segs) => {
-                    rec.segments.extend(link_segs);
+                    note_link_segment(&mut rec, &link_segs);
                     rec.link_emitted = true;
                     rec.link_state = "emitted".to_owned();
                 }
@@ -1088,6 +1181,8 @@ fn import_survival_logs(storage: &Arc<StorageManager>, max_files: usize) -> anyh
         done += 1;
         imported += 1;
     }
+    // One due proof per pass, retried here instead of on the ACK path.
+    storage.emit_one_due_proof();
     Ok(imported)
 }
 
@@ -1245,10 +1340,10 @@ pub fn upload_spool_once(
             }
         }
     }
-    let link_unresolved = storage
-        .load_launch_log_imports()
-        .values()
-        .any(|rec| !rec.link_emitted);
+    let link_unresolved = match storage.load_launch_log_imports_checked() {
+        Ok(map) => map.values().any(|rec| !rec.link_emitted),
+        Err(_) => true,
+    };
     let complete = !progress.deadline_hit
         && !progress.skipped_any
         && !import_failed
