@@ -325,15 +325,22 @@ pub fn run(
                 game.progress.restore_routes(&mut game.observer);
                 game.gear.relocated(&mut game.player);
             }
-            let alive = !game.life.dead();
+            let life_snap = super::life::LocalLifeSnapshot::from_state(
+                &game.ui,
+                &game.life,
+                game.movement.respawn_phase(),
+            );
+            let alive = life_snap.is_alive_playable();
             if game.playing && !game.ui.chat_focused() {
-                game.gear.observe_health(
-                    game.ui
-                        .hud()
-                        .health()
-                        .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
-                    started.elapsed(),
-                );
+                if alive {
+                    game.gear.observe_health(
+                        game.ui
+                            .hud()
+                            .health()
+                            .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+                        started.elapsed(),
+                    );
+                }
                 if game.observer.enabled && alive {
                     let retaliation_target =
                         game.movement.retaliation.active_target(started.elapsed());
@@ -396,9 +403,13 @@ pub fn run(
                     // and campaign fields mirror the progress journal
                     // so the dashboard shows what the HUD shows.
                     let objective = game.gear.objective.id();
-                    let candidates = game
-                        .gear
-                        .manders_candidates(game.movement.feet().unwrap_or(game.position));
+                    let autonomy_active = alive && game.gear.enabled;
+                    let candidates = if alive {
+                        game.gear
+                            .manders_candidates(game.movement.feet().unwrap_or(game.position))
+                    } else {
+                        Vec::new()
+                    };
                     let ledger = game.player.inventory.ledger();
                     let mut inventory = std::collections::BTreeMap::<String, u32>::new();
                     for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
@@ -414,7 +425,11 @@ pub fn run(
                     game.manders.observe(serde_json::json!({
                         "t": started.elapsed().as_secs_f64(),
                         "position": game.movement.feet().unwrap_or(game.position),
-                        "alive": alive,
+                        "alive": life_snap.observed_alive(),
+                        "server_alive": life_snap.server_alive,
+                        "life_state": life_snap.life_state.as_str(),
+                        "respawn_state": life_snap.respawn_state.as_str(),
+                        "autonomy_active": autonomy_active,
                         "health": game.ui.hud().health()
                             .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
                         "hunger": game.player.facts.hunger()
@@ -448,14 +463,19 @@ pub fn run(
                         },
                     }));
                     // Drive-mode brain decisions apply from the next
-                    // tick, only to a candidate the gear just offered.
-                    if let Some((candidate, mode, expires_ms)) = game.manders.decision() {
-                        if mode == "drive" {
+                    // tick, only while alive and to a candidate the gear just offered.
+                    if alive {
+                        if let Some((candidate, mode, expires_ms)) = game.manders.decision()
+                            && mode == "drive"
+                        {
                             game.gear.brain_choice = Some((
                                 candidate,
                                 started.elapsed() + std::time::Duration::from_millis(expires_ms),
                             ));
                         }
+                    } else {
+                        game.gear.brain_choice = None;
+                        game.manders.clear_decision();
                     }
                 }
                 // Personality (deferred): chapter announcements go through
@@ -498,11 +518,13 @@ pub fn run(
                         }
                     }
                 }
-                game.gear.access_doors(
-                    &game.stream,
-                    &resources.collisions,
-                    game.movement.feet().unwrap_or(game.position),
-                );
+                if alive {
+                    game.gear.access_doors(
+                        &game.stream,
+                        &resources.collisions,
+                        game.movement.feet().unwrap_or(game.position),
+                    );
+                }
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,
@@ -657,6 +679,11 @@ pub fn run(
                     WorldIngress::LevelChunk { sequence, .. }
                     | WorldIngress::FastTransferBarrier { sequence, .. } => sequence.get(),
                 });
+                let report_life = super::life::LocalLifeSnapshot::from_state(
+                    &game.ui,
+                    &game.life,
+                    game.movement.respawn_phase(),
+                );
                 tracing::info!(
                     committed = game.stream.committed_sequence(),
                     received = network.world_events_mut().len(),
@@ -675,8 +702,12 @@ pub fn run(
                     stages = ?stats.publication_stages,
                     hunger = ?game.ui.hud().hunger().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
                     health = ?game.ui.hud().health().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
-                    alive = ?game.ui.local_player_alive(),
-                    respawn_ready = game.ui.local_player_respawn_ready(),
+                    alive = ?report_life.server_alive,
+                    playable_alive = ?report_life.observed_alive(),
+                    life_state = report_life.life_state.as_str(),
+                    respawn_state = report_life.respawn_state.as_str(),
+                    respawn_ready = report_life.respawn_ready,
+                    autonomy_active = game.playing && report_life.is_alive_playable() && game.gear.enabled,
                     "Terrain streaming progress"
                 );
                 writeln!(
@@ -955,10 +986,15 @@ impl Game {
             .player
             .inventory
             .selected_hotbar_slot(self.player.facts.player_game_mode());
+        let hud_life = super::life::LocalLifeSnapshot::from_state(
+            &self.ui,
+            &self.life,
+            self.movement.respawn_phase(),
+        );
         let mut status: String = if !self.text_error.is_empty() {
             self.text_error.clone()
-        } else if self.life.dead() {
-            self.life.status(&self.ui)
+        } else if let Some(life_status) = hud_life.status_banner(&self.ui, &self.life) {
+            life_status
         } else if self
             .movement
             .defense_label(&self.stream)
@@ -1060,7 +1096,7 @@ impl Game {
                 message.message
             ));
         }
-        if !self.life.dead() && !self.ui.chat_focused() {
+        if hud_life.is_alive_playable() && !self.ui.chat_focused() {
             let held_label = selected.map(&held_name);
             super::held::draw(
                 frame,

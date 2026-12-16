@@ -10,6 +10,17 @@ use client_world::CommittedControlEvent;
 use gameplay::movement::*;
 use std::time::Duration;
 
+/// Local movement spawn/respawn hold lifecycle phase owned by [`Movement`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RespawnPhase {
+    None,
+    Searching,
+    JoinHolding,
+    JoinCompleting,
+    RespawnHolding,
+    RespawnCompleting,
+}
+
 pub struct Movement {
     pub ticker: MovementTicker,
     pub(super) physics: LocalPhysicsController,
@@ -30,6 +41,9 @@ pub struct Movement {
     pub(super) retaliation: retaliation::Retaliation,
     respawn_search: bool,
     respawn_completion: bool,
+    /// Whether the active respawn completion flow followed a local death rather
+    /// than an ordinary living join handshake.
+    respawn_from_death: bool,
     /// When the current respawn started being held for daylight.
     respawn_hold_since: Option<Duration>,
     /// The daylight hold is one-shot per death: once its cap has
@@ -41,6 +55,28 @@ pub struct Movement {
 }
 
 impl Movement {
+    /// Current movement-layer spawn/respawn phase, distinguishing ordinary join
+    /// holds from post-death respawn holds without altering hold timing.
+    pub fn respawn_phase(&self) -> RespawnPhase {
+        if self.respawn_search {
+            RespawnPhase::Searching
+        } else if self.respawn_completion {
+            if self.respawn_hold_since.is_some() {
+                if self.respawn_from_death {
+                    RespawnPhase::RespawnHolding
+                } else {
+                    RespawnPhase::JoinHolding
+                }
+            } else if self.respawn_from_death {
+                RespawnPhase::RespawnCompleting
+            } else {
+                RespawnPhase::JoinCompleting
+            }
+        } else {
+            RespawnPhase::None
+        }
+    }
+
     pub fn in_water(&self) -> bool {
         self.physics.in_water()
     }
@@ -98,6 +134,7 @@ impl Movement {
             retaliation: Default::default(),
             respawn_search: false,
             respawn_completion: false,
+            respawn_from_death: false,
             respawn_hold_since: None,
             respawn_hold_spent: false,
             relocated: false,
@@ -151,6 +188,7 @@ impl Movement {
                 CommittedControlEvent::LocalDeath { .. } => {
                     self.respawn_hold_spent = false;
                     self.respawn_hold_since = None;
+                    self.respawn_from_death = true;
                     if !self.respawn_search {
                         self.ticker.begin_respawn_search(&mut self.physics);
                         self.locomotion.reset();
@@ -273,6 +311,7 @@ impl Movement {
                 )) {
                     Ok(()) => {
                         self.respawn_completion = false;
+                        self.respawn_from_death = false;
                         tracing::info!("Respawn completion queued before movement");
                     }
                     Err(client_session::PacketSendError::Full(_)) => {}

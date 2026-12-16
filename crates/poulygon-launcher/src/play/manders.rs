@@ -35,7 +35,9 @@ const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// having to know the brain exists.
 #[derive(Default)]
 struct PrevObs {
-    alive: bool,
+    alive: Option<bool>,
+    server_alive: Option<bool>,
+    awaiting_respawn: bool,
     inventory: std::collections::BTreeMap<String, u64>,
     campaign_summary: String,
     monument_placed: u64,
@@ -249,11 +251,30 @@ impl MandersLink {
             }
         }
 
-        let current = PrevObs {
-            alive: observation
-                .get("alive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+        let raw_alive = observation.get("alive").and_then(|v| v.as_bool());
+        let raw_server_alive = observation.get("server_alive").and_then(|v| v.as_bool());
+        // Preserve compatibility with trainers that treat `alive: null` as
+        // `false` (death): after a known value has been observed, retain the
+        // last known `alive` on transient unknown-health frames while
+        // `server_alive: null`, `life_state: "unknown"`, `autonomy_active: false`,
+        // and `candidates: []` explicitly record the uncertainty.
+        if raw_alive.is_none()
+            && let Some(last_known) = self.prev.as_ref().and_then(|prev| prev.alive)
+        {
+            observation["alive"] = serde_json::json!(last_known);
+        }
+        let prev_awaiting_respawn = self.prev.as_ref().is_some_and(|prev| prev.awaiting_respawn);
+        let died_now = !prev_awaiting_respawn
+            && self
+                .prev
+                .as_ref()
+                .is_some_and(|prev| prev.server_alive == Some(true))
+            && raw_server_alive == Some(false);
+        let respawned_now = prev_awaiting_respawn && raw_alive == Some(true);
+        let mut current = PrevObs {
+            alive: raw_alive,
+            server_alive: raw_server_alive,
+            awaiting_respawn: (prev_awaiting_respawn || died_now) && !respawned_now,
             inventory: observation
                 .get("inventory")
                 .and_then(|v| v.as_object())
@@ -281,14 +302,13 @@ impl MandersLink {
                 .unwrap_or(false),
         };
         if let Some(prev) = &self.prev {
-            if prev.alive && !current.alive && !self.outcome(t, "death", serde_json::json!({})) {
+            if died_now && !self.outcome(t, "death", serde_json::json!({})) {
                 return;
             }
-            if !prev.alive && current.alive && !self.outcome(t, "respawned", serde_json::json!({}))
-            {
+            if respawned_now && !self.outcome(t, "respawned", serde_json::json!({})) {
                 return;
             }
-            if prev.alive && current.alive {
+            if prev.alive == Some(true) && raw_alive == Some(true) {
                 let gained: Vec<(&String, u64)> = current
                     .inventory
                     .iter()
@@ -354,8 +374,16 @@ impl MandersLink {
         message["kind"] = serde_json::json!("observation");
         message["session"] = serde_json::json!(self.session);
         // Update `prev` ONLY after durable spool capture succeeds so transitions
-        // are never lost if a write fails.
+        // are never lost if a write fails. Carry forward the last known life
+        // flags across transient unknown (`None`) readings so `true -> None -> false`
+        // still records `death` and `None -> true` never records a bogus `respawned`.
         if self.record_and_send(message) {
+            if current.alive.is_none() {
+                current.alive = self.prev.as_ref().and_then(|prev| prev.alive);
+            }
+            if current.server_alive.is_none() {
+                current.server_alive = self.prev.as_ref().and_then(|prev| prev.server_alive);
+            }
             self.prev = Some(current);
         }
     }
@@ -378,6 +406,14 @@ impl MandersLink {
                 .and_then(|e| e.as_u64())
                 .unwrap_or(1500),
         ))
+    }
+
+    /// Clears any retained brain decision so a pre-death or pre-hold choice
+    /// cannot apply while the player is dead, held, or awaiting recovery.
+    pub fn clear_decision(&self) {
+        if let Ok(mut guard) = self.last_decision.lock() {
+            *guard = None;
+        }
     }
 }
 
