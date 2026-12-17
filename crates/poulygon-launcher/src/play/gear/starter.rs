@@ -1,4 +1,4 @@
-//! Weapon first, then batch the remaining starter equipment.
+//! Weapon first, then a pickaxe, then the refuge door.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,15 +53,17 @@ impl Gear {
                 } else {
                     0
                 }
-        } else {
-            3 * u32::from(pick)
-                + 6 * u32::from(door)
-                + table_boards
-                + if count(player, |id| id == "minecraft:stick") < 2 * u32::from(pick) {
+        } else if pick {
+            // Batching the door with it left a bot holding three logs, enough
+            // for a pickaxe and its table, still gathering at nightfall.
+            3 + table_boards
+                + if count(player, |id| id == "minecraft:stick") < 2 {
                     2
                 } else {
                     0
                 }
+        } else {
+            6 + table_boards
         };
         let boards = count(player, planks);
         let logs = count(player, log);
@@ -78,8 +80,10 @@ impl Gear {
             Objective::EquipWeapon,
             if weapon {
                 "Gather enough wood for a weapon before further exposure"
+            } else if pick {
+                "Gather enough wood for a pickaxe"
             } else {
-                "Gather a local batch for pickaxe and refuge door"
+                "Gather enough wood for a refuge door"
             },
         );
         if let Some(job) = &mut self.jobs.active {
