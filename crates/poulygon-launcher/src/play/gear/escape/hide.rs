@@ -181,7 +181,13 @@ impl Gear {
             .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
         let carried_food = count(player, super::super::health::safe_food) > 0;
         let hurt = self.health_fraction.is_some_and(|h| h <= 0.6);
-        let burrowing = self.hide.is_some() && starving && !carried_food && hurt;
+        // Night, and the minutes after it while its mobs are still about.
+        let stay_under = self.dark || self.after_dawn;
+        // By full day, armed and unseen, walking to food beats tunnelling to it.
+        let fit_to_leave = !stay_under
+            && count(player, sword) > 0
+            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
+        let burrowing = self.hide.is_some() && starving && !carried_food && hurt && !fit_to_leave;
         // Hurt and still able to regenerate (hunger near full): stay
         // under cover until healed instead of climbing out at a third
         // health into whatever waited at the shaft mouth. The quiet
@@ -929,8 +935,6 @@ impl Gear {
                 ])
             };
             let bend_budget: u8 = if burrowing { 64 } else { 3 };
-            // Night, and the minutes after it while its mobs are still about.
-            let stay_under = self.dark || self.after_dawn;
             let arrived = (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.;
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
@@ -956,7 +960,9 @@ impl Gear {
                 );
                 return false;
             }
-            let dig_on = burrowing && !(stay_under && arrived);
+            // Waiting still costs no hunger. Tunnelling all night wore out the
+            // only pickaxe and could have opened onto a hillside.
+            let dig_on = burrowing && !stay_under;
             if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -1007,14 +1013,6 @@ impl Gear {
                     } else {
                         None
                     };
-                    // Until full day a burrow stays roofed and walled: turn away from
-                    // a cell that would open it to a cave or a hillside.
-                    if burrowing
-                        && stay_under
-                        && self.opens_out(stream, collisions, [feet_cell, head_cell], base)
-                    {
-                        continue;
-                    }
                     if let Some(cell) = blocked {
                         if !self.may_open(stream, collisions, cell) {
                             continue;
@@ -1046,13 +1044,12 @@ impl Gear {
                     );
                     self.note("Bending the hide shaft out of sight");
                 }
-            } else if burrowing {
+            } else if dig_on {
                 // No mineable or walkable heading on any side. If the
                 // surface has been quiet for a while and the bot is not
                 // moving, holding here cannot help: end the hide and let
                 // the stuck-pocket breakout above take over.
                 if !threatened
-                    && !stay_under
                     && self.still.is_some_and(|(_, since)| {
                         now.saturating_sub(since) >= Duration::from_secs(45)
                     })

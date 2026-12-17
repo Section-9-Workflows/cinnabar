@@ -37,35 +37,6 @@ impl Gear {
         self.hide_dug.push(cell);
     }
 
-    /// Whether a body-high step from `base` into `cells` would join the burrow
-    /// to open space the player did not cut itself.
-    pub(super) fn opens_out(
-        &self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        cells: [[i32; 3]; 2],
-        base: [i32; 3],
-    ) -> bool {
-        let own = |cell: [i32; 3]| {
-            cells.contains(&cell)
-                || self.hide_dug.contains(&cell)
-                || (cell[0] == base[0] && cell[2] == base[2])
-        };
-        let open = |cell: [i32; 3]| {
-            !own(cell)
-                && !terrain::identifier(stream, collisions, cell)
-                    .is_some_and(terrain::natural_solid)
-        };
-        cells.into_iter().any(|cell| {
-            let entered = !self.hide_dug.contains(&cell)
-                && terrain::identifier(stream, collisions, cell) == Some("minecraft:air");
-            entered
-                || [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)]
-                    .into_iter()
-                    .any(|(x, y, z)| open([cell[0] + x, cell[1] + y, cell[2] + z]))
-        })
-    }
-
     /// An open cell beside the player's feet that it cut itself and can plug.
     fn cut_beside(
         &self,
