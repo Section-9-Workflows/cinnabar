@@ -1477,9 +1477,13 @@ impl Gear {
         // arbitration left it hunting below its own door at half
         // health, in the open, while the closed room sat two blocks
         // above it.
-        if refuge
-            && (prefer_refuge || rest_to_heal || (self.health_recovery && !self.in_closed_refuge))
-        {
+        // Recovery alone does not hold an unarmed player above a third of
+        // its health inside by day: it went in, shut the door, then left
+        // for wood, and repeated that every few seconds at the door.
+        let recover_inside = self.health_recovery
+            && !self.in_closed_refuge
+            && (count(player, sword) > 0 || self.health_fraction.is_some_and(|h| h <= 0.35));
+        if refuge && (prefer_refuge || rest_to_heal || recover_inside) {
             if self.in_closed_refuge
                 && !rest_to_heal
                 && self.excavate_interior_while_sheltered(stream, collisions, player, now)
