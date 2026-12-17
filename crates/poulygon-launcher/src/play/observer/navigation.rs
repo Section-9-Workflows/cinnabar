@@ -615,6 +615,12 @@ impl Navigator {
                     .map(|_| count)
             })
     }
+    /// The last plan ended without a route and without reaching its
+    /// goal. An empty route also means "already there", which is not
+    /// a failure.
+    pub fn plan_failed(&self) -> bool {
+        self.route.is_empty() && self.search.is_none() && self.no_route && !self.last_reached
+    }
     pub fn planning(&self) -> bool {
         self.search.is_some()
     }
@@ -719,6 +725,7 @@ impl Navigator {
                 }
                 self.retry_at = now + Duration::from_secs(3);
                 self.no_route = true;
+                self.last_reached = false;
                 return;
             };
             self.last_wait = None;

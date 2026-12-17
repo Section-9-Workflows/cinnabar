@@ -140,8 +140,9 @@ impl Observer {
         // A finished plan with no route. Destination None still counts
         // when this tree was the route just dropped: the standing
         // check fails before it records a destination. A retreat goal
-        // does not.
-        let failed_plan = self.route_blocked()
+        // does not, and neither does a plan that is already in place,
+        // such as clearing foliage within reach.
+        let failed_plan = self.navigation.plan_failed()
             && match self.navigation.destination {
                 Some(goal) => same(goal),
                 None => blocked_this_tree,
