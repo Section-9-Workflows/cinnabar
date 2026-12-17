@@ -50,10 +50,15 @@ impl Gear {
             self.hide_sealed = false;
             self.hide_seal_retry = now;
         }
-        // Follow the player down: the gap to close is the last step it left.
-        if let Some(cell) = vacated
-            .filter(|cell| cell[1] >= base[1] && self.hide_dug.contains(cell) && !solid(*cell))
-        {
+        // Follow the player down: the gap to close is the last step it left. A
+        // straight drop leaves the cell overhead, which is not the way in, so
+        // the step beside the shaft stays the target.
+        if let Some(cell) = vacated.filter(|cell| {
+            cell[1] >= base[1]
+                && (cell[0], cell[2]) != (base[0], base[2])
+                && self.hide_dug.contains(cell)
+                && !solid(*cell)
+        }) {
             self.hide_seal_target = Some(cell);
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
