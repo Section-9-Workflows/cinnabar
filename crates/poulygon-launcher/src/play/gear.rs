@@ -61,6 +61,8 @@ pub struct Gear {
     /// hundreds of start/end cycles stole ticks from the working
     /// staircase and filled the journal without digging anything.
     hide_retry_at: Duration,
+    /// Wall block being mined to get out of water. Kept until it breaks.
+    water_cell: Option<[i32; 3]>,
     /// Stuck-pocket breakout memory: the cell it is trying to leave,
     /// the heading currently being attempted, headings that already
     /// failed from this cell, and when the current attempt began.
@@ -549,6 +551,13 @@ impl Gear {
             if self.break_out_of_water(stream, collisions, player, feet, now) {
                 return;
             }
+        } else if self.water_cell.is_some()
+            && now < self.water_until
+            && self.hide.is_none()
+            && self.break_out_of_water(stream, collisions, player, feet, now)
+        {
+            // Bobbing clear of the surface for a moment is still the same cut.
+            return;
         }
         // Inside a death nest the pond shore must not hijack the
         // escape: bobbing in and out of the crater pond flipped the

@@ -1104,6 +1104,7 @@ impl Gear {
             .still
             .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(15));
         if !wedged {
+            self.water_cell = None;
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
@@ -1146,29 +1147,42 @@ impl Gear {
             f64::from(feet[1]) + 1.62,
             f64::from(feet[2]),
         );
-        let target = candidates.into_iter().find(|&p| {
-            if !terrain::identifier(stream, collisions, p)
+        // Bobbing changes which block is nearest and which is in view several
+        // times a second, and every switch restarts the mining. Stay on the
+        // chosen block until it is gone; only then pick the next one.
+        let pinned = self.water_cell.filter(|&p| {
+            let reach = sim::Vec3::new(p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5);
+            terrain::identifier(stream, collisions, p)
                 .is_some_and(|id| clearable(id) || soft_clearable(id))
-                || !lava_free(p)
-                || !natural_surroundings(stream, collisions, p)
-            {
-                return false;
-            }
-            let aim = sim::Vec3::new(p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5);
-            let delta = aim - eye;
-            let dist = delta.length_squared().sqrt();
-            dist > 0.01
-                && dist <= f64::from(super::super::INTERACTION_DISTANCE)
-                && world
-                    .block_interaction_ray_current(
-                        eye,
-                        delta * (1.0 / dist),
-                        f64::from(super::super::INTERACTION_DISTANCE),
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some_and(|hit| hit.block_pos == p)
+                && (reach - eye).length_squared().sqrt()
+                    <= f64::from(super::super::INTERACTION_DISTANCE)
         });
+        let target = pinned.or_else(|| {
+            candidates.into_iter().find(|&p| {
+                if !terrain::identifier(stream, collisions, p)
+                    .is_some_and(|id| clearable(id) || soft_clearable(id))
+                    || !lava_free(p)
+                    || !natural_surroundings(stream, collisions, p)
+                {
+                    return false;
+                }
+                let aim = sim::Vec3::new(p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5);
+                let delta = aim - eye;
+                let dist = delta.length_squared().sqrt();
+                dist > 0.01
+                    && dist <= f64::from(super::super::INTERACTION_DISTANCE)
+                    && world
+                        .block_interaction_ray_current(
+                            eye,
+                            delta * (1.0 / dist),
+                            f64::from(super::super::INTERACTION_DISTANCE),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|hit| hit.block_pos == p)
+            })
+        });
+        self.water_cell = target;
         let Some(cell) = target else {
             return false;
         };
