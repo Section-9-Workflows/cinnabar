@@ -13,6 +13,10 @@ pub(super) const MAX_DROP: f32 = 2.;
 pub(super) const PLANNED_DROP: f32 = 3.;
 const MAX_NODES: usize = 2048;
 const MEMORY_CELLS: usize = 8192;
+/// Search time per frame. The player stands still until the search
+/// ends, and a slow machine spends over a millisecond on one step, so
+/// this favors finishing the search over the frame rate while it runs.
+const SEARCH_SLICE: Duration = Duration::from_millis(8);
 
 fn interaction_reachable(world: &sim::PaletteWorld<'_>, feet: [f32; 3], target: Cell) -> bool {
     let eye = Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
@@ -1012,7 +1016,7 @@ impl Navigator {
                 search.seen.insert(key, next_index);
                 search.open.push(Reverse((priority, next_index)));
             }
-            if clock.elapsed() >= Duration::from_millis(2) {
+            if clock.elapsed() >= SEARCH_SLICE {
                 break;
             }
         }
