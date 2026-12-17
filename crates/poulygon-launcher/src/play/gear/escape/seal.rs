@@ -96,8 +96,10 @@ impl Gear {
             return false;
         };
         let base = feet.map(|v| v.floor() as i32);
+        // A cobblestone plug is as good as the stone around it.
         let solid = |p: [i32; 3]| {
-            terrain::identifier(stream, collisions, p).is_some_and(terrain::natural_solid)
+            terrain::identifier(stream, collisions, p)
+                .is_some_and(|id| terrain::natural_solid(id) || PLUGS.contains(&id))
         };
         if self.hide_sealed {
             if self.hide_seal_target.is_some_and(solid) {
