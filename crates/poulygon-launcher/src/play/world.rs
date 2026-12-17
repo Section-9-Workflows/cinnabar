@@ -369,6 +369,7 @@ pub fn run(
                     );
                 }
                 game.gear.dusk_near = game.environment.dusk_near(game.stream.current_dimension());
+                game.gear.after_dawn = game.environment.after_dawn(game.stream.current_dimension());
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,

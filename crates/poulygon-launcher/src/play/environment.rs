@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// Share of the day gone when night begins for survival decisions.
 const NIGHTFALL: f64 = 0.515;
+/// Share of the day gone when it ends.
+const DAYBREAK: f64 = 0.96;
 
 pub struct Environment {
     clock: WorldClock,
@@ -32,6 +34,11 @@ impl Environment {
     pub fn dusk_near(&self, dimension: i32) -> bool {
         dimension == 0 && (NIGHTFALL - 0.1..NIGHTFALL).contains(&self.phase())
     }
+    /// The first three minutes of daylight, when the night's mobs are still
+    /// about.
+    pub fn after_dawn(&self, dimension: i32) -> bool {
+        dimension == 0 && (self.phase() - DAYBREAK).rem_euclid(1.) < 0.15
+    }
     fn phase(&self) -> f64 {
         environment::visual_world_time(self.clock, self.elapsed).rem_euclid(celestial::DAY_TICKS)
             / celestial::DAY_TICKS
@@ -39,7 +46,7 @@ impl Environment {
     /// Night by the world clock alone, without the thunderstorm
     /// clause: a caller can tell clock darkness from storm darkness.
     pub fn is_night(&self, dimension: i32) -> bool {
-        dimension == 0 && (NIGHTFALL..0.96).contains(&self.phase())
+        dimension == 0 && (NIGHTFALL..DAYBREAK).contains(&self.phase())
     }
     pub fn new(bootstrap: protocol::WorldEnvironmentBootstrap, elapsed: f64) -> Self {
         let mut clock = WorldClock::default();

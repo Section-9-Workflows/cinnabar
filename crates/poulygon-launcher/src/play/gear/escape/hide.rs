@@ -205,6 +205,8 @@ impl Gear {
             // Leaving a plugged shaft just before dark meant digging the next
             // one by hand with the night's mobs already out.
             && !(self.hide_sealed && self.dusk_near)
+            // Coming up at first light met the night's mobs at the top.
+            && (!self.after_dawn || starving)
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
         {
             self.hide = None;
@@ -316,10 +318,10 @@ impl Gear {
             self.hide_seal_target = None;
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
-            self.hide_dug.clear();
             self.hide_sealed = false;
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
+            self.reuse_pocket(stream, collisions, player, feet, now);
             self.events
                 .push(serde_json::json!({"kind":"hide_started", "position":feet}));
         }
@@ -1065,9 +1067,7 @@ impl Gear {
             }
         }
         if let Some(cell) = self.mine {
-            if !self.hide_dug.contains(&cell) {
-                self.hide_dug.push(cell);
-            }
+            self.remember_cut(cell);
             let soft = terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable);
             select_tool(player, if soft { "_shovel" } else { "_pickaxe" });
         }

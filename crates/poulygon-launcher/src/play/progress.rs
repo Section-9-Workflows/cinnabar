@@ -569,6 +569,7 @@ impl Progress {
             let event = json!({"kind":"clearance_observed","dimension":d,"position":p,
                 "previous_block":block,"purpose":purpose,"time":stamp()});
             self.event(event.clone())?;
+            gear.remember_cut(p);
             let loc = location(d, p);
             let is_new = !self.data["excavations"][&loc].is_object();
             self.data["excavations"][loc] = event;

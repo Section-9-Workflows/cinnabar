@@ -22,7 +22,64 @@ const PLUGS: [&str; 6] = [
     "minecraft:andesite",
 ];
 
+/// How many of the player's own cuts to remember for plugging.
+const CUT_MEMORY: usize = 64;
+
 impl Gear {
+    /// Record a block this player cut. Only such cells may be plugged.
+    pub fn remember_cut(&mut self, cell: [i32; 3]) {
+        if self.hide_dug.contains(&cell) {
+            return;
+        }
+        if self.hide_dug.len() >= CUT_MEMORY {
+            self.hide_dug.remove(0);
+        }
+        self.hide_dug.push(cell);
+    }
+
+    /// An open cell beside the player's feet that it cut itself and can plug.
+    fn cut_beside(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+    ) -> Option<[i32; 3]> {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .map(|(dx, dz)| [base[0] + dx, base[1], base[2] + dz])
+            .find(|cell| {
+                self.hide_dug.contains(cell)
+                    && terrain::identifier(stream, collisions, *cell) == Some("minecraft:air")
+                    && terrain::identifier(stream, collisions, [cell[0], cell[1] - 1, cell[2]])
+                        .is_some_and(terrain::natural_solid)
+            })
+    }
+
+    /// A dig-in that starts inside an older roofed pocket closes the way in
+    /// first. Digging deeper by hand with it open took a minute in stone and
+    /// let a mob walk in. Call once the new dig-in is set up.
+    pub(super) fn reuse_pocket(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let base = feet.map(|v| v.floor() as i32);
+        let roofed = (2..=3).any(|dy| {
+            terrain::identifier(stream, collisions, [base[0], base[1] + dy, base[2]])
+                .is_some_and(terrain::natural_solid)
+        });
+        if !roofed || !items(player).any(|(_, id, _)| PLUGS.contains(&id)) {
+            return;
+        }
+        if let Some(cell) = self.cut_beside(stream, collisions, base) {
+            self.hide = Some((now, feet[1], feet[1]));
+            self.hide_seal_target = Some(cell);
+        }
+    }
+
     /// Seal the step just left. Only cells this dig-in cut are filled, and the
     /// shaft goes no deeper once the plug is in. Returns true while sealing
     /// needs the tick.
@@ -69,6 +126,13 @@ impl Gear {
         let adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
             && (0..=1).contains(&(cell[1] - base[1]));
         if solid(cell) && adjacent {
+            if let Some(next) = self.cut_beside(stream, collisions, base) {
+                // A pocket can be open on more than one side.
+                self.hide_seal_target = Some(next);
+                self.hide_seal_since = None;
+                self.hide_seal_retry = now;
+                return true;
+            }
             self.hide_sealed = true;
             self.hide_seal_since = None;
             self.hide_at_floor = true;

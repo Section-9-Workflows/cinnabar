@@ -23,7 +23,7 @@ impl Gear {
     /// Whether staying put is the plan: dug in or behind the refuge door
     /// through a night or storm, and dry.
     pub fn waiting_in_cover(&self) -> bool {
-        self.dark
+        (self.dark || self.after_dawn)
             && self.hide_flooded.is_none()
             && (self.sheltered()
                 || self

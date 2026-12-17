@@ -69,6 +69,8 @@ pub struct Gear {
     dark: bool,
     /// Daylight is about to end; set by the world loop before `update`.
     pub dusk_near: bool,
+    /// Night ended minutes ago; set like `dusk_near`.
+    pub after_dawn: bool,
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
@@ -673,7 +675,15 @@ impl Gear {
             .as_ref()
             .filter(|(_, until)| now <= *until && self.hide.is_none())
             .map(|(id, _)| id.clone())
-            .filter(|id| !(self.wood_first && id == "return_home"));
+            .filter(|id| !(self.wood_first && id == "return_home"))
+            // A trip to an old exit replaced the walk to the nearest tree and
+            // was resumed between retreats until it killed the player. With no
+            // weapon by day it is only for a player getting nowhere.
+            .filter(|id| {
+                id != "relocate"
+                    || !self.wood_first
+                    || (!escaping && self.progress_age(now) > 120)
+            });
         match brain.as_deref() {
             Some("return_home") if !self.in_closed_refuge => {
                 let inside = self
