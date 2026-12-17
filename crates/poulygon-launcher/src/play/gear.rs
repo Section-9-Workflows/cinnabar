@@ -1159,7 +1159,15 @@ impl Gear {
         let surface_tree_trip = self
             .tree
             .is_some_and(|t| (t[1] as f32 - feet[1]).abs() <= 14.);
-        if !surface_tree_trip
+        // A finished refuge is dark and dead-ended, so recovery read it as a
+        // trap: a leftover escape request, or standing still while the door
+        // was verified, cut through the shell seconds after the door went in.
+        let in_own_refuge = self.in_own_refuge(stream, collisions, feet);
+        if in_own_refuge {
+            self.cancel_recovery(now);
+        }
+        if !in_own_refuge
+            && !surface_tree_trip
             && self.waiting_craft.is_none()
             && player.inventory.ledger().pending_request_count() == 0
             && player.inventory.ledger().window_kind().is_none()

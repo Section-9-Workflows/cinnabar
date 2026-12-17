@@ -464,6 +464,21 @@ impl Gear {
         }
     }
 
+    /// Standing in the cleared room of an intact own refuge, with or without
+    /// its door. The mouth is the way out, never a cut through the shell.
+    pub(super) fn in_own_refuge(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        self.shelter.as_ref().is_some_and(|site| {
+            site.contains(feet)
+                && site.room_clear(stream, collisions)
+                && site.intact_shell(stream, collisions)
+        })
+    }
+
     pub(super) fn refuge_immediate(&self, feet: [f32; 3]) -> bool {
         self.shelter.as_ref().is_some_and(|site| {
             let center = site.center();

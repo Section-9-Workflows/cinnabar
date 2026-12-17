@@ -117,6 +117,17 @@ struct Escape {
 }
 
 impl Gear {
+    /// Forget an escape in progress or requested: the bot is where it
+    /// should be, and the next trip starts its own.
+    pub(super) fn cancel_recovery(&mut self, now: Duration) {
+        self.recovery.active = None;
+        self.recovery.step = None;
+        self.recovery.clearing = false;
+        self.recovery.requested = false;
+        self.recovery.moved_at = now;
+        self.recovery.new_ground_at = now;
+    }
+
     pub fn recovering(&self) -> bool {
         self.recovery.active.is_some()
     }
