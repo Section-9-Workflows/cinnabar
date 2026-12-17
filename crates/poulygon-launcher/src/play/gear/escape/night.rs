@@ -1,0 +1,148 @@
+//! Night cover for a player with no weapon: dig in first, do nothing else.
+use super::super::{Gear, close, count, strategy::Objective, sword, terrain};
+use super::cuts::{dry_cut, natural_surroundings, soft_clearable};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use std::time::Duration;
+
+/// How far to look for soft ground, and how long to spend walking to it.
+const REACH: i32 = 10;
+const WALK_LIMIT: Duration = Duration::from_secs(10);
+
+impl Gear {
+    /// Dark, unarmed and without a refuge to run to. Nights spent walking
+    /// like this lasted under a minute.
+    fn bare_at_night(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+    ) -> bool {
+        self.dark
+            && count(player, sword) == 0
+            && !self.in_closed_refuge
+            && !self.ready_to_craft_weapon(player)
+            && !(self.refuge_near(feet) && self.can_secure_refuge(stream, collisions, player))
+    }
+
+    /// Dig in where the player stands, or walk to the nearest soft ground and
+    /// dig in there. Returns true when this handled the tick.
+    pub(in super::super) fn take_night_cover(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        escaping: bool,
+    ) -> bool {
+        self.bare_night = self.bare_at_night(stream, collisions, player, feet);
+        if !self.bare_night {
+            self.night_spot = None;
+            return false;
+        }
+        if self.hide.is_some() && self.nourish(stream, player, now, escaping) {
+            return true;
+        }
+        if self.dig_in(stream, collisions, player, feet, now, true, true, escaping) {
+            self.night_spot = None;
+            return true;
+        }
+        if let Some((spot, since)) = self.night_spot {
+            let arrived = (feet[0] - spot[0]).hypot(feet[2] - spot[2]) < 1.
+                && (feet[1] - spot[1]).abs() < 1.2;
+            let spent = now.saturating_sub(since);
+            if spent >= WALK_LIMIT || (arrived && spent >= Duration::from_secs(4)) {
+                self.avoid_spot(spot, now);
+                self.night_spot = None;
+            }
+        }
+        if self.night_spot.is_none() && now >= self.night_search {
+            self.night_search = now + Duration::from_secs(2);
+            self.night_spot = self
+                .soft_ground(stream, collisions, feet, now)
+                .map(|spot| (spot, now));
+        }
+        let Some((spot, _)) = self.night_spot else {
+            return false;
+        };
+        close(player);
+        self.goal = Some(spot);
+        self.pursue(
+            Objective::Escape,
+            "Looking for ground to dig in for the night",
+        );
+        self.note("Looking for ground to dig in for the night");
+        true
+    }
+
+    /// The nearest open standing cell whose next two steps down clear by hand.
+    fn soft_ground(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<[f32; 3]> {
+        let base = feet.map(|v| v.floor() as i32);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let soft =
+            |p: [i32; 3]| terrain::identifier(stream, collisions, p).is_some_and(soft_clearable);
+        let open = |p: [i32; 3]| {
+            matches!(
+                terrain::identifier(stream, collisions, p),
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                )
+            )
+        };
+        // The structure check is wide, and beside a large build every cell
+        // fails it, so only the nearest few candidates are tried.
+        let checks = std::cell::Cell::new(0_u8);
+        let unguarded = |p: [i32; 3]| {
+            checks.set(checks.get().saturating_add(1));
+            checks.get() <= 32 && natural_surroundings(stream, collisions, p)
+        };
+        let mut cells: Vec<(i32, [i32; 3])> = (-REACH..=REACH)
+            .flat_map(|x| {
+                (-REACH..=REACH).flat_map(move |z| {
+                    (-4..=4).map(move |y| {
+                        (
+                            x * x + z * z + 4 * y * y,
+                            [base[0] + x, base[1] + y, base[2] + z],
+                        )
+                    })
+                })
+            })
+            .collect();
+        cells.sort_unstable();
+        cells
+            .into_iter()
+            .map(|(_, p)| p)
+            .find(|&[x, y, z]| {
+                soft([x, y - 1, z])
+                    && open([x, y, z])
+                    && open([x, y + 1, z])
+                    && self.may_dig_in_at([x as f32 + 0.5, y as f32, z as f32 + 0.5], now)
+                    && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
+                        let first = [x + dx, y - 1, z + dz];
+                        open([first[0], y, first[2]])
+                            && soft(first)
+                            && soft([first[0], y - 2, first[2]])
+                            && dry_cut(&world, first)
+                            && unguarded(first)
+                    })
+            })
+            .map(|[x, y, z]| [x as f32 + 0.5, y as f32, z as f32 + 0.5])
+    }
+}

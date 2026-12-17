@@ -70,6 +70,11 @@ pub struct Gear {
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
+    /// Unarmed in the dark with no refuge to run to, as of the last update.
+    bare_night: bool,
+    /// Soft ground being walked to for a night dig-in, and since when.
+    night_spot: Option<([f32; 3], Duration)>,
+    night_search: Duration,
     /// Stuck-pocket breakout memory: the cell it is trying to leave,
     /// the heading currently being attempted, headings that already
     /// failed from this cell, and when the current attempt began.
@@ -446,7 +451,8 @@ impl Gear {
             "reason": self.objective_reason,
             "goal": self.goal,
         })];
-        if let Some(site) = &self.shelter {
+        // Travel is not on offer to an unarmed player at night.
+        if let Some(site) = self.shelter.as_ref().filter(|_| !self.bare_night) {
             if !self.in_closed_refuge && !site.contains(feet) {
                 out.push(serde_json::json!({
                     "id": "return_home",
@@ -455,8 +461,8 @@ impl Gear {
                 }));
             }
         }
-        let mut relocate_offered = false;
-        if let Some(nest) = self.death_nest {
+        let mut relocate_offered = self.bare_night;
+        if let Some(nest) = self.death_nest.filter(|_| !self.bare_night) {
             let nest_distance = (feet[0] - nest[0]).hypot(feet[2] - nest[2]);
             if !self.death_nest_reached && nest_distance <= 64. {
                 let goal = self.nest_goal(nest, feet, nest_distance);
@@ -625,6 +631,9 @@ impl Gear {
         // Repairing an accidental structure encounter outranks
         // every ordinary choice: seal the breach first.
         if self.repair_active(stream, collisions, player, feet, now) {
+            return;
+        }
+        if self.take_night_cover(stream, collisions, player, feet, now, escaping) {
             return;
         }
         // Manders drive choice: the brain picked one of the offered

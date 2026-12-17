@@ -8,6 +8,10 @@ impl Gear {
     /// frame or only a trunk still being approached; returns whether a
     /// dig target is pending either way.
     pub fn adopt_dig_request(&mut self, target: Option<[i32; 3]>) -> bool {
+        // Waiting in a finished dig-in is not a trip; no route may cut out of it.
+        if self.status == super::escape::HIDING {
+            return false;
+        }
         // The route only asks for a cut while the trunk is still out of reach,
         // so the cut comes before the trunk.
         let approaching_trunk = !self.mine_exact && self.mine.is_some() && self.mine == self.tree;
@@ -43,10 +47,12 @@ impl Gear {
         }
         if !waving
             && self.goal.is_none()
-            && !matches!(
-                self.objective,
-                super::strategy::Objective::Escape | super::strategy::Objective::Defend
-            )
+            // Wandering on from a finished dig-in hopped out of its own shaft.
+            && (self.status == super::escape::HIDING
+                || !matches!(
+                    self.objective,
+                    super::strategy::Objective::Escape | super::strategy::Objective::Defend
+                ))
             && !self.status.starts_with("Exploring")
             && !self.status.starts_with("Looking for clear ground")
         {

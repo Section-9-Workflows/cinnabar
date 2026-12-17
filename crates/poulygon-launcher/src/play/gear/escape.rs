@@ -2,7 +2,9 @@
 mod cuts;
 mod destination;
 mod hide;
+mod night;
 mod stall;
+pub(super) use hide::HIDING;
 pub(super) use stall::TunnelOut;
 
 use super::{Gear, select_tool, terrain};

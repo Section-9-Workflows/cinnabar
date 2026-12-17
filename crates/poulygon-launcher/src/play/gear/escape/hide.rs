@@ -47,6 +47,9 @@ pub(super) fn beside_fluid(
 /// Status while the dig-in is still on its way down to the shaft floor.
 const DIGGING_IN: &str = "Digging in below the mob swarm";
 
+/// Status while waiting on the shaft floor with nothing left to dig.
+pub(in super::super) const HIDING: &str = "Hiding in a dug shaft until the threat passes";
+
 /// Longest a sealed hide keeps the bot still, so no stuck hide state can hold
 /// it for good. Longer than a night or an ordinary thunderstorm.
 const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
@@ -87,6 +90,18 @@ impl Gear {
             && self.use_block.is_none()
             && self.goal.is_some()
             && self.status == DIGGING_IN
+    }
+
+    /// Whether a dig-in may cut this cell: it lets in no fluid, and the
+    /// structure guard would not refuse the swing.
+    fn may_open(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        cell: [i32; 3],
+    ) -> bool {
+        !beside_fluid(stream, collisions, cell, true)
+            && !terrain::threatens_structure(stream, collisions, cell, &self.own_structure_cells())
     }
 
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
@@ -299,6 +314,14 @@ impl Gear {
                     || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
                         .is_some_and(soft_clearable)
             });
+        // Unarmed at night there is no better cover to run for, so do not wait
+        // to be chased first, unless the mob is already at arm's length.
+        let bare = force && count(player, sword) == 0;
+        let hostile_close = stream.authority().remote_actors().any(|a| {
+            crate::play::observer::hostile(a)
+                && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 5.
+                && (a.position[1] - feet[1]).abs() < 4.
+        });
         // Right at its own doorstep a hide is the wrong cover: it dug
         // a shaft below the entrance, surfaced under the mouth, and
         // repeated that instead of climbing the last blocks inside.
@@ -319,6 +342,7 @@ impl Gear {
             // running buys the distance a dig-in needs, and a threat
             // that persists past it gets the shaft as before.
             && (critical
+                || (bare && !hostile_close)
                 || self
                     .escape_since
                     .is_none_or(|s| now.saturating_sub(s) >= Duration::from_secs(4)))
@@ -329,7 +353,7 @@ impl Gear {
                 || self
                     .hurt_at
                     .is_none_or(|t| now.saturating_sub(t) >= Duration::from_millis(2500)))
-            && (!self.recovery.climbing_recently(now) || critical)
+            && (!self.recovery.climbing_recently(now) || critical || bare)
             // Unarmed counts as reason enough once a six-second
             // sprint has not shaken the threat: digging in at once on
             // open ground trenched slowly at walking pace and the
@@ -356,7 +380,7 @@ impl Gear {
             && feet[1] >= 46.
             && (force || feet[1] < 76.)
             && now >= self.next_action
-            && now >= self.hide_retry_at
+            && (now >= self.hide_retry_at || bare)
             && self.may_dig_in_at(feet, now)
         {
             let floor = (feet[1] - 3.).max(44.);
@@ -781,7 +805,7 @@ impl Gear {
                             (clearable(id) || soft_clearable(id)) && !thin_cover(id)
                         });
                     let cell = if head_first { head_cell } else { feet_cell };
-                    if beside_fluid(stream, collisions, cell, true) {
+                    if !self.may_open(stream, collisions, cell) {
                         continue;
                     }
                     self.mine = Some(cell);
@@ -802,7 +826,7 @@ impl Gear {
                 ) && terrain::identifier(stream, collisions, head_cell)
                     .is_some_and(|id| clearable(id) || soft_clearable(id))
                 {
-                    if beside_fluid(stream, collisions, head_cell, true) {
+                    if !self.may_open(stream, collisions, head_cell) {
                         continue;
                     }
                     self.mine = Some(head_cell);
@@ -857,6 +881,7 @@ impl Gear {
                         })
                     });
                 if dry
+                    && self.may_open(stream, collisions, below_front)
                     && terrain::identifier(stream, collisions, below_front)
                         .is_some_and(|id| clearable(id) || soft_clearable(id))
                 {
@@ -936,7 +961,8 @@ impl Gear {
                     }
                 }
                 self.hide = None;
-                self.hide_retry_at = now + Duration::from_secs(10);
+                self.avoid_spot(feet, now);
+                self.hide_retry_at = now + Duration::from_secs(1);
                 self.events.push(
                     serde_json::json!({"kind":"hide_ended", "reason":"no_step", "position":feet}),
                 );
@@ -1051,7 +1077,7 @@ impl Gear {
                         None
                     };
                     if let Some(cell) = blocked {
-                        if beside_fluid(stream, collisions, cell, true) {
+                        if !self.may_open(stream, collisions, cell) {
                             continue;
                         }
                         self.mine = Some(cell);
@@ -1106,11 +1132,8 @@ impl Gear {
                 self.note("Holding in the burrow until a heading opens");
             } else {
                 self.goal = None;
-                self.pursue(
-                    super::super::strategy::Objective::Escape,
-                    "Hiding in a dug shaft until the threat passes",
-                );
-                self.note("Hiding in a dug shaft until the threat passes");
+                self.pursue(super::super::strategy::Objective::Escape, HIDING);
+                self.note(HIDING);
             }
         }
         if let Some(cell) = self.mine {
