@@ -75,6 +75,10 @@ pub struct Gear {
     /// Soft ground being walked to for a night dig-in, and since when.
     night_spot: Option<([f32; 3], Duration)>,
     night_search: Duration,
+    /// Unarmed by day, away from the refuge: wood for a weapon comes first.
+    wood_first: bool,
+    /// Where daylight dig-ins ended quietly, and when.
+    quiet_hides: Vec<([f32; 3], Duration)>,
     /// Stuck-pocket breakout memory: the cell it is trying to leave,
     /// the heading currently being attempted, headings that already
     /// failed from this cell, and when the current attempt began.
@@ -451,8 +455,13 @@ impl Gear {
             "reason": self.objective_reason,
             "goal": self.goal,
         })];
-        // Travel is not on offer to an unarmed player at night.
-        if let Some(site) = self.shelter.as_ref().filter(|_| !self.bare_night) {
+        // Travel is not on offer to an unarmed player at night, nor a long
+        // trip home by day before it has wood for a weapon.
+        if let Some(site) = self
+            .shelter
+            .as_ref()
+            .filter(|_| !self.bare_night && !self.wood_first)
+        {
             if !self.in_closed_refuge && !site.contains(feet) {
                 out.push(serde_json::json!({
                     "id": "return_home",
@@ -647,7 +656,8 @@ impl Gear {
             .brain_choice
             .as_ref()
             .filter(|(_, until)| now <= *until && self.hide.is_none())
-            .map(|(id, _)| id.clone());
+            .map(|(id, _)| id.clone())
+            .filter(|id| !(self.wood_first && id == "return_home"));
         match brain.as_deref() {
             Some("return_home") if !self.in_closed_refuge => {
                 let inside = self

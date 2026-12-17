@@ -1,4 +1,5 @@
-//! Night cover for a player with no weapon: dig in first, do nothing else.
+//! Cover for a player with no weapon: dig in first at night, and by day do not
+//! spend the light digging in again and again.
 use super::super::{Gear, close, count, strategy::Objective, sword, terrain};
 use super::cuts::{dry_cut, natural_surroundings, soft_clearable};
 use chunk_pipeline::WorldStream;
@@ -9,6 +10,9 @@ use std::time::Duration;
 /// How far to look for soft ground, and how long to spend walking to it.
 const REACH: i32 = 10;
 const WALK_LIMIT: Duration = Duration::from_secs(10);
+/// Daylight dig-ins this close and this recent count as one spot.
+const DAY_RADIUS: f32 = 16.;
+const DAY_MEMORY: Duration = Duration::from_secs(300);
 
 impl Gear {
     /// Dark, unarmed and without a refuge to run to. Nights spent walking
@@ -39,6 +43,10 @@ impl Gear {
         escaping: bool,
     ) -> bool {
         self.bare_night = self.bare_at_night(stream, collisions, player, feet);
+        self.wood_first = !self.dark
+            && count(player, sword) == 0
+            && !self.in_closed_refuge
+            && !self.refuge_near(feet);
         if !self.bare_night {
             self.night_spot = None;
             return false;
@@ -76,6 +84,37 @@ impl Gear {
         );
         self.note("Looking for ground to dig in for the night");
         true
+    }
+
+    pub(super) fn note_quiet_hide(&mut self, feet: [f32; 3], now: Duration) {
+        self.quiet_hides
+            .retain(|(_, at)| now.saturating_sub(*at) < DAY_MEMORY);
+        if !self.dark {
+            self.quiet_hides.push((feet, now));
+        }
+    }
+
+    /// Whether a daylight dig-in may start. One that ended quietly nearby is
+    /// repeated only for a hit or a mob at arm's length, and never twice: the
+    /// same distant mob otherwise kept a hurt player underground all day.
+    pub(super) fn may_dig_in_by_day(
+        &self,
+        feet: [f32; 3],
+        now: Duration,
+        hostile_close: bool,
+    ) -> bool {
+        let recent = self
+            .quiet_hides
+            .iter()
+            .filter(|(p, at)| {
+                (p[0] - feet[0]).hypot(p[2] - feet[2]) <= DAY_RADIUS
+                    && now.saturating_sub(*at) < DAY_MEMORY
+            })
+            .count();
+        let hit = self
+            .hurt_at
+            .is_some_and(|t| now.saturating_sub(t) < Duration::from_secs(8));
+        self.dark || recent == 0 || (recent == 1 && (hit || hostile_close))
     }
 
     /// The nearest open standing cell whose next two steps down clear by hand.

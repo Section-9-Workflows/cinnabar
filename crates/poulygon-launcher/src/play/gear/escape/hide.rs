@@ -286,6 +286,7 @@ impl Gear {
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
         {
             self.hide = None;
+            self.note_quiet_hide(feet, now);
             self.events
                 .push(serde_json::json!({"kind":"hide_ended", "reason":"quiet", "position":feet}));
             return false;
@@ -382,6 +383,7 @@ impl Gear {
             && now >= self.next_action
             && (now >= self.hide_retry_at || bare)
             && self.may_dig_in_at(feet, now)
+            && self.may_dig_in_by_day(feet, now, hostile_close)
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
