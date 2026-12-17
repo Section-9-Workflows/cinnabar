@@ -276,6 +276,19 @@ fn crosses_water(
     false
 }
 
+/// Radius within which a passed-over trunk is worth explaining in the log.
+const NEARBY: i32 = 12;
+
+/// Extra cost for a trunk beyond water. Far ones lose to any trunk on this
+/// shore; one a few steps across a puddle still beats a hundred-block trip.
+fn water_cost(h2: i32) -> i32 {
+    if h2 <= NEARBY * NEARBY {
+        h2 * 8
+    } else {
+        10_000
+    }
+}
+
 pub fn tree(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -287,6 +300,13 @@ pub fn tree(
     let store = stream.collision_store();
     let mode = stream.network_id_mode();
     let mut best: Option<([i32; 3], i32)> = None;
+    // Nearest trunk base passed over, and the check that did it.
+    let mut skipped: Option<([i32; 3], i32, &'static str)> = None;
+    let mut skip = |p: [i32; 3], h2: i32, check: &'static str| {
+        if h2 <= NEARBY * NEARBY && skipped.is_none_or(|(_, nearest, _)| h2 <= nearest) {
+            skipped = Some((p, h2, check));
+        }
+    };
     let clock = std::time::Instant::now();
     // Expand in concentric rings so nearby trees are found quickly instead
     // of scanning 200k+ blocks. Beyond radius 48 we step by 2 horizontally so
@@ -348,18 +368,23 @@ pub fn tree(
                         continue;
                     }
                     let p = [wx, wy, wz];
+                    let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
+                    let trunk_base = !below.is_some_and(super::log);
                     if rejected
                         .iter()
                         .any(|(point, _)| point[0] == p[0] && point[2] == p[2])
                     {
+                        if trunk_base {
+                            skip(p, h2, "recently rejected");
+                        }
                         continue;
                     }
                     // Prefer trunks grounded on soil/wood with at least one adjacent dry footing
                     // cell so we never target trunks perched on sheer cliffs or over water.
-                    let below = identifier(stream, collisions, [p[0], p[1] - 1, p[2]]);
                     if !below.is_some_and(|id| {
                         natural_solid(id) || super::log(id) || id == "minecraft:mud"
                     }) {
+                        skip(p, h2, "ground");
                         continue;
                     }
                     let reachable_footing =
@@ -385,12 +410,16 @@ pub fn tree(
                                 })
                             });
                     if !reachable_footing {
+                        if trunk_base {
+                            skip(p, h2, "footing");
+                        }
                         continue;
                     }
                     // Strongly prefer same-shore trees over trunks across a river
                     // (exceeds max 76^2 radius score so any same-shore tree wins).
                     let water_penalty = if h2 >= 9 && crosses_water(stream, collisions, base, p) {
-                        10_000
+                        skip(p, h2, "water");
+                        water_cost(h2)
                     } else {
                         0
                     };
@@ -409,14 +438,38 @@ pub fn tree(
                     // Never harvest a trunk beside built structures: a log
                     // cabin or treehouse reads as logs plus leaves, so the
                     // construction veto is what keeps it standing.
-                    if leaves && !constructed_near(stream, collisions, p, 3) {
+                    if !leaves {
+                        skip(p, h2, "no leaves");
+                    } else if constructed_near(stream, collisions, p, 3) {
+                        skip(p, h2, "structure");
+                    } else {
                         best = Some((p, total_score));
                     }
                 }
             }
         }
     }
-    best.map(|(p, _)| p)
+    let chosen = best.map(|(p, _)| p);
+    if let (Some(tree), Some((trunk, h2, check))) =
+        (chosen, skipped.filter(|(p, _, _)| Some(*p) != chosen))
+    {
+        // The trunk column, then each side, from two below to one above.
+        let around = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|(dx, dz)| {
+            [-2, -1, 0, 1].map(|dy| {
+                let p = [trunk[0] + dx, trunk[1] + dy, trunk[2] + dz];
+                identifier(stream, collisions, p).unwrap_or("unknown")
+            })
+        });
+        tracing::info!(
+            ?tree,
+            ?trunk,
+            distance = (h2 as f32).sqrt(),
+            check,
+            ?around,
+            "Gathering passed over a nearby trunk"
+        );
+    }
+    chosen
 }
 
 /// Find reachable foliage on the approach to a trunk without removing footing.

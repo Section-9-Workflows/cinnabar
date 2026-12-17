@@ -1139,7 +1139,13 @@ impl Gear {
             // Sealed cover stays sealed: only an unfinished dig-in ends.
             let sealed = self.hide.is_some() && self.hide_sealed;
             if needs_weapon_wood && surface_tree && !sealed {
-                let leave = unreachable || blocks >= 2 || escaping;
+                // Replanning while the trip still covers ground is a detour.
+                // Dropping the trunk there sent the player to another one in
+                // the opposite direction every twenty seconds.
+                let covering_ground =
+                    now.saturating_sub(self.last_progress) < Duration::from_secs(10);
+                let leave =
+                    unreachable || escaping || blocks >= if covering_ground { 5 } else { 2 };
                 if self.hide.is_some() {
                     self.hide = None;
                     self.hide_at_floor = false;
