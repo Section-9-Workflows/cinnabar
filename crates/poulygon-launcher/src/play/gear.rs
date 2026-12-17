@@ -792,8 +792,9 @@ impl Gear {
             // enough to arm: undead burn, and a sword makes every
             // later trip safer. Relocation then waits for an actual
             // threat, real damage, or darkness and storms.
+            let enough = if count(player, sword) == 0 { 0.35 } else { 0.8 };
             let arm_first =
-                !prefer_refuge && !escaping && self.health_fraction.is_none_or(|h| h > 0.8);
+                !prefer_refuge && !escaping && self.health_fraction.is_none_or(|h| h > enough);
             if nest_distance <= 48.
                 && (!arm_first || brain_relocate)
                 && !relocation_stalled
@@ -1102,6 +1103,9 @@ impl Gear {
             && !finishing_starter_wood
             && !self.in_closed_refuge
             && unarmed_recall_ok
+            // By day the weapon comes first. The leash below and the death
+            // area otherwise passed an empty-handed player back and forth.
+            && (armed || prefer_refuge || self.health_fraction.is_some_and(|h| h <= 0.35))
             && ((prefer_refuge
                 && (!armed
                     || remembered_home.is_some_and(|c| {
