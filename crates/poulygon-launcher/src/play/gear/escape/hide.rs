@@ -1154,6 +1154,12 @@ impl Gear {
             candidates.clear();
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let step = [1, 2].map(|dy| [base[0] + dx, y + dy, base[2] + dz]);
+                if step.iter().all(|&p| id_at(p) == Some("minecraft:air")) {
+                    // One open step is the way out; more cutting only holds
+                    // the bot in the water beside it.
+                    self.water_cell = None;
+                    return false;
+                }
                 if step.iter().all(|&p| {
                     id_at(p).is_some_and(|id| {
                         id == "minecraft:air" || clearable(id) || soft_clearable(id)
