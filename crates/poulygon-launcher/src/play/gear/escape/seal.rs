@@ -24,10 +24,49 @@ const PLUGS: [&str; 6] = [
 
 /// How many of the player's own cuts to remember for plugging.
 const CUT_MEMORY: usize = 64;
+/// How many placed plugs to remember as the player's own.
+const PLUG_MEMORY: usize = 64;
 
 impl Gear {
+    /// Record a plug this player placed in `dimension`, so the structure guard
+    /// treats it as its own block.
+    fn remember_plug(&mut self, dimension: i32, cell: [i32; 3]) {
+        self.own_plugs.retain(|(_, p)| *p != cell);
+        if self.own_plugs.len() >= PLUG_MEMORY {
+            self.own_plugs.remove(0);
+        }
+        self.own_plugs.push((dimension, cell));
+    }
+
+    /// Restore remembered plugs from a progress snapshot; malformed entries
+    /// are skipped.
+    pub fn restore_plugs(&mut self, value: &serde_json::Value) {
+        let Some(list) = value.as_array() else {
+            return;
+        };
+        for entry in list.iter().rev().take(PLUG_MEMORY).rev() {
+            if let (Some(dimension), Ok(cell)) = (
+                entry["dimension"]
+                    .as_i64()
+                    .and_then(|d| i32::try_from(d).ok()),
+                serde_json::from_value::<[i32; 3]>(entry["cell"].clone()),
+            ) {
+                self.remember_plug(dimension, cell);
+            }
+        }
+    }
+
+    /// Remembered plugs for the progress snapshot.
+    pub fn plugs_snapshot(&self) -> serde_json::Value {
+        self.own_plugs
+            .iter()
+            .map(|(dimension, cell)| serde_json::json!({"dimension": dimension, "cell": cell}))
+            .collect()
+    }
+
     /// Record a block this player cut. Only such cells may be plugged.
     pub fn remember_cut(&mut self, cell: [i32; 3]) {
+        self.own_plugs.retain(|(_, p)| *p != cell);
         if self.hide_dug.contains(&cell) {
             return;
         }
@@ -94,6 +133,9 @@ impl Gear {
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
         if now < self.hide_cap_retry || id(roof) != Some("minecraft:air") {
+            if self.hide_cap.is_some() && id(roof).is_some_and(|b| PLUGS.contains(&b)) {
+                self.remember_plug(stream.current_dimension(), roof);
+            }
             self.hide_cap = None;
             return false;
         }
@@ -185,6 +227,11 @@ impl Gear {
                 self.hide_seal_since = None;
                 self.hide_seal_retry = now;
                 return true;
+            }
+            if self.hide_seal_since.is_some()
+                && terrain::identifier(stream, collisions, cell).is_some_and(|b| PLUGS.contains(&b))
+            {
+                self.remember_plug(stream.current_dimension(), cell);
             }
             self.hide_sealed = true;
             self.hide_seal_since = None;

@@ -101,7 +101,12 @@ impl Gear {
         cell: [i32; 3],
     ) -> bool {
         !beside_fluid(stream, collisions, cell, true)
-            && !terrain::threatens_structure(stream, collisions, cell, &self.own_structure_cells())
+            && !terrain::threatens_structure(
+                stream,
+                collisions,
+                cell,
+                &self.own_structure_cells(stream.current_dimension()),
+            )
     }
 
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low

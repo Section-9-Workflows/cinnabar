@@ -214,6 +214,7 @@ impl Progress {
         if self.data["safe_exit"].is_object() {
             gear.remember_safe_exit(&self.data["safe_exit"]);
         }
+        gear.restore_plugs(&self.data["own_plugs"]);
         if self.data["wood_site"].is_object() {
             gear.remember_wood(&self.data["wood_site"]);
         } else if let Some(site) = self.data["excavations"]
@@ -604,7 +605,7 @@ impl Progress {
             // hand the gear the local pocket of cleared cells
             // and let it seal the breach and back out.
             {
-                let own = gear.own_structure_cells();
+                let own = gear.own_structure_cells(stream.current_dimension());
                 let mut anchor: Option<[i32; 3]> = None;
                 'scan: for dx in -2..=2 {
                     for dy in -2..=2 {
@@ -764,6 +765,7 @@ impl Progress {
         }
         self.data["last_loss"] = gear.loss_snapshot().clone();
         self.data["safe_exit"] = gear.safe_exit_snapshot();
+        self.data["own_plugs"] = gear.plugs_snapshot();
         self.data["current"] = json!({"time":stamp(),"position":feet,"dimension":dimension,
             "alive":alive,"health":health,"hunger":player.facts.hunger().map(|h| (h.current(),h.maximum())),"phase":phase,"equipment":gear.status,
             "observer_enabled":observer.enabled,"equipment_enabled":gear.enabled,

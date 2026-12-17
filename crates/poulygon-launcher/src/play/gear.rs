@@ -196,6 +196,11 @@ pub struct Gear {
     /// crater or a cave. Later escapes prefer this learned exit over
     /// an untested patch of rim, and deaths nearby invalidate it.
     safe_exit: Option<(i32, [f32; 3])>,
+    /// Plugs and roof caps this player placed in its own dig-ins, with their
+    /// dimension. They are its own construction, so the structure guard
+    /// passes them as it does refuge cells; a pocket closed with one is
+    /// otherwise walled in by its own block.
+    own_plugs: Vec<(i32, [i32; 3])>,
     rejected: Vec<([i32; 3], Duration)>,
     best_distance: f32,
     last_progress: Duration,
@@ -279,6 +284,7 @@ impl Gear {
             table_dimension,
             wood_site: self.wood_site,
             safe_exit: self.safe_exit,
+            own_plugs: self.own_plugs.clone(),
             salvage,
             events,
             ..Default::default()
@@ -308,6 +314,7 @@ impl Gear {
             table_dimension,
             wood_site: self.wood_site,
             safe_exit: self.safe_exit,
+            own_plugs: self.own_plugs.clone(),
             salvage,
             events,
             ..Default::default()
@@ -462,10 +469,16 @@ impl Gear {
     /// their own choice; the rest are the flip-prone decisions the
     /// brain is learning to rank. Execution stays in this gear: the
     /// brain only names an option id from this list.
-    /// Cells of the bot's own refuge: its door, fixtures and
-    /// cavity. They are placed blocks, but not another player's
-    /// structure, so structure checks exempt them.
-    pub(super) fn own_structure_cells(&self) -> Vec<[i32; 3]> {
+    /// Cells of the bot's own refuge (its door, fixtures and cavity)
+    /// and the plugs it placed in `dimension`. They are placed blocks,
+    /// but not another player's structure, so structure checks exempt
+    /// them.
+    pub(super) fn own_structure_cells(&self, dimension: i32) -> Vec<[i32; 3]> {
+        let plugs = self
+            .own_plugs
+            .iter()
+            .filter(|(d, _)| *d == dimension)
+            .map(|(_, p)| *p);
         match &self.shelter {
             Some(site) => site
                 .cavity
@@ -476,8 +489,9 @@ impl Gear {
                     [site.mouth[0], site.mouth[1] + 1, site.mouth[2]],
                 ])
                 .chain(self.camp.owned.iter().map(|(p, _)| *p))
+                .chain(plugs)
                 .collect(),
-            None => Vec::new(),
+            None => plugs.collect(),
         }
     }
 

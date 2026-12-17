@@ -142,7 +142,7 @@ impl Gear {
         // never swings, whatever planned it. The bot's own
         // shelter cells are exempt, as in the planning checks.
         if self.mine == Some(target) {
-            let own_cells = self.own_structure_cells();
+            let own_cells = self.own_structure_cells(stream.current_dimension());
             if super::terrain::threatens_structure(stream, collisions, target, &own_cells) {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);

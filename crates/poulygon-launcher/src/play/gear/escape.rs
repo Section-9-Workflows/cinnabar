@@ -198,7 +198,7 @@ impl Gear {
         // placed blocks, but they are not another player's structure,
         // so cuts beside them may proceed (the cuts themselves still
         // only ever remove natural blocks).
-        let own_cells = self.own_structure_cells();
+        let own_cells = self.own_structure_cells(stream.current_dimension());
         let surroundings_ok =
             |target: [i32; 3]| natural_surroundings_exempt(stream, collisions, target, &own_cells);
         let base = feet.map(|v| v.floor() as i32);
