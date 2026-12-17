@@ -929,13 +929,13 @@ impl Gear {
                 ])
             };
             let bend_budget: u8 = if burrowing { 64 } else { 3 };
+            // Night, and the minutes after it while its mobs are still about.
+            let stay_under = self.dark || self.after_dawn;
+            let arrived = (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.;
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
             // surface when quiet; a visible swarm keeps the cover on.
-            if burrowing
-                && !threatened
-                && (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.
-            {
+            if burrowing && !threatened && !stay_under && arrived {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -947,7 +947,8 @@ impl Gear {
             // reaching the target must not hold a starving bot under
             // ground forever: once the surface is quiet, end the hide
             // where it is and let terrain recovery walk the rest.
-            if burrowing && !threatened && self.hide_bend_steps >= bend_budget {
+            // Not before full day: the burrow is the night's cover.
+            if burrowing && !threatened && !stay_under && self.hide_bend_steps >= bend_budget {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -955,8 +956,8 @@ impl Gear {
                 );
                 return false;
             }
-            if ((followed && !self.hide_sealed) || burrowing) && self.hide_bend_steps < bend_budget
-            {
+            let dig_on = burrowing && !(stay_under && arrived);
+            if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 dirs.sort_by_key(|(x, z)| {
@@ -1006,6 +1007,14 @@ impl Gear {
                     } else {
                         None
                     };
+                    // Until full day a burrow stays roofed and walled: turn away from
+                    // a cell that would open it to a cave or a hillside.
+                    if burrowing
+                        && stay_under
+                        && self.opens_out(stream, collisions, [feet_cell, head_cell], base)
+                    {
+                        continue;
+                    }
                     if let Some(cell) = blocked {
                         if !self.may_open(stream, collisions, cell) {
                             continue;
@@ -1043,6 +1052,7 @@ impl Gear {
                 // moving, holding here cannot help: end the hide and let
                 // the stuck-pocket breakout above take over.
                 if !threatened
+                    && !stay_under
                     && self.still.is_some_and(|(_, since)| {
                         now.saturating_sub(since) >= Duration::from_secs(45)
                     })

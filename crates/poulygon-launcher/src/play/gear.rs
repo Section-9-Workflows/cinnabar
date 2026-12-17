@@ -9,6 +9,7 @@ pub(super) mod health;
 mod hotbar;
 mod memory;
 mod outfit;
+mod prey;
 mod repair;
 use hotbar::{close, equip, select_tool, tool_tier};
 mod salvage;
@@ -37,6 +38,7 @@ pub struct Gear {
     pub eating: bool,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
+    sightings: prey::Sightings,
     food_target: Option<[i32; 3]>,
     food_search: Duration,
     pub status: String,
@@ -586,6 +588,7 @@ impl Gear {
             return;
         }
         self.dark = prefer_refuge;
+        self.watch_prey(stream, feet, now);
         self.leave_flooded_shaft(in_water, feet, now);
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
             return;

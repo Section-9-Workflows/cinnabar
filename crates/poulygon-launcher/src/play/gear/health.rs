@@ -500,8 +500,12 @@ impl Gear {
         let distance = |a: &client_world::ActorSnapshot| {
             (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
         };
+        // Armed, by day and getting hungry: food before more door wood. Waiting
+        // until it starved meant nights spent hurt with no way to heal.
+        let seek_food = hungry && armed && carried_food == 0 && !self.dark && !self.dusk_near;
+        let (max_hunt_range, hunt_height) = if seek_food { (40., 10.) } else { (24., 6.) };
         let max_hunt_range = if hungry || reserve || carried_food == 0 {
-            24.
+            max_hunt_range
         } else {
             14.
         };
@@ -524,7 +528,8 @@ impl Gear {
             prey(a)
                 && a.position.iter().all(|v| v.is_finite())
                 && distance(a) < max_hunt_range
-                && (a.position[1] - feet[1]).abs() < 6.
+                && (a.position[1] - feet[1]).abs() < hunt_height
+                && self.sightings.allowed(a.runtime_id, now)
                 && shelter_center
                     .is_none_or(|c| (a.position[0] - c[0]).hypot(a.position[2] - c[2]) <= 44.)
         };
@@ -583,6 +588,8 @@ impl Gear {
                 })
         };
         self.food_animal = animal.map(|a| a.runtime_id);
+        // An animal across water or up a cliff must not hold the player.
+        let animal = animal.filter(|a| self.sightings.gaining(a.runtime_id, distance(a), now));
         if let Some(animal) = animal {
             self.hunt_target = Some(animal.runtime_id);
             self.food_target = None;
@@ -612,6 +619,9 @@ impl Gear {
                 }
                 return true;
             }
+        }
+        if seek_food && self.visit_prey(stream, player, feet, now) {
+            return true;
         }
         // No observed food source: continue useful work instead of stalling.
         false
