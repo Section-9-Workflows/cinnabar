@@ -6,6 +6,9 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
+mod excavation;
+use excavation::SITE_PATIENCE;
+
 const ROOM_DEPTH: i32 = 2;
 
 pub(super) struct Shelter {
@@ -16,7 +19,11 @@ pub(super) struct Shelter {
     pub(super) exit: Option<([i32; 3], [i32; 3])>,
     inward: [i32; 2],
     last_block: Option<[i32; 3]>,
-    progress_at: Duration,
+    /// When excavation last ran, and how long it has run without progress.
+    /// Time spent on other work does not count against the site.
+    worked_at: Duration,
+    fruitless: Duration,
+    nearest: f32,
 }
 
 fn soil(id: &str) -> bool {
@@ -374,7 +381,9 @@ impl Shelter {
                             rooms_planned: 0,
                             exit: None,
                             last_block: None,
-                            progress_at: now,
+                            worked_at: now,
+                            fruitless: Duration::ZERO,
+                            nearest: f32::INFINITY,
                         };
                         // Keep shelters on sunlit surface hillsides instead of underground caves/ravines.
                         if mouth[1] < 58 {
@@ -469,27 +478,6 @@ impl Shelter {
 }
 
 impl Gear {
-    pub(super) fn reconsider_unfinished_refuge(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        now: Duration,
-    ) {
-        let Some(site) = &self.shelter else {
-            return;
-        };
-        if site.loaded(stream, collisions) && !site.has_door(stream, collisions) {
-            self.events
-                .push(serde_json::json!({"kind":"shelter_approach_abandoned",
-                "dimension":site.dimension,"mouth":site.mouth,
-                "reason":"Unproductive approach; retain excavation and choose a local refuge"}));
-            self.rejected
-                .push((site.mouth, now + Duration::from_secs(300)));
-            self.shelter = None;
-            self.shelter_search = now;
-        }
-    }
-
     /// Cells of the remembered refuge that route digging must leave alone.
     pub fn refuge_shell(&self, dimension: i32) -> Vec<[i32; 3]> {
         self.shelter
@@ -705,7 +693,9 @@ impl Gear {
             mouth,
             inward,
             last_block: None,
-            progress_at: Duration::ZERO,
+            worked_at: Duration::ZERO,
+            fruitless: Duration::ZERO,
+            nearest: f32::INFINITY,
         });
     }
 
@@ -782,6 +772,8 @@ impl Gear {
             return;
         }
         let center = site.center();
+        let landing = site.landing();
+        let at_workface = site.at_workface(feet);
         let has_door = site.has_door(stream, collisions);
         let at_center = (feet[0] - center[0]).hypot(feet[2] - center[2]) < 0.65
             && (feet[1] - center[1]).abs() < 0.3;
@@ -805,12 +797,7 @@ impl Gear {
                 self.note("Shelter excavation stopped at changed terrain");
                 return;
             }
-            if site.last_block != Some(target) {
-                site.last_block = Some(target);
-                site.progress_at = now;
-                tracing::info!(?target, "Shelter excavation next block");
-            }
-            if now.saturating_sub(site.progress_at) > Duration::from_secs(45) {
+            if site.excavation_tick(target, feet, now) > SITE_PATIENCE {
                 if !site.has_door(stream, collisions) && site.cavity.is_empty() {
                     tracing::info!(mouth = ?site.mouth, "Unfinished shelter mouth unreachable; selecting another hillside");
                     self.rejected
@@ -824,6 +811,13 @@ impl Gear {
                 return;
             }
             super::close(player);
+            // Mining aims straight at its block, so starting it from the side
+            // left the planned route for the pit below the landing.
+            if !at_workface {
+                self.goal = Some(landing);
+                self.note("Walking to the shelter entrance before digging");
+                return;
+            }
             select_tool(
                 player,
                 if id.is_some_and(soil) {
