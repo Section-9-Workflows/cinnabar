@@ -381,7 +381,21 @@ pub fn tree(
                     }
                     // Prefer trunks grounded on soil/wood with at least one adjacent dry footing
                     // cell so we never target trunks perched on sheer cliffs or over water.
-                    if !below.is_some_and(|id| {
+                    // The top of a partly cut tree hangs over its old base. It
+                    // still counts while a player on that ground can reach it.
+                    let overhang = if trunk_base {
+                        (0..=3)
+                            .find(|n| {
+                                !identifier(stream, collisions, [p[0], p[1] - 1 - n, p[2]])
+                                    .is_some_and(passable_forest_floor)
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let foot = p[1] - overhang;
+                    let ground = identifier(stream, collisions, [p[0], foot - 1, p[2]]);
+                    if !ground.is_some_and(|id| {
                         natural_solid(id) || super::log(id) || id == "minecraft:mud"
                     }) {
                         skip(p, h2, "ground");
@@ -392,7 +406,7 @@ pub fn tree(
                             .into_iter()
                             .any(|(dx, dz)| {
                                 (-1..=0).any(|dy| {
-                                    let stand = [p[0] + dx, p[1] + dy, p[2] + dz];
+                                    let stand = [p[0] + dx, foot + dy, p[2] + dz];
                                     identifier(
                                         stream,
                                         collisions,
