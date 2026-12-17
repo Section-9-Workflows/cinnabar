@@ -304,26 +304,6 @@ fn dig_candidate(
             }
             continue;
         }
-        if super::super::gear::terrain::constructed_near(
-            stream,
-            collisions,
-            [nx, support[1] + 1, nz],
-            2,
-        ) {
-            fail[1] += 1;
-            continue;
-        }
-        // Nor may the planned cut undermine a build standing
-        // above the column it opens.
-        if super::super::gear::terrain::threatens_structure(
-            stream,
-            collisions,
-            [nx, support[1] + 1, nz],
-            &[],
-        ) {
-            fail[1] += 1;
-            continue;
-        }
         let mut breaks = Vec::new();
         let mut feasible = true;
         for cy in support[1] + 1..=support[1] + 3 {
@@ -381,14 +361,38 @@ fn dig_candidate(
                         })
                 })
         });
-        if dry {
-            // Mine from eye level outward: at close range the eye-level
-            // block hides the one below it from the mining ray.
-            let eye_y = (point[1] + 1.62).floor() as i32;
-            breaks.sort_by_key(|b| (b[1] - eye_y).abs());
-            return Some(([nx as f32 + 0.5, feet_y, nz as f32 + 0.5], breaks));
+        if !dry {
+            fail[4] += 1;
+            continue;
         }
-        fail[4] += 1;
+        // The structure checks read hundreds of blocks, so they run last,
+        // only for a cut that is otherwise possible. The player stands
+        // still until the search ends.
+        if super::super::gear::terrain::constructed_near(
+            stream,
+            collisions,
+            [nx, support[1] + 1, nz],
+            2,
+        ) {
+            fail[1] += 1;
+            continue;
+        }
+        // Nor may the planned cut undermine a build standing
+        // above the column it opens.
+        if super::super::gear::terrain::threatens_structure(
+            stream,
+            collisions,
+            [nx, support[1] + 1, nz],
+            &[],
+        ) {
+            fail[1] += 1;
+            continue;
+        }
+        // Mine from eye level outward: at close range the eye-level
+        // block hides the one below it from the mining ray.
+        let eye_y = (point[1] + 1.62).floor() as i32;
+        breaks.sort_by_key(|b| (b[1] - eye_y).abs());
+        return Some(([nx as f32 + 0.5, feet_y, nz as f32 + 0.5], breaks));
     }
     None
 }
