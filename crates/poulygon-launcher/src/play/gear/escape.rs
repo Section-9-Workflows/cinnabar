@@ -5,9 +5,11 @@ mod hide;
 mod night;
 mod seal;
 mod stall;
+mod way_out;
 pub(super) use hide::HIDING;
 pub(super) use seal::SEALING;
 pub(super) use stall::TunnelOut;
+pub(super) use way_out::Trail;
 
 use super::{Gear, select_tool, terrain};
 use chunk_pipeline::WorldStream;

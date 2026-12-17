@@ -76,6 +76,7 @@ pub struct Gear {
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
+    trail: escape::Trail,
     /// Unarmed in the dark with no refuge to run to, as of the last update.
     bare_night: bool,
     /// Soft ground being walked to for a night dig-in, and since when.
@@ -673,6 +674,10 @@ impl Gear {
         // Repairing an accidental structure encounter outranks
         // every ordinary choice: seal the breach first.
         if self.repair_active(stream, collisions, player, feet, now) {
+            return;
+        }
+        let blocked = escaping || self.dark || in_water;
+        if self.walk_out(stream, collisions, player, feet, now, blocked) {
             return;
         }
         if self.take_night_cover(stream, collisions, player, feet, now, escaping) {

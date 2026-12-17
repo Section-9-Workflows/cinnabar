@@ -374,6 +374,11 @@ impl Gear {
         if !hungry && !low_buffer && !needs_reserve && !self.health_recovery && !bed_hunt {
             return false;
         }
+        // Well fed, the starter kit comes first: a drop it could not reach held
+        // an unarmed player still at full hunger.
+        if !hungry && !self.health_recovery && !(armed && shelter_kit_ready) {
+            return false;
+        }
         let objective = if hungry {
             super::Objective::RecoverHealth
         } else {
