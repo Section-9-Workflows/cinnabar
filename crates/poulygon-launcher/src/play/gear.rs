@@ -67,6 +67,8 @@ pub struct Gear {
     hide_flooded: Option<(Duration, Duration)>,
     /// Night or a storm, as of the last update.
     dark: bool,
+    /// Daylight is about to end; set by the world loop before `update`.
+    pub dusk_near: bool,
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,

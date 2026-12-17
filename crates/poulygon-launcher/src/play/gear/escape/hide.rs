@@ -202,6 +202,9 @@ impl Gear {
             && !threatened
             && !burrowing
             && !healing_hold
+            // Leaving a plugged shaft just before dark meant digging the next
+            // one by hand with the night's mobs already out.
+            && !(self.hide_sealed && self.dusk_near)
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
         {
             self.hide = None;

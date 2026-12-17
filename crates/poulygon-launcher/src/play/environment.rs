@@ -9,6 +9,9 @@ use poulygon::{
 use render_model::{celestial, weather};
 use std::time::Duration;
 
+/// Share of the day gone when night begins for survival decisions.
+const NIGHTFALL: f64 = 0.515;
+
 pub struct Environment {
     clock: WorldClock,
     weather: WeatherState,
@@ -25,13 +28,18 @@ impl Environment {
     pub fn prefer_refuge(&self, dimension: i32) -> bool {
         self.is_night(dimension) || (dimension == 0 && self.thunder > 0.5)
     }
+    /// The last two minutes of daylight: too short for a trip from cover.
+    pub fn dusk_near(&self, dimension: i32) -> bool {
+        dimension == 0 && (NIGHTFALL - 0.1..NIGHTFALL).contains(&self.phase())
+    }
+    fn phase(&self) -> f64 {
+        environment::visual_world_time(self.clock, self.elapsed).rem_euclid(celestial::DAY_TICKS)
+            / celestial::DAY_TICKS
+    }
     /// Night by the world clock alone, without the thunderstorm
     /// clause: a caller can tell clock darkness from storm darkness.
     pub fn is_night(&self, dimension: i32) -> bool {
-        let phase = environment::visual_world_time(self.clock, self.elapsed)
-            .rem_euclid(celestial::DAY_TICKS)
-            / celestial::DAY_TICKS;
-        dimension == 0 && (0.515..0.96).contains(&phase)
+        dimension == 0 && (NIGHTFALL..0.96).contains(&self.phase())
     }
     pub fn new(bootstrap: protocol::WorldEnvironmentBootstrap, elapsed: f64) -> Self {
         let mut clock = WorldClock::default();

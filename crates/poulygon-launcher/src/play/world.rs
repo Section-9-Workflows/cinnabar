@@ -368,6 +368,7 @@ pub fn run(
                         game.gear.unsafe_area(),
                     );
                 }
+                game.gear.dusk_near = game.environment.dusk_near(game.stream.current_dimension());
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
