@@ -126,7 +126,10 @@ impl Gear {
         // breakout: the world gate otherwise skipped the whole drive
         // while the observer reported a threat, so a bot on a ledge with
         // mobs below stood frozen, mining nothing, for minutes.
+        // Stepping into the finished hole is the same work: without it a
+        // visible mob kept the bot on the rim of its own cover.
         self.securing_refuge
+            || self.stepping_into_cover()
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()

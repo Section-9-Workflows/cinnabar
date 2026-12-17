@@ -26,6 +26,9 @@ fn front_order(head_id: Option<&str>, head: [i32; 3], feet: [i32; 3]) -> [[i32; 
     }
 }
 
+/// Status while the dig-in is still on its way down to the shaft floor.
+const DIGGING_IN: &str = "Digging in below the mob swarm";
+
 /// Longest a sealed hide keeps the bot still, so no stuck hide state can hold
 /// it for good. Longer than a night or an ordinary thunderstorm.
 const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
@@ -56,6 +59,16 @@ impl Gear {
                 terrain::identifier(stream, collisions, plug)
                     .is_some_and(|id| id != "minecraft:air")
             })
+    }
+
+    /// Whether the dig-in has cut its next step and only needs to drop into
+    /// it. Every other dig-in step has a block to mine or place.
+    pub(in super::super) fn stepping_into_cover(&self) -> bool {
+        self.hide.is_some()
+            && self.mine.is_none()
+            && self.use_block.is_none()
+            && self.goal.is_some()
+            && self.status == DIGGING_IN
     }
 
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
@@ -890,11 +903,8 @@ impl Gear {
                 );
                 return false;
             }
-            self.pursue(
-                super::super::strategy::Objective::Escape,
-                "Digging in below the mob swarm",
-            );
-            self.note("Digging in below the mob swarm");
+            self.pursue(super::super::strategy::Objective::Escape, DIGGING_IN);
+            self.note(DIGGING_IN);
         } else {
             // At the floor with a real threat still following, an
             // open-top shaft is a shooting gallery: skeletons at the

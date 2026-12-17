@@ -57,12 +57,24 @@ impl Gear {
         }
         // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
         // onto a checked landing whose drop exceeds normal A* walking height limits.
+        // The walker counts a goal 0.7 blocks away as reached, so it stops on
+        // the rim of a dig-in's finished hole; step in from there as well.
         let direct_drop = self.status == "Dropping off a stuck ledge toward the goal"
+            || (self.stepping_into_cover()
+                && self.goal.is_some_and(|g| {
+                    g[1] < eye[1] - 2.2 && (g[0] - eye[0]).hypot(g[2] - eye[2]) <= 2.2
+                }))
             || (self.status == "Descending onto the checked landing"
                 && self.goal.is_some_and(|g| {
                     g[1] < eye[1] - 3.0 && (g[0] - eye[0]).hypot(g[2] - eye[2]) <= 2.2
                 }));
         if self.mine.is_none() && self.use_block.is_none() && direct_drop {
+            if self.stepping_into_cover() {
+                // A leftover jump would carry the bot across its own hole.
+                input.movement = [0.; 2];
+                input.buttons = Default::default();
+                input.jump = Default::default();
+            }
             if let Some(goal) = self.goal {
                 let target = [goal[0], eye[1], goal[2]];
                 crate::play::observer::steer(input, rotation, eye, target, delta);
