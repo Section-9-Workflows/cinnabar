@@ -601,6 +601,10 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        // Shut in at dawn, stay in for the dawn hold as a dug-in player does:
+        // leaving for tools the second night ended met the night's mobs at
+        // the door and cost half the player's health.
+        let prefer_refuge = prefer_refuge || (self.after_dawn && self.in_closed_refuge);
         if !self.enabled {
             self.pursue(Objective::Manual, "Automatic equipment work is disabled");
             return;
