@@ -61,6 +61,26 @@ impl Gear {
             input.look = [0.; 2];
             input.jump = Default::default();
         }
+        // Back off from the gap without turning away from it. The walker counts
+        // a goal 0.7 blocks away as reached, so it would not move at all.
+        if self.status == super::escape::SEALING {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.jump = Default::default();
+            if let Some(goal) = self.goal {
+                let (dx, dz) = (goal[0] - eye[0], goal[2] - eye[2]);
+                let yaw = (-dx).atan2(dz).to_degrees();
+                let (sin, cos) = (yaw - rotation[1]).to_radians().sin_cos();
+                let speed = (dx.hypot(dz) * 2.).clamp(0.2, 1.);
+                input.look = [0.; 2];
+                input.movement = [sin * speed, cos * speed];
+                input.buttons.forward = input.movement[1] > 0.1;
+                input.buttons.backward = input.movement[1] < -0.1;
+                input.buttons.right = input.movement[0] > 0.1;
+                input.buttons.left = input.movement[0] < -0.1;
+                return;
+            }
+        }
         // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
         // onto a checked landing whose drop exceeds normal A* walking height limits.
         // The walker counts a goal 0.7 blocks away as reached, so it stops on

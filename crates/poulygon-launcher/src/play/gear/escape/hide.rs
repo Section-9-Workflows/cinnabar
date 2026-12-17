@@ -1,5 +1,5 @@
 //! Emergency dig-in, stuck-pocket breakout, and flooded-cave breakout.
-use super::super::{Gear, close, count, equip, items, select_tool, sword, terrain};
+use super::super::{Gear, close, count, select_tool, sword, terrain};
 use super::cuts::{clearable, dry_cut, natural_surroundings, soft_clearable};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -166,91 +166,10 @@ impl Gear {
         if threatened && self.hide.is_some() {
             self.hide_threat_at = now;
         }
-        // Plug the corner step behind the bot once the shaft floor is
-        // reached: a follower or an arrow cannot chase it down a sealed
-        // shaft, and bare-hand stone mining is far too slow to out-run
-        // a zombie through the open staircase. One dirt block per hide;
-        // a blocked aim or a follower standing in the cell abandons the
-        // seal instead of stalling the dig.
-        if self.hide.is_some() && !self.hide_sealed {
-            // Seal once two blocks down, not only at the floor: the
-            // follower is one staircase step behind, and waiting for
-            // the third dig lost the race at spawn more than once.
-            // The vacated cell is the step just left, so the plug
-            // lands in the staircase behind the bot either way.
-            let at_floor = self.hide.is_some_and(|(_, floor_y, start_floor)| {
-                feet[1] <= floor_y + 0.1 || feet[1] <= start_floor + 1.
-            });
-            if at_floor && self.hide_seal_target.is_none() {
-                if let Some(cell) = vacated {
-                    self.hide_seal_target = Some(cell);
-                }
-            }
-            if let Some(cell) = self.hide_seal_target {
-                let support = [cell[0], cell[1] - 1, cell[2]];
-                let cell_id = terrain::identifier(stream, collisions, cell);
-                let support_id = terrain::identifier(stream, collisions, support);
-                let support_solid = support_id.is_some_and(|id| {
-                    !matches!(
-                        id,
-                        "minecraft:air"
-                            | "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                    )
-                });
-                let occupied = stream
-                    .authority()
-                    .remote_actors()
-                    .filter_map(|a| a.bounding_box())
-                    .any(|(min, max)| {
-                        let c = cell.map(|v| v as f32 + 0.5);
-                        (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i])
-                    });
-                if cell_id != Some("minecraft:air") {
-                    // Seal confirmed; keep the cell so the bend guard
-                    // keeps steering around the plug instead of mining
-                    // the shaft open again.
-                    self.hide_sealed = true;
-                } else if !support_solid || occupied {
-                    // Unsealable, or a follower already stands in the
-                    // corner: stop retrying this cell.
-                    self.hide_sealed = true;
-                    self.hide_seal_target = None;
-                } else if self.mine.is_none() && self.use_block.is_none() {
-                    let dirt = items(player)
-                        .find(|(_, id, _)| *id == "minecraft:dirt")
-                        .map(|(slot, _, _)| slot);
-                    if let Some(slot) = dirt {
-                        if equip(player, slot, stream.local_player_runtime_id()) {
-                            self.use_block = Some((support, true));
-                            if self.hide_seal_tries == 0 {
-                                self.events.push(serde_json::json!({
-                                    "kind": "hide_seal_attempt",
-                                    "cell": cell,
-                                    "position": feet,
-                                }));
-                            }
-                        }
-                    } else {
-                        self.hide_sealed = true;
-                        self.hide_seal_target = None;
-                    }
-                    self.hide_seal_tries = self.hide_seal_tries.saturating_add(1);
-                    if self.hide_seal_tries >= 60 {
-                        self.hide_sealed = true;
-                        self.hide_seal_target = None;
-                        self.events.push(serde_json::json!({
-                            "kind": "hide_seal_gave_up",
-                            "position": feet,
-                        }));
-                    }
-                    if self.use_block.is_some() {
-                        return true;
-                    }
-                }
-            }
+        // Plug the step behind the bot once it is two blocks down: a follower
+        // or an arrow cannot chase it into a sealed shaft.
+        if self.seal_shaft(stream, collisions, player, feet, vacated, now) {
+            return true;
         }
         // A starving, hurt bot with nothing to eat must not resurface
         // into the waiting swarm every thirty seconds of quiet: the
@@ -392,7 +311,9 @@ impl Gear {
             self.hide_bend_from = None;
             self.hide_last_cell = None;
             self.hide_seal_target = None;
-            self.hide_seal_tries = 0;
+            self.hide_seal_since = None;
+            self.hide_seal_retry = now;
+            self.hide_dug.clear();
             self.hide_sealed = false;
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
@@ -730,7 +651,8 @@ impl Gear {
         // night and the bot dug a 20-block shaft at spawn and died in
         // it. Total deepening is capped at six blocks below the start
         // floor so the climb back out stays short.
-        if followed {
+        // A plugged shaft is never deepened: the mob outside is walled off.
+        if followed && !self.hide_sealed {
             if let Some((started, floor, start_floor)) = self.hide {
                 let lowest = (start_floor - 6.).max(44.);
                 if feet[1] <= floor + 0.1 && floor > lowest {
@@ -1028,7 +950,8 @@ impl Gear {
                 );
                 return false;
             }
-            if (followed || burrowing) && self.hide_bend_steps < bend_budget {
+            if ((followed && !self.hide_sealed) || burrowing) && self.hide_bend_steps < bend_budget
+            {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 dirs.sort_by_key(|(x, z)| {
@@ -1139,6 +1062,9 @@ impl Gear {
             }
         }
         if let Some(cell) = self.mine {
+            if !self.hide_dug.contains(&cell) {
+                self.hide_dug.push(cell);
+            }
             let soft = terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable);
             select_tool(player, if soft { "_shovel" } else { "_pickaxe" });
         }

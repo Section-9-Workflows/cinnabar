@@ -3,8 +3,10 @@ mod cuts;
 mod destination;
 mod hide;
 mod night;
+mod seal;
 mod stall;
 pub(super) use hide::HIDING;
+pub(super) use seal::SEALING;
 pub(super) use stall::TunnelOut;
 
 use super::{Gear, select_tool, terrain};
@@ -155,6 +157,7 @@ impl Gear {
         // visible mob kept the bot on the rim of its own cover.
         self.securing_refuge
             || self.stepping_into_cover()
+            || self.status == SEALING
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()

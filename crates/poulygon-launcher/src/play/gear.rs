@@ -103,7 +103,11 @@ pub struct Gear {
     /// Corner cell chosen for the hide seal, retried until placed or
     /// abandoned so a blocked aim cannot stall the dig forever.
     hide_seal_target: Option<[i32; 3]>,
-    hide_seal_tries: u8,
+    /// When the current attempt to plug the shaft began, and when to try next.
+    hide_seal_since: Option<Duration>,
+    hide_seal_retry: Duration,
+    /// Cells this dig-in cut; only these may be filled again.
+    hide_dug: Vec<[i32; 3]>,
     hide_sealed: bool,
     /// Sideways shuffles this hide has spent walking to diggable
     /// soil after a no-step tick; capped so a hide ringed by water

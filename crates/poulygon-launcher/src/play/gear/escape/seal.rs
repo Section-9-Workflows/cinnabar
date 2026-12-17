@@ -1,0 +1,126 @@
+//! Plugging the dug step behind a player in its own shaft.
+use super::super::{Gear, close, equip, items, strategy::Objective, terrain};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use std::time::Duration;
+
+/// Status while placing the plug.
+pub(in super::super) const SEALING: &str = "Plugging the shaft behind";
+/// Turning around in a shaft takes about two seconds, and the plug may first
+/// have to come out of the backpack.
+const ATTEMPT: Duration = Duration::from_secs(8);
+const RETRY: Duration = Duration::from_secs(10);
+/// Half a player plus half a block: closer than this the plug cannot fit.
+const CLEARANCE: f32 = 0.82;
+const PLUGS: [&str; 6] = [
+    "minecraft:dirt",
+    "minecraft:cobblestone",
+    "minecraft:cobbled_deepslate",
+    "minecraft:granite",
+    "minecraft:diorite",
+    "minecraft:andesite",
+];
+
+impl Gear {
+    /// Seal the step just left. Only cells this dig-in cut are filled, and the
+    /// shaft goes no deeper once the plug is in. Returns true while sealing
+    /// needs the tick.
+    pub(super) fn seal_shaft(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        vacated: Option<[i32; 3]>,
+        now: Duration,
+    ) -> bool {
+        let Some((started, _, start_floor)) = self.hide else {
+            return false;
+        };
+        let base = feet.map(|v| v.floor() as i32);
+        let solid = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p).is_some_and(terrain::natural_solid)
+        };
+        if self.hide_sealed {
+            if self.hide_seal_target.is_some_and(solid) {
+                return false;
+            }
+            // Something opened the plug again.
+            self.hide_sealed = false;
+            self.hide_seal_retry = now;
+        }
+        // Follow the player down: the gap to close is the last step it left.
+        if let Some(cell) = vacated
+            .filter(|cell| cell[1] >= base[1] && self.hide_dug.contains(cell) && !solid(*cell))
+        {
+            self.hide_seal_target = Some(cell);
+            self.hide_seal_since = None;
+            self.hide_seal_retry = now;
+        }
+        let Some(cell) = self.hide_seal_target else {
+            return false;
+        };
+        let adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
+            && (0..=1).contains(&(cell[1] - base[1]));
+        if solid(cell) && adjacent {
+            self.hide_sealed = true;
+            self.hide_seal_since = None;
+            self.hide_at_floor = true;
+            // Covered: wait here instead of digging on to the planned depth.
+            self.hide = Some((started, feet[1], start_floor));
+            self.events.push(serde_json::json!({
+                "kind": "hide_sealed", "cell": cell, "position": feet,
+            }));
+            return false;
+        }
+        if feet[1] > start_floor + 1.1 || now < self.hide_seal_retry {
+            return false;
+        }
+        let support = [cell[0], cell[1] - 1, cell[2]];
+        let occupied = stream
+            .authority()
+            .remote_actors()
+            .filter_map(|a| a.bounding_box())
+            .any(|(min, max)| {
+                (0..3).all(|i| max[i] > cell[i] as f32 && min[i] < cell[i] as f32 + 1.)
+            });
+        let plug = items(player)
+            .filter(|(_, id, _)| PLUGS.contains(id))
+            .map(|(slot, _, _)| slot)
+            .min();
+        if !adjacent || !solid(support) || occupied || plug.is_none() {
+            self.hide_seal_since = None;
+            self.hide_seal_retry = now + Duration::from_secs(1);
+            return false;
+        }
+        let first = self.hide_seal_since.is_none();
+        let since = *self.hide_seal_since.get_or_insert(now);
+        if first {
+            self.events.push(serde_json::json!({
+                "kind": "hide_seal_attempt", "cell": cell, "position": feet,
+            }));
+        }
+        if now.saturating_sub(since) > ATTEMPT {
+            self.hide_seal_since = None;
+            self.hide_seal_retry = now + RETRY;
+            self.events.push(serde_json::json!({
+                "kind": "hide_seal_gave_up", "cell": cell, "position": feet,
+                "reason": "No plug appeared in the gap; trying again shortly",
+            }));
+            return false;
+        }
+        self.pursue(Objective::Escape, SEALING);
+        self.note(SEALING);
+        let inside = (feet[0] - (cell[0] as f32 + 0.5)).abs() < CLEARANCE
+            && (feet[2] - (cell[2] as f32 + 0.5)).abs() < CLEARANCE;
+        if inside || feet[1] - base[1] as f32 > 0.1 {
+            // Still dropping in, or standing half in the gap: step clear first.
+            self.goal = Some([base[0] as f32 + 0.5, feet[1], base[2] as f32 + 0.5]);
+        } else if plug.is_some_and(|slot| equip(player, slot, stream.local_player_runtime_id())) {
+            close(player);
+            self.use_block = Some((support, true));
+        }
+        true
+    }
+}
