@@ -39,7 +39,9 @@ pub struct Response {
 }
 
 /// Longest the checked-exit search may take. It runs once per commitment.
-const RETREAT_BUDGET: Duration = Duration::from_millis(5);
+const RETREAT_BUDGET: Duration = Duration::from_millis(25);
+/// A player plugged into its own shaft answers only a mob this close.
+const COVER_REACH: f32 = 3.5;
 
 /// Neutral mobs and custom actors require additional evidence before retaliation is safe.
 pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
@@ -325,6 +327,7 @@ impl Survival {
         dark: bool,
         retaliation_target: Option<u64>,
         desperate: bool,
+        covered: bool,
     ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
         self.health = health;
@@ -350,6 +353,25 @@ impl Survival {
             );
         }
         self.ignored_threats.retain(|(_, until)| *until > now);
+        // A mob seen through the gap over the plug is no reason to climb out
+        // and meet it, sword or not.
+        let reached = |a: &client_world::ActorSnapshot| {
+            (hostile(a) || retaliation_target == Some(a.runtime_id))
+                && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < COVER_REACH
+                && (a.position[1] - feet[1]).abs() < COVER_REACH
+        };
+        if covered && !stream.authority().remote_actors().any(reached) {
+            self.threat = None;
+            self.threat_memory = None;
+            self.goal = None;
+            self.engaging = false;
+            self.engage_target = None;
+            self.retreat_origin = None;
+            self.retreat_started = None;
+            self.clear_since = None;
+            self.progress = None;
+            return None;
+        }
         let is_threat = |a: &client_world::ActorSnapshot| {
             if a.life().dead {
                 return false;
@@ -739,14 +761,17 @@ impl Survival {
         // A heading chosen in mid-fall or against a wall is only a guess: look
         // again shortly, and switch only once there is something to walk on.
         let mut found = (recompute
-            || (self.unchecked && now.saturating_sub(self.goal_at) >= Duration::from_millis(500)))
+            || (self.unchecked && now.saturating_sub(self.goal_at) >= Duration::from_millis(700)))
         .then(|| retreat(stream, world, feet, actor, self.avoid));
         if !recompute && found.as_ref().is_some_and(|(_, steps)| steps.is_empty()) {
             self.goal_at = now;
             found = None;
         }
         if let Some((mut next_goal, steps)) = found {
-            self.unchecked = steps.is_empty();
+            // Past the checked steps a stretched goal is only a heading too:
+            // look again once they are walked.
+            self.unchecked =
+                (next_goal[0] - feet[0]).hypot(next_goal[2] - feet[2]) <= 3. || steps.is_empty();
             path = steps;
             // A checked exit only a step or two away is reached at once
             // and replaced, so the bot shuffles within strike range.

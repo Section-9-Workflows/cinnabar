@@ -80,6 +80,57 @@ impl Gear {
         }
     }
 
+    /// Close the cell over the player's head against the wall beside it. The
+    /// plug alone leaves a gap that arrows, spiders and a line of sight fit
+    /// through. Returns true while placing needs the tick.
+    fn cap_shaft(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        base: [i32; 3],
+        now: Duration,
+    ) -> bool {
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let roof = [base[0], base[1] + 2, base[2]];
+        if now < self.hide_cap_retry || id(roof) != Some("minecraft:air") {
+            self.hide_cap = None;
+            return false;
+        }
+        // Each neighbour, with its side that looks into the shaft.
+        let wall = [(1, 0, 4), (-1, 0, 5), (0, 1, 2), (0, -1, 3)]
+            .into_iter()
+            .map(|(dx, dz, face)| ([roof[0] + dx, roof[1], roof[2] + dz], face))
+            .find(|(p, _)| id(*p).is_some_and(terrain::natural_solid));
+        let plug = items(player)
+            .filter(|(_, id, _)| PLUGS.contains(id))
+            .map(|(slot, _, _)| slot)
+            .min();
+        let (Some((wall, face)), Some(slot)) = (wall, plug) else {
+            self.hide_cap_retry = now + RETRY;
+            return false;
+        };
+        let first = self.hide_cap.is_none();
+        let since = *self.hide_cap.get_or_insert(now);
+        if first {
+            self.events
+                .push(serde_json::json!({"kind": "hide_cap_attempt", "cell": roof}));
+        }
+        if now.saturating_sub(since) > ATTEMPT {
+            self.hide_cap = None;
+            self.hide_cap_retry = now + RETRY * 3;
+            return false;
+        }
+        self.pursue(Objective::Escape, SEALING);
+        self.note(SEALING);
+        if equip(player, slot, stream.local_player_runtime_id()) {
+            close(player);
+            self.use_block = Some((wall, true));
+            self.use_face = Some(face);
+        }
+        true
+    }
+
     /// Seal the step just left. Only cells this dig-in cut are filled, and the
     /// shaft goes no deeper once the plug is in. Returns true while sealing
     /// needs the tick.
@@ -103,7 +154,7 @@ impl Gear {
         };
         if self.hide_sealed {
             if self.hide_seal_target.is_some_and(solid) {
-                return false;
+                return self.cap_shaft(stream, collisions, player, base, now);
             }
             // Something opened the plug again.
             self.hide_sealed = false;

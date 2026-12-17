@@ -242,6 +242,7 @@ impl Observer {
         retaliation_target: Option<u64>,
         desperate: bool,
         death_nest: Option<[f32; 3]>,
+        covered: bool,
     ) {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
@@ -276,6 +277,7 @@ impl Observer {
             dark,
             retaliation_target,
             desperate,
+            covered,
         );
         self.retreat_goal = response
             .as_ref()

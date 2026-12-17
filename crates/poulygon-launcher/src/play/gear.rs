@@ -131,6 +131,12 @@ pub struct Gear {
     pub mine: Option<[i32; 3]>,
     pub mine_exact: bool,
     pub use_block: Option<([i32; 3], bool)>,
+    /// Side of `use_block` to place against; the top when unset.
+    pub use_face: Option<u8>,
+    /// Since when the open roof over a plugged shaft is being closed, and when
+    /// to try next.
+    hide_cap: Option<Duration>,
+    hide_cap_retry: Duration,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
     /// Threat interruptions of the current tree trip; a guarded trunk is
@@ -331,6 +337,11 @@ impl Gear {
         close(player);
         self.note(message);
     }
+    /// Whether the player sits in its own shaft behind a placed plug.
+    pub(super) fn covered(&self) -> bool {
+        self.hide.is_some() && self.hide_sealed
+    }
+
     /// Centre of an area of repeated deaths the player has not yet left.
     pub fn unsafe_area(&self) -> Option<[f32; 3]> {
         self.death_nest.filter(|_| !self.death_nest_reached)
@@ -553,6 +564,7 @@ impl Gear {
         self.mine = None;
         self.mine_exact = false;
         self.use_block = None;
+        self.use_face = None;
         self.placing_table = false;
         self.eating = false;
         self.hunt_target = None;

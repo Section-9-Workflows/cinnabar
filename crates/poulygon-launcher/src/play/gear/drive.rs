@@ -142,7 +142,11 @@ impl Gear {
             stream.current_dimension(),
         );
         let aim = if placing {
-            let Some(aim) = super::terrain::top_face(&world, target) else {
+            let aim = match self.use_face {
+                Some(face) => Some(super::terrain::face_center(target, face)),
+                None => super::terrain::top_face(&world, target),
+            };
+            let Some(aim) = aim else {
                 return;
             };
             aim

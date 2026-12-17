@@ -9,6 +9,7 @@ impl super::Movement {
         network: &client_session::NetworkHandle<()>,
         expected: Option<[i32; 3]>,
         placement: bool,
+        face: u8,
     ) -> anyhow::Result<bool> {
         let Some(caps) = player.facts.game_mode_capabilities() else {
             return Ok(false);
@@ -45,7 +46,7 @@ impl super::Movement {
             hit.block_pos == p
                 || (!placement && hit_is_door && hit.block_pos == [p[0], p[1] + 1, p[2]])
         });
-        if !matches_expected || (placement && hit.face != 1) {
+        if !matches_expected || (placement && hit.face != face) {
             return Ok(false);
         }
         if expected.is_none() && !hit_is_door {

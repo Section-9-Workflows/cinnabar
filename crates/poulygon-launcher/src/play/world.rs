@@ -366,6 +366,7 @@ pub fn run(
                         retaliation_target,
                         game.gear.hidden(),
                         game.gear.unsafe_area(),
+                        game.gear.covered(),
                     );
                 }
                 game.gear.dusk_near = game.environment.dusk_near(game.stream.current_dimension());

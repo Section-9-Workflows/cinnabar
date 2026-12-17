@@ -540,6 +540,15 @@ pub fn top_face(world: &sim::PaletteWorld<'_>, block: [i32; 3]) -> Option<[f32; 
     ])
 }
 
+/// Just inside the middle of one side of a full block. Sides are numbered down,
+/// up, north, south, west, east.
+pub fn face_center(block: [i32; 3], face: u8) -> [f32; 3] {
+    let mut point = block.map(|v| v as f32 + 0.5);
+    let axis = [1, 2, 0][usize::from(face / 2).min(2)];
+    point[axis] += if face % 2 == 1 { 0.499 } else { -0.499 };
+    point
+}
+
 /// Returns the center of a block's collision box (falling back to the cell center),
 /// so thin blocks such as open or closed doors are aimed directly at their actual hitbox.
 pub fn block_center(world: &sim::PaletteWorld<'_>, block: [i32; 3]) -> [f32; 3] {

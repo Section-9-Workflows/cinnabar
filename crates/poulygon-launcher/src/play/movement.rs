@@ -464,12 +464,13 @@ impl Movement {
                 network,
                 Some(target),
                 placement,
+                gear.use_face.unwrap_or(1),
             )? {
                 gear.used(target, placement, stream.current_dimension(), elapsed);
             }
         }
         if playing && manual && assist.is_none() && input.is_some_and(|i| i.interact) {
-            self.gear_use(stream, &world, player, collisions, network, None, false)?;
+            self.gear_use(stream, &world, player, collisions, network, None, false, 1)?;
         }
         let using_item = self.physics.live_using_item();
         send_movement_prediction_sync(
