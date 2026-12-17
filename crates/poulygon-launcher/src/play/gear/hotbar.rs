@@ -119,13 +119,29 @@ pub(super) fn equip(player: &mut PlayerState, slot: u8, runtime_id: u64) -> bool
 }
 
 /// Selects the highest-tier carried tool matching `suffix` if it is already in
-/// the hotbar (`0..9`), avoiding unexpected inventory opens mid-action.
+/// the hotbar (`0..9`), avoiding unexpected inventory opens mid-action. With no
+/// digging tool there, takes an empty slot or a plain item instead, so digging
+/// never wears out a sword.
 pub(super) fn select_tool(player: &mut PlayerState, suffix: &str) {
     let slot = items(player)
         .filter(|(_, id, _)| id.ends_with(suffix))
         .max_by_key(|(_, id, _)| tool_tier(id))
-        .map(|(slot, _, _)| slot);
-    if let Some(slot) = slot.filter(|&s| s < protocol::HOTBAR_SLOT_COUNT) {
+        .map(|(slot, _, _)| slot)
+        .filter(|&s| s < protocol::HOTBAR_SLOT_COUNT)
+        .or_else(|| {
+            if !matches!(suffix, "_shovel" | "_pickaxe") {
+                return None;
+            }
+            (0..protocol::HOTBAR_SLOT_COUNT).find(|&s| {
+                !items(player).any(|(slot, id, _)| {
+                    slot == s
+                        && ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe"]
+                            .iter()
+                            .any(|tool| id.ends_with(tool))
+                })
+            })
+        });
+    if let Some(slot) = slot {
         let mode = player.facts.player_game_mode();
         player.inventory.queue_local_hotbar_selection(slot, mode);
     }

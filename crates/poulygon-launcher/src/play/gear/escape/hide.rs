@@ -1113,6 +1113,10 @@ impl Gear {
                 self.note("Hiding in a dug shaft until the threat passes");
             }
         }
+        if let Some(cell) = self.mine {
+            let soft = terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable);
+            select_tool(player, if soft { "_shovel" } else { "_pickaxe" });
+        }
         true
     }
 
