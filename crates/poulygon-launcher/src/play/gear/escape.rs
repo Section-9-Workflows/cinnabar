@@ -160,6 +160,7 @@ impl Gear {
         self.securing_refuge
             || self.stepping_into_cover()
             || self.status == SEALING
+            || self.status == super::shelter::ENTERING
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()

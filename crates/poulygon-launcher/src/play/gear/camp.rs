@@ -747,6 +747,17 @@ impl Gear {
         id: &str,
         now: Duration,
     ) {
+        // From outside the door the cell cannot be reached: the walker circled
+        // the hill looking for another way in. Go through the door first.
+        let shut_out = self.shelter.as_ref().is_some_and(|site| {
+            (site.cavity.contains(&p) || p == site.cell(2, 0, 0))
+                && !site.contains(feet)
+                && site.has_door(stream, collisions)
+        });
+        if shut_out {
+            self.build_shelter(stream, collisions, player, feet, now);
+            return;
+        }
         let actual = terrain::identifier(stream, collisions, p);
         if actual != Some("minecraft:air") {
             self.jobs.block("Placement target is not confirmed empty");

@@ -481,6 +481,11 @@ impl Gear {
         }
     }
 
+    /// A refuge is remembered and the home around it is not finished.
+    fn home_unfinished(&self) -> bool {
+        self.shelter.is_some() && self.campaign.home_done < 5
+    }
+
     pub fn manders_candidates(&mut self, feet: [f32; 3]) -> Vec<serde_json::Value> {
         let mut out = vec![serde_json::json!({
             "id": "continue",
@@ -520,7 +525,7 @@ impl Gear {
         // it as the relocate goal lets the brain break a stalled
         // home trip by leaving the crater first, instead of
         // pacing the shelter-side wall.
-        if !relocate_offered {
+        if !relocate_offered && !self.home_unfinished() {
             if let Some((_, exit)) = self.safe_exit {
                 if (feet[0] - exit[0]).hypot(feet[2] - exit[2]) > 12. {
                     out.push(serde_json::json!({
@@ -700,6 +705,12 @@ impl Gear {
             // was resumed between retreats until it killed the player. By day,
             // until the starter kit is made, it is only for a player getting
             // nowhere.
+            // Nor may it draw the player away from a home still being made.
+            .filter(|id| id != "relocate" || !self.home_unfinished())
+            // Inside its refuge at night the player shuts the door first.
+            .filter(|_| {
+                !(self.dark && self.shelter.as_ref().is_some_and(|site| site.contains(feet)))
+            })
             .filter(|id| {
                 id != "relocate"
                     || self.dark
@@ -1355,7 +1366,7 @@ impl Gear {
         // bot stood in its own doorway. Camp and bed work own any
         // deliberate exit through the door.
         if (!hold_for_craft || crafting::acutely_starving(player))
-            && !self.in_closed_refuge
+            && (!self.in_closed_refuge || self.must_eat_today(player))
             && self.forage(stream, collisions, player, feet, now, false)
         {
             return;

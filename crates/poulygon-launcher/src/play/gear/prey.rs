@@ -5,7 +5,8 @@ use player_state::PlayerState;
 use std::time::Duration;
 
 /// How long a sighting stays worth walking to.
-const FRESH: Duration = Duration::from_secs(300);
+/// It outlasts a night under cover, so the morning has somewhere to start.
+const FRESH: Duration = Duration::from_secs(900);
 /// Longest walk to a remembered animal, in blocks.
 const VISIT_RANGE: f32 = 64.;
 /// Within this of an old sighting the animal would be in view again.

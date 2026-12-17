@@ -89,6 +89,19 @@ impl Gear {
                 return;
             }
         }
+        if self.status == super::shelter::ENTERING {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.jump = Default::default();
+            if let Some(goal) = self.goal {
+                let target = [goal[0], eye[1], goal[2]];
+                if crate::play::observer::steer(input, rotation, eye, target, delta) {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                }
+            }
+            return;
+        }
         // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
         // onto a checked landing whose drop exceeds normal A* walking height limits.
         // The walker counts a goal 0.7 blocks away as reached, so it stops on

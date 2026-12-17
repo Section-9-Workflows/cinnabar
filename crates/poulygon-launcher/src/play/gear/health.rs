@@ -328,6 +328,18 @@ impl Gear {
         false
     }
 
+    /// Hungry by day with nothing to eat: reason enough to leave the refuge.
+    pub(super) fn must_eat_today(&self, player: &PlayerState) -> bool {
+        !self.dark
+            && !self.dusk_near
+            && !self.after_dawn
+            && super::count(player, safe_food) == 0
+            && player
+                .facts
+                .hunger()
+                .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 6)
+    }
+
     pub(super) fn forage(
         &mut self,
         stream: &WorldStream,

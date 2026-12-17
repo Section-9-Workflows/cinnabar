@@ -10,6 +10,8 @@ mod excavation;
 use excavation::SITE_PATIENCE;
 
 const ROOM_DEPTH: i32 = 2;
+/// Status while walking straight in through the open door.
+pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
 pub(super) struct Shelter {
     pub dimension: i32,
@@ -857,40 +859,21 @@ impl Gear {
                     self.goal = Some(approach);
                     self.note("Approaching the shelter entrance before opening it");
                 } else if site.door_open(stream, collisions) == Some(true) {
-                    // Stage the crossing: doorway cell first, then
-                    // the neck. A single route from the landing to
-                    // the centre stalls the planner at the open
-                    // door panel, and the bot shuffles outside
-                    // while the plan churns.
-                    let mouth_point = [
-                        site.mouth[0] as f32 + 0.5,
-                        site.mouth[1] as f32,
-                        site.mouth[2] as f32 + 0.5,
-                    ];
-                    let in_doorway =
-                        (feet[0] - mouth_point[0]).hypot(feet[2] - mouth_point[2]) < 0.9;
-                    if !in_doorway {
-                        self.goal = Some(mouth_point);
-                        self.note("Stepping through the open shelter doorway");
-                        return;
+                    // Line up on the landing, then walk straight in. The
+                    // route planner stalls at the open door panel and
+                    // sent the bot around the hill and back all night.
+                    let (dx, dz) = (feet[0] - approach[0], feet[2] - approach[2]);
+                    let [ix, iz] = site.inward.map(|v| v as f32);
+                    let depth = dx * ix + dz * iz;
+                    let aside = (dz * ix - dx * iz).abs();
+                    let lined_up = depth > 0.6 || (depth > -0.8 && aside < 0.15);
+                    let level = (feet[1] - approach[1]).abs() < 0.6;
+                    self.goal = Some(if lined_up { center } else { approach });
+                    if level && (lined_up || dx.hypot(dz) < 1.2) {
+                        self.note(ENTERING);
+                    } else {
+                        self.note("Lining up with the open shelter door");
                     }
-                    // Aim at the first cell inside the mouth, not the
-                    // room centre: the full route through two doors
-                    // never planned, and the bot stood at the open
-                    // doorstep while the planner churned. From the
-                    // neck, the centre route is short.
-                    let neck = site.cell(1, 0, 0);
-                    let neck_point = [neck[0] as f32 + 0.5, neck[1] as f32, neck[2] as f32 + 0.5];
-                    // Already standing in the neck: continue to the
-                    // centre from here.
-                    self.goal = Some(
-                        if (feet[0] - neck_point[0]).hypot(feet[2] - neck_point[2]) < 0.9 {
-                            center
-                        } else {
-                            neck_point
-                        },
-                    );
-                    self.note("Moving into shelter before securing entrance");
                 } else {
                     self.goal = Some(approach);
                     self.use_block = Some((site.mouth, false));
