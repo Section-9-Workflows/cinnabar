@@ -37,6 +37,9 @@ pub struct Camp {
     pub store_due: Duration,
 }
 
+/// Farthest a camp placement lies from its refuge, in blocks.
+const CAMP_REACH: f32 = 64.;
+
 impl Gear {
     pub(super) fn excavate_interior_while_sheltered(
         &mut self,
@@ -80,6 +83,19 @@ impl Gear {
         self.goal = Some(feet);
         if player.inventory.ledger().pending_request_count() != 0 || self.waiting_craft.is_some() {
             return true;
+        }
+        // A placement far from this refuge was left pending at an earlier
+        // camp. Its terrain never loads here, so waiting to verify it walked
+        // the bot out of every new refuge toward the old one.
+        let former_camp = self.camp.pending_place.as_ref().is_some_and(|(p, _)| {
+            self.shelter.as_ref().is_some_and(|site| {
+                let center = site.center();
+                (p[0] as f32 - center[0]).hypot(p[2] as f32 - center[2]) > CAMP_REACH
+            })
+        });
+        if former_camp {
+            self.camp.pending_place = None;
+            self.camp.pending_since = None;
         }
         if let Some((p, id)) = self.camp.pending_place.clone() {
             match terrain::identifier(stream, collisions, p) {
