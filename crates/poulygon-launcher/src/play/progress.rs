@@ -27,6 +27,7 @@ pub struct Progress {
     last_sample: Duration,
     last_gain: Duration,
     next_reconsider: Duration,
+    stall: super::stall::Stall,
     alive: Option<bool>,
     stock: Option<Value>,
     phase: String,
@@ -144,6 +145,7 @@ impl Progress {
             last_sample: Duration::ZERO,
             last_gain: Duration::ZERO,
             next_reconsider: Duration::ZERO,
+            stall: Default::default(),
             alive: None,
             stock: None,
             phase: String::new(),
@@ -505,6 +507,7 @@ impl Progress {
             && !ledger.resync_required()
             && (0..protocol::PLAYER_INVENTORY_SLOTS)
                 .all(|s| ledger.authoritative_slot_revision(s).is_some());
+        let mut worked = false;
         if settled {
             let mut counts = BTreeMap::<String, u32>::new();
             let slots: Vec<_> = (0..protocol::PLAYER_INVENTORY_SLOTS).map(|slot| {
@@ -517,6 +520,7 @@ impl Progress {
             }).collect();
             let stock = json!(counts);
             if self.stock.as_ref() != Some(&stock) {
+                worked = true;
                 if let Some(previous) = &self.stock {
                     let gained: u32 = counts
                         .iter()
@@ -560,6 +564,7 @@ impl Progress {
             })
             .map(|(key, value)| (*key, value.clone()))
             .collect();
+        worked |= !cleared.is_empty();
         for ((d, p), (block, purpose)) in cleared {
             let event = json!({"kind":"clearance_observed","dimension":d,"position":p,
                 "previous_block":block,"purpose":purpose,"time":stamp()});
@@ -659,6 +664,7 @@ impl Progress {
         let site = gear.site_snapshot(stream, collisions);
         self.data["crafting_table"] = gear.table_snapshot(stream, collisions);
         if site != self.data["site"] {
+            worked = true;
             self.dirty_save = true;
             self.event(json!({"kind":"shelter","site":site}))?;
             self.data["site"] = site.clone();
@@ -714,6 +720,17 @@ impl Progress {
         self.data["jobs"] = serde_json::to_value(&gear.jobs)?;
         self.data["camp"] = serde_json::to_value(&gear.camp)?;
         self.data["campaign"] = serde_json::to_value(&gear.campaign)?;
+        // Whatever the activity calls itself, this one only believes outcomes.
+        let waiting = !alive
+            || !observer.enabled
+            || !gear.enabled
+            || observer.holding_cover
+            || gear.waiting_in_cover();
+        if let Some(held) = self.stall.observe(feet, health, worked, waiting, now) {
+            gear.give_up_activity(feet, held.seconds, held.again, now);
+            observer.replan();
+            self.credit("activities_abandoned", 1.);
+        }
         // Survival work is slow by design: a staircase climb, a hide,
         // or eating back to health can run minutes without a retained
         // item. Reconsidering then threw away the home site, the wood

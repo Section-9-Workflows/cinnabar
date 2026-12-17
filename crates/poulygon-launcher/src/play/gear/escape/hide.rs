@@ -26,6 +26,24 @@ fn front_order(head_id: Option<&str>, head: [i32; 3], feet: [i32; 3]) -> [[i32; 
     }
 }
 
+/// Whether opening this cell would let in lava, or water too with `water`.
+pub(super) fn beside_fluid(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    water: bool,
+) -> bool {
+    [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]]
+        .iter()
+        .any(|d| {
+            match terrain::identifier(stream, collisions, [p[0] + d[0], p[1] + d[1], p[2] + d[2]]) {
+                Some("minecraft:lava" | "minecraft:flowing_lava") => true,
+                Some("minecraft:water" | "minecraft:flowing_water") => water,
+                _ => false,
+            }
+        })
+}
+
 /// Status while the dig-in is still on its way down to the shaft floor.
 const DIGGING_IN: &str = "Digging in below the mob swarm";
 
@@ -339,6 +357,7 @@ impl Gear {
             && (force || feet[1] < 76.)
             && now >= self.next_action
             && now >= self.hide_retry_at
+            && self.may_dig_in_at(feet, now)
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
@@ -761,7 +780,11 @@ impl Gear {
                         && terrain::identifier(stream, collisions, head_cell).is_some_and(|id| {
                             (clearable(id) || soft_clearable(id)) && !thin_cover(id)
                         });
-                    self.mine = Some(if head_first { head_cell } else { feet_cell });
+                    let cell = if head_first { head_cell } else { feet_cell };
+                    if beside_fluid(stream, collisions, cell, true) {
+                        continue;
+                    }
+                    self.mine = Some(cell);
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     stepped = true;
@@ -779,6 +802,9 @@ impl Gear {
                 ) && terrain::identifier(stream, collisions, head_cell)
                     .is_some_and(|id| clearable(id) || soft_clearable(id))
                 {
+                    if beside_fluid(stream, collisions, head_cell, true) {
+                        continue;
+                    }
                     self.mine = Some(head_cell);
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
@@ -849,6 +875,15 @@ impl Gear {
                     stepped = true;
                     break;
                 }
+            }
+            if !stepped
+                && let Some((started, _, start_floor)) = self.hide
+                && feet[1] <= start_floor + 1.5
+            {
+                // Water or hollow ground below a shaft that already hides the
+                // player: stop here instead of climbing back into the open.
+                self.hide = Some((started, feet[1], start_floor));
+                return true;
             }
             if !stepped {
                 // No legal cut from this cell: on the crater floor
@@ -1016,6 +1051,9 @@ impl Gear {
                         None
                     };
                     if let Some(cell) = blocked {
+                        if beside_fluid(stream, collisions, cell, true) {
+                            continue;
+                        }
                         self.mine = Some(cell);
                     } else if !passable(feet_id) || !passable(head_id) {
                         continue;
@@ -1106,7 +1144,9 @@ impl Gear {
         if now.saturating_sub(since) >= Duration::from_secs(8) {
             self.hide = None;
             self.hide_flooded = None;
-            self.hide_retry_at = now + Duration::from_secs(30);
+            // Cover may be needed again at once, only not in this spot.
+            self.avoid_spot(feet, now);
+            self.hide_retry_at = now + Duration::from_secs(3);
             self.events.push(
                 serde_json::json!({"kind":"hide_ended", "reason":"flooded", "position":feet}),
             );
@@ -1227,6 +1267,13 @@ impl Gear {
         });
         let target = pinned.or_else(|| {
             candidates.into_iter().find(|&p| {
+                if self
+                    .rejected
+                    .iter()
+                    .any(|(cell, until)| *cell == p && *until > now)
+                {
+                    return false;
+                }
                 if !terrain::identifier(stream, collisions, p)
                     .is_some_and(|id| clearable(id) || soft_clearable(id))
                     || !lava_free(p)

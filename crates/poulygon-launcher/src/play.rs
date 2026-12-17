@@ -14,6 +14,7 @@ mod players;
 mod progress;
 mod props;
 mod resources;
+mod stall;
 mod ui;
 mod waypoint;
 mod world;

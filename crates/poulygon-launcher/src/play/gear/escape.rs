@@ -2,6 +2,8 @@
 mod cuts;
 mod destination;
 mod hide;
+mod stall;
+pub(super) use stall::TunnelOut;
 
 use super::{Gear, select_tool, terrain};
 use chunk_pipeline::WorldStream;
@@ -99,6 +101,16 @@ impl Recovery {
         self.search = Default::default();
         self.clearing = false;
         self.requested = true;
+    }
+
+    /// Drop the current escape even if it looks active, and ask for another.
+    fn abandon(&mut self, now: Duration) {
+        let destination = self.active.take().filter(|e| !e.fixed);
+        if let Some(goal) = destination.and_then(|e| e.destination) {
+            self.rejected_destinations
+                .push((goal, now + Duration::from_secs(600)));
+        }
+        self.reconsider(now);
     }
 }
 

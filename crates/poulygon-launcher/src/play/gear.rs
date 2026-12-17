@@ -65,6 +65,11 @@ pub struct Gear {
     water_cell: Option<[i32; 3]>,
     /// When a dig-in shaft went under water, and when it last was.
     hide_flooded: Option<(Duration, Duration)>,
+    /// Night or a storm, as of the last update.
+    dark: bool,
+    /// Spots where an activity was given up, and until when to avoid them.
+    given_up: Vec<([f32; 3], Duration)>,
+    tunnel_out: Option<escape::TunnelOut>,
     /// Stuck-pocket breakout memory: the cell it is trying to leave,
     /// the heading currently being attempted, headings that already
     /// failed from this cell, and when the current attempt began.
@@ -535,7 +540,11 @@ impl Gear {
             self.note("Waiting for respawn before gathering");
             return;
         }
+        self.dark = prefer_refuge;
         self.leave_flooded_shaft(in_water, feet, now);
+        if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
+            return;
+        }
         // While hidden in a dug shaft or burrow, brief water contacts in
         // the tunnel must not hijack the tick: the old swim branch flipped
         // the objective every two seconds, cleared the route each time,
@@ -757,8 +766,11 @@ impl Gear {
         let near_tree = self.tree.is_some_and(|t| {
             (t[0] as f32 + 0.5 - feet[0]).hypot(t[2] as f32 + 0.5 - feet[2]) <= 12.0
         });
+        // Never out of a dug shaft: leaving one at night to finish a craft, hurt
+        // and unarmed, ended in a second shaft dug into water and a death.
         let finishing_starter_wood = !escaping
             && !armed
+            && (self.hide.is_none() || !prefer_refuge)
             && (self.ready_to_craft_weapon(player)
                 || player.inventory.ledger().window_kind()
                     == Some(protocol::WindowKind::Workbench)
