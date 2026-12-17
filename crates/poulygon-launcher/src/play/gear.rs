@@ -627,7 +627,6 @@ impl Gear {
                 if !inside {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: return home");
-                    self.note("Brain choice: return home");
                     self.build_shelter(stream, collisions, player, feet, now);
                     return;
                 }
