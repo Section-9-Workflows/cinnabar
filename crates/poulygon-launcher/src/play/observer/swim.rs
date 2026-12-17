@@ -340,7 +340,32 @@ pub(super) fn find_water_crossing(
     best.map(|(crossing, _)| crossing)
 }
 
+/// Eye height above the feet while swimming upright.
+const EYE_HEIGHT: f32 = 1.62;
+
 impl Swim {
+    /// Tread water at the height that faces a cut in the wall beside it.
+    ///
+    /// Holding jump at the surface bobs the bot half a block up and down, so
+    /// the block left its view on every bob and its mining started over. With
+    /// the lower block already open, stay there and reach the upper one
+    /// through the gap. Does nothing while there is a bank to swim to.
+    pub fn face_cut(
+        &self,
+        input: &mut super::Input,
+        feet: [f32; 3],
+        cell: [i32; 3],
+        lower_open: bool,
+    ) {
+        if self.bank.is_some() {
+            return;
+        }
+        let level = cell[1] - i32::from(lower_open);
+        input.jump.held = feet[1] < level as f32 + 0.5 - EYE_HEIGHT;
+        input.movement = [0.; 2];
+        input.buttons = Default::default();
+    }
+
     pub fn update(
         &mut self,
         world: &impl CollisionWorld,

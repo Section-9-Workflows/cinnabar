@@ -1137,10 +1137,37 @@ impl Gear {
             [base[0], base[1] + 2, base[2]],
             [base[0], base[1] + 1, base[2]],
         ];
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            candidates.push([base[0] + dx, base[1] + 2, base[2] + dz]);
-            candidates.push([base[0] + dx, base[1] + 1, base[2] + dz]);
-            candidates.push([base[0] + dx, base[1], base[2] + dz]);
+        let id_at = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let surface = (-2..=2)
+            .rev()
+            .map(|dy| base[1] + dy)
+            .find(|y| {
+                matches!(
+                    id_at([base[0], *y, base[2]]),
+                    Some("minecraft:water" | "minecraft:flowing_water")
+                )
+            })
+            .filter(|y| id_at([base[0], y + 1, base[2]]) == Some("minecraft:air"));
+        if let Some(y) = surface {
+            // Open air above the water: cut a step two high just over the
+            // waterline, lower block first, so the bot can climb out onto it.
+            candidates.clear();
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let step = [1, 2].map(|dy| [base[0] + dx, y + dy, base[2] + dz]);
+                if step.iter().all(|&p| {
+                    id_at(p).is_some_and(|id| {
+                        id == "minecraft:air" || clearable(id) || soft_clearable(id)
+                    })
+                }) {
+                    candidates.extend(step);
+                }
+            }
+        } else {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                candidates.push([base[0] + dx, base[1] + 2, base[2] + dz]);
+                candidates.push([base[0] + dx, base[1] + 1, base[2] + dz]);
+                candidates.push([base[0] + dx, base[1], base[2] + dz]);
+            }
         }
         let eye = sim::Vec3::new(
             f64::from(feet[0]),

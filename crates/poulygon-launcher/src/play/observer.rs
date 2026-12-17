@@ -510,6 +510,19 @@ impl Observer {
                     self.crossing.as_ref(),
                 )
                 .into();
+            // A cut just over the waterline: the gear is mining a way out.
+            if let Some(cell) = self.work_target {
+                let air = |p| {
+                    super::gear::terrain::identifier(stream, collisions, p)
+                        == Some("minecraft:air")
+                };
+                let column = feet.map(|v| v.floor() as i32);
+                let beside = (cell[0] - column[0]).abs() + (cell[2] - column[2]).abs() == 1;
+                if beside && air([column[0], cell[1], column[2]]) {
+                    let lower_open = air([cell[0], cell[1] - 1, cell[2]]);
+                    self.swim.face_cut(input, feet, cell, lower_open);
+                }
+            }
             if let Some(cell) = self.swim.dig {
                 let diggable = super::gear::terrain::identifier(stream, collisions, cell)
                     .is_some_and(navigation::diggable)
