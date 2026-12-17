@@ -536,6 +536,9 @@ pub fn run(
                         f32::from(h.current()) / f32::from(h.maximum()).max(1.) >= 0.8
                     }),
                 );
+                game.observer.holding_cover =
+                    game.gear
+                        .holding_cover(&game.stream, &resources.collisions, started.elapsed());
             }
 
             if game.observer.enabled && game.playing && alive && !game.ui.chat_focused() {

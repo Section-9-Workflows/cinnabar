@@ -7,7 +7,57 @@ use player_state::PlayerState;
 use sim::CollisionWorld;
 use std::time::Duration;
 
+/// Clearable cover too thin to hide the block below it from the mining ray.
+fn thin_cover(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:vine" | "minecraft:leaf_litter" | "minecraft:snow_layer"
+    )
+}
+
+/// Mining order for a head-height and feet-height pair. A full block at head
+/// height hides the one below it from the mining ray, so it goes first. This
+/// only orders the pair; callers still decide what may be mined.
+fn front_order(head_id: Option<&str>, head: [i32; 3], feet: [i32; 3]) -> [[i32; 3]; 2] {
+    if head_id.is_some_and(thin_cover) {
+        [feet, head]
+    } else {
+        [head, feet]
+    }
+}
+
+/// Longest a sealed hide keeps the bot still, so no stuck hide state can hold
+/// it for good. Longer than a night or an ordinary thunderstorm.
+const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
+
 impl Gear {
+    /// Whether the bot should sit still behind its own shaft plug this tick.
+    ///
+    /// A hidden bot with no goal would otherwise be read as free to explore,
+    /// and the route out digs through the plug. Any chosen goal or work, an
+    /// exposed nearby hostile, recent damage, a missing plug, the end of the
+    /// hide or the time limit releases it. Call after `update`.
+    pub(in crate::play) fn holding_cover(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        now: Duration,
+    ) -> bool {
+        self.enabled
+            && self.excavation_safe
+            && self.hide_sealed
+            && self.goal.is_none()
+            && self.mine.is_none()
+            && self.use_block.is_none()
+            && self
+                .hide
+                .is_some_and(|(started, _, _)| now.saturating_sub(started) < COVER_HOLD_LIMIT)
+            && self.hide_seal_target.is_some_and(|plug| {
+                terrain::identifier(stream, collisions, plug)
+                    .is_some_and(|id| id != "minecraft:air")
+            })
+    }
+
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
     /// in the spawn pit, or carrying supplies worth protecting digs down
     /// three blocks and holds in the shaft until the threat passes. A
@@ -402,7 +452,8 @@ impl Gear {
                     }
                     let lower = [ahead[0], base[1], ahead[1]];
                     let upper = [ahead[0], base[1] + 1, ahead[1]];
-                    let blocked = [lower, upper].into_iter().find(|p| {
+                    let upper_id = terrain::identifier(stream, collisions, upper);
+                    let blocked = front_order(upper_id, upper, lower).into_iter().find(|p| {
                         terrain::identifier(stream, collisions, *p)
                             .is_some_and(|id| clearable(id) || soft_clearable(id))
                     });
@@ -460,10 +511,12 @@ impl Gear {
                     // below it from the mining ray, so this branch re-aimed
                     // at an unreachable cell forever on a ledge. Clear the
                     // obstructing front block first, as a staircase does.
-                    let front_blocked = [
+                    let head = [front[0], base[1] + 1, front[1]];
+                    let front_blocked = front_order(
+                        terrain::identifier(stream, collisions, head),
+                        head,
                         [front[0], base[1], front[1]],
-                        [front[0], base[1] + 1, front[1]],
-                    ]
+                    )
                     .into_iter()
                     .find(|p| {
                         terrain::identifier(stream, collisions, *p).is_some_and(|id| {
@@ -595,8 +648,7 @@ impl Gear {
                 // still worth one use attempt per stuck pass.
                 if let Some(site) = &self.shelter {
                     if site.has_door(stream, collisions)
-                        && super::super::shelter::open_bit(stream, collisions, site.mouth)
-                            != Some(true)
+                        && site.door_open(stream, collisions) != Some(true)
                     {
                         self.use_block = Some((site.mouth, false));
                         self.note("Opening the refuge door to leave the stuck pocket");
@@ -685,7 +737,14 @@ impl Gear {
                     )
                 });
                 if below_stands && front_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
-                    self.mine = Some(feet_cell);
+                    // A full head-height block hides the feet block from
+                    // the mining ray, so it goes first when clearable.
+                    // The plug sealing the shaft is never opened this way.
+                    let head_first = self.hide_seal_target != Some(head_cell)
+                        && terrain::identifier(stream, collisions, head_cell).is_some_and(|id| {
+                            (clearable(id) || soft_clearable(id)) && !thin_cover(id)
+                        });
+                    self.mine = Some(if head_first { head_cell } else { feet_cell });
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
                     stepped = true;
@@ -929,7 +988,12 @@ impl Gear {
                         )
                     };
                     let blocked = if feet_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
-                        Some(feet_cell)
+                        // A full head-height block hides the feet block
+                        // from the mining ray, so it goes first.
+                        let head_first = head_id.is_some_and(|id| {
+                            (clearable(id) || soft_clearable(id)) && !thin_cover(id)
+                        });
+                        Some(if head_first { head_cell } else { feet_cell })
                     } else if passable(feet_id)
                         && head_id.is_some_and(|id| clearable(id) || soft_clearable(id))
                     {

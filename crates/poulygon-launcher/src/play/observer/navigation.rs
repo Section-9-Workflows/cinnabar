@@ -382,6 +382,10 @@ fn dig_candidate(
                 })
         });
         if dry {
+            // Mine from eye level outward: at close range the eye-level
+            // block hides the one below it from the mining ray.
+            let eye_y = (point[1] + 1.62).floor() as i32;
+            breaks.sort_by_key(|b| (b[1] - eye_y).abs());
             return Some(([nx as f32 + 0.5, feet_y, nz as f32 + 0.5], breaks));
         }
         fail[4] += 1;

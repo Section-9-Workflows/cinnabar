@@ -98,12 +98,42 @@ impl Shelter {
         terrain::identifier(stream, collisions, self.mouth).is_some_and(door)
     }
 
-    fn door_open(
+    /// True when the mouth door leaves the entry walkable, false when it blocks it.
+    pub(super) fn door_open(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
     ) -> Option<bool> {
-        open_bit(stream, collisions, self.mouth)
+        self.neck_door_open(stream, collisions, self.mouth)
+    }
+
+    /// Judges a door in the entry neck by whether its panel stands across the neck.
+    /// A door hung sideways to the neck blocks it while its state says open.
+    pub(super) fn neck_door_open(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        p: [i32; 3],
+    ) -> Option<bool> {
+        let state = open_bit(stream, collisions, p)?;
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        // Walk the middle of the cell: full depth along the neck, body width across it.
+        let half = self.inward.map(|v| if v == 0 { 0.25 } else { 0.49 });
+        let [x, y, z] = p.map(f64::from);
+        let walk = sim::Aabb {
+            min: sim::Vec3::new(x + 0.5 - half[0], y + 0.1, z + 0.5 - half[1]),
+            max: sim::Vec3::new(x + 0.5 + half[0], y + 1.7, z + 0.5 + half[1]),
+        };
+        // Unreadable collision data falls back to the door's own state.
+        Some(
+            sim::CollisionWorld::collision_boxes(&world, walk).map_or(state, |boxes| {
+                !boxes.value.iter().any(|shape| walk.intersects(*shape))
+            }),
+        )
     }
 
     fn intact_shell(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {

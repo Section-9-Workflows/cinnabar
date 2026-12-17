@@ -5,9 +5,13 @@ use std::time::Duration;
 
 impl Gear {
     /// Adopt a route-planned dig target when gear logic chose none this
-    /// frame; returns whether a dig target is pending either way.
+    /// frame or only a trunk still being approached; returns whether a
+    /// dig target is pending either way.
     pub fn adopt_dig_request(&mut self, target: Option<[i32; 3]>) -> bool {
-        if self.mine.is_none() {
+        // The route only asks for a cut while the trunk is still out of reach,
+        // so the cut comes before the trunk.
+        let approaching_trunk = !self.mine_exact && self.mine.is_some() && self.mine == self.tree;
+        if self.mine.is_none() || approaching_trunk {
             if let Some(target) = target {
                 self.mine = Some(target);
                 self.mine_exact = true;

@@ -37,7 +37,14 @@ impl Gear {
             }
         }
         for p in doors {
-            let Some(open) = super::super::shelter::open_bit(stream, collisions, p) else {
+            let site = self
+                .shelter
+                .as_ref()
+                .filter(|site| (-1..=3).any(|depth| site.cell(depth, 0, 0) == p));
+            let Some(open) = site.map_or_else(
+                || super::super::shelter::open_bit(stream, collisions, p),
+                |site| site.neck_door_open(stream, collisions, p),
+            ) else {
                 continue;
             };
             let center = [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5];

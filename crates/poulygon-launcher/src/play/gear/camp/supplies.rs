@@ -216,7 +216,7 @@ impl Gear {
                 return false;
             }
             let base = feet.map(|v| v.floor() as i32);
-            let mut best = None;
+            let mut best: Option<([i32; 3], i32)> = None;
             for x in -8..=8 {
                 for z in -8..=8 {
                     for y in 0..=2 {
@@ -234,6 +234,15 @@ impl Gear {
                         if !matches
                             || !super::super::escape::safe_resource_cut(stream, collisions, p)
                         {
+                            continue;
+                        }
+                        // A head-height block hides the one below it from the
+                        // mining ray, so it takes that block's place and rank.
+                        if y == 1
+                            && let Some((chosen, _)) = &mut best
+                            && *chosen == [p[0], base[1], p[2]]
+                        {
+                            *chosen = p;
                             continue;
                         }
                         let score = x * x + z * z + 4 * y * y;

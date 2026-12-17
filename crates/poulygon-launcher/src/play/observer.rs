@@ -25,6 +25,8 @@ pub struct Observer {
     survival: survival::Survival,
     response: Option<survival::Response>,
     pub excavation_safe: bool,
+    /// The gear is sitting still in a sealed shaft; do not explore or dig.
+    pub holding_cover: bool,
     /// Next planned route step must mine this natural block before walking.
     pub dig_request: Option<[i32; 3]>,
     dig_target: Option<[i32; 3]>,
@@ -79,6 +81,7 @@ impl Observer {
             survival: Default::default(),
             response: None,
             excavation_safe: false,
+            holding_cover: false,
             dig_request: None,
             dig_target: None,
             dig_since: Duration::ZERO,
@@ -355,6 +358,16 @@ impl Observer {
             } else {
                 self.status = "Survival: fighting hostile mob | O manual".into();
             }
+            return;
+        }
+        // Exploring from a sealed shaft would dig out through its plug.
+        if self.holding_cover && !in_water {
+            self.navigation.clear_route();
+            self.waypoint = None;
+            self.wave = None;
+            self.wave_held = false;
+            input.attack = ActionPhase::default();
+            self.status = "Survival: holding still in sealed cover | O manual".into();
             return;
         }
         // Personality: wave at another player. When a player is 4-14 blocks
