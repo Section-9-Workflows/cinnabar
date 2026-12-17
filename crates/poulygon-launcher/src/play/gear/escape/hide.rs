@@ -1092,7 +1092,8 @@ impl Gear {
         match self.still {
             Some((at, _))
                 if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
-                    || (feet[1] - at[1]).abs() > 0.4 =>
+                    // Treading water bobs most of a block up and down.
+                    || (feet[1] - at[1]).abs() > 1.5 =>
             {
                 self.still = Some((feet, now));
             }
