@@ -329,10 +329,14 @@ impl Gear {
             // survival gates forbid engagement anyway, and an armed bot
             // that cannot fight was left running through the night
             // swarm. A hurt bot digs in and seals regardless of sword.
-            && (count(player, sword) == 0
+            // Night far from a refuge (`force`) is not a fight to win: a
+            // healthy bot with a new sword was shot there within a minute.
+            // It takes cover on high ground too.
+            && (force
+                || count(player, sword) == 0
                 || self.health_fraction.is_some_and(|h| h <= 0.6))
             && feet[1] >= 46.
-            && feet[1] < 76.
+            && (force || feet[1] < 76.)
             && now >= self.next_action
             && now >= self.hide_retry_at
         {
