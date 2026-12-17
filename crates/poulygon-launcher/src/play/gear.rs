@@ -485,6 +485,10 @@ impl Gear {
         out
     }
 
+    pub(super) fn selected_tree(&self) -> Option<[i32; 3]> {
+        self.tree
+    }
+
     pub fn update(
         &mut self,
         stream: &WorldStream,
@@ -499,6 +503,7 @@ impl Gear {
         retreat_goal: Option<[f32; 3]>,
         fighting: bool,
         route_blocked: bool,
+        tree_route_block: Option<(u8, bool)>,
         prefer_refuge: bool,
     ) {
         self.excavation_safe = excavation_safe;
@@ -1071,6 +1076,67 @@ impl Gear {
             (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.
         });
         let night_exposed = prefer_refuge && !finishing_starter_wood && (!armed || far_from_refuge);
+        // The route to the selected tree was blocked. Digging a shaft
+        // here is how an unarmed wood trip dies under the swarm, still
+        // holding dirt. One blocked step while nothing is chasing is a
+        // normal replan: stay on the trunk, but do not dig. Leave the
+        // trunk when the replan finds no route, the same goal is
+        // blocked again, or the swarm is already there. A surface trip
+        // only: a cave or crater whose tree is far above the player
+        // still uses terrain recovery below.
+        let needs_weapon_wood = !armed && !self.ready_to_craft_weapon(player);
+        let surface_tree = self
+            .tree
+            .is_some_and(|t| (t[1] as f32 - feet[1]).abs() <= 14.);
+        if let Some((blocks, unreachable)) = tree_route_block {
+            // Sealed cover stays sealed: only an unfinished dig-in ends.
+            let sealed = self.hide.is_some() && self.hide_sealed;
+            if needs_weapon_wood && surface_tree && !sealed {
+                let leave = unreachable || blocks >= 2 || escaping;
+                if self.hide.is_some() {
+                    self.hide = None;
+                    self.hide_at_floor = false;
+                    self.events.push(
+                        serde_json::json!({"kind":"hide_ended", "reason":"blocked_tree_route", "position":feet}),
+                    );
+                }
+                // Every dig-in entry, including a brain "hide" choice,
+                // waits on this. The lives that dug under the swarm
+                // lasted about forty seconds after the route blocked.
+                let quiet_for = if leave { 60 } else { 8 };
+                if self.hide_retry_at < now + Duration::from_secs(quiet_for) {
+                    self.hide_retry_at = now + Duration::from_secs(quiet_for);
+                }
+                if leave {
+                    if let Some(tree) = self.tree.take() {
+                        tracing::info!(
+                            ?tree,
+                            blocks,
+                            unreachable,
+                            "Gathering left a blocked tree route for another reachable trunk"
+                        );
+                        self.rejected.push((tree, now + Duration::from_secs(180)));
+                    }
+                    self.tree_interruptions = 0;
+                    self.tree_swim_bounces = 0;
+                    self.next_search = now;
+                }
+                close(player);
+                self.gather(stream, collisions, feet, now);
+                self.pursue(
+                    Objective::EquipWeapon,
+                    "Gather enough wood for a weapon before further exposure",
+                );
+                if leave {
+                    self.note(if self.tree.is_some() {
+                        "Leaving the mobs for another reachable tree"
+                    } else {
+                        "Leaving a blocked tree route to look for wood"
+                    });
+                }
+                return;
+            }
+        }
         if self.dig_in(
             stream,
             collisions,

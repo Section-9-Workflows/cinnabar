@@ -385,6 +385,8 @@ pub fn run(
                     // died doing neither.
                     game.observer.in_melee && game.observer.engaging,
                     game.observer.route_blocked(),
+                    game.observer
+                        .tree_route_block(started.elapsed(), game.gear.selected_tree()),
                     game.environment
                         .prefer_refuge(game.stream.current_dimension()),
                 );

@@ -477,6 +477,13 @@ pub struct Navigator {
     pub destination: Option<[f32; 3]>,
     pub pending_crossing: Option<super::swim::WaterCrossing>,
     pub no_route: bool,
+    /// Routes `blocked` dropped, newest first: when, the goal, and
+    /// how many times that same goal was blocked within twelve
+    /// seconds. The previous distinct goal stays so a retreat step
+    /// does not erase a tree block. One stall is a normal replan.
+    /// `clear_route` does not forget these.
+    last_block: Option<(Duration, Option<[f32; 3]>, u8)>,
+    previous_block: Option<(Duration, Option<[f32; 3]>, u8)>,
     avoid_shores: Vec<([f32; 3], Duration)>,
     next_crossing_search: Duration,
     search: Option<Search>,
@@ -559,6 +566,7 @@ impl Navigator {
         }
     }
     pub fn blocked(&mut self, now: Duration) {
+        let goal = self.destination;
         if let Some(point) = self.route.front() {
             self.blocked
                 .insert(cell(*point), now + Duration::from_secs(60));
@@ -566,6 +574,46 @@ impl Navigator {
         self.recoveries += 1;
         tracing::info!(waypoint = ?self.route.front(), recoveries = self.recoveries, "Observer replanning blocked route");
         self.clear_route();
+        let fresh = |when: Duration| now.saturating_sub(when) <= Duration::from_secs(12);
+        let matching = |entry: Option<(Duration, Option<[f32; 3]>, u8)>| {
+            entry.filter(|(when, previous, _)| fresh(*when) && *previous == goal)
+        };
+        if let Some((_, previous, count)) = matching(self.last_block) {
+            self.last_block = Some((now, previous, count.saturating_add(1)));
+            return;
+        }
+        if let Some((_, previous, count)) = matching(self.previous_block) {
+            if let Some(current) = self.last_block.filter(|(when, _, _)| fresh(*when)) {
+                self.previous_block = Some(current);
+            } else {
+                self.previous_block = None;
+            }
+            self.last_block = Some((now, previous, count.saturating_add(1)));
+            return;
+        }
+        if let Some(current) = self.last_block.filter(|(when, _, _)| fresh(*when)) {
+            self.previous_block = Some(current);
+        } else {
+            self.previous_block = None;
+        }
+        self.last_block = Some((now, goal, 1));
+    }
+
+    /// How many times a route toward `center` was blocked in the last
+    /// twelve seconds. `center` is a route goal, not a block coordinate.
+    pub fn blocks_toward(&self, now: Duration, center: [f32; 3]) -> Option<u8> {
+        let same = |goal: [f32; 3]| {
+            (goal[0] - center[0]).hypot(goal[2] - center[2]) <= 2.
+                && (goal[1] - center[1]).abs() <= 2.
+        };
+        let fresh = |when: Duration| now.saturating_sub(when) <= Duration::from_secs(12);
+        [self.last_block, self.previous_block]
+            .into_iter()
+            .flatten()
+            .find_map(|(when, goal, count)| {
+                goal.filter(|recorded| fresh(when) && same(*recorded))
+                    .map(|_| count)
+            })
     }
     pub fn planning(&self) -> bool {
         self.search.is_some()

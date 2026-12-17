@@ -118,6 +118,40 @@ impl Observer {
         self.navigation.route.is_empty() && !self.navigation.planning() && self.navigation.no_route
     }
 
+    /// How the route toward `tree` stands after a block.
+    /// `None` means that tree is not the route that just failed.
+    /// A retreat toward some other point does not count.
+    /// `tree` is a block coordinate; the route goal is the cell centre.
+    /// The count is consecutive blocks of that same goal within twelve
+    /// seconds. `unreachable` means the planner finished with no route.
+    pub fn tree_route_block(&self, now: Duration, tree: Option<[i32; 3]>) -> Option<(u8, bool)> {
+        let tree = tree?;
+        let center = [
+            tree[0] as f32 + 0.5,
+            tree[1] as f32 + 0.5,
+            tree[2] as f32 + 0.5,
+        ];
+        let same = |goal: [f32; 3]| {
+            (goal[0] - center[0]).hypot(goal[2] - center[2]) <= 2.
+                && (goal[1] - center[1]).abs() <= 2.
+        };
+        let count = self.navigation.blocks_toward(now, center);
+        let blocked_this_tree = count.is_some();
+        // A finished plan with no route. Destination None still counts
+        // when this tree was the route just dropped: the standing
+        // check fails before it records a destination. A retreat goal
+        // does not.
+        let failed_plan = self.route_blocked()
+            && match self.navigation.destination {
+                Some(goal) => same(goal),
+                None => blocked_this_tree,
+            };
+        if !blocked_this_tree && !failed_plan {
+            return None;
+        }
+        Some((count.unwrap_or(1), failed_plan))
+    }
+
     fn block_route(&mut self, now: Duration) {
         self.navigation.blocked(now);
         self.waypoint = None;
