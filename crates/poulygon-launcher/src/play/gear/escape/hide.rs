@@ -935,11 +935,17 @@ impl Gear {
                 ])
             };
             let bend_budget: u8 = if burrowing { 64 } else { 3 };
+            // A mob is out of sight the moment the plug goes in. Ending the
+            // burrow on that alone walked a dying player back to a witch.
+            let safe_to_surface = !threatened
+                && !stay_under
+                && !healing_hold
+                && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
             let arrived = (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.;
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
             // surface when quiet; a visible swarm keeps the cover on.
-            if burrowing && !threatened && !stay_under && arrived {
+            if burrowing && safe_to_surface && arrived {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -952,7 +958,7 @@ impl Gear {
             // ground forever: once the surface is quiet, end the hide
             // where it is and let terrain recovery walk the rest.
             // Not before full day: the burrow is the night's cover.
-            if burrowing && !threatened && !stay_under && self.hide_bend_steps >= bend_budget {
+            if burrowing && safe_to_surface && self.hide_bend_steps >= bend_budget {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -962,7 +968,7 @@ impl Gear {
             }
             // Waiting still costs no hunger. Tunnelling all night wore out the
             // only pickaxe and could have opened onto a hillside.
-            let dig_on = burrowing && !stay_under;
+            let dig_on = burrowing && !stay_under && !arrived;
             if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
