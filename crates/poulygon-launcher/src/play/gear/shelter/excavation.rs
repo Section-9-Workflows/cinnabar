@@ -1,5 +1,5 @@
 //! Progress on an unfinished refuge, and when to give its hillside up.
-use super::{Gear, Shelter};
+use super::{Gear, ROOM_DEPTH, Shelter};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use std::time::Duration;
