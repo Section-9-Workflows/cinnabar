@@ -632,10 +632,12 @@ impl Gear {
         // above and a closed refuge still take precedence, because
         // hide is itself the critical-health cover skill. Anything
         // the brain did not or cannot pick leaves the rules untouched.
+        // A dig-in already started is also finished first: a travel choice
+        // two seconds into one walked a hurt bot back into the open.
         let brain = self
             .brain_choice
             .as_ref()
-            .filter(|(_, until)| now <= *until)
+            .filter(|(_, until)| now <= *until && self.hide.is_none())
             .map(|(id, _)| id.clone());
         match brain.as_deref() {
             Some("return_home") if !self.in_closed_refuge => {
