@@ -59,8 +59,8 @@ impl Gear {
     ///
     /// A hidden bot with no goal would otherwise be read as free to explore,
     /// and the route out digs through the plug. Any chosen goal or work, an
-    /// exposed nearby hostile, recent damage, a missing plug, the end of the
-    /// hide or the time limit releases it. Call after `update`.
+    /// exposed nearby hostile, recent damage, a missing plug, an open roof,
+    /// the end of the hide or the time limit releases it. Call after `update`.
     pub(in crate::play) fn holding_cover(
         &self,
         stream: &WorldStream,
@@ -76,9 +76,11 @@ impl Gear {
             && self
                 .hide
                 .is_some_and(|(started, _, _)| now.saturating_sub(started) < COVER_HOLD_LIMIT)
-            && self.hide_seal_target.is_some_and(|plug| {
-                terrain::identifier(stream, collisions, plug)
-                    .is_some_and(|id| id != "minecraft:air")
+            && [self.hide_seal_target, self.hide_roof].iter().all(|cell| {
+                cell.is_some_and(|cell| {
+                    terrain::identifier(stream, collisions, cell)
+                        .is_some_and(|id| id != "minecraft:air")
+                })
             })
     }
 
@@ -327,6 +329,7 @@ impl Gear {
             self.hide_bend_from = None;
             self.hide_last_cell = None;
             self.hide_seal_target = None;
+            self.hide_roof = None;
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
             self.hide_sealed = false;

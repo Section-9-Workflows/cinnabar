@@ -136,10 +136,11 @@ pub struct Gear {
     pub use_block: Option<([i32; 3], bool)>,
     /// Side of `use_block` to place against; the top when unset.
     pub use_face: Option<u8>,
-    /// Since when the open roof over a plugged shaft is being closed, and when
-    /// to try next.
+    /// Since when the open roof over a plugged shaft is being closed.
     hide_cap: Option<Duration>,
-    hide_cap_retry: Duration,
+    /// The cell over the head of the player in its plugged shaft. The hide
+    /// only holds still once this is closed.
+    hide_roof: Option<[i32; 3]>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
     /// Threat interruptions of the current tree trip; a guarded trunk is

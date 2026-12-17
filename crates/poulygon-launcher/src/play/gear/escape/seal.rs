@@ -119,9 +119,12 @@ impl Gear {
         }
     }
 
-    /// Close the cell over the player's head against the wall beside it. The
-    /// plug alone leaves a gap that arrows, spiders and a line of sight fit
-    /// through. Returns true while placing needs the tick.
+    /// Close the cell over the player's head against a solid block beside or
+    /// above it. The plug alone leaves a gap that arrows, spiders and a line of
+    /// sight fit through: a skeleton shot the player in a plugged shaft 17 s
+    /// after it was sealed. When the roof cannot be closed the shaft is given
+    /// up, so the player moves instead of waiting under the open column.
+    /// Returns true while placing needs the tick.
     fn cap_shaft(
         &mut self,
         stream: &WorldStream,
@@ -132,25 +135,32 @@ impl Gear {
     ) -> bool {
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
-        if now < self.hide_cap_retry || id(roof) != Some("minecraft:air") {
+        self.hide_roof = Some(roof);
+        if id(roof) != Some("minecraft:air") {
             if self.hide_cap.is_some() && id(roof).is_some_and(|b| PLUGS.contains(&b)) {
                 self.remember_plug(stream.current_dimension(), roof);
             }
             self.hide_cap = None;
             return false;
         }
-        // Each neighbour, with its side that looks into the shaft.
-        let wall = [(1, 0, 4), (-1, 0, 5), (0, 1, 2), (0, -1, 3)]
-            .into_iter()
-            .map(|(dx, dz, face)| ([roof[0] + dx, roof[1], roof[2] + dz], face))
-            .find(|(p, _)| id(*p).is_some_and(terrain::natural_solid));
+        // Each neighbour, with its side that looks into the shaft, then the
+        // block above with its underside. A plug counts as solid.
+        let wall = [
+            (1, 0, 0, 4),
+            (-1, 0, 0, 5),
+            (0, 0, 1, 2),
+            (0, 0, -1, 3),
+            (0, 1, 0, 0),
+        ]
+        .into_iter()
+        .map(|(dx, dy, dz, face)| ([roof[0] + dx, roof[1] + dy, roof[2] + dz], face))
+        .find(|(p, _)| id(*p).is_some_and(|b| terrain::natural_solid(b) || PLUGS.contains(&b)));
         let plug = items(player)
             .filter(|(_, id, _)| PLUGS.contains(id))
             .map(|(slot, _, _)| slot)
             .min();
         let (Some((wall, face)), Some(slot)) = (wall, plug) else {
-            self.hide_cap_retry = now + RETRY;
-            return false;
+            return self.give_up_open_shaft(base, now, "roof_no_support_or_plug");
         };
         let first = self.hide_cap.is_none();
         let since = *self.hide_cap.get_or_insert(now);
@@ -160,8 +170,7 @@ impl Gear {
         }
         if now.saturating_sub(since) > ATTEMPT {
             self.hide_cap = None;
-            self.hide_cap_retry = now + RETRY * 3;
-            return false;
+            return self.give_up_open_shaft(base, now, "roof_not_placed");
         }
         self.pursue(Objective::Escape, SEALING);
         self.note(SEALING);
@@ -170,6 +179,21 @@ impl Gear {
             self.use_block = Some((wall, true));
             self.use_face = Some(face);
         }
+        true
+    }
+
+    /// End a hide whose roof stays open, and avoid the spot for the next
+    /// dig-in. Returns true so the caller spends the tick.
+    fn give_up_open_shaft(&mut self, base: [i32; 3], now: Duration, reason: &str) -> bool {
+        let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
+        self.hide = None;
+        self.hide_sealed = false;
+        self.hide_cap = None;
+        self.avoid_spot(feet, now);
+        self.hide_retry_at = now + Duration::from_secs(1);
+        self.events.push(serde_json::json!({
+            "kind": "hide_ended", "reason": reason, "position": feet,
+        }));
         true
     }
 
