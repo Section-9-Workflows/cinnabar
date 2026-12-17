@@ -2,6 +2,7 @@ mod defense;
 mod eating;
 mod mining;
 mod retaliation;
+mod steps;
 mod use_block;
 use anyhow::{Result, ensure};
 use chunk_pipeline::WorldStream;
@@ -43,6 +44,7 @@ pub struct Movement {
     /// than an ordinary living join handshake.
     respawn_from_death: bool,
     pub relocated: bool,
+    pulse: steps::Pulse,
 }
 
 impl Movement {
@@ -121,6 +123,7 @@ impl Movement {
             respawn_completion: false,
             respawn_from_death: false,
             relocated: false,
+            pulse: Default::default(),
         })
     }
 
@@ -386,6 +389,23 @@ impl Movement {
                     forward: movement[1] > 0.1,
                     backward: movement[1] < -0.1,
                 };
+            }
+            if automatic && input.is_some() {
+                movement = self.pulse.press(movement, self.ticker.completed_tick());
+                let turned = (yaw + movement[0].atan2(movement[1]).to_degrees()).to_radians();
+                if movement != [0.; 2]
+                    && !input.is_some_and(|i| i.jump.held)
+                    && !gear.stepping_off()
+                    && self.feet().is_some_and(|feet| {
+                        let heading = [-turned.sin(), turned.cos()];
+                        steps::hole_ahead(&world, stream, collisions, feet, heading)
+                    })
+                {
+                    movement = [0.; 2];
+                }
+                if movement == [0.; 2] {
+                    buttons = Default::default();
+                }
             }
             self.locomotion.advance(
                 PhysicsFrameInput {

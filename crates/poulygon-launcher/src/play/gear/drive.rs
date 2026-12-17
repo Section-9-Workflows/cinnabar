@@ -3,7 +3,15 @@ use super::Gear;
 use chunk_pipeline::WorldStream;
 use std::time::Duration;
 
+const STUCK_LEDGE: &str = "Dropping off a stuck ledge toward the goal";
+const CHECKED_LANDING: &str = "Descending onto the checked landing";
+
 impl Gear {
+    /// Whether the player is meant to step off an edge right now.
+    pub(in crate::play) fn stepping_off(&self) -> bool {
+        self.status == STUCK_LEDGE || self.status == CHECKED_LANDING || self.stepping_into_cover()
+    }
+
     /// Adopt a route-planned dig target when gear logic chose none this
     /// frame or only a trunk still being approached; returns whether a
     /// dig target is pending either way.
@@ -85,12 +93,12 @@ impl Gear {
         // onto a checked landing whose drop exceeds normal A* walking height limits.
         // The walker counts a goal 0.7 blocks away as reached, so it stops on
         // the rim of a dig-in's finished hole; step in from there as well.
-        let direct_drop = self.status == "Dropping off a stuck ledge toward the goal"
+        let direct_drop = self.status == STUCK_LEDGE
             || (self.stepping_into_cover()
                 && self.goal.is_some_and(|g| {
                     g[1] < eye[1] - 2.2 && (g[0] - eye[0]).hypot(g[2] - eye[2]) <= 2.2
                 }))
-            || (self.status == "Descending onto the checked landing"
+            || (self.status == CHECKED_LANDING
                 && self.goal.is_some_and(|g| {
                     g[1] < eye[1] - 3.0 && (g[0] - eye[0]).hypot(g[2] - eye[2]) <= 2.2
                 }));
