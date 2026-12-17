@@ -182,6 +182,10 @@ pub struct Gear {
     /// nest: relocation must not re-engage (and re-report) every time
     /// the bot wanders back within range of its own doorstep.
     death_nest_reached: bool,
+    /// A walk out of the nest has started. Arming by day waits until it
+    /// ends: dropping it each time the mob went out of sight sent the
+    /// player back to a tree inside the nest every few seconds.
+    death_nest_leaving: bool,
     /// Current relocation leg: a fixed waypoint toward safer ground.
     /// Recomputing it from the bot's feet every tick kept it a full
     /// leg ahead forever, and each shift cleared the walking route.
@@ -807,8 +811,10 @@ impl Gear {
             // later trip safer. Relocation then waits for an actual
             // threat, real damage, or darkness and storms.
             let enough = if count(player, sword) == 0 { 0.35 } else { 0.8 };
-            let arm_first =
-                !prefer_refuge && !escaping && self.health_fraction.is_none_or(|h| h > enough);
+            let arm_first = !prefer_refuge
+                && !escaping
+                && !self.death_nest_leaving
+                && self.health_fraction.is_none_or(|h| h > enough);
             if nest_distance <= 48.
                 && (!arm_first || brain_relocate)
                 && !relocation_stalled
@@ -822,12 +828,17 @@ impl Gear {
                     // A mob within reach picks the way out; its retreat
                     // already leads away from this area.
                     self.goal = retreat_goal.or(Some(goal));
+                    self.death_nest_leaving = true;
                     self.pursue(Objective::Escape, "Leaving the death nest for safer ground");
                     self.note("Leaving the death nest for safer ground");
                     return;
                 }
                 self.death_nest_reached = true;
+                self.death_nest_leaving = false;
                 self.death_nest_goal = None;
+            }
+            if relocation_stalled {
+                self.death_nest_leaving = false;
             }
         }
         // Reconcile completed crafts before a higher-priority job can keep bypassing them.

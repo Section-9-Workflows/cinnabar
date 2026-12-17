@@ -172,6 +172,7 @@ impl Gear {
                 // A genuinely new nest re-arms the breakout; the same
                 // centre re-derived each cycle must not.
                 self.death_nest_reached = false;
+                self.death_nest_leaving = false;
                 self.death_nest_goal = None;
             }
             self.death_nest = Some(center);
@@ -180,6 +181,7 @@ impl Gear {
             // no longer marked, so normal work may use it again.
             self.death_nest = None;
             self.death_nest_reached = false;
+            self.death_nest_leaving = false;
             self.death_nest_goal = None;
         }
     }
