@@ -677,11 +677,13 @@ impl Gear {
             .map(|(id, _)| id.clone())
             .filter(|id| !(self.wood_first && id == "return_home"))
             // A trip to an old exit replaced the walk to the nearest tree and
-            // was resumed between retreats until it killed the player. With no
-            // weapon by day it is only for a player getting nowhere.
+            // was resumed between retreats until it killed the player. By day,
+            // until the starter kit is made, it is only for a player getting
+            // nowhere.
             .filter(|id| {
                 id != "relocate"
-                    || !self.wood_first
+                    || self.dark
+                    || self.campaign.kit_done >= 4
                     || (!escaping && self.progress_age(now) > 120)
             });
         match brain.as_deref() {
