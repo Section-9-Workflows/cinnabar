@@ -1078,6 +1078,41 @@ impl Gear {
         true
     }
 
+    /// Give up a dig-in whose shaft stays flooded. Floating, the player cannot
+    /// hold one block in view long enough to dig on, and the dig-in keeps the
+    /// way out of water from running.
+    pub(in super::super) fn leave_flooded_shaft(
+        &mut self,
+        in_water: bool,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.hide.is_none() {
+            self.hide_flooded = None;
+            return;
+        }
+        let since = match self.hide_flooded {
+            // Bobbing clear of the surface is still the same flood.
+            Some((since, last)) if now.saturating_sub(last) <= Duration::from_secs(2) => since,
+            _ if in_water => now,
+            _ => {
+                self.hide_flooded = None;
+                return;
+            }
+        };
+        if in_water {
+            self.hide_flooded = Some((since, now));
+        }
+        if now.saturating_sub(since) >= Duration::from_secs(8) {
+            self.hide = None;
+            self.hide_flooded = None;
+            self.hide_retry_at = now + Duration::from_secs(30);
+            self.events.push(
+                serde_json::json!({"kind":"hide_ended", "reason":"flooded", "position":feet}),
+            );
+        }
+    }
+
     /// When wedged underwater under a cave ceiling for >= 15 s with no bank,
     /// mine directly through the overhead ceiling or side wall to create an air
     /// pocket and escape instead of floating in place indefinitely.

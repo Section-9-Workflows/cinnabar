@@ -63,6 +63,8 @@ pub struct Gear {
     hide_retry_at: Duration,
     /// Wall block being mined to get out of water. Kept until it breaks.
     water_cell: Option<[i32; 3]>,
+    /// When a dig-in shaft went under water, and when it last was.
+    hide_flooded: Option<(Duration, Duration)>,
     /// Stuck-pocket breakout memory: the cell it is trying to leave,
     /// the heading currently being attempted, headings that already
     /// failed from this cell, and when the current attempt began.
@@ -533,12 +535,12 @@ impl Gear {
             self.note("Waiting for respawn before gathering");
             return;
         }
+        self.leave_flooded_shaft(in_water, feet, now);
         // While hidden in a dug shaft or burrow, brief water contacts in
         // the tunnel must not hijack the tick: the old swim branch flipped
         // the objective every two seconds, cleared the route each time,
         // and left the bot waddling through puddles instead of digging.
-        // The stuck-pocket and bend machinery still mine their way out of
-        // a flooded cell, so the surface swim path is only for open water.
+        // A shaft that stays flooded is given up above.
         if in_water && self.hide.is_none() {
             self.water_until = now + Duration::from_secs(2);
             if !self.was_in_water && self.tree.is_some() {
