@@ -2,16 +2,14 @@
 use super::movement::RespawnPhase;
 use std::time::Duration;
 
-/// Combined local-player life and spawn-hold state across server health,
-/// death controls, and movement hold phases.
+/// Combined local-player life and spawn state across server health,
+/// death controls, and movement spawn phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifeState {
     Alive,
-    JoinHold,
     JoinCompleting,
     Dead,
     RespawnSearch,
-    RespawnHold,
     RespawnCompleting,
     Unknown,
 }
@@ -20,11 +18,9 @@ impl LifeState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Alive => "alive",
-            Self::JoinHold => "join_hold",
             Self::JoinCompleting => "join_completing",
             Self::Dead => "dead",
             Self::RespawnSearch => "respawn_search",
-            Self::RespawnHold => "respawn_hold",
             Self::RespawnCompleting => "respawn_completing",
             Self::Unknown => "unknown",
         }
@@ -37,9 +33,7 @@ pub enum RespawnState {
     None,
     Requested,
     Searching,
-    JoinHolding,
     JoinCompleting,
-    Holding,
     Completing,
 }
 
@@ -49,16 +43,14 @@ impl RespawnState {
             Self::None => "none",
             Self::Requested => "requested",
             Self::Searching => "searching",
-            Self::JoinHolding => "join_holding",
             Self::JoinCompleting => "join_completing",
-            Self::Holding => "holding",
             Self::Completing => "completing",
         }
     }
 }
 
 /// Point-in-time local life and spawn/respawn state derived from authoritative
-/// UI health/readiness, death-request state, and movement hold phases.
+/// UI health/readiness, death-request state, and movement spawn phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalLifeSnapshot {
     pub server_alive: Option<bool>,
@@ -68,8 +60,8 @@ pub struct LocalLifeSnapshot {
 }
 
 impl LocalLifeSnapshot {
-    /// Derives combined life and hold state while keeping ordinary living join
-    /// holds distinct from post-death respawn holds.
+    /// Derives combined life and spawn state while keeping ordinary living
+    /// joins distinct from respawns after a death.
     pub fn from_state(
         ui: &client_ui::ui_runtime::UiRuntime,
         life: &Life,
@@ -78,7 +70,6 @@ impl LocalLifeSnapshot {
         let server_alive = ui.local_player_alive();
         let respawn_ready = ui.local_player_respawn_ready();
         let (life_state, respawn_state) = match movement_respawn {
-            RespawnPhase::RespawnHolding => (LifeState::RespawnHold, RespawnState::Holding),
             RespawnPhase::RespawnCompleting => {
                 (LifeState::RespawnCompleting, RespawnState::Completing)
             }
@@ -91,13 +82,6 @@ impl LocalLifeSnapshot {
                 (LifeState::Dead, respawn_state)
             }
             RespawnPhase::Searching => (LifeState::RespawnSearch, RespawnState::Searching),
-            RespawnPhase::JoinHolding => {
-                if server_alive == Some(false) {
-                    (LifeState::RespawnHold, RespawnState::Holding)
-                } else {
-                    (LifeState::JoinHold, RespawnState::JoinHolding)
-                }
-            }
             RespawnPhase::JoinCompleting => {
                 if server_alive == Some(false) {
                     (LifeState::RespawnCompleting, RespawnState::Completing)
@@ -128,28 +112,26 @@ impl LocalLifeSnapshot {
     }
 
     /// True only when server health is known positive and no local death,
-    /// join hold, or respawn phase prevents action.
+    /// join, or respawn phase prevents action.
     pub const fn is_alive_playable(self) -> bool {
         matches!(self.life_state, LifeState::Alive)
     }
 
     /// Actionable observation `alive` value: `Some(true)` while playable,
-    /// `Some(false)` while dead or held (cannot act), and `None` when health
-    /// is unknown and no hold is active.
+    /// `Some(false)` while dead or spawning (cannot act), and `None` when health
+    /// is unknown and no spawn is in progress.
     pub const fn observed_alive(self) -> Option<bool> {
         match self.life_state {
             LifeState::Alive => Some(true),
             LifeState::Unknown => None,
-            LifeState::JoinHold
-            | LifeState::JoinCompleting
+            LifeState::JoinCompleting
             | LifeState::Dead
             | LifeState::RespawnSearch
-            | LifeState::RespawnHold
             | LifeState::RespawnCompleting => Some(false),
         }
     }
 
-    /// HUD banner for non-playable states, keeping living join holds separate
+    /// HUD banner for non-playable states, keeping living joins separate
     /// from death messages.
     pub fn status_banner(
         self,
@@ -158,11 +140,9 @@ impl LocalLifeSnapshot {
     ) -> Option<String> {
         match self.life_state {
             LifeState::Alive | LifeState::Unknown => None,
-            LifeState::JoinHold => Some("SPAWN HOLD: Waiting for safe spawn".into()),
             LifeState::JoinCompleting => Some("SPAWN HOLD: Completing server spawn".into()),
             LifeState::Dead
             | LifeState::RespawnSearch
-            | LifeState::RespawnHold
             | LifeState::RespawnCompleting => Some(life.status(ui, self.respawn_state)),
         }
     }
@@ -251,11 +231,10 @@ impl Life {
             "Hardcore: respawn unavailable"
         } else {
             match respawn_state {
-                RespawnState::Holding => "Holding respawn until safe",
                 RespawnState::Completing => "Completing server respawn",
                 RespawnState::Searching => "Searching for spawn point",
                 RespawnState::Requested => "Waiting for server respawn",
-                RespawnState::None | RespawnState::JoinHolding | RespawnState::JoinCompleting => {
+                RespawnState::None | RespawnState::JoinCompleting => {
                     "Respawning automatically | R respawn now"
                 }
             }
