@@ -241,6 +241,7 @@ impl Observer {
         attack_reach: f32,
         retaliation_target: Option<u64>,
         desperate: bool,
+        death_nest: Option<[f32; 3]>,
     ) {
         if self.dimension != Some(stream.current_dimension()) {
             self.dimension = Some(stream.current_dimension());
@@ -264,7 +265,8 @@ impl Observer {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        let response = self.survival.update(
+        self.survival.avoid = death_nest;
+        let mut response = self.survival.update(
             stream,
             &world,
             feet,
@@ -294,6 +296,10 @@ impl Observer {
         if self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed) {
             self.navigation.clear_route();
             self.waypoint = None;
+        }
+        if let Some(retreat) = response.as_mut().filter(|r| !r.path.is_empty()) {
+            let steps = std::mem::take(&mut retreat.path);
+            self.navigation.follow(steps, retreat.goal);
         }
         self.escaping = response.is_some();
         self.ranged_pressure = response.as_ref().is_some_and(|r| r.ranged);

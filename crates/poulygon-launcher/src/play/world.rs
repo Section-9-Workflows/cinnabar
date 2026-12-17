@@ -365,6 +365,7 @@ pub fn run(
                         ) as f32,
                         retaliation_target,
                         game.gear.hidden(),
+                        game.gear.unsafe_area(),
                     );
                 }
                 game.gear.update(

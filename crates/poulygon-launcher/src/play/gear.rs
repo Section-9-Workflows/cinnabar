@@ -327,6 +327,11 @@ impl Gear {
         close(player);
         self.note(message);
     }
+    /// Centre of an area of repeated deaths the player has not yet left.
+    pub fn unsafe_area(&self) -> Option<[f32; 3]> {
+        self.death_nest.filter(|_| !self.death_nest_reached)
+    }
+
     /// Final relocation goal for a marked nest: safer ground,
     /// left radially first, travelled in fixed reachable legs.
     fn nest_goal(&mut self, nest: [f32; 3], feet: [f32; 3], nest_distance: f32) -> [f32; 3] {
@@ -396,10 +401,15 @@ impl Gear {
         // never completes a search and the bot shuffles at
         // the rim on partial routes. A fixed waypoint a leg
         // away completes, then the next leg is chosen.
+        // Hold it while it still leads outward: the outward heading flips
+        // when the player crosses the centre, and turning back there ran
+        // it through the same mobs again.
         let leg = self.death_nest_goal.filter(|waypoint| {
+            let outward = (waypoint[0] - nest[0]).hypot(waypoint[2] - nest[2]) > nest_distance;
             (feet[0] - waypoint[0]).hypot(feet[2] - waypoint[2]) > 6.
-                && (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
-                    < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.
+                && (outward
+                    || (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
+                        < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.)
         });
         let goal = match leg {
             Some(waypoint) => waypoint,
@@ -728,6 +738,11 @@ impl Gear {
             let relocation_stalled = self
                 .still
                 .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(20));
+            if relocation_stalled || escaping {
+                // Blocked, or a mob is choosing the way: start the next leg
+                // from wherever that ends.
+                self.death_nest_goal = None;
+            }
             // In daylight at full health the nest is survivable long
             // enough to arm: undead burn, and a sword makes every
             // later trip safer. Relocation then waits for an actual
@@ -744,7 +759,9 @@ impl Gear {
             {
                 let goal = self.nest_goal(nest, feet, nest_distance);
                 if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 10. {
-                    self.goal = Some(goal);
+                    // A mob within reach picks the way out; its retreat
+                    // already leads away from this area.
+                    self.goal = retreat_goal.or(Some(goal));
                     self.pursue(Objective::Escape, "Leaving the death nest for safer ground");
                     self.note("Leaving the death nest for safer ground");
                     return;

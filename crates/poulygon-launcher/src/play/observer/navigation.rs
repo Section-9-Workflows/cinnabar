@@ -537,6 +537,13 @@ impl Navigator {
         self.retry_at = Duration::ZERO;
         self.no_route = false;
     }
+    /// Walk steps that were already checked one by one, without planning.
+    pub fn follow(&mut self, steps: Vec<[f32; 3]>, goal: [f32; 3]) {
+        self.clear_route();
+        self.route_breaks = steps.iter().map(|_| Vec::new()).collect();
+        self.route = steps.into();
+        self.destination = Some(goal);
+    }
     pub fn avoid_shore(&mut self, shore: [f32; 3], until: Duration) {
         self.avoid_shores.push((shore, until));
     }

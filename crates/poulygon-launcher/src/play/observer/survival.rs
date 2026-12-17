@@ -18,6 +18,10 @@ pub struct Survival {
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
+    /// The current goal is only a heading, not a checked landing.
+    unchecked: bool,
+    /// Area of repeated deaths; retreats lead out of it.
+    pub avoid: Option<[f32; 3]>,
     engage_target: Option<u64>,
     engage_anchor: [f32; 3],
     engage_since: Duration,
@@ -29,7 +33,13 @@ pub struct Response {
     pub engage: Option<u64>,
     /// The driving threat shoots, so the flee path should serpentine.
     pub ranged: bool,
+    /// Checked steps to walk at once. Planning the same way again left the
+    /// player standing beside the mob for seconds. Empty when there are none.
+    pub path: Vec<[f32; 3]>,
 }
+
+/// Longest the checked-exit search may take. It runs once per commitment.
+const RETREAT_BUDGET: Duration = Duration::from_millis(5);
 
 /// Neutral mobs and custom actors require additional evidence before retaliation is safe.
 pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
@@ -107,13 +117,16 @@ fn exposed(
     })
 }
 
-/// Prefer a checked local exit before committing the navigator to a distant heading.
+/// Prefer a checked local exit before committing the navigator to a distant
+/// heading. Returns the destination and the steps there, or no steps when
+/// nothing walkable leads away.
 fn retreat(
     stream: &chunk_pipeline::WorldStream,
     world: &sim::PaletteWorld<'_>,
     feet: [f32; 3],
     actor: &client_world::ActorSnapshot,
-) -> [f32; 3] {
+    avoid: Option<[f32; 3]>,
+) -> ([f32; 3], Vec<[f32; 3]>) {
     let away = [feet[0] - actor.position[0], feet[2] - actor.position[2]];
     let length = away[0].hypot(away[1]);
     let direction = if length > 0.1 {
@@ -149,7 +162,11 @@ fn retreat(
     let initial_safety = safety(feet);
     let mut best = None;
     let mut seen = std::collections::HashSet::new();
-    let mut queue = std::collections::VecDeque::from([(feet, 0_u8, true)]);
+    // Every landing reached, with the one before it.
+    let mut trail: Vec<([f32; 3], usize)> = vec![(feet, 0)];
+    let mut queue = std::collections::VecDeque::from([(0_usize, 0_u8, true)]);
+    let nest_gap =
+        |point: [f32; 3]| avoid.map_or(0., |nest| (point[0] - nest[0]).hypot(point[2] - nest[2]));
     let key = |p: [f32; 3]| {
         [
             p[0].floor() as i32,
@@ -158,7 +175,8 @@ fn retreat(
         ]
     };
     seen.insert(key(feet));
-    while let Some((point, steps, reversible)) = queue.pop_front() {
+    while let Some((index, steps, reversible)) = queue.pop_front() {
+        let point = trail[index].0;
         let neighbors = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|(x, z)| {
             (
                 (x, z),
@@ -216,6 +234,7 @@ fn retreat(
                     });
                     let score = clearance - initial_safety
                         + f32::from(steps) * 0.85
+                        + (nest_gap(point) - nest_gap(feet)) * 0.6
                         + sky_bias
                         + climb_bonus
                         - cave_penalty
@@ -223,13 +242,13 @@ fn retreat(
                         - if cliff_edge { 14. } else { 0. }
                         - if reversible { 0. } else { 12. };
                     if best.is_none_or(|(_, previous)| score > previous) {
-                        best = Some((point, score));
+                        best = Some((index, score));
                     }
                 }
             }
         }
-        if steps >= 12 || seen.len() >= 256 || clock.elapsed() >= Duration::from_millis(2) {
-            if clock.elapsed() >= Duration::from_millis(2) {
+        if steps >= 12 || seen.len() >= 256 || clock.elapsed() >= RETREAT_BUDGET {
+            if clock.elapsed() >= RETREAT_BUDGET {
                 break;
             }
             continue;
@@ -246,24 +265,33 @@ fn retreat(
                 continue;
             }
             if seen.insert(key(next)) {
+                trail.push((next, index));
                 queue.push_back((
-                    next,
+                    trail.len() - 1,
                     steps + 1,
                     reversible && super::navigation::passage(world, next, point).is_some(),
                 ));
             }
         }
     }
-    if let Some((point, _)) = best {
+    if let Some((mut index, _)) = best {
         // Replan from this checked landing instead of projecting beyond verified terrain.
-        point
+        let goal = trail[index].0;
+        let mut path = Vec::new();
+        while index != 0 {
+            path.push(trail[index].0);
+            index = trail[index].1;
+        }
+        path.reverse();
+        (goal, path)
     } else {
         // No walkable exit: terrain recovery can cut along this heading.
-        [
+        let heading = [
             feet[0] + direction[0] * super::navigation::RADIUS as f32,
             feet[1],
             feet[2] + direction[1] * super::navigation::RADIUS as f32,
-        ]
+        ];
+        (heading, Vec::new())
     }
 }
 
@@ -470,6 +498,7 @@ impl Survival {
                                 changed: false,
                                 engage: Some(id),
                                 ranged: false,
+                                path: Vec::new(),
                             });
                         }
                     }
@@ -492,6 +521,7 @@ impl Survival {
                         changed: reached,
                         engage: None,
                         ranged: false,
+                        path: Vec::new(),
                     });
                 }
                 tracing::info!(separation, "Observer completed sustained retreat");
@@ -611,6 +641,7 @@ impl Survival {
                 changed,
                 engage: self.threat,
                 ranged: ranged(actor),
+                path: Vec::new(),
             });
         }
         // Pocket break: a lone melee mob camping the only exit at arm's
@@ -693,19 +724,30 @@ impl Survival {
         // Hold one retreat commitment until it is reached: rebuilding the
         // goal every two seconds cleared the route each time, so the bot
         // shuffled in place within the mob's reach instead of sprinting
-        // the full leg away. A new leg is chosen on arrival, or after
-        // eight seconds without progress toward the current one.
+        // the full leg away. A new leg is chosen on arrival, after four
+        // seconds standing still, or after eight without getting nearer.
         let goal_reached = self
             .goal
             .is_some_and(|g| (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 3.);
         let recompute = self.engaging
             || self.retreat_origin.is_none()
             || goal_reached
-            || ((!useful_goal || stalled)
-                && now.saturating_sub(self.goal_at) >= Duration::from_secs(8));
+            || (stalled && now.saturating_sub(self.goal_at) >= Duration::from_secs(4))
+            || (!useful_goal && now.saturating_sub(self.goal_at) >= Duration::from_secs(8));
         let mut changed = self.engaging || self.retreat_origin.is_none();
-        if recompute {
-            let mut next_goal = retreat(stream, world, feet, actor);
+        let mut path = Vec::new();
+        // A heading chosen in mid-fall or against a wall is only a guess: look
+        // again shortly, and switch only once there is something to walk on.
+        let mut found = (recompute
+            || (self.unchecked && now.saturating_sub(self.goal_at) >= Duration::from_millis(500)))
+        .then(|| retreat(stream, world, feet, actor, self.avoid));
+        if !recompute && found.as_ref().is_some_and(|(_, steps)| steps.is_empty()) {
+            self.goal_at = now;
+            found = None;
+        }
+        if let Some((mut next_goal, steps)) = found {
+            self.unchecked = steps.is_empty();
+            path = steps;
             // A checked exit only a step or two away is reached at once
             // and replaced, so the bot shuffles within strike range.
             // Stretch a too-close goal into a full leg directly away
@@ -722,10 +764,11 @@ impl Survival {
                     ];
                 }
             }
-            let moved = self.goal.is_none_or(|old| {
-                (old[0] - next_goal[0]).hypot(old[2] - next_goal[2]) > 0.5
-                    || (old[1] - next_goal[1]).abs() > 0.5
-            });
+            let moved = !path.is_empty()
+                || self.goal.is_none_or(|old| {
+                    (old[0] - next_goal[0]).hypot(old[2] - next_goal[2]) > 0.5
+                        || (old[1] - next_goal[1]).abs() > 0.5
+                });
             self.goal = Some(next_goal);
             self.goal_at = now;
             self.retreat_origin.get_or_insert(feet);
@@ -734,7 +777,7 @@ impl Survival {
                 changed = true;
                 self.progress = Some((feet, now));
                 tracing::info!(actor = actor.runtime_id, kind = ?actor.kind, distance, armed,
-                    goal = ?self.goal, ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
+                    goal = ?self.goal, steps = path.len(), ranged = ranged(actor), stalled, "Observer committing to sustained retreat");
             }
         }
         self.engaging = false;
@@ -744,6 +787,7 @@ impl Survival {
             changed,
             engage: None,
             ranged: ranged(actor),
+            path,
         })
     }
 }
