@@ -3,15 +3,20 @@ use std::time::Duration;
 
 /// How long one spot may be held without progress.
 const PATIENCE: Duration = Duration::from_secs(150);
-/// Leaving this radius counts as progress.
+/// Getting this far from everywhere already held counts as progress. Pacing
+/// back and forth over the same ground does not.
 const HELD_RADIUS: f32 = 3.;
 /// A second stall this close and this soon needs a stronger way out.
 const REPEAT_RADIUS: f32 = 8.;
 const REPEAT_WINDOW: Duration = Duration::from_secs(600);
 
+/// Enough spots for a path far longer than one can pace within the patience.
+const MAX_SPOTS: usize = 64;
+
 #[derive(Default)]
 pub struct Stall {
-    held: Option<([f32; 3], Duration)>,
+    spots: Vec<[f32; 3]>,
+    since: Duration,
     health: Option<f32>,
     last: Option<([f32; 3], Duration)>,
 }
@@ -40,18 +45,25 @@ impl Stall {
     ) -> Option<Held> {
         let healed = matches!((self.health, health), (Some(was), Some(is)) if is > was);
         self.health = health;
-        let since = match self.held {
-            Some((spot, since))
-                if !progress && !waiting && !healed && apart(spot, feet) <= HELD_RADIUS =>
-            {
-                since
+        if progress || waiting || healed || self.spots.is_empty() {
+            self.spots.clear();
+            self.spots.push(feet);
+            self.since = now;
+            return None;
+        }
+        if self
+            .spots
+            .iter()
+            .all(|&spot| apart(spot, feet) > HELD_RADIUS)
+        {
+            if self.spots.len() == MAX_SPOTS {
+                self.spots.remove(0);
             }
-            _ => {
-                self.held = Some((feet, now));
-                return None;
-            }
-        };
-        let seconds = now.saturating_sub(since);
+            self.spots.push(feet);
+            self.since = now;
+            return None;
+        }
+        let seconds = now.saturating_sub(self.since);
         if seconds < PATIENCE {
             return None;
         }
@@ -59,7 +71,9 @@ impl Stall {
             apart(spot, feet) <= REPEAT_RADIUS && now.saturating_sub(at) <= REPEAT_WINDOW
         });
         self.last = Some((feet, now));
-        self.held = Some((feet, now));
+        self.spots.clear();
+        self.spots.push(feet);
+        self.since = now;
         Some(Held {
             seconds: seconds.as_secs(),
             again,
