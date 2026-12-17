@@ -527,6 +527,8 @@ pub fn run(
                         game.movement.feet().unwrap_or(game.position),
                     );
                 }
+                game.observer
+                    .protect_refuge(game.gear.refuge_shell(game.stream.current_dimension()));
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,

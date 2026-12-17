@@ -10,9 +10,15 @@ impl Gear {
         if !self.enabled || self.eating {
             return;
         }
-        let Some(goal) = self.goal else {
+        let Some(mut goal) = self.goal else {
             return;
         };
+        if self.mine.is_none() && self.use_block.is_none() {
+            if let Some(step) = self.doorstep_first(feet, goal) {
+                goal = step;
+                self.goal = Some(step);
+            }
+        }
         let mut doors: Vec<_> = self
             .camp
             .owned

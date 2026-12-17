@@ -482,6 +482,9 @@ pub struct Navigator {
     /// Terrain may be mined through when the caller has judged digging
     /// safe (no nearby threat, no refuge emergency in progress).
     pub allow_dig: bool,
+    /// Sorted cells of the bot's own refuge and its walls. No route cuts
+    /// them; the door is the way in and out.
+    pub own_refuge: Vec<Cell>,
     pub destination: Option<[f32; 3]>,
     pub pending_crossing: Option<super::swim::WaterCrossing>,
     pub no_route: bool,
@@ -901,6 +904,11 @@ impl Navigator {
                         &mut search.dig_fail,
                         &mut search.support_samples,
                     )
+                    .filter(|(_, breaks)| {
+                        !breaks
+                            .iter()
+                            .any(|b| self.own_refuge.binary_search(b).is_ok())
+                    })
                     .map(|(next, breaks)| (next, breaks, next[1] > point[1] + 0.55));
                 }
                 let Some((next, breaks, jump)) = candidate else {

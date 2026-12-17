@@ -159,6 +159,15 @@ impl Observer {
         self.stalled = Duration::ZERO;
     }
 
+    /// Set the sorted cells of the bot's own refuge that no route may cut.
+    pub fn protect_refuge(&mut self, cells: Vec<[i32; 3]>) {
+        if self.navigation.own_refuge != cells {
+            self.navigation.own_refuge = cells;
+            self.navigation.clear_route();
+            self.waypoint = None;
+        }
+    }
+
     pub fn set_work_goal(
         &mut self,
         working: bool,

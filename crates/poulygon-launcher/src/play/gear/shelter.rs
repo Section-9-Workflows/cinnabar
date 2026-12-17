@@ -72,6 +72,32 @@ impl Shelter {
             && approach[1] as f32 - feet[1] > 1.6
     }
 
+    /// Doorway, entry and planned room cells: the space the shell encloses.
+    fn interior(&self) -> impl Iterator<Item = [i32; 3]> + '_ {
+        (0..ROOM_DEPTH)
+            .flat_map(|depth| (0..2).map(move |height| (depth, height)))
+            .map(move |(depth, height)| self.cell(depth, height, 0))
+            .chain(self.cavity.iter().copied())
+    }
+
+    /// Cells a travel route must not cut: the interior and the blocks around
+    /// it. The doorstep outside the mouth stays free.
+    fn shell_cells(&self) -> Vec<[i32; 3]> {
+        let mut cells: Vec<_> = self
+            .interior()
+            .flat_map(|p| {
+                (-1..=1).flat_map(move |x| {
+                    (-1..=1)
+                        .flat_map(move |y| (-1..=1).map(move |z| [p[0] + x, p[1] + y, p[2] + z]))
+                })
+            })
+            .filter(|p| self.local_coords(*p).0 >= 0)
+            .collect();
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    }
+
     /// True when the player is physically inside the shelter vestibule or planned interior cavity.
     pub(super) fn contains(&self, feet: [f32; 3]) -> bool {
         let center = self.center();
@@ -464,6 +490,41 @@ impl Gear {
         }
     }
 
+    /// Cells of the remembered refuge that route digging must leave alone.
+    pub fn refuge_shell(&self, dimension: i32) -> Vec<[i32; 3]> {
+        self.shelter
+            .as_ref()
+            .filter(|site| site.dimension == dimension)
+            .map(Shelter::shell_cells)
+            .unwrap_or_default()
+    }
+
+    /// Where to walk first from inside the refuge toward a goal outside it:
+    /// the doorstep. Aiming at the goal itself missed the door unless the
+    /// door happened to lie on the straight line.
+    pub(super) fn doorstep_first(&self, feet: [f32; 3], goal: [f32; 3]) -> Option<[f32; 3]> {
+        let site = self.shelter.as_ref()?;
+        let within = |p: [f32; 3]| {
+            let cell = p.map(|v| v.floor() as i32);
+            site.interior().any(|q| q == cell)
+        };
+        let beside = |p: [f32; 3]| {
+            let cell = p.map(|v| v.floor() as i32);
+            site.shell_cells().binary_search(&cell).is_ok()
+        };
+        if !within(feet) || beside(goal) {
+            return None;
+        }
+        let step = site.cell(-1, 0, 0);
+        // The walker stops 0.7 blocks short; aim past the middle so that
+        // stopping there is already outside the doorway.
+        Some([
+            step[0] as f32 + 0.5 - 0.4 * site.inward[0] as f32,
+            step[1] as f32,
+            step[2] as f32 + 0.5 - 0.4 * site.inward[1] as f32,
+        ])
+    }
+
     /// Standing in the cleared room of an intact own refuge, with or without
     /// its door. The mouth is the way out, never a cut through the shell.
     pub(super) fn in_own_refuge(
@@ -812,7 +873,8 @@ impl Gear {
                         site.mouth[1] as f32,
                         site.mouth[2] as f32 + 0.5,
                     ];
-                    let in_doorway = (feet[0] - mouth_point[0]).hypot(feet[2] - mouth_point[2]) < 0.9;
+                    let in_doorway =
+                        (feet[0] - mouth_point[0]).hypot(feet[2] - mouth_point[2]) < 0.9;
                     if !in_doorway {
                         self.goal = Some(mouth_point);
                         self.note("Stepping through the open shelter doorway");
