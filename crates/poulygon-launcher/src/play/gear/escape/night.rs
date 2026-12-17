@@ -10,6 +10,9 @@ use std::time::Duration;
 /// How far to look for soft ground, and how long to spend walking to it.
 const REACH: i32 = 10;
 const WALK_LIMIT: Duration = Duration::from_secs(10);
+/// A refuge within this many blocks is worth running to unarmed in the dark.
+/// Runs of 36 blocks from the respawn point ended in death within half a minute.
+const DASH_HOME: f32 = 14.;
 /// Daylight dig-ins this close and this recent count as one spot.
 const DAY_RADIUS: f32 = 16.;
 const DAY_MEMORY: Duration = Duration::from_secs(300);
@@ -28,7 +31,11 @@ impl Gear {
             && count(player, sword) == 0
             && !self.in_closed_refuge
             && !self.ready_to_craft_weapon(player)
-            && !(self.refuge_near(feet) && self.can_secure_refuge(stream, collisions, player))
+            && !(self.shelter.as_ref().is_some_and(|site| {
+                let center = site.center();
+                (feet[0] - center[0]).hypot(feet[2] - center[2]) <= DASH_HOME
+                    && (feet[1] - center[1]).abs() <= DASH_HOME
+            }) && self.can_secure_refuge(stream, collisions, player))
     }
 
     /// Dig in where the player stands, or walk to the nearest soft ground and
