@@ -27,8 +27,11 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// Night, or a thunderstorm. A thunderstorm needs rain: a thunder level
+    /// with no rain brings no lightning, darkening or extra spawning, and
+    /// counting it kept the player shut in its refuge all day.
     pub fn prefer_refuge(&self, dimension: i32) -> bool {
-        self.is_night(dimension) || (dimension == 0 && self.thunder > 0.5)
+        self.is_night(dimension) || (dimension == 0 && self.thunder > 0.5 && self.rain > 0.0)
     }
     /// The last two minutes of daylight: too short for a trip from cover.
     pub fn dusk_near(&self, dimension: i32) -> bool {
