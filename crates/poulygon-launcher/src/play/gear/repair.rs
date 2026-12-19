@@ -41,6 +41,10 @@ const FILL_PRIORITY: &[&str] = &[
     "minecraft:gravel",
 ];
 
+/// Horizontal distance from a fill cell inside which a cell that takes no
+/// block for ten seconds is skipped.
+const SKIP_RANGE: f32 = 8.0;
+
 fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
         .filter(|(_, _, count)| *count > 0)
@@ -189,20 +193,22 @@ impl Gear {
             (feet[0] - (target[0] as f32 + 0.5)).hypot(feet[2] - (target[2] as f32 + 0.5));
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
-        if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
-            // The skip clock runs only while in reach; walking there is
-            // bounded by the job timeout instead.
+        // The skip clock runs only near the cell; walking there from afar
+        // is bounded by the job timeout instead.
+        if horizontal > SKIP_RANGE {
             job.target_since = now;
-            self.note("Stepping into position to repair the excavation");
-            self.repair = Some(job);
-            return true;
         }
         if now.saturating_sub(job.target_since) > Duration::from_secs(10) {
-            // In reach but no placement lands (no face below); skip the
-            // cell rather than stall the whole repair.
+            // Near the cell but no placement lands (no stance reached, no
+            // face below); skip the cell rather than stall the whole repair.
             job.cells.retain(|c| *c != target);
             job.skipped += 1;
             job.target = None;
+            self.repair = Some(job);
+            return true;
+        }
+        if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
+            self.note("Stepping into position to repair the excavation");
             self.repair = Some(job);
             return true;
         }
