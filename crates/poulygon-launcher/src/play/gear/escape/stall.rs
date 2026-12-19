@@ -28,16 +28,35 @@ pub(in super::super) enum LedgeRefusal {
     Hostile { identifier: String, distance: f32 },
 }
 
+/// Ranked failure from one landing search: check stage, tie-break (nearest
+/// hostile for the hostile stage), and the reason to report.
+type RefusalRecord = (u8, f32, LedgeRefusal);
+
+fn record_refusal(slot: &mut Option<RefusalRecord>, stage: u8, tie: f32, reason: LedgeRefusal) {
+    let better = slot.as_ref().is_none_or(|(best_stage, best_tie, _)| {
+        stage > *best_stage || (stage == *best_stage && tie < *best_tie)
+    });
+    if better {
+        *slot = Some((stage, tie, reason));
+    }
+}
+
 impl LedgeRefusal {
-    pub(in super::super) fn label(&self) -> String {
+    pub(in super::super) fn label(&self) -> &'static str {
         match self {
-            Self::Dark => "dark".into(),
-            Self::Health => "health".into(),
-            Self::NoLanding => "no_landing".into(),
-            Self::Passage => "passage".into(),
-            Self::Hostile { identifier, distance } => {
-                format!("hostile:{identifier}:{distance:.1}")
-            }
+            Self::Dark => "dark",
+            Self::Health => "health",
+            Self::NoLanding => "no_landing",
+            Self::Passage => "passage",
+            Self::Hostile { .. } => "hostile",
+        }
+    }
+
+    /// Identity for change detection, without the mob's distance.
+    pub(in super::super) fn key(&self) -> String {
+        match self {
+            Self::Hostile { identifier, .. } => format!("hostile:{identifier}"),
+            other => other.label().to_owned(),
         }
     }
 }
@@ -134,7 +153,7 @@ impl Gear {
         self.recovery.abandon(now);
         if self.in_closed_refuge {
             self.cancel_recovery(now);
-        } else if !self.commit_ledge_exit(stream, collisions, feet, now, 0) && again {
+        } else if !self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None) && again {
             self.tunnel_out = Some(TunnelOut {
                 from: feet,
                 until: now + Duration::from_secs(60),
@@ -199,7 +218,7 @@ impl Gear {
         // A floating built ledge has no cuttable step: every side is open
         // air and walking sideways just paces the same cells. Try a verified
         // drop to known ground before the ordinary staircase search.
-        if self.commit_ledge_exit(stream, collisions, feet, now, 0) {
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None) {
             return true;
         }
         for turn in 0..HEADINGS.len() {
@@ -335,7 +354,7 @@ impl Gear {
         feet: [f32; 3],
         dark: bool,
         dusk_near: bool,
-        furthest: &mut Option<(f32, LedgeRefusal)>,
+        refusal: &mut Option<RefusalRecord>,
     ) -> Result<([f32; 3], [f32; 3]), LedgeRefusal> {
         if dark || dusk_near {
             return Err(LedgeRefusal::Dark);
@@ -370,10 +389,7 @@ impl Gear {
                 let Some(landing) =
                     crate::play::observer::navigation::standing_with_drop(&world, x, z, feet[1], max_drop)
                 else {
-                    let reach = (feet[0] - x).hypot(feet[2] - z);
-                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
-                        *furthest = Some((reach, LedgeRefusal::NoLanding));
-                    }
+                    record_refusal(refusal, 1, 0., LedgeRefusal::NoLanding);
                     continue;
                 };
                 if feet[1] - landing[1] < 4. {
@@ -386,10 +402,7 @@ impl Gear {
                     max_drop,
                 ) != Some(true)
                 {
-                    let reach = (feet[0] - landing[0]).hypot(feet[2] - landing[2]);
-                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
-                        *furthest = Some((reach, LedgeRefusal::Passage));
-                    }
+                    record_refusal(refusal, 2, 0., LedgeRefusal::Passage);
                     continue;
                 }
                 // A hostile at the landing would meet a wounded player on
@@ -401,21 +414,20 @@ impl Gear {
                         && (a.position[1] - ly).abs() < 6.
                 });
                 if let Some(a) = near {
-                    let reach = (feet[0] - lx).hypot(feet[2] - lz);
-                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
-                        let identifier = match &a.kind {
-                            protocol::ActorKind::Entity { identifier } => identifier.to_string(),
-                            _ => String::new(),
-                        };
-                        let distance = (a.position[0] - lx).hypot(a.position[2] - lz);
-                        *furthest = Some((
-                            reach,
-                            LedgeRefusal::Hostile {
-                                identifier,
-                                distance,
-                            },
-                        ));
-                    }
+                    let identifier = match &a.kind {
+                        protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+                        _ => String::new(),
+                    };
+                    let distance = (a.position[0] - lx).hypot(a.position[2] - lz);
+                    record_refusal(
+                        refusal,
+                        3,
+                        distance,
+                        LedgeRefusal::Hostile {
+                            identifier,
+                            distance,
+                        },
+                    );
                     continue;
                 }
                 // Walk to the landing's own column at the current height:
@@ -426,9 +438,9 @@ impl Gear {
                 return Ok((landing, edge));
             }
         }
-        Err(furthest
+        Err(refusal
             .take()
-            .map_or(LedgeRefusal::NoLanding, |(_, reason)| reason))
+            .map_or(LedgeRefusal::NoLanding, |(_, _, reason)| reason))
     }
 
     /// Commit to a ledge exit once. Emits exactly one event per committed
@@ -440,13 +452,13 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         retries: u8,
+        refusal: &mut Option<RefusalRecord>,
     ) -> bool {
         if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
             return false;
         }
-        let mut furthest = None;
         let Ok((landing, edge)) =
-            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, &mut furthest)
+            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, refusal)
         else {
             return false;
         };
@@ -492,22 +504,22 @@ impl Gear {
         if !self.on_floating_ledge(stream, collisions, feet) {
             return;
         }
-        if self.commit_ledge_exit(stream, collisions, feet, now, 0) {
+        let mut refusal = None;
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal) {
             return;
         }
-        let mut furthest = None;
-        let reason = self
-            .ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, &mut furthest)
-            .err()
-            .unwrap_or(LedgeRefusal::NoLanding);
+        let reason = refusal
+            .take()
+            .map_or(LedgeRefusal::NoLanding, |(_, _, reason)| reason);
+        let key = reason.key();
         let label = reason.label();
         if self
             .ledge_refusal
             .as_ref()
-            .is_none_or(|(last, count)| last != &label && *count < 3)
+            .is_none_or(|(last, count)| last != &key && *count < 3)
         {
             let count = self.ledge_refusal.as_ref().map_or(1, |(_, n)| n + 1);
-            self.ledge_refusal = Some((label.clone(), count));
+            self.ledge_refusal = Some((key, count));
             let mut event = serde_json::json!({
                 "kind": "ledge_exit_refused", "reason": label, "position": feet,
             });
@@ -549,7 +561,8 @@ impl Gear {
             let retries = exit.retries;
             self.ledge_exit = None;
             if retries == 0 {
-                self.commit_ledge_exit(stream, collisions, feet, now, 1);
+                let mut refusal = None;
+                self.commit_ledge_exit(stream, collisions, feet, now, 1, &mut refusal);
             } else {
                 self.ledge_exit_exhausted = Some(feet[1]);
             }
