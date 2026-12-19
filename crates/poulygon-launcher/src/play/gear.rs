@@ -155,6 +155,11 @@ pub struct Gear {
     pub use_face: Option<u8>,
     /// Since when the open roof over a plugged shaft is being closed.
     hide_cap: Option<Duration>,
+    /// Last plug-supply cell announced, so the mining event is emitted once
+    /// per new cell instead of every pass over an unchanged target.
+    hide_cap_mine_cell: Option<[i32; 3]>,
+    /// Whether the shallow-shaft event was emitted for this hide.
+    hide_cap_shallow_sent: bool,
     /// The cell over the head of the player in its plugged shaft. The hide
     /// only holds still once this is closed.
     hide_roof: Option<[i32; 3]>,

@@ -58,30 +58,55 @@ impl Gear {
     /// Whether the bot should sit still behind its own shaft plug this tick.
     ///
     /// A hidden bot with no goal would otherwise be read as free to explore,
-    /// and the route out digs through the plug. Any chosen goal or work, an
-    /// exposed nearby hostile, recent damage, a missing plug, an open roof,
-    /// the end of the hide or the time limit releases it. Call after `update`.
+    /// and the route out digs through the plug. A nearby hostile is a reason
+    /// to stay sealed, not to dig out, so excavation safety plays no part:
+    /// only a threat that got *inside* the shaft releases cover. Any chosen
+    /// goal or work, a missing plug, an open roof, the end of the hide or the
+    /// time limit also releases it. Call after `update`.
     pub(in crate::play) fn holding_cover(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         now: Duration,
     ) -> bool {
-        self.enabled
-            && self.excavation_safe
-            && self.hide_sealed
-            && self.goal.is_none()
-            && self.mine.is_none()
-            && self.use_block.is_none()
-            && self
+        if !self.enabled
+            || !self.hide_sealed
+            || self.goal.is_some()
+            || self.mine.is_some()
+            || self.use_block.is_some()
+            || !self
                 .hide
                 .is_some_and(|(started, _, _)| now.saturating_sub(started) < COVER_HOLD_LIMIT)
-            && [self.hide_seal_target, self.hide_roof].iter().all(|cell| {
+            || ![self.hide_seal_target, self.hide_roof].iter().all(|cell| {
                 cell.is_some_and(|cell| {
                     terrain::identifier(stream, collisions, cell)
                         .is_some_and(|id| id != "minecraft:air")
                 })
             })
+        {
+            return false;
+        }
+        let Some((_, floor_y, _)) = self.hide else {
+            return false;
+        };
+        // A mob or another player that reached the shaft itself must be
+        // fought or fled, not waited out: standing still lets it kill the
+        // player in its own cover. A threat still outside the plug is the
+        // reason to hold, so only actors inside the narrow shaft column
+        // count. `position` is the actor's feet; the roof cell gives the
+        // shaft's x/z centre and `floor_y` its depth.
+        let shaft = self.hide_roof.unwrap_or([0; 3]);
+        !stream.authority().remote_actors().any(|actor| {
+            let threat = match &actor.kind {
+                protocol::ActorKind::Player { .. } => !actor.is_owned_or_tamed(),
+                protocol::ActorKind::Entity { .. } => crate::play::observer::hostile(actor),
+            };
+            threat
+                && (actor.position[0] - shaft[0] as f32).abs() < 1.7
+                && (actor.position[2] - shaft[2] as f32).abs() < 1.7
+                && actor.position[1] < floor_y + 3.0
+                && actor.position[1] > floor_y - 2.0
+        })
     }
 
     /// Whether the dig-in has cut its next step and only needs to drop into
@@ -333,6 +358,8 @@ impl Gear {
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
             self.hide_sealed = false;
+            self.hide_cap_mine_cell = None;
+            self.hide_cap_shallow_sent = false;
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
             self.reuse_pocket(stream, collisions, player, feet, now);

@@ -12,6 +12,10 @@ pub(in super::super) const SEALING: &str = "Plugging the shaft behind";
 /// have to come out of the backpack.
 const ATTEMPT: Duration = Duration::from_secs(8);
 const RETRY: Duration = Duration::from_secs(10);
+/// Longest a shaft waits for a plug to be cut from its own wall. A cell that
+/// will not break must not hold the player swinging in a sealed shaft for
+/// the whole night: give up and move rather than grind one block forever.
+const MINE_ATTEMPT: Duration = Duration::from_secs(12);
 /// Half a player plus half a block: closer than this the plug cannot fit.
 const CLEARANCE: f32 = 0.82;
 const PLUGS: [&str; 6] = [
@@ -138,7 +142,7 @@ impl Gear {
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
         let since = *self.hide_cap.get_or_insert(now);
-        if now.saturating_sub(since) > Duration::from_secs(90) {
+        if now.saturating_sub(since) > MINE_ATTEMPT {
             return false;
         }
         // Keep swinging at a plug cell already chosen until it breaks and the
@@ -192,11 +196,14 @@ impl Gear {
             self.goal = Some([base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5]);
             self.pursue(Objective::Escape, SEALING);
             self.note(SEALING);
-            self.events.push(serde_json::json!({
-                "kind": "hide_cap_mine", "cell": cell, "position": [
-                    base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5
-                ],
-            }));
+            if self.hide_cap_mine_cell != Some(cell) {
+                self.hide_cap_mine_cell = Some(cell);
+                self.events.push(serde_json::json!({
+                    "kind": "hide_cap_mine", "cell": cell, "position": [
+                        base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5
+                    ],
+                }));
+            }
             return true;
         }
         // Nothing safe to cut yet: hold under cover while a drop is picked up.
@@ -245,24 +252,31 @@ impl Gear {
             .map(|(slot, _, _)| slot)
             .min();
         let Some((wall, face)) = wall else {
-            // A two-block-deep dig-in has no wall beside its roof cell at
-            // surface level, so there is no face to cap overhead. The side
-            // plug placed at head height already closes the way in: keep
-            // holding that covered shaft instead of ending the hide and
-            // walking back into the night swarm. `holding_cover` checks a
-            // non-air roof cell, so use the solid plug as that cover.
-            if self.hide_seal_target.is_some_and(|cell| {
-                id(cell).is_some_and(|b| terrain::natural_solid(b) || PLUGS.contains(&b))
-            }) {
-                self.hide_roof = self.hide_seal_target;
-                self.hide_cap = None;
-                self.goal = None;
-                self.pursue(Objective::Escape, HIDING);
-                self.note(HIDING);
+            // A two-block-deep dig-in leaves its roof cell open to the sky,
+            // with no wall to cap against. The side plug alone is not a roof:
+            // arrows and mobs reach down the open column and killed the
+            // player while it sat "holding still in sealed cover". Deepen
+            // the shaft one block instead, so the head-height cell becomes
+            // the roof and has walls cap_shaft can use. Re-seal the new
+            // corner on the next pass; the plug already placed stays put.
+            if !self.hide_cap_shallow_sent {
+                self.hide_cap_shallow_sent = true;
                 self.events.push(serde_json::json!({
                     "kind": "hide_cap_shallow", "cell": self.hide_seal_target,
                 }));
-                return false;
+            }
+            if let Some((started, floor, start_floor)) = self.hide {
+                let lowest = (start_floor - 6.).max(44.);
+                if floor > lowest {
+                    self.hide = Some((started, (floor - 1.).max(lowest), start_floor));
+                    self.hide_at_floor = false;
+                    self.hide_sealed = false;
+                    self.hide_cap = None;
+                    self.goal = None;
+                    self.pursue(Objective::Escape, HIDING);
+                    self.note(HIDING);
+                    return true;
+                }
             }
             return self.give_up_open_shaft(base, now, "roof_no_support");
         };
