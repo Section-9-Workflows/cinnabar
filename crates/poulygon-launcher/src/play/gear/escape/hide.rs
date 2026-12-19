@@ -232,6 +232,150 @@ impl Gear {
             )
     }
 
+    /// Cells a descent step in `ux`/`uz` would have to open.
+    fn heading_cells(base: [i32; 3], ux: i32, uz: i32) -> ([i32; 3], [i32; 3], [i32; 3]) {
+        let front = [base[0] + ux, base[2] + uz];
+        (
+            [front[0], base[1] - 1, front[1]],
+            [front[0], base[1], front[1]],
+            [front[0], base[1] + 1, front[1]],
+        )
+    }
+
+    /// Whether every cell this step would cut is soft soil. Cells already
+    /// open are skipped; one solid non-soft cell makes the heading not soft.
+    fn heading_soft(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        ux: i32,
+        uz: i32,
+    ) -> bool {
+        let (below, feet_cell, head) = Self::heading_cells(base, ux, uz);
+        [below, feet_cell, head].into_iter().all(|cell| {
+            let id = terrain::identifier(stream, collisions, cell);
+            let open = matches!(
+                id,
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                        | "minecraft:vine"
+                        | "minecraft:leaf_litter"
+                )
+            );
+            open || id.is_some_and(soft_clearable)
+        })
+    }
+
+    /// The step a heading would actually take, with all the existing fluid,
+    /// support, structure and reach checks. None means no valid step.
+    fn heading_step(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        world: &sim::PaletteWorld<'_>,
+        base: [i32; 3],
+        ux: i32,
+        uz: i32,
+    ) -> Option<([i32; 3], [f32; 3])> {
+        let (below_front, feet_cell, head_cell) = Self::heading_cells(base, ux, uz);
+        let front_id = terrain::identifier(stream, collisions, feet_cell);
+        let below_id = terrain::identifier(stream, collisions, below_front);
+        let below_stands = below_id.is_some_and(|id| {
+            !matches!(
+                id,
+                "minecraft:air"
+                    | "minecraft:water"
+                    | "minecraft:flowing_water"
+                    | "minecraft:lava"
+                    | "minecraft:flowing_lava"
+            )
+        });
+        let goal = |y: f32| {
+            [
+                (base[0] + ux) as f32 + 0.5,
+                y,
+                (base[2] + uz) as f32 + 0.5,
+            ]
+        };
+        if below_stands && front_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
+            let head_first = self.hide_seal_target != Some(head_cell)
+                && terrain::identifier(stream, collisions, head_cell).is_some_and(|id| {
+                    (clearable(id) || soft_clearable(id)) && !thin_cover(id)
+                });
+            let cell = if head_first { head_cell } else { feet_cell };
+            if self.may_open(stream, collisions, cell) {
+                return Some((cell, goal(base[1] as f32)));
+            }
+        }
+        if matches!(
+            front_id,
+            Some(
+                "minecraft:air"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+            )
+        ) && terrain::identifier(stream, collisions, head_cell)
+            .is_some_and(|id| clearable(id) || soft_clearable(id))
+            && self.may_open(stream, collisions, head_cell)
+        {
+            return Some((head_cell, goal(base[1] as f32)));
+        }
+        let supported_below = (1..=4).any(|dy| {
+            terrain::identifier(stream, collisions, [below_front[0], below_front[1] - dy, below_front[2]])
+                .is_some_and(terrain::natural_solid)
+        });
+        if !supported_below {
+            return None;
+        }
+        let dry = dry_cut(world, below_front)
+            || [
+                [0, 0, 0],
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ]
+            .iter()
+            .all(|d| {
+                terrain::identifier(
+                    stream,
+                    collisions,
+                    [
+                        below_front[0] + d[0],
+                        below_front[1] + d[1],
+                        below_front[2] + d[2],
+                    ],
+                )
+                .is_some_and(|id| {
+                    !matches!(
+                        id,
+                        "minecraft:water"
+                            | "minecraft:flowing_water"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                    )
+                })
+            });
+        if dry
+            && self.may_open(stream, collisions, below_front)
+            && below_id.is_some_and(|id| clearable(id) || soft_clearable(id))
+        {
+            return Some((below_front, goal(base[1] as f32)));
+        }
+        if below_id == Some("minecraft:air") {
+            return Some((below_front, goal((base[1] - 1) as f32)));
+        }
+        None
+    }
+
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
     /// in the spawn pit, or carrying supplies worth protecting digs down
     /// three blocks and holds in the shaft until the threat passes. A
@@ -379,11 +523,7 @@ impl Gear {
         let base = feet.map(|v| v.floor() as i32);
         let slow_bare_handed = count(player, |id| id.ends_with("_pickaxe")) == 0
             && ![(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
-                let front = [base[0] + x, base[2] + z];
-                terrain::identifier(stream, collisions, [front[0], base[1] - 1, front[1]])
-                    .is_some_and(soft_clearable)
-                    || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
-                        .is_some_and(soft_clearable)
+                self.heading_soft(stream, collisions, base, *x, *z)
             });
         // Unarmed at night there is no better cover to run for, so do not wait
         // to be chased first, unless the mob is already at arm's length.
@@ -846,22 +986,19 @@ impl Gear {
             // outranks fresh soil: cutting a second notch while standing
             // beside an open one left the shaft open all night.
             let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            // Rank lexicographically: an already cut notch first, then
+            // soft soil, then direction home. Adding a raw distance to
+            // the bonuses let a far-away home outvote both: bare-handed
+            // dig-ins a hundred blocks out picked stone while soil stood
+            // beside them.
             dirs.sort_by_key(|(x, z)| {
-                let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
-                // Soft soil clears in a second by hand; stone takes
-                // most of a minute bare-handed and the swarm arrives
-                // first. A soft step in any heading beats a stone step
-                // toward the goal.
                 let front = [base[0] + x, base[2] + z];
                 let below = [front[0], base[1] - 1, front[1]];
-                let soft = terrain::identifier(stream, collisions, below).is_some_and(soft_clearable)
-                    || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
-                        .is_some_and(soft_clearable);
                 let cut = terrain::identifier(stream, collisions, below) == Some("minecraft:air")
                     && self.hide_dug.contains(&below);
-                std::cmp::Reverse(
-                    (dot * 100.) as i32 + if soft { 150 } else { 0 } + if cut { 250 } else { 0 },
-                )
+                let soft = self.heading_soft(stream, collisions, base, *x, *z);
+                let dot = (*x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2])) as i32;
+                std::cmp::Reverse((cut, soft, dot))
             });
             // Commit to one heading per standing cell. Re-pick only when the
             // base cell changes, or an enterable notch has gone unentered for
@@ -888,6 +1025,24 @@ impl Gear {
                     && clear([front[0], base[1], front[1]])
                     && clear([front[0], base[1] + 1, front[1]])
             };
+            // Bare-handed, soil beats stone at any distance. Only skip a
+            // stone heading when a soft one has a real step: with no soft
+            // exit, keep digging stone rather than stranding the player.
+            let bare_handed = count(player, |id| id.ends_with("_pickaxe")) == 0;
+            let soft_valid: Vec<(i32, i32)> = if bare_handed {
+                dirs.iter()
+                    .copied()
+                    .filter(|&(ux, uz)| {
+                        self.heading_soft(stream, collisions, base, ux, uz)
+                            && self
+                                .heading_step(stream, collisions, &world, base, ux, uz)
+                                .is_some()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let prefer_soft = !soft_valid.is_empty();
             let mut recommit = false;
             let committed = match self.hide_dig_heading {
                 Some((ux, uz, cell, enterable_at)) if cell == base => {
@@ -916,8 +1071,15 @@ impl Gear {
                     None
                 }
             };
+            let committed = committed.filter(|d| !prefer_soft || soft_valid.contains(d));
+            if prefer_soft && committed.is_none() && self.hide_dig_heading.is_some() {
+                // Committed to a stone heading while a soft, valid one exists.
+                self.hide_dig_heading = None;
+                recommit = true;
+            }
             let committed = committed.or_else(|| {
-                dirs.iter()
+                let pool: &[(i32, i32)] = if prefer_soft { &soft_valid } else { &dirs };
+                pool.iter()
                     .copied()
                     .find(|d| !self.hide_dig_tried.contains(d))
             });
@@ -933,139 +1095,24 @@ impl Gear {
                 .iter()
                 .copied()
                 .filter(|d| !ordered.contains(d))
+                .filter(|d| !prefer_soft || soft_valid.contains(d))
                 .collect();
             ordered.extend(remaining);
             let mut chosen = None;
             let mut stepped = false;
             for (ux, uz) in ordered {
-                let front = [base[0] + ux, base[2] + uz];
-                let below_front = [front[0], base[1] - 1, front[1]];
-                // A solid front block at feet or head level blocks the
-                // aim at the block below it, and the bot stood frozen
-                // at a rim for minutes mining nothing. Clear the front
-                // block first, as a staircase step should.
-                let feet_cell = [front[0], base[1], front[1]];
-                let head_cell = [front[0], base[1] + 1, front[1]];
-                let front_id = terrain::identifier(stream, collisions, feet_cell);
-                let below_id = terrain::identifier(stream, collisions, below_front);
-                let below_stands = below_id.is_some_and(|id| {
-                    !matches!(
-                        id,
-                        "minecraft:air"
-                            | "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                    )
-                });
-                if below_stands && front_id.is_some_and(|id| clearable(id) || soft_clearable(id)) {
-                    // A full head-height block hides the feet block from
-                    // the mining ray, so it goes first when clearable.
-                    // The plug sealing the shaft is never opened this way.
-                    let head_first = self.hide_seal_target != Some(head_cell)
-                        && terrain::identifier(stream, collisions, head_cell).is_some_and(|id| {
-                            (clearable(id) || soft_clearable(id)) && !thin_cover(id)
-                        });
-                    let cell = if head_first { head_cell } else { feet_cell };
-                    if !self.may_open(stream, collisions, cell) {
-                        continue;
-                    }
-                    self.mine = Some(cell);
-                    self.goal =
-                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
-                    chosen = Some((ux, uz));
-                    stepped = true;
-                    break;
-                }
-                if matches!(
-                    front_id,
-                    Some(
-                        "minecraft:air"
-                            | "minecraft:short_grass"
-                            | "minecraft:tallgrass"
-                            | "minecraft:fern"
-                            | "minecraft:snow_layer"
-                    )
-                ) && terrain::identifier(stream, collisions, head_cell)
-                    .is_some_and(|id| clearable(id) || soft_clearable(id))
-                {
-                    if !self.may_open(stream, collisions, head_cell) {
-                        continue;
-                    }
-                    self.mine = Some(head_cell);
-                    self.goal =
-                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
-                    chosen = Some((ux, uz));
-                    stepped = true;
-                    break;
-                }
-                // Support may sit up to four below the front-below cell
-                // on a steep slope; the drop into the finished notch
-                // stays within the no-damage fall range.
-                let supported_below = (1..=4).any(|dy| {
-                    terrain::identifier(stream, collisions, [front[0], base[1] - 1 - dy, front[1]])
-                        .is_some_and(terrain::natural_solid)
-                });
-                if !supported_below {
+                let Some((cell, goal)) =
+                    self.heading_step(stream, collisions, &world, base, ux, uz)
+                else {
                     continue;
+                };
+                if terrain::identifier(stream, collisions, cell) != Some("minecraft:air") {
+                    self.mine = Some(cell);
                 }
-                // Only cut dry natural ground with verified footing below so dig-in
-                // never breaks into flooded aquifers or deep vertical chasms.
-                // The physics-based dry check reports unknown for some pit
-                // stone, which ended every hide with no_step; fall back to
-                // the block names, which name fluids directly.
-                let dry = dry_cut(&world, below_front)
-                    || [
-                        [0, 0, 0],
-                        [1, 0, 0],
-                        [-1, 0, 0],
-                        [0, 1, 0],
-                        [0, 0, 1],
-                        [0, 0, -1],
-                    ]
-                    .iter()
-                    .all(|d| {
-                        terrain::identifier(
-                            stream,
-                            collisions,
-                            [
-                                below_front[0] + d[0],
-                                below_front[1] + d[1],
-                                below_front[2] + d[2],
-                            ],
-                        )
-                        .is_some_and(|id| {
-                            !matches!(
-                                id,
-                                "minecraft:water"
-                                    | "minecraft:flowing_water"
-                                    | "minecraft:lava"
-                                    | "minecraft:flowing_lava"
-                            )
-                        })
-                    });
-                if dry
-                    && self.may_open(stream, collisions, below_front)
-                    && terrain::identifier(stream, collisions, below_front)
-                        .is_some_and(|id| clearable(id) || soft_clearable(id))
-                {
-                    self.mine = Some(below_front);
-                    self.goal =
-                        Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
-                    chosen = Some((ux, uz));
-                    stepped = true;
-                    break;
-                }
-                if terrain::identifier(stream, collisions, below_front) == Some("minecraft:air") {
-                    self.goal = Some([
-                        front[0] as f32 + 0.5,
-                        (base[1] - 1) as f32,
-                        front[1] as f32 + 0.5,
-                    ]);
-                    chosen = Some((ux, uz));
-                    stepped = true;
-                    break;
-                }
+                self.goal = Some(goal);
+                chosen = Some((ux, uz));
+                stepped = true;
+                break;
             }
             if let Some((ux, uz)) = chosen
                 && self
