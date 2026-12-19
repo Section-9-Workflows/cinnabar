@@ -225,9 +225,10 @@ impl Gear {
             && matches!(id([base[0], base[1] - 2, base[2]]), Some("minecraft:air"))
     }
 
-    /// Advance the ledge-specific confinement clock. Pacing inside a small
-    /// box keeps the clock running; leaving it restarts the anchor. Crafting,
-    /// cover, a closed refuge and a pending respawn suspend it.
+    /// Advance the ledge-specific confinement clock. The ledge geometry only
+    /// decides when a clock may start; once anchored, pacing and jumps inside
+    /// the box keep it running. Crafting, cover, refuge, pending respawn,
+    /// dark and dusk near suspend it, as does leaving the box.
     pub(in super::super) fn note_ledge_confinement(
         &mut self,
         stream: &WorldStream,
@@ -245,17 +246,25 @@ impl Gear {
             || in_refuge
             || self.dark
             || self.dusk_near
-            || !self.on_floating_ledge(stream, collisions, feet)
         {
             self.ledge_confined = None;
             return;
         }
-        let outside = self.ledge_confined.is_some_and(|(anchor, _)| {
-            (feet[0] - anchor[0]).abs() > 3.
-                || (feet[2] - anchor[2]).abs() > 3.
-                || (feet[1] - anchor[1]).abs() > 1.5
-        });
-        if outside || self.ledge_confined.is_none() {
+        let Some((anchor, _)) = self.ledge_confined else {
+            // Only a grounded built ledge starts the clock.
+            if self.on_floating_ledge(stream, collisions, feet) {
+                self.ledge_confined = Some((feet, now));
+            }
+            return;
+        };
+        // Taller allowance upward: a jump from the lowest ledge cell lifts
+        // the feet about 2.75 blocks. Three blocks horizontally covers the
+        // whole paced ledge; a fall out of the box ends the confinement.
+        if (feet[0] - anchor[0]).abs() > 3.
+            || (feet[2] - anchor[2]).abs() > 3.
+            || feet[1] - anchor[1] > 2.75
+            || anchor[1] - feet[1] > 1.5
+        {
             self.ledge_confined = Some((feet, now));
         }
     }
