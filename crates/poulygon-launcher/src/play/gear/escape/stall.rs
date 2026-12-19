@@ -19,6 +19,29 @@ pub(in super::super) struct TunnelOut {
     cell_at: Duration,
 }
 
+/// Why this ledge stay could not supply an exit. Reported once per reason.
+pub(in super::super) enum LedgeRefusal {
+    Dark,
+    Health,
+    NoLanding,
+    Passage,
+    Hostile { identifier: String, distance: f32 },
+}
+
+impl LedgeRefusal {
+    pub(in super::super) fn label(&self) -> String {
+        match self {
+            Self::Dark => "dark".into(),
+            Self::Health => "health".into(),
+            Self::NoLanding => "no_landing".into(),
+            Self::Passage => "passage".into(),
+            Self::Hostile { identifier, distance } => {
+                format!("hostile:{identifier}:{distance:.1}")
+            }
+        }
+    }
+}
+
 /// A committed walk off a floating built ledge. `step` is a checked point
 /// on the ledge edge; the observer walks to it and gravity does the fall.
 #[derive(Clone, Copy)]
@@ -248,31 +271,57 @@ impl Gear {
             || self.dusk_near
         {
             self.ledge_confined = None;
+            self.ledge_refusal = None;
+            self.ledge_search_at = None;
             return;
         }
-        let Some((anchor, _)) = self.ledge_confined else {
+        let Some((anchor, since, bounds)) = self.ledge_confined else {
             // Only a grounded built ledge starts the clock.
             if self.on_floating_ledge(stream, collisions, feet) {
-                self.ledge_confined = Some((feet, now));
+                self.ledge_confined = Some((
+                    feet,
+                    now,
+                    [feet[0], feet[0], feet[2], feet[2]],
+                ));
+                self.ledge_refusal = None;
+                self.ledge_search_at = None;
             }
             return;
         };
-        // Taller allowance upward: a jump from the lowest ledge cell lifts
-        // the feet about 2.75 blocks. Three blocks horizontally covers the
-        // whole paced ledge; a fall out of the box ends the confinement.
-        if (feet[0] - anchor[0]).abs() > 3.
-            || (feet[2] - anchor[2]).abs() > 3.
-            || feet[1] - anchor[1] > 2.75
-            || anchor[1] - feet[1] > 1.5
-        {
-            self.ledge_confined = Some((feet, now));
+        if feet[1] - anchor[1] > 2.75 || anchor[1] - feet[1] > 1.5 {
+            self.ledge_confined = Some((
+                feet,
+                now,
+                [feet[0], feet[0], feet[2], feet[2]],
+            ));
+            self.ledge_refusal = None;
+            self.ledge_search_at = None;
+            return;
+        }
+        // Pacing between opposite ends of a ledge must not reset the clock.
+        // Track the running x and z extent instead of distance from the
+        // anchor; a stay is confined while each span is at most seven blocks.
+        let min_x = bounds[0].min(feet[0]);
+        let max_x = bounds[1].max(feet[0]);
+        let min_z = bounds[2].min(feet[2]);
+        let max_z = bounds[3].max(feet[2]);
+        if max_x - min_x > 7. || max_z - min_z > 7. {
+            self.ledge_confined = Some((
+                feet,
+                now,
+                [feet[0], feet[0], feet[2], feet[2]],
+            ));
+            self.ledge_refusal = None;
+            self.ledge_search_at = None;
+        } else {
+            self.ledge_confined = Some((anchor, since, [min_x, max_x, min_z, max_z]));
         }
     }
 
     /// Seconds confined to the current built ledge box.
     pub(in super::super) fn ledge_confinement(&self, now: Duration) -> u64 {
         self.ledge_confined
-            .map_or(0, |(_, since)| now.saturating_sub(since).as_secs())
+            .map_or(0, |(_, since, _)| now.saturating_sub(since).as_secs())
     }
 
     /// Look for a verified landing below a floating built ledge. The ledge
@@ -286,9 +335,10 @@ impl Gear {
         feet: [f32; 3],
         dark: bool,
         dusk_near: bool,
-    ) -> Option<([f32; 3], [f32; 3])> {
+        furthest: &mut Option<(f32, LedgeRefusal)>,
+    ) -> Result<([f32; 3], [f32; 3]), LedgeRefusal> {
         if dark || dusk_near {
-            return None;
+            return Err(LedgeRefusal::Dark);
         }
         let base = feet.map(|v| v.floor() as i32);
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
@@ -296,17 +346,17 @@ impl Gear {
         if !id([base[0], base[1] - 1, base[2]]).is_some_and(terrain::is_constructed)
             || !matches!(id([base[0], base[1] - 2, base[2]]), Some("minecraft:air"))
         {
-            return None;
+            return Err(LedgeRefusal::NoLanding);
         }
         let health = self.health_fraction.unwrap_or(1.);
         if health < 0.8 {
-            return None;
+            return Err(LedgeRefusal::Health);
         }
         // Falls cost one heart per block beyond the first three. Keep at
         // least six hearts after landing; never plan more than eight blocks.
         let max_drop = (20. * health - 12.).clamp(0., 8.);
         if max_drop < 4. {
-            return None;
+            return Err(LedgeRefusal::Health);
         }
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
@@ -320,27 +370,52 @@ impl Gear {
                 let Some(landing) =
                     crate::play::observer::navigation::standing_with_drop(&world, x, z, feet[1], max_drop)
                 else {
+                    let reach = (feet[0] - x).hypot(feet[2] - z);
+                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
+                        *furthest = Some((reach, LedgeRefusal::NoLanding));
+                    }
                     continue;
                 };
-                if feet[1] - landing[1] < 4.
-                    || crate::play::observer::navigation::passage_with_drop(
-                        &world,
-                        feet,
-                        landing,
-                        max_drop,
-                    )
-                    != Some(true)
+                if feet[1] - landing[1] < 4. {
+                    continue;
+                }
+                if crate::play::observer::navigation::passage_with_drop(
+                    &world,
+                    feet,
+                    landing,
+                    max_drop,
+                ) != Some(true)
                 {
+                    let reach = (feet[0] - landing[0]).hypot(feet[2] - landing[2]);
+                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
+                        *furthest = Some((reach, LedgeRefusal::Passage));
+                    }
                     continue;
                 }
                 // A hostile at the landing would meet a wounded player on
                 // arrival; this exit is only a calm daylight fallback.
                 let [lx, ly, lz] = landing;
-                if stream.authority().remote_actors().any(|a| {
+                let near = stream.authority().remote_actors().find(|a| {
                     crate::play::observer::hostile(a)
                         && (a.position[0] - lx).hypot(a.position[2] - lz) < 12.
                         && (a.position[1] - ly).abs() < 6.
-                }) {
+                });
+                if let Some(a) = near {
+                    let reach = (feet[0] - lx).hypot(feet[2] - lz);
+                    if furthest.as_ref().is_none_or(|(best, _)| reach > *best) {
+                        let identifier = match &a.kind {
+                            protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+                            _ => String::new(),
+                        };
+                        let distance = (a.position[0] - lx).hypot(a.position[2] - lz);
+                        *furthest = Some((
+                            reach,
+                            LedgeRefusal::Hostile {
+                                identifier,
+                                distance,
+                            },
+                        ));
+                    }
                     continue;
                 }
                 // Walk to the landing's own column at the current height:
@@ -348,10 +423,12 @@ impl Gear {
                 // ledge when the landing is two or three cells away. Its
                 // x/z path is already swept by passage_with_drop above.
                 let edge = [landing[0], feet[1], landing[2]];
-                return Some((landing, edge));
+                return Ok((landing, edge));
             }
         }
-        None
+        Err(furthest
+            .take()
+            .map_or(LedgeRefusal::NoLanding, |(_, reason)| reason))
     }
 
     /// Commit to a ledge exit once. Emits exactly one event per committed
@@ -367,8 +444,9 @@ impl Gear {
         if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
             return false;
         }
-        let Some((landing, edge)) =
-            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near)
+        let mut furthest = None;
+        let Ok((landing, edge)) =
+            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, &mut furthest)
         else {
             return false;
         };
@@ -390,6 +468,55 @@ impl Gear {
             "kind": "ledge_exit", "from": feet, "to": landing, "drop": drop,
         }));
         true
+    }
+
+    /// Try the ledge exit after the confinement clock elapsed. The full
+    /// landing search runs at most once a second; a refusal is reported once
+    /// per reason, at most three per stay, and a mid-jump tick (no ledge
+    /// geometry) is not a refusal.
+    pub(in super::super) fn try_ledge_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.ledge_exit.is_some()
+            || self.ledge_exit_exhausted.is_some()
+            || self.ledge_search_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.ledge_search_at = Some(now);
+        // No ledge geometry mid-jump: wait for a grounded tick.
+        if !self.on_floating_ledge(stream, collisions, feet) {
+            return;
+        }
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0) {
+            return;
+        }
+        let mut furthest = None;
+        let reason = self
+            .ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, &mut furthest)
+            .err()
+            .unwrap_or(LedgeRefusal::NoLanding);
+        let label = reason.label();
+        if self
+            .ledge_refusal
+            .as_ref()
+            .is_none_or(|(last, count)| last != &label && *count < 3)
+        {
+            let count = self.ledge_refusal.as_ref().map_or(1, |(_, n)| n + 1);
+            self.ledge_refusal = Some((label.clone(), count));
+            let mut event = serde_json::json!({
+                "kind": "ledge_exit_refused", "reason": label, "position": feet,
+            });
+            if let LedgeRefusal::Hostile { identifier, distance } = reason {
+                event["identifier"] = serde_json::json!(identifier);
+                event["distance"] = serde_json::json!(distance);
+            }
+            self.events.push(event);
+        }
     }
 
     /// Keep a committed ledge exit alive across ticks. The goal is restored

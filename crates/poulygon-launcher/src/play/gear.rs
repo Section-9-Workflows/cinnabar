@@ -99,7 +99,12 @@ pub struct Gear {
     ledge_exit_exhausted: Option<f32>,
     /// Confinement clock for the built-ledge exit: anchor feet position and
     /// when it was set. Pacing inside the box does not reset it.
-    ledge_confined: Option<([f32; 3], Duration)>,
+    ledge_confined: Option<([f32; 3], Duration, [f32; 4])>,
+    /// Last ledge refusal reported for this stay and its count, so a reason
+    /// change gets one new event and no tick produces one.
+    ledge_refusal: Option<(String, u8)>,
+    /// Last full landing search, so the stay search runs at most once a second.
+    ledge_search_at: Option<Duration>,
     /// Bound on the sealed-cover food/healing hold: when progress stalled
     /// and the last observed health/hunger, so an unusable food cannot hold
     /// the player underground forever. Reset for each hide.
@@ -697,12 +702,10 @@ impl Gear {
             self.waiting_in_cover(),
             self.in_closed_refuge,
         );
-        if self.ledge_exit.is_none()
-            && self.ledge_confinement(now) >= 90
-            && self.commit_ledge_exit(stream, collisions, feet, now, 0)
-        {
-            // Ninety seconds confined to a built ledge gets one verified
-            // daylight exit; pacing inside the box does not reset the clock.
+        if self.ledge_exit.is_none() && self.ledge_confinement(now) >= 30 {
+            // Thirty seconds confined to a built ledge gets one verified
+            // daylight exit; pacing across the ledge does not reset it.
+            self.try_ledge_exit(stream, collisions, feet, now);
         }
         if let Some(exit) = self.ledge_exit {
             self.goal = Some(exit.to);
