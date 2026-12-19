@@ -136,6 +136,10 @@ pub struct Gear {
     /// Cells this dig-in cut; only these may be filled again.
     hide_dug: Vec<[i32; 3]>,
     hide_sealed: bool,
+    /// x/z column the current seal was made in. A player that leaves this
+    /// column is no longer behind that plug, so the seal must be redone for
+    /// the column it now stands in.
+    hide_seal_column: Option<[i32; 2]>,
     /// Sideways shuffles this hide has spent walking to diggable
     /// soil after a no-step tick; capped so a hide ringed by water
     /// or caves still gives up instead of pacing in the open.

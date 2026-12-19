@@ -277,6 +277,7 @@ impl Gear {
                     self.hide = Some((started, next, start_floor));
                     self.hide_at_floor = false;
                     self.hide_sealed = false;
+                    self.hide_seal_column = None;
                     self.hide_cap = None;
                     self.goal = None;
                     self.pursue(Objective::Escape, HIDING);
@@ -322,12 +323,38 @@ impl Gear {
         true
     }
 
+    /// Record a completed seal once: freeze the hide floor, remember the
+    /// column it covers, and announce it. Moving between columns clears the
+    /// state first, so each new seal emits exactly one event.
+    fn mark_sealed(
+        &mut self,
+        started: Duration,
+        start_floor: f32,
+        feet: [f32; 3],
+        base: [i32; 3],
+        cell: [i32; 3],
+    ) {
+        if self.hide_sealed {
+            return;
+        }
+        self.hide_sealed = true;
+        self.hide_seal_column = Some([base[0], base[2]]);
+        self.hide_seal_target = Some(cell);
+        self.hide_seal_since = None;
+        self.hide_at_floor = true;
+        self.hide = Some((started, feet[1], start_floor));
+        self.events.push(serde_json::json!({
+            "kind": "hide_sealed", "cell": cell, "position": feet,
+        }));
+    }
+
     /// End a hide whose roof stays open, and avoid the spot for the next
     /// dig-in. Returns true so the caller spends the tick.
     fn give_up_open_shaft(&mut self, base: [i32; 3], now: Duration, reason: &str) -> bool {
         let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
         self.hide = None;
         self.hide_sealed = false;
+        self.hide_seal_column = None;
         self.hide_cap = None;
         self.avoid_spot(feet, now);
         self.hide_retry_at = now + Duration::from_secs(1);
@@ -385,18 +412,35 @@ impl Gear {
                 return false;
             }
         }
+        let landed = feet[1]
+            <= self.hide.map_or(f32::INFINITY, |(_, floor, _)| floor) + 0.1;
         if self.hide_sealed {
-            if self.hide_seal_target.is_some_and(solid) {
+            if self
+                .hide_seal_column
+                .is_some_and(|column| column != [base[0], base[2]])
+            {
+                // The plug seals the column it was placed in, not the one the
+                // player now stands in. Make it cover the new cell instead of
+                // capping whichever column the player drifted into.
+                self.hide_sealed = false;
+                self.hide_seal_column = None;
+                self.hide_roof = None;
+                self.hide_cap = None;
+                self.hide_seal_since = None;
+                self.hide_seal_retry = now;
+            } else if self.hide_seal_target.is_some_and(solid) {
                 return self.cap_shaft(stream, collisions, player, base, now);
+            } else {
+                // Something opened the plug again.
+                self.hide_sealed = false;
+                self.hide_seal_column = None;
+                self.hide_seal_retry = now;
             }
-            // Something opened the plug again.
-            self.hide_sealed = false;
-            self.hide_seal_retry = now;
         }
         let Some(cell) = self.hide_seal_target else {
             return false;
         };
-        let mut adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
+        let adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
             && (0..=1).contains(&(cell[1] - base[1]));
         // After a deepening the remembered step can be two blocks above the
         // new floor: it is solid and the player cannot reach it. Plug an open
@@ -423,12 +467,27 @@ impl Gear {
                     self.hide_seal_target = Some(near);
                     self.hide_seal_since = None;
                     self.hide_seal_retry = now;
-                    adjacent = true;
                     near
                 }
+                None if !landed => {
+                    // Still descending: the old target is out of reach and no
+                    // side cell is open yet. Keep digging, as before.
+                    return false;
+                }
                 None => {
-                    self.hide_seal_since = None;
-                    return self.give_up_open_shaft(base, now, "seal_no_reachable_cut");
+                    // Sides are uncut earth, the best outcome: nothing to plug.
+                    // Mark the column sealed and let cap_shaft close the roof.
+                    // Only existing cap reasons may end the hide here.
+                    let roof = [base[0], base[1] + 2, base[2]];
+                    let wall = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
+                        .into_iter()
+                        .map(|(dx, dy, dz)| [roof[0] + dx, roof[1] + dy, roof[2] + dz])
+                        .find(|p| solid(*p));
+                    if let Some(wall) = wall {
+                        self.mark_sealed(started, start_floor, feet, base, wall);
+                        return false;
+                    }
+                    return self.give_up_open_shaft(base, now, "roof_no_support");
                 }
             }
         };
@@ -445,14 +504,7 @@ impl Gear {
             {
                 self.remember_plug(stream.current_dimension(), cell);
             }
-            self.hide_sealed = true;
-            self.hide_seal_since = None;
-            self.hide_at_floor = true;
-            // Covered: wait here instead of digging on to the planned depth.
-            self.hide = Some((started, feet[1], start_floor));
-            self.events.push(serde_json::json!({
-                "kind": "hide_sealed", "cell": cell, "position": feet,
-            }));
+            self.mark_sealed(started, start_floor, feet, base, cell);
             return false;
         }
         if feet[1] > start_floor + 1.1 || now < self.hide_seal_retry {

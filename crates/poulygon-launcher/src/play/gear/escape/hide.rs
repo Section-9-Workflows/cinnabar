@@ -467,6 +467,7 @@ impl Gear {
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
             self.hide_sealed = false;
+            self.hide_seal_column = None;
             self.hide_cap_mine_cell = None;
             self.hide_cap_shallow_sent = false;
             self.hide_deepen_to = None;
