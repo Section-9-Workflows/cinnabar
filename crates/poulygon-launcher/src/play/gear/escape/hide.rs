@@ -523,12 +523,40 @@ impl Gear {
         // cannot regenerate (hunger too low) holds only three quiet
         // minutes for the swarm to wander off, then must break for
         // food or wood rather than wait in the shaft forever.
-        let healing_hold =
+        let mut healing_hold =
             self.health_recovery
                 && (player.facts.hunger().is_some_and(|h| {
                     u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
                 }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
                     && now.saturating_sub(self.hide_threat_at) < Duration::from_secs(180)));
+        // In sealed cover, keep waiting while food that nourish would eat is
+        // still carried and health or hunger can improve. A food that cannot
+        // actually be used must not hold the player underground: after three
+        // minutes with no rise in either, release this part of the hold.
+        let hunger_now = player
+            .facts
+            .hunger()
+            .map_or(0, |h| u32::from(h.current()));
+        let hp_now = self.health_fraction.unwrap_or(1.);
+        let progress = (hp_now, hunger_now);
+        if self
+            .hide_heal_hold_progress
+            .is_none_or(|(hp, hunger)| hp < progress.0 || hunger < progress.1)
+        {
+            self.hide_heal_hold_progress = Some(progress);
+            self.hide_heal_hold_at = Some(now);
+        }
+        let heal_progress_stalled = self
+            .hide_heal_hold_at
+            .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(180));
+        let cover_food_hold = self.covered()
+            && self.health_recovery
+            && !heal_progress_stalled
+            && count(player, super::super::health::edible_food) > 0
+            && player.facts.hunger().is_some_and(|h| {
+                u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
+            });
+        healing_hold |= cover_food_hold;
         // Quiet for half a minute: the swarm has moved on, so leave the
         // shaft and let terrain recovery climb back to the surface. A
         // hostile camped at the mouth is invisible to the survival observer
@@ -620,6 +648,7 @@ impl Gear {
             && self.hide.is_none()
             && !at_home_doorstep
             && !slow_bare_handed
+            && (self.dark || !hostile_close || critical)
             && hand_plug_heading
             // A fresh escape sprints first: starting a shaft while
             // the mob is already closing means the first block is
@@ -692,6 +721,8 @@ impl Gear {
             self.hide_deepen_to = None;
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
+            self.hide_heal_hold_at = None;
+            self.hide_heal_hold_progress = None;
             self.reuse_pocket(stream, collisions, player, feet, now);
             self.events
                 .push(serde_json::json!({"kind":"hide_started", "position":feet}));

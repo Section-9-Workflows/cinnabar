@@ -229,7 +229,11 @@ impl Gear {
                     || (deficit >= 2 && super::count(player, safe_food) >= 4)
             });
         if wants_eat {
-            let starving = cur * 10 <= max * 3 || (hp <= 0.35 && !regenerating);
+            // In sealed cover a wounded player with food can use the
+            // last-resort items to restart regeneration instead of leaving
+            // the shaft into the mobs waiting above it.
+            let cover_recovery = self.covered() && self.health_recovery && !regenerating;
+            let starving = cur * 10 <= max * 3 || (hp <= 0.35 && !regenerating) || cover_recovery;
             let pick = |predicate: fn(&str) -> bool| {
                 items(player)
                     .filter(|(slot, id, _)| {

@@ -108,7 +108,7 @@ impl Gear {
         &self,
         feet: [f32; 3],
         now: Duration,
-        hostile_close: bool,
+        _hostile_close: bool,
     ) -> bool {
         let recent = self
             .quiet_hides
@@ -121,7 +121,7 @@ impl Gear {
         let hit = self
             .hurt_at
             .is_some_and(|t| now.saturating_sub(t) < Duration::from_secs(8));
-        self.dark || recent == 0 || (recent == 1 && (hit || hostile_close))
+        self.dark || recent == 0 || (recent == 1 && hit)
     }
 
     /// The nearest open standing cell whose next two steps down clear by hand.

@@ -96,6 +96,11 @@ pub struct Gear {
     /// Confinement clock for the built-ledge exit: anchor feet position and
     /// when it was set. Pacing inside the box does not reset it.
     ledge_confined: Option<([f32; 3], Duration)>,
+    /// Bound on the sealed-cover food/healing hold: when progress stalled
+    /// and the last observed health/hunger, so an unusable food cannot hold
+    /// the player underground forever. Reset for each hide.
+    hide_heal_hold_at: Option<Duration>,
+    hide_heal_hold_progress: Option<(f32, u32)>,
     trail: escape::Trail,
     /// Unarmed in the dark with no refuge to run to, as of the last update.
     bare_night: bool,
@@ -874,6 +879,9 @@ impl Gear {
             Some("hide") if self.hide.is_none() => {
                 if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
                     self.record_brain_execution("hide", now);
+                    // Eating while the shaft is being sealed must not open
+                    // it, move the player or drop hide_sealed.
+                    self.nourish(stream, player, now, escaping);
                     return;
                 }
             }
@@ -1055,6 +1063,7 @@ impl Gear {
             if self.dig_in(
                 stream, collisions, player, feet, now, escaping, false, escaping,
             ) {
+                self.nourish(stream, player, now, escaping);
                 return;
             }
             // Eat before door work when hurt: gating this on
