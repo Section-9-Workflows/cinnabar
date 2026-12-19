@@ -154,6 +154,12 @@ impl Gear {
                 && !beside_fluid(stream, collisions, p, !in_water)
                 && natural_surroundings(stream, collisions, p)
         };
+        // A floating built ledge has no cuttable step: every side is open
+        // air and walking sideways just paces the same cells. Try a verified
+        // drop to known ground before the ordinary staircase search.
+        if self.ledge_exit(stream, collisions, feet, now) {
+            return true;
+        }
         for turn in 0..HEADINGS.len() {
             let heading = out.heading + turn;
             let (dx, dz) = HEADINGS[heading % HEADINGS.len()];
@@ -181,6 +187,83 @@ impl Gear {
             self.pursue(Objective::Escape, "Tunnelling out after no progress");
             self.note("Tunnelling out after no progress");
             return true;
+        }
+        false
+    }
+
+    /// Walk off a built ledge toward a known landing below. Only called
+    /// after ordinary routing stalled. The ledge itself is never cut or
+    /// filled; the landing is checked by the navigation standing search,
+    /// which rejects fluid, lava and blocked bodies. Emits one event when
+    /// committed. Returns true when this call takes the tick.
+    fn ledge_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        // The support under the player must be a build, with an open shaft
+        // below it: natural ground is a normal walk, not a ledge escape.
+        if !id([base[0], base[1] - 1, base[2]]).is_some_and(terrain::is_constructed) {
+            return false;
+        }
+        if !matches!(
+            id([base[0], base[1] - 2, base[2]]),
+            Some("minecraft:air")
+        ) {
+            return false;
+        }
+        let health = self.health_fraction.unwrap_or(1.);
+        if health < 0.8 {
+            return false;
+        }
+        // Falls cost one heart per block beyond the first three. Keep at
+        // least six hearts after landing, and never plan more than eight
+        // blocks even at full health.
+        let max_drop = (20. * health - 12.).clamp(0., 8.);
+        if max_drop < 4. {
+            return false;
+        }
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        for distance in 1..=3_i32 {
+            for (dx, dz) in HEADINGS {
+                let x = (base[0] + dx * distance) as f32 + 0.5;
+                let z = (base[2] + dz * distance) as f32 + 0.5;
+                let Some(landing) =
+                    crate::play::observer::navigation::standing_with_drop(&world, x, z, feet[1], max_drop)
+                else {
+                    continue;
+                };
+                let drop = feet[1] - landing[1];
+                if drop < 4.
+                    || crate::play::observer::navigation::passage_with_drop(
+                        &world,
+                        feet,
+                        landing,
+                        max_drop,
+                    )
+                    != Some(true)
+                {
+                    continue;
+                }
+                self.goal = Some(landing);
+                self.mine = None;
+                self.use_block = None;
+                self.tunnel_out = None;
+                self.pursue(Objective::Escape, "Stepping off a built ledge");
+                self.note("Stepping off a built ledge");
+                self.events.push(serde_json::json!({
+                    "kind": "ledge_exit", "from": feet, "to": landing, "drop": drop,
+                }));
+                return true;
+            }
         }
         false
     }
