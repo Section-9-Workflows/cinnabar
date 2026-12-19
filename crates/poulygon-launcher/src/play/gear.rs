@@ -143,6 +143,9 @@ pub struct Gear {
     /// Corner cell chosen for the hide seal, retried until placed or
     /// abandoned so a blocked aim cannot stall the dig forever.
     hide_seal_target: Option<[i32; 3]>,
+    /// Side cell the player walked through into the shaft. It is the way
+    /// in even though this dig-in never cut it, so it may be plugged.
+    hide_entry_cell: Option<[i32; 3]>,
     /// When the current attempt to plug the shaft began, and when to try next.
     hide_seal_since: Option<Duration>,
     hide_seal_retry: Duration,

@@ -175,6 +175,7 @@ impl Gear {
             || !self
                 .hide
                 .is_some_and(|(started, _, _)| now.saturating_sub(started) < COVER_HOLD_LIMIT)
+            || !Self::sides_closed(stream, collisions, feet.map(|v| v.floor() as i32))
             || ![self.hide_seal_target, self.hide_roof].iter().all(|cell| {
                 cell.is_some_and(|cell| {
                     terrain::identifier(stream, collisions, cell)
@@ -658,6 +659,7 @@ impl Gear {
             self.hide_dig_heading = None;
             self.hide_dig_tried.clear();
             self.hide_seal_target = None;
+            self.hide_entry_cell = None;
             self.hide_roof = None;
             self.hide_cap = None;
             self.hide_seal_since = None;

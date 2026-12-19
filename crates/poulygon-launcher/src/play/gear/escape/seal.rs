@@ -112,6 +112,80 @@ impl Gear {
             })
     }
 
+    /// Whether all four sides are closed at both feet and head height.
+    /// Used before every seal and while holding cover: a plug in one corner
+    /// is not cover if another side stayed open.
+    pub(super) fn sides_closed(
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+    ) -> bool {
+        let closed = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                terrain::natural_solid(id)
+                    || PLUGS.contains(&id)
+                    || (id != "minecraft:air"
+                        && !matches!(
+                            id,
+                            "minecraft:short_grass"
+                                | "minecraft:tallgrass"
+                                | "minecraft:fern"
+                                | "minecraft:snow_layer"
+                        ))
+            })
+        };
+        [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(dx, dz)| {
+            closed([base[0] + dx, base[1], base[2] + dz])
+                && closed([base[0] + dx, base[1] + 1, base[2] + dz])
+        })
+    }
+
+    /// An open side this dig-in may plug: feet height before head height,
+    /// and only cells it cut or the side it entered through. Structure and
+    /// fluid vetoes decide whether a plug may go there.
+    fn open_side(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+    ) -> Option<[i32; 3]> {
+        let own = self.own_structure_cells(stream.current_dimension());
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .flat_map(|(dx, dz)| {
+                [
+                    [base[0] + dx, base[1], base[2] + dz],
+                    [base[0] + dx, base[1] + 1, base[2] + dz],
+                ]
+            })
+            .find(|cell| {
+                terrain::identifier(stream, collisions, *cell) == Some("minecraft:air")
+                    && (self.hide_dug.contains(cell)
+                        || self.hide_entry_cell == Some(*cell)
+                        || self.hide_seal_target == Some(*cell))
+                    && !terrain::constructed_near(stream, collisions, *cell, 2)
+                    && !terrain::threatens_structure(stream, collisions, *cell, &own)
+            })
+    }
+
+    /// Retarget to an open side that may be plugged. Returns true when the
+    /// tick is spent on that plug instead of sealing.
+    fn plug_open_side(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some(cell) = self.open_side(stream, collisions, base) else {
+            return false;
+        };
+        self.hide_seal_target = Some(cell);
+        self.hide_seal_since = None;
+        self.hide_seal_retry = now;
+        true
+    }
+
     /// A dig-in that starts inside an older roofed pocket closes the way in
     /// first. Digging deeper by hand with it open took a minute in stone and
     /// let a mob walk in. Call once the new dig-in is set up.
@@ -203,12 +277,14 @@ impl Gear {
                 )
             })
         };
+        // Floor first: cutting a side wall opens another side that has to be
+        // plugged again. A floor cut leaves the sides as they were.
         let source = [
+            [base[0], base[1] - 1, base[2]],
             [base[0] + 1, base[1], base[2]],
             [base[0] - 1, base[1], base[2]],
             [base[0], base[1], base[2] + 1],
             [base[0], base[1], base[2] - 1],
-            [base[0], base[1] - 1, base[2]],
         ]
         .into_iter()
         .find(|cell| {
@@ -440,14 +516,16 @@ impl Gear {
         // that has to be plugged once the player lands. This only updates the
         // target, so it never re-affirms the old plug or cancels the descent.
         if let Some(cell) = vacated.filter(|cell| {
-            cell[1] >= base[1]
-                && (cell[0], cell[2]) != (base[0], base[2])
-                && self.hide_dug.contains(cell)
-                && !solid(*cell)
+            cell[1] >= base[1] && (cell[0], cell[2]) != (base[0], base[2])
         }) {
-            self.hide_seal_target = Some(cell);
-            self.hide_seal_since = None;
-            self.hide_seal_retry = now;
+            // The side walked through is the way in even if this dig-in
+            // never cut it, so remember it as a plug candidate.
+            self.hide_entry_cell = Some(cell);
+            if self.hide_dug.contains(&cell) && !solid(cell) {
+                self.hide_seal_target = Some(cell);
+                self.hide_seal_since = None;
+                self.hide_seal_retry = now;
+            }
         }
         // A shallow shaft is being deepened to gain a capwall. The old plug
         // is still solid, but re-sealing it here would cancel the descent:
@@ -476,14 +554,23 @@ impl Gear {
                 self.hide_cap = None;
                 self.hide_seal_since = None;
                 self.hide_seal_retry = now;
-            } else if self.hide_seal_target.is_some_and(solid) {
+            } else if self.hide_seal_target.is_some_and(solid)
+                && Self::sides_closed(stream, collisions, base)
+            {
                 return self.cap_shaft(stream, collisions, player, base, now);
             } else {
-                // Something opened the plug again.
+                // The plug or another side opened again (a dug block, an
+                // explosion): re-plug through the same path instead of
+                // holding cover with a hole in it.
                 self.hide_sealed = false;
                 self.hide_seal_column = None;
                 self.hide_seal_retry = now;
             }
+        }
+        // Any open side at feet or head height is the way in and must be
+        // plugged before the shaft counts as sealed. Feet height first.
+        if landed && self.plug_open_side(stream, collisions, base, now) {
+            return true;
         }
         let Some(cell) = self.hide_seal_target else {
             return false;
@@ -528,24 +615,7 @@ impl Gear {
                     // here is not cover: covered() would ignore a mob beyond
                     // the plug's reach while the shaft is open on that side.
                     // Never fill an opening the player did not cut.
-                    let closed = |p: [i32; 3]| {
-                        terrain::identifier(stream, collisions, p).is_some_and(|id| {
-                            terrain::natural_solid(id)
-                                || PLUGS.contains(&id)
-                                || (id != "minecraft:air"
-                                    && !matches!(
-                                        id,
-                                        "minecraft:short_grass"
-                                            | "minecraft:tallgrass"
-                                            | "minecraft:fern"
-                                            | "minecraft:snow_layer"
-                                    ))
-                        })
-                    };
-                    let sides_closed = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(dx, dz)| {
-                        closed([base[0] + dx, base[1], base[2] + dz])
-                            && closed([base[0] + dx, base[1] + 1, base[2] + dz])
-                    });
+                    let sides_closed = Self::sides_closed(stream, collisions, base);
                     let roof = [base[0], base[1] + 2, base[2]];
                     let wall = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
                         .into_iter()
@@ -555,13 +625,16 @@ impl Gear {
                         self.mark_sealed(started, start_floor, feet, base, wall);
                         return false;
                     }
-                    // Open natural side or no roof wall: deepen through the
-                    // same bounded path cap_shaft uses, not a new give-up.
+                    // An open natural side or no roof wall deepens through
+                    // the bounded path; never mark sealed with a hole.
                     return self.deepen_for_roof(base, now);
                 }
             }
         };
         if solid(cell) && adjacent {
+            if !Self::sides_closed(stream, collisions, base) {
+                return self.deepen_for_roof(base, now);
+            }
             if let Some(next) = self.cut_beside(stream, collisions, base) {
                 // A pocket can be open on more than one side.
                 self.hide_seal_target = Some(next);
