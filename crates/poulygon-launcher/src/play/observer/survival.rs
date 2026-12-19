@@ -132,6 +132,7 @@ fn retreat(
     feet: [f32; 3],
     actor: &client_world::ActorSnapshot,
     avoid: Option<[f32; 3]>,
+    floor: f32,
 ) -> ([f32; 3], Vec<[f32; 3]>) {
     let away = [feet[0] - actor.position[0], feet[2] - actor.position[2]];
     let length = away[0].hypot(away[1]);
@@ -196,13 +197,13 @@ fn retreat(
         });
         if steps > 0 {
             let separation = (point[0] - actor.position[0]).hypot(point[2] - actor.position[2]);
-            // Never score a retreat that descends from surface elevation:
-            // fleeing downhill herded the bot into the spawn-crater mob pit
-            // again and again. The crater rim itself sits at y57-61, so
-            // the guard starts at 58 rather than the flat-surface 62.
-            // Level or climbing landings only; the same-height fallback
-            // heading below covers "no candidate".
-            let descends_from_surface = feet[1] >= 58.0 && point[1] < feet[1] - 1.0;
+            // Never score a retreat that descends below the floor the escape
+            // began on: fleeing downhill herded the bot into the spawn-crater
+            // mob pit again and again. `floor` is the height of the first
+            // commitment, held for this whole retreat so a step-at-a-time
+            // descent cannot ratchet the player down into the crater. The
+            // same-height fallback heading below covers "no candidate".
+            let descends_from_surface = point[1] < floor - 0.5;
             if separation >= length - 0.5 && !descends_from_surface {
                 let clearance = safety(point);
                 if clearance + 0.5 >= initial_safety {
@@ -346,9 +347,12 @@ impl Survival {
         if hurt {
             self.hurt_until = now + Duration::from_secs(12);
             self.ignored_threats.clear();
-            if self.retreat_origin.is_some() {
-                self.retreat_started = Some(now);
-            }
+            // Do not restart the retreat clock on damage: a skeleton that
+            // shoots every few seconds kept resetting it, so the ranged
+            // stalemate breaker never reached its threshold and the bot
+            // retreated into the crater wall until it died. `retreat_started`
+            // is set when a retreat is first committed and cleared when one
+            // actually ends, so it measures the whole escape.
             tracing::warn!(
                 ?health,
                 armed,
@@ -450,7 +454,8 @@ impl Survival {
             })
             .collect();
         let close_count = nearby_threats.iter().filter(|(_, d)| *d < 7.5).count();
-        let outnumbered = nearby_threats.len() >= HORDE;
+        let nearby_threat_count = nearby_threats.len();
+        let outnumbered = nearby_threat_count >= HORDE;
         let creeper_close = nearby_threats.iter().any(|(a, d)| {
             *d < 8.0
                 && matches!(
@@ -596,7 +601,11 @@ impl Survival {
             && desperate
             && (actor.position[1] - feet[1]).abs() <= 1.0
             && distance < if engage_latched { 3.5 } else { 2.5 }
-            && close_count <= 1;
+            && close_count <= 1
+            // A barehanded shove cannot win against a camped horde. When more
+            // than one hostile is in range, standing to punch one while the
+            // rest close in only spent respawn health; keep digging or fleeing.
+            && nearby_threat_count <= 1;
         // Facing a horde, a sword fight with the nearest mob holds the
         // bot in place while the rest close in: at night near the old
         // home four zombies, three creepers and a skeleton killed it
@@ -715,7 +724,7 @@ impl Survival {
         };
         if !is_retaliation
             && (!creeper || distance >= 12.0)
-            && now >= self.hurt_until
+            && (now >= self.hurt_until || (ranged(actor) && distance >= 12.0))
             && distance >= stalemate_distance
             && self
                 .retreat_started
@@ -772,7 +781,10 @@ impl Survival {
         // again shortly, and switch only once there is something to walk on.
         let mut found = (recompute
             || (self.unchecked && now.saturating_sub(self.goal_at) >= Duration::from_millis(700)))
-        .then(|| retreat(stream, world, feet, actor, self.avoid));
+        .then(|| {
+            let floor = self.retreat_origin.map_or(feet[1], |origin| origin[1]);
+            retreat(stream, world, feet, actor, self.avoid, floor)
+        });
         if !recompute && found.as_ref().is_some_and(|(_, steps)| steps.is_empty()) {
             self.goal_at = now;
             found = None;
