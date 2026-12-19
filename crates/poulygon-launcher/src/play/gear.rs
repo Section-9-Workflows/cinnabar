@@ -182,6 +182,8 @@ pub struct Gear {
     /// Last plug-supply cell announced, so the mining event is emitted once
     /// per new cell instead of every pass over an unchanged target.
     hide_cap_mine_cell: Option<[i32; 3]>,
+    /// Short wait for a hand-dropped plug to enter the pack after its cut.
+    plug_drop_until: Option<Duration>,
     /// Whether the shallow-shaft event was emitted for this hide.
     hide_cap_shallow_sent: bool,
     /// A shallow roof is being closed by deepening: the floor this hide is

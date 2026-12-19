@@ -665,6 +665,7 @@ impl Gear {
             self.hide_sealed = false;
             self.hide_seal_column = None;
             self.hide_cap_mine_cell = None;
+            self.plug_drop_until = None;
             self.hide_cap_shallow_sent = false;
             self.hide_deepen_to = None;
             self.hide_shuffles = 0;
@@ -1044,12 +1045,18 @@ impl Gear {
             // the bonuses let a far-away home outvote both: bare-handed
             // dig-ins a hundred blocks out picked stone while soil stood
             // beside them.
+            // A notch this dig-in already cut from this cell and can enter
+            // outranks every fresh heading, whatever the pack holds. Compute
+            // it once so the sort and both preference pools agree.
+            let own_cut = |ux: i32, uz: i32| {
+                let front = [base[0] + ux, base[2] + uz];
+                let below = [front[0], base[1] - 1, front[1]];
+                terrain::identifier(stream, collisions, below) == Some("minecraft:air")
+                    && self.hide_dug.contains(&below)
+            };
             let rank_dirt = no_pickaxe && !plug_in_pack;
             dirs.sort_by_key(|(x, z)| {
-                let front = [base[0] + x, base[2] + z];
-                let below = [front[0], base[1] - 1, front[1]];
-                let cut = terrain::identifier(stream, collisions, below) == Some("minecraft:air")
-                    && self.hide_dug.contains(&below);
+                let cut = own_cut(*x, *z);
                 let dirt = rank_dirt && Self::heading_dirt_plug(stream, collisions, base, *x, *z);
                 let soft = Self::heading_soft(stream, collisions, base, *x, *z);
                 let dot = (*x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2])) as i32;
@@ -1085,15 +1092,27 @@ impl Gear {
             // exit, keep digging stone rather than stranding the player.
             let bare_handed = no_pickaxe;
             let plug_in_pack_now = super::seal::carries_plug(player);
+            let valid_step = |ux: i32, uz: i32| {
+                self.heading_step(stream, collisions, &world, base, ux, uz)
+                    .is_some()
+            };
+            let cut_valid: Vec<(i32, i32)> = dirs
+                .iter()
+                .copied()
+                .filter(|&(ux, uz)| {
+                    !self.hide_dig_tried.contains(&(ux, uz))
+                        && own_cut(ux, uz)
+                        && valid_step(ux, uz)
+                })
+                .collect();
             let dirt_valid: Vec<(i32, i32)> = if no_pickaxe && !plug_in_pack_now {
                 dirs.iter()
                     .copied()
                     .filter(|&(ux, uz)| {
                         !self.hide_dig_tried.contains(&(ux, uz))
+                            && !own_cut(ux, uz)
                             && Self::heading_dirt_plug(stream, collisions, base, ux, uz)
-                            && self
-                                .heading_step(stream, collisions, &world, base, ux, uz)
-                                .is_some()
+                            && valid_step(ux, uz)
                     })
                     .collect()
             } else {
@@ -1103,23 +1122,23 @@ impl Gear {
                 dirs.iter()
                     .copied()
                     .filter(|&(ux, uz)| {
-                        let front = [base[0] + ux, base[2] + uz];
-                        let below = [front[0], base[1] - 1, front[1]];
-                        let own_cut = terrain::identifier(stream, collisions, below)
-                            == Some("minecraft:air")
-                            && self.hide_dug.contains(&below);
                         !self.hide_dig_tried.contains(&(ux, uz))
-                            && (own_cut || Self::heading_soft(stream, collisions, base, ux, uz))
-                            && self
-                                .heading_step(stream, collisions, &world, base, ux, uz)
-                                .is_some()
+                            && Self::heading_soft(stream, collisions, base, ux, uz)
+                            && valid_step(ux, uz)
                     })
                     .collect()
             } else {
                 Vec::new()
             };
-            let prefer_dirt = !dirt_valid.is_empty();
-            let preferred: &[(i32, i32)] = if prefer_dirt { &dirt_valid } else { &soft_valid };
+            // An own open notch wins outright; dirt ranking only applies
+            // when there is no such notch from this standing cell.
+            let preferred: &[(i32, i32)] = if !cut_valid.is_empty() {
+                &cut_valid
+            } else if !dirt_valid.is_empty() {
+                &dirt_valid
+            } else {
+                &soft_valid
+            };
             let mut recommit = false;
             let committed = match self.hide_dig_heading {
                 Some((ux, uz, cell, enterable_at)) if cell == base => {

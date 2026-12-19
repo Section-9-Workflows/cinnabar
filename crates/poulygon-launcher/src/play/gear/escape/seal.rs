@@ -166,9 +166,24 @@ impl Gear {
         // drop instead of stripping the whole wall for more plugs.
         if let Some(cell) = self.mine {
             if cell != roof && cell != self.hide_seal_target.unwrap_or([i32::MAX; 3]) {
+                if id(cell) == Some("minecraft:air") && self.plug_drop_until.is_none() {
+                    // The chosen plug cell just broke: give the hand drop a
+                    // few ticks to reach the pack before giving the shaft up.
+                    self.plug_drop_until = Some(now + Duration::from_secs(3));
+                }
                 self.note(SEALING);
                 return true;
             }
+        }
+        if self.plug_drop_until.is_none()
+            && self
+                .hide_cap_mine_cell
+                .is_some_and(|cell| id(cell) == Some("minecraft:air"))
+        {
+            self.plug_drop_until = Some(now + Duration::from_secs(3));
+        }
+        if self.plug_drop_until.is_some_and(|until| now < until) {
+            return true;
         }
         let own = self.own_structure_cells(stream.current_dimension());
         let wet = |cell: [i32; 3]| {
@@ -290,6 +305,7 @@ impl Gear {
         };
         // A plug arrived: stop aiming at the old supply cell and place it.
         // Mining shared hide_cap as its timer, so restart the placement clock.
+        self.plug_drop_until = None;
         let was_mining = self.mine.is_some();
         self.mine = None;
         let first = was_mining || self.hide_cap.is_none();
@@ -387,6 +403,7 @@ impl Gear {
         self.hide_sealed = false;
         self.hide_seal_column = None;
         self.hide_cap = None;
+        self.plug_drop_until = None;
         self.avoid_spot(feet, now);
         self.hide_retry_at = now + Duration::from_secs(1);
         self.events.push(serde_json::json!({
