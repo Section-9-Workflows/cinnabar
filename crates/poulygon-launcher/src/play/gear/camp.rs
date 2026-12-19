@@ -3,6 +3,7 @@ mod access;
 mod exit;
 mod garden;
 mod portal;
+mod sight;
 mod stores;
 mod supplies;
 use super::{Gear, Objective, close, equip, items, select_tool, terrain};
@@ -600,9 +601,7 @@ impl Gear {
             })
             .filter_map(|q| terrain::identifier(stream, collisions, *q).map(|id| (*q, id)))
             .filter(|(_, id)| terrain::natural_solid(id))
-            .min_by_key(|(q, _)| {
-                (q[0] - site.mouth[0]).abs() + (q[2] - site.mouth[2]).abs()
-            });
+            .min_by_key(|(q, _)| (q[0] - site.mouth[0]).abs() + (q[2] - site.mouth[2]).abs());
         let Some((p, id)) = next else {
             return false;
         };
@@ -816,6 +815,16 @@ impl Gear {
             .as_ref()
             .is_some_and(|site| site.cavity.contains(&p) || p == site.cell(2, 0, 0));
         if interior && !inside {
+            // From outside a closed refuge the cell is reachable only through
+            // the door: the walker would circle the hill looking for another way in.
+            if self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.has_door(stream, collisions))
+            {
+                self.build_shelter(stream, collisions, player, feet, now);
+                return;
+            }
             self.goal = Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
             self.note("Waiting to be inside the refuge before placing");
             return;
@@ -873,6 +882,13 @@ impl Gear {
                 "Stepping into position to place {}",
                 id.trim_start_matches("minecraft:")
             ));
+            return;
+        }
+        // The click only goes out when the aim meets the support's top face.
+        if interior
+            && !Self::sees_top(stream, collisions, ground, feet).0
+            && self.restore_view(stream, collisions, player, p, feet, id)
+        {
             return;
         }
         self.use_block = Some((ground, true));
