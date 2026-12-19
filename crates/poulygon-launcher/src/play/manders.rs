@@ -9,7 +9,7 @@
 
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +52,9 @@ pub struct MandersLink {
     /// Last decision text from the brain, for status reporting.
     pub last_decision: Arc<Mutex<Option<String>>>,
     last_sent: Option<Instant>,
+    /// Observation sequence the most recently spooled observation carries.
+    /// A brain decision answers the observation that was live when it arrived.
+    last_obs_seq: AtomicU64,
     session: String,
     prev: Option<PrevObs>,
     last_sites_sha: Option<String>,
@@ -101,6 +104,7 @@ impl MandersLink {
                 done_rx: None,
                 last_decision: Arc::new(Mutex::new(None)),
                 last_sent: None,
+                last_obs_seq: AtomicU64::new(0),
                 session,
                 prev: None,
                 last_sites_sha: None,
@@ -144,6 +148,7 @@ impl MandersLink {
             done_rx: spawned.then_some(done_rx),
             last_decision: decisions,
             last_sent: None,
+            last_obs_seq: AtomicU64::new(0),
             session,
             prev: None,
             last_sites_sha: None,
@@ -166,6 +171,7 @@ impl MandersLink {
     fn record_and_send(&self, mut message: serde_json::Value) -> bool {
         match self.storage.append_json("observations", message.clone()) {
             Ok(seq) => {
+                self.last_obs_seq.store(seq, Ordering::Release);
                 if let Some(obj) = message.as_object_mut() {
                     obj.insert("seq".into(), serde_json::json!(seq));
                     obj.insert(
@@ -388,12 +394,15 @@ impl MandersLink {
         }
     }
 
-    /// Latest brain decision as (candidate, mode, expires_in_ms),
-    /// parsed fresh each call. The caller applies drive-mode
-    /// decisions only to candidates it offered.
-    pub fn decision(&self) -> Option<(String, String, u64)> {
+    /// Latest brain decision as (candidate, mode, expires_in_ms,
+    /// answered_observation_seq, decision_id), parsed fresh each call. The
+    /// caller applies drive-mode decisions only to candidates it offered.
+    /// `answered_observation_seq` is the observation that was live when the
+    /// decision arrived; `decision_id` is the raw id from the brain frame.
+    pub fn decision(&self) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
         let text = self.last_decision.lock().ok()?.clone()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let seq = self.last_obs_seq.load(Ordering::Acquire);
         Some((
             value.get("candidate")?.as_str()?.to_string(),
             value
@@ -405,6 +414,11 @@ impl MandersLink {
                 .get("expires_in_ms")
                 .and_then(|e| e.as_u64())
                 .unwrap_or(1500),
+            (seq != 0).then_some(seq),
+            value
+                .get("decision_id")
+                .and_then(|id| id.as_str())
+                .map(str::to_string),
         ))
     }
 

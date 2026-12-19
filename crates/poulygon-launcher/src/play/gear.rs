@@ -24,6 +24,17 @@ use std::time::Duration;
 
 pub(super) const INTERACTION_DISTANCE: f32 = 3.4;
 
+/// The action the client actually carried out for a brain decision, recorded
+/// where the gear executes it (not where the request was received) so the
+/// observation stream can report requested-versus-executed action generically.
+#[derive(Clone, Debug)]
+pub struct BrainExecution {
+    pub action: String,
+    pub at: Duration,
+    pub answered_observation_seq: Option<u64>,
+    pub decision_id: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Gear {
     pub objective: Objective,
@@ -194,8 +205,13 @@ pub struct Gear {
     /// Latest drive-mode choice from the Manders brain: a candidate
     /// id plus the elapsed time it stops being valid. The brain only
     /// picks among candidates this gear offered, and the local
-    /// branches below still run the skills and the safety vetoes.
-    pub brain_choice: Option<(String, Duration)>,
+    /// branches below still run the skills and the safety vetoes. The seq
+    /// and id identify the observation the decision answered.
+    pub brain_choice: Option<(String, Duration, Option<u64>, Option<String>)>,
+    /// Last action actually carried out for a brain decision, with the
+    /// execution time and the decision it answered. Kept on the gear so the
+    /// observation stream can report it without changing existing fields.
+    pub executed_brain: Option<BrainExecution>,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -343,6 +359,29 @@ impl Gear {
             tracing::info!(status = message, "Equipment routine");
         }
     }
+    /// Record the action actually executed for the latest brain decision.
+    /// Called from the branches that run a skill, so `continue` (no brain
+    /// skill taken) is recorded only when a decision was active and fell
+    /// through to local rules. One record per decision id/sequence.
+    fn record_brain_execution(&mut self, action: &str, now: Duration) {
+        let (seq, id) = self
+            .brain_choice
+            .as_ref()
+            .map(|(_, _, seq, id)| (*seq, id.clone()))
+            .unwrap_or((None, None));
+        if self.executed_brain.as_ref().is_some_and(|exec| {
+            exec.decision_id == id && exec.answered_observation_seq == seq
+        }) {
+            return;
+        }
+        self.executed_brain = Some(BrainExecution {
+            action: action.to_string(),
+            at: now,
+            answered_observation_seq: seq,
+            decision_id: id,
+        });
+    }
+
     fn stop(&mut self, player: &mut PlayerState, message: &str) {
         self.craft_failure = Some(message.into());
         self.goal = None;
@@ -721,8 +760,8 @@ impl Gear {
         let brain = self
             .brain_choice
             .as_ref()
-            .filter(|(_, until)| now <= *until && self.hide.is_none())
-            .map(|(id, _)| id.clone())
+            .filter(|(_, until, _, _)| now <= *until && self.hide.is_none())
+            .map(|(id, _, _, _)| id.clone())
             .filter(|id| !(self.wood_first && id == "return_home"))
             // A trip to an old exit replaced the walk to the nearest tree and
             // was resumed between retreats until it killed the player. By day,
@@ -750,12 +789,14 @@ impl Gear {
                 if !inside {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: return home");
+                    self.record_brain_execution("return_home", now);
                     self.build_shelter(stream, collisions, player, feet, now);
                     return;
                 }
             }
             Some("hide") if self.hide.is_none() => {
                 if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
+                    self.record_brain_execution("hide", now);
                     return;
                 }
             }
@@ -781,11 +822,20 @@ impl Gear {
                             "Brain choice: head for the learned exit",
                         );
                         self.note("Brain choice: head for the learned exit");
+                        self.record_brain_execution("relocate", now);
                         return;
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // A drive decision that is not a brain-specific skill (most
+                // notably `continue`) leaves local rules in charge. Record it
+                // as executed here, at the gear's decision point, so the
+                // observation stream reports what the client actually did.
+                if let Some(id) = brain.as_deref() {
+                    self.record_brain_execution(id, now);
+                }
+            }
         }
         let brain_relocate = brain.as_deref() == Some("relocate");
         // Death-nest breakout: repeated deaths in one small area mean
