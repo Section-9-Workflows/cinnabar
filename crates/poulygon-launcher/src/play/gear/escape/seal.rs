@@ -150,22 +150,31 @@ impl Gear {
         base: [i32; 3],
     ) -> Option<[i32; 3]> {
         let own = self.own_structure_cells(stream.current_dimension());
-        [(1, 0), (-1, 0), (0, 1), (0, -1)]
-            .into_iter()
-            .flat_map(|(dx, dz)| {
-                [
-                    [base[0] + dx, base[1], base[2] + dz],
-                    [base[0] + dx, base[1] + 1, base[2] + dz],
-                ]
-            })
-            .find(|cell| {
-                terrain::identifier(stream, collisions, *cell) == Some("minecraft:air")
-                    && (self.hide_dug.contains(cell)
-                        || self.hide_entry_cell == Some(*cell)
-                        || self.hide_seal_target == Some(*cell))
-                    && !terrain::constructed_near(stream, collisions, *cell, 2)
-                    && !terrain::threatens_structure(stream, collisions, *cell, &own)
-            })
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let supported = |p: [i32; 3]| {
+            id([p[0], p[1] - 1, p[2]])
+                .is_some_and(|b| terrain::natural_solid(b) || PLUGS.contains(&b))
+        };
+        let eligible = |p: [i32; 3]| {
+            id(p) == Some("minecraft:air")
+                && (self.hide_dug.contains(&p)
+                    || self.hide_entry_cell == Some(p)
+                    || self.hide_seal_target == Some(p))
+                && !terrain::constructed_near_exempt(stream, collisions, p, 2, &own)
+                && !terrain::threatens_structure(stream, collisions, p, &own)
+        };
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let feet = [base[0] + dx, base[1], base[2] + dz];
+            let head = [feet[0], feet[1] + 1, feet[2]];
+            // Feet first: a plug there also supports a head-height plug.
+            if eligible(feet) && supported(feet) {
+                return Some(feet);
+            }
+            if eligible(head) && (supported(head) || eligible(feet)) {
+                return Some(head);
+            }
+        }
+        None
     }
 
     /// Retarget to an open side that may be plugged. Returns true when the
@@ -180,6 +189,11 @@ impl Gear {
         let Some(cell) = self.open_side(stream, collisions, base) else {
             return false;
         };
+        if self.hide_seal_target == Some(cell) {
+            // Already the target: leave the timers alone so the placement
+            // code below can spend this tick on the attempt.
+            return false;
+        }
         self.hide_seal_target = Some(cell);
         self.hide_seal_since = None;
         self.hide_seal_retry = now;
@@ -292,6 +306,10 @@ impl Gear {
                 && self.hide_seal_target != Some(*cell)
                 && id(*cell).is_some_and(|b| hand_plug(b, pickaxe))
                 && !wet(*cell)
+                // The floor cell is safe only with natural solid beneath it;
+                // otherwise mining it drops the player into a cave.
+                && (*cell != [base[0], base[1] - 1, base[2]]
+                    || id([base[0], base[1] - 2, base[2]]).is_some_and(terrain::natural_solid))
                 && !terrain::threatens_structure(stream, collisions, *cell, &own)
         });
         if let Some(cell) = source {
@@ -572,7 +590,17 @@ impl Gear {
         if landed && self.plug_open_side(stream, collisions, base, now) {
             return true;
         }
+        if landed
+            && !Self::sides_closed(stream, collisions, base)
+            && self.open_side(stream, collisions, base).is_none()
+        {
+            // Open natural side with no pluggable cell: bounded deepening.
+            return self.deepen_for_roof(base, now);
+        }
         let Some(cell) = self.hide_seal_target else {
+            if landed && !Self::sides_closed(stream, collisions, base) {
+                return self.deepen_for_roof(base, now);
+            }
             return false;
         };
         let adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1

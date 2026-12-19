@@ -99,10 +99,24 @@ pub(in super::super) fn constructed_near(
     p: [i32; 3],
     radius: i32,
 ) -> bool {
+    constructed_near_exempt(stream, collisions, p, radius, &[])
+}
+
+/// As `constructed_near`, ignoring cells in `exempt` (the player's own plugs).
+pub(in super::super) fn constructed_near_exempt(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    radius: i32,
+    exempt: &[[i32; 3]],
+) -> bool {
     (p[0] - radius..=p[0] + radius).any(|x| {
         (p[1] - 2..=p[1] + 4).any(|y| {
-            (p[2] - radius..=p[2] + radius)
-                .any(|z| identifier(stream, collisions, [x, y, z]).is_some_and(is_constructed))
+            (p[2] - radius..=p[2] + radius).any(|z| {
+                let cell = [x, y, z];
+                !exempt.contains(&cell)
+                    && identifier(stream, collisions, cell).is_some_and(is_constructed)
+            })
         })
     })
 }
