@@ -1,5 +1,6 @@
 //! Plugging the dug step behind a player in its own shaft.
 use super::super::{Gear, close, equip, items, strategy::Objective, terrain};
+use super::HIDING;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -244,6 +245,25 @@ impl Gear {
             .map(|(slot, _, _)| slot)
             .min();
         let Some((wall, face)) = wall else {
+            // A two-block-deep dig-in has no wall beside its roof cell at
+            // surface level, so there is no face to cap overhead. The side
+            // plug placed at head height already closes the way in: keep
+            // holding that covered shaft instead of ending the hide and
+            // walking back into the night swarm. `holding_cover` checks a
+            // non-air roof cell, so use the solid plug as that cover.
+            if self.hide_seal_target.is_some_and(|cell| {
+                id(cell).is_some_and(|b| terrain::natural_solid(b) || PLUGS.contains(&b))
+            }) {
+                self.hide_roof = self.hide_seal_target;
+                self.hide_cap = None;
+                self.goal = None;
+                self.pursue(Objective::Escape, HIDING);
+                self.note(HIDING);
+                self.events.push(serde_json::json!({
+                    "kind": "hide_cap_shallow", "cell": self.hide_seal_target,
+                }));
+                return false;
+            }
             return self.give_up_open_shaft(base, now, "roof_no_support");
         };
         let Some(slot) = plug else {

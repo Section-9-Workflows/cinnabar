@@ -903,6 +903,23 @@ impl Gear {
                         return true;
                     }
                 }
+                // A retreating bot starts this dig-in mid-jump: the block
+                // under its feet is solid but it has no contact yet, so the
+                // step search finds no legal cut and the old code ended the
+                // hide within a second, leaving it in the night swarm. At
+                // night (or once dusk has turned into night) there is no
+                // better cover to walk to: hold where it is and retry the
+                // step once it has landed instead of surfacing. Daytime
+                // hides still give up so a stuck bot is not pinned forever.
+                if self.dark || force {
+                    self.goal = None;
+                    self.pursue(
+                        super::super::strategy::Objective::Escape,
+                        "Holding for footing to finish the dig-in",
+                    );
+                    self.note("Holding for footing to finish the dig-in");
+                    return true;
+                }
                 self.hide = None;
                 self.avoid_spot(feet, now);
                 self.hide_retry_at = now + Duration::from_secs(1);
