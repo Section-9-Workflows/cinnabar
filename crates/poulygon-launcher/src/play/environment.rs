@@ -33,6 +33,11 @@ impl Environment {
     pub fn prefer_refuge(&self, dimension: i32) -> bool {
         self.is_night(dimension) || (dimension == 0 && self.thunder > 0.5 && self.rain > 0.0)
     }
+    /// Overworld daylight without rain: the only time zombies and skeletons
+    /// burn in the open. In rain the night's undead stay alive all day.
+    pub fn undead_burn(&self, dimension: i32) -> bool {
+        dimension == 0 && !self.prefer_refuge(dimension) && self.rain <= 0.0
+    }
     /// The last two minutes of daylight: too short for a trip from cover.
     pub fn dusk_near(&self, dimension: i32) -> bool {
         dimension == 0 && (NIGHTFALL - 0.1..NIGHTFALL).contains(&self.phase())

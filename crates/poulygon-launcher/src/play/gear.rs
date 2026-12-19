@@ -84,6 +84,8 @@ pub struct Gear {
     pub dusk_near: bool,
     /// Night ended minutes ago; set like `dusk_near`.
     pub after_dawn: bool,
+    /// Undead burn in the open (daylight, no rain); set like `dusk_near`.
+    pub undead_burn: bool,
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
@@ -369,9 +371,11 @@ impl Gear {
             .as_ref()
             .map(|(_, _, seq, id)| (*seq, id.clone()))
             .unwrap_or((None, None));
-        if self.executed_brain.as_ref().is_some_and(|exec| {
-            exec.decision_id == id && exec.answered_observation_seq == seq
-        }) {
+        if self
+            .executed_brain
+            .as_ref()
+            .is_some_and(|exec| exec.decision_id == id && exec.answered_observation_seq == seq)
+        {
             return;
         }
         self.executed_brain = Some(BrainExecution {
@@ -449,14 +453,8 @@ impl Gear {
         // then turn toward the real goal.
         let goal = if nest_distance <= 30. {
             let away = [feet[0] - nest[0], feet[2] - nest[2]];
-            let length = away[0].hypot(away[1]);
-            let direction = if length > 1. {
-                [away[0] / length, away[1] / length]
-            } else {
-                let toward = [goal[0] - nest[0], goal[2] - nest[2]];
-                let toward_length = toward[0].hypot(toward[1]).max(0.1);
-                [toward[0] / toward_length, toward[1] / toward_length]
-            };
+            let toward = [goal[0] - nest[0], goal[2] - nest[2]];
+            let direction = nest_exit(away, toward);
             [
                 nest[0] + direction[0] * 42.,
                 goal[1],
@@ -771,7 +769,11 @@ impl Gear {
             .filter(|id| id != "relocate" || !self.home_unfinished())
             // Inside its refuge at night the player shuts the door first.
             .filter(|_| {
-                !(self.dark && self.shelter.as_ref().is_some_and(|site| site.contains(feet)))
+                !(self.dark
+                    && self
+                        .shelter
+                        .as_ref()
+                        .is_some_and(|site| site.contains(feet)))
             })
             .filter(|id| {
                 id != "relocate"
@@ -817,10 +819,7 @@ impl Gear {
                 {
                     if (feet[0] - exit[0]).hypot(feet[2] - exit[2]) > 3. {
                         self.goal = Some(exit);
-                        self.pursue(
-                            Objective::Escape,
-                            "Brain choice: head for the learned exit",
-                        );
+                        self.pursue(Objective::Escape, "Brain choice: head for the learned exit");
                         self.note("Brain choice: head for the learned exit");
                         self.record_brain_execution("relocate", now);
                         return;
@@ -861,12 +860,15 @@ impl Gear {
                 // from wherever that ends.
                 self.death_nest_goal = None;
             }
-            // In daylight at full health the nest is survivable long
+            // In dry daylight at full health the nest is survivable long
             // enough to arm: undead burn, and a sword makes every
             // later trip safer. Relocation then waits for an actual
-            // threat, real damage, or darkness and storms.
+            // threat, real damage, or darkness and storms. In rain the
+            // night's zombies and skeletons live on, and arming inside
+            // the nest died to them one respawn after another.
             let enough = if count(player, sword) == 0 { 0.35 } else { 0.8 };
-            let arm_first = !prefer_refuge
+            let arm_first = self.undead_burn
+                && !prefer_refuge
                 && !escaping
                 && !self.death_nest_leaving
                 && self.health_fraction.is_none_or(|h| h > enough);
@@ -1866,5 +1868,54 @@ impl Gear {
             };
         }
         self.status.clone()
+    }
+}
+
+/// Heading out of a death nest, given the player's offset `away` from its
+/// centre and the goal's offset `toward`. Straight out radially when that
+/// already faces the goal's side; otherwise out at a slant toward the goal,
+/// so leaving does not head the wrong way and then cross the nest again.
+fn nest_exit(away: [f32; 2], toward: [f32; 2]) -> [f32; 2] {
+    let unit = |v: [f32; 2]| {
+        let length = v[0].hypot(v[1]);
+        (length > 0.1).then(|| [v[0] / length, v[1] / length])
+    };
+    let Some(toward) = unit(toward) else {
+        return unit(away).unwrap_or([-0.7, 0.7]);
+    };
+    let Some(away) = unit(away).filter(|_| away[0].hypot(away[1]) > 1.) else {
+        return toward;
+    };
+    if away[0] * toward[0] + away[1] * toward[1] >= 0. {
+        return away;
+    }
+    // Round the nest on the player's side: a quarter turn from the goal
+    // heading, then lean toward the goal.
+    let side = if toward[0] * away[1] - toward[1] * away[0] >= 0. {
+        [-toward[1], toward[0]]
+    } else {
+        [toward[1], -toward[0]]
+    };
+    unit([side[0] + toward[0], side[1] + toward[1]]).unwrap_or(toward)
+}
+
+#[cfg(test)]
+mod nest_exit_tests {
+    use super::nest_exit;
+
+    #[test]
+    fn east_of_spawn_with_home_west_never_heads_east() {
+        // The live case: respawned east of the nest, home 100 blocks west.
+        let d = nest_exit([5., -1.], [-97., 60.]);
+        assert!(d[0] < 0., "{d:?}");
+    }
+
+    #[test]
+    fn already_on_the_goal_side_leaves_radially() {
+        let d = nest_exit([-3., 4.], [-97., 60.]);
+        assert!(
+            (d[0] - -0.6).abs() < 1e-3 && (d[1] - 0.8).abs() < 1e-3,
+            "{d:?}"
+        );
     }
 }
