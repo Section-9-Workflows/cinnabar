@@ -27,6 +27,19 @@ const PLUGS: [&str; 6] = [
     "minecraft:andesite",
 ];
 
+/// Whether the pack already holds a block usable as a shaft plug.
+pub(super) fn carries_plug(player: &PlayerState) -> bool {
+    super::super::items(player).any(|(_, id, _)| PLUGS.contains(&id))
+}
+
+/// Whether breaking this block by hand drops a usable plug. Stone plugs
+/// need a pickaxe; grass and dirt drop dirt bare-handed, sand and leaves
+/// do not drop a plug at all.
+pub(super) fn hand_plug(id: &str, pickaxe: bool) -> bool {
+    matches!(id, "minecraft:dirt" | "minecraft:grass_block")
+        || (pickaxe && PLUGS.contains(&id))
+}
+
 /// How many of the player's own cuts to remember for plugging.
 const CUT_MEMORY: usize = 64;
 /// How many placed plugs to remember as the player's own.
@@ -140,6 +153,7 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         base: [i32; 3],
         now: Duration,
+        pickaxe: bool,
     ) -> bool {
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
@@ -185,7 +199,7 @@ impl Gear {
         .find(|cell| {
             *cell != roof
                 && self.hide_seal_target != Some(*cell)
-                && id(*cell).is_some_and(|b| PLUGS.contains(&b))
+                && id(*cell).is_some_and(|b| hand_plug(b, pickaxe))
                 && !wet(*cell)
                 && !terrain::threatens_structure(stream, collisions, *cell, &own)
         });
@@ -208,8 +222,10 @@ impl Gear {
             }
             return true;
         }
-        // Nothing safe to cut yet: hold under cover while a drop is picked up.
-        true
+        // Nothing that drops a plug by hand. Holding under cover waiting for
+        // a drop that can never arrive left bare-handed stone shafts open
+        // for the whole attempt window before giving up anyway.
+        false
     }
 
     /// Close the cell over the player's head against a solid block beside or
@@ -266,7 +282,8 @@ impl Gear {
             // No carried plug: cut one from the shaft wall or floor and
             // keep the hide until it is placed, instead of surfacing into
             // the night swarm. Only a timeout with no safe cut gives up.
-            if self.mine_plug(stream, collisions, base, now) {
+            let pickaxe = super::super::items(player).any(|(_, id, _)| id.ends_with("_pickaxe"));
+            if self.mine_plug(stream, collisions, base, now, pickaxe) {
                 return true;
             }
             return self.give_up_open_shaft(base, now, "roof_no_plug");
@@ -567,7 +584,8 @@ impl Gear {
             // A fresh respawn holds no plug: cut one from the shaft wall
             // instead of retrying the same blocked placement every second
             // while the explorer digs out through the open step.
-            if self.mine_plug(stream, collisions, base, now) {
+            let pickaxe = super::super::items(player).any(|(_, id, _)| id.ends_with("_pickaxe"));
+            if self.mine_plug(stream, collisions, base, now, pickaxe) {
                 return true;
             }
             return self.give_up_open_shaft(base, now, "no_plug_to_seal");

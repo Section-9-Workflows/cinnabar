@@ -242,10 +242,25 @@ impl Gear {
         )
     }
 
-    /// Whether every cell this step would cut is soft soil. Cells already
-    /// open are skipped; one solid non-soft cell makes the heading not soft.
-    fn heading_soft(
-        &self,
+    /// A cell already open to the player, never cut by this step.
+    fn cell_open(id: Option<&str>) -> bool {
+        matches!(
+            id,
+            Some(
+                "minecraft:air"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+                    | "minecraft:vine"
+                    | "minecraft:leaf_litter"
+            )
+        )
+    }
+
+    /// Whether this step cuts a plug that drops dirt when broken by hand.
+    /// Grass blocks and dirt do; sand, gravel, leaves and snow do not.
+    fn heading_dirt_plug(
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         base: [i32; 3],
@@ -253,22 +268,35 @@ impl Gear {
         uz: i32,
     ) -> bool {
         let (below, feet_cell, head) = Self::heading_cells(base, ux, uz);
+        [below, feet_cell, head].into_iter().any(|cell| {
+            !Self::cell_open(terrain::identifier(stream, collisions, cell))
+                && matches!(
+                    terrain::identifier(stream, collisions, cell),
+                    Some("minecraft:dirt" | "minecraft:grass_block")
+                )
+        })
+    }
+
+    /// Whether this step cuts only soft soil, with at least one solid soil
+    /// block to break. Beside an open drop with no solid soil there is
+    /// nothing soft to cut, so it must not count as a soft heading.
+    fn heading_soft(
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        ux: i32,
+        uz: i32,
+    ) -> bool {
+        let (below, feet_cell, head) = Self::heading_cells(base, ux, uz);
+        let mut solid = false;
         [below, feet_cell, head].into_iter().all(|cell| {
             let id = terrain::identifier(stream, collisions, cell);
-            let open = matches!(
-                id,
-                Some(
-                    "minecraft:air"
-                        | "minecraft:short_grass"
-                        | "minecraft:tallgrass"
-                        | "minecraft:fern"
-                        | "minecraft:snow_layer"
-                        | "minecraft:vine"
-                        | "minecraft:leaf_litter"
-                )
-            );
-            open || id.is_some_and(soft_clearable)
-        })
+            if Self::cell_open(id) {
+                return true;
+            }
+            solid = true;
+            id.is_some_and(soft_clearable)
+        }) && solid
     }
 
     /// The step a heading would actually take, with all the existing fluid,
@@ -308,9 +336,10 @@ impl Gear {
                     (clearable(id) || soft_clearable(id)) && !thin_cover(id)
                 });
             let cell = if head_first { head_cell } else { feet_cell };
-            if self.may_open(stream, collisions, cell) {
-                return Some((cell, goal(base[1] as f32)));
+            if !self.may_open(stream, collisions, cell) {
+                return None;
             }
+            return Some((cell, goal(base[1] as f32)));
         }
         if matches!(
             front_id,
@@ -323,8 +352,10 @@ impl Gear {
             )
         ) && terrain::identifier(stream, collisions, head_cell)
             .is_some_and(|id| clearable(id) || soft_clearable(id))
-            && self.may_open(stream, collisions, head_cell)
         {
+            if !self.may_open(stream, collisions, head_cell) {
+                return None;
+            }
             return Some((head_cell, goal(base[1] as f32)));
         }
         let supported_below = (1..=4).any(|dy| {
@@ -521,10 +552,31 @@ impl Gear {
         // stone floor. With no pickaxe and no soft soil in any
         // heading, sprinting for the rim is the better cover.
         let base = feet.map(|v| v.floor() as i32);
-        let slow_bare_handed = count(player, |id| id.ends_with("_pickaxe")) == 0
+        let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
+        let slow_bare_handed = no_pickaxe
             && ![(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
-                self.heading_soft(stream, collisions, base, *x, *z)
+                Self::heading_soft(stream, collisions, base, *x, *z)
             });
+        // Stone broken by hand drops nothing: a plugless bare-handed shaft
+        // in stone can never be sealed. Start one only if some heading can
+        // cut a block that drops dirt (and has a valid step). The pack may
+        // already hold a plug, in which case soil is not required.
+        let plug_in_pack = super::seal::carries_plug(player);
+        let hand_plug_heading = if no_pickaxe && !plug_in_pack {
+            let early_world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
+                Self::heading_dirt_plug(stream, collisions, base, *x, *z)
+                    && self
+                        .heading_step(stream, collisions, &early_world, base, *x, *z)
+                        .is_some()
+            })
+        } else {
+            true
+        };
         // Unarmed at night there is no better cover to run for, so do not wait
         // to be chased first, unless the mob is already at arm's length.
         let bare = force && count(player, sword) == 0;
@@ -547,6 +599,7 @@ impl Gear {
             && self.hide.is_none()
             && !at_home_doorstep
             && !slow_bare_handed
+            && hand_plug_heading
             // A fresh escape sprints first: starting a shaft while
             // the mob is already closing means the first block is
             // still being mined when it arrives. Four seconds of
@@ -991,14 +1044,16 @@ impl Gear {
             // the bonuses let a far-away home outvote both: bare-handed
             // dig-ins a hundred blocks out picked stone while soil stood
             // beside them.
+            let rank_dirt = no_pickaxe && !plug_in_pack;
             dirs.sort_by_key(|(x, z)| {
                 let front = [base[0] + x, base[2] + z];
                 let below = [front[0], base[1] - 1, front[1]];
                 let cut = terrain::identifier(stream, collisions, below) == Some("minecraft:air")
                     && self.hide_dug.contains(&below);
-                let soft = self.heading_soft(stream, collisions, base, *x, *z);
+                let dirt = rank_dirt && Self::heading_dirt_plug(stream, collisions, base, *x, *z);
+                let soft = Self::heading_soft(stream, collisions, base, *x, *z);
                 let dot = (*x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2])) as i32;
-                std::cmp::Reverse((cut, soft, dot))
+                std::cmp::Reverse((cut, dirt, soft, dot))
             });
             // Commit to one heading per standing cell. Re-pick only when the
             // base cell changes, or an enterable notch has gone unentered for
@@ -1028,12 +1083,14 @@ impl Gear {
             // Bare-handed, soil beats stone at any distance. Only skip a
             // stone heading when a soft one has a real step: with no soft
             // exit, keep digging stone rather than stranding the player.
-            let bare_handed = count(player, |id| id.ends_with("_pickaxe")) == 0;
-            let soft_valid: Vec<(i32, i32)> = if bare_handed {
+            let bare_handed = no_pickaxe;
+            let plug_in_pack_now = super::seal::carries_plug(player);
+            let dirt_valid: Vec<(i32, i32)> = if no_pickaxe && !plug_in_pack_now {
                 dirs.iter()
                     .copied()
                     .filter(|&(ux, uz)| {
-                        self.heading_soft(stream, collisions, base, ux, uz)
+                        !self.hide_dig_tried.contains(&(ux, uz))
+                            && Self::heading_dirt_plug(stream, collisions, base, ux, uz)
                             && self
                                 .heading_step(stream, collisions, &world, base, ux, uz)
                                 .is_some()
@@ -1042,7 +1099,27 @@ impl Gear {
             } else {
                 Vec::new()
             };
-            let prefer_soft = !soft_valid.is_empty();
+            let soft_valid: Vec<(i32, i32)> = if bare_handed {
+                dirs.iter()
+                    .copied()
+                    .filter(|&(ux, uz)| {
+                        let front = [base[0] + ux, base[2] + uz];
+                        let below = [front[0], base[1] - 1, front[1]];
+                        let own_cut = terrain::identifier(stream, collisions, below)
+                            == Some("minecraft:air")
+                            && self.hide_dug.contains(&below);
+                        !self.hide_dig_tried.contains(&(ux, uz))
+                            && (own_cut || Self::heading_soft(stream, collisions, base, ux, uz))
+                            && self
+                                .heading_step(stream, collisions, &world, base, ux, uz)
+                                .is_some()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let prefer_dirt = !dirt_valid.is_empty();
+            let preferred: &[(i32, i32)] = if prefer_dirt { &dirt_valid } else { &soft_valid };
             let mut recommit = false;
             let committed = match self.hide_dig_heading {
                 Some((ux, uz, cell, enterable_at)) if cell == base => {
@@ -1071,14 +1148,15 @@ impl Gear {
                     None
                 }
             };
-            let committed = committed.filter(|d| !prefer_soft || soft_valid.contains(d));
+            let prefer_soft = !preferred.is_empty();
+            let committed = committed.filter(|d| !prefer_soft || preferred.contains(d));
             if prefer_soft && committed.is_none() && self.hide_dig_heading.is_some() {
-                // Committed to a stone heading while a soft, valid one exists.
+                // Committed to a stone heading while a soil, valid one exists.
                 self.hide_dig_heading = None;
                 recommit = true;
             }
             let committed = committed.or_else(|| {
-                let pool: &[(i32, i32)] = if prefer_soft { &soft_valid } else { &dirs };
+                let pool: &[(i32, i32)] = if prefer_soft { preferred } else { &dirs };
                 pool.iter()
                     .copied()
                     .find(|d| !self.hide_dig_tried.contains(d))
@@ -1095,7 +1173,7 @@ impl Gear {
                 .iter()
                 .copied()
                 .filter(|d| !ordered.contains(d))
-                .filter(|d| !prefer_soft || soft_valid.contains(d))
+                .filter(|d| !prefer_soft || preferred.contains(d))
                 .collect();
             ordered.extend(remaining);
             let mut chosen = None;
