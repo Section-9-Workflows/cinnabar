@@ -864,19 +864,43 @@ impl Gear {
                 )
             });
             // Commit to one heading per standing cell. Re-pick only when the
-            // base cell changes, or an open notch has seen no progress for
+            // base cell changes, or an enterable notch has gone unentered for
             // about eight seconds; then try each other heading once rather
             // than flipping as the raw position drifts between two notches.
+            // The clock starts when the notch first opens, not when the
+            // heading was chosen: cutting stone by hand takes far longer
+            // than eight seconds and must not drop a half-cut notch.
+            let clear = |p: [i32; 3]| {
+                matches!(
+                    terrain::identifier(stream, collisions, p),
+                    Some(
+                        "minecraft:air"
+                            | "minecraft:short_grass"
+                            | "minecraft:tallgrass"
+                            | "minecraft:fern"
+                            | "minecraft:snow_layer"
+                    )
+                )
+            };
+            let enterable = |ux: i32, uz: i32| {
+                let front = [base[0] + ux, base[2] + uz];
+                clear([front[0], base[1] - 1, front[1]])
+                    && clear([front[0], base[1], front[1]])
+                    && clear([front[0], base[1] + 1, front[1]])
+            };
             let mut recommit = false;
             let committed = match self.hide_dig_heading {
-                Some((ux, uz, cell, at)) if cell == base => {
-                    let front = [base[0] + ux, base[2] + uz];
-                    let open = terrain::identifier(
-                        stream,
-                        collisions,
-                        [front[0], base[1] - 1, front[1]],
-                    ) == Some("minecraft:air");
-                    if open && now.saturating_sub(at) >= Duration::from_secs(8) {
+                Some((ux, uz, cell, enterable_at)) if cell == base => {
+                    let enterable_at = if enterable(ux, uz) {
+                        Some(enterable_at.unwrap_or(now))
+                    } else {
+                        // Blocked again (a placed block, a cave-in): restart
+                        // the clock when it reopens.
+                        None
+                    };
+                    self.hide_dig_heading = Some((ux, uz, cell, enterable_at));
+                    if enterable_at.is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(8))
+                    {
                         self.hide_dig_tried.push((ux, uz));
                         self.hide_dig_heading = None;
                         recommit = true;
@@ -898,7 +922,8 @@ impl Gear {
                     .find(|d| !self.hide_dig_tried.contains(d))
             });
             if recommit && let Some((ux, uz)) = committed {
-                self.hide_dig_heading = Some((ux, uz, base, now));
+                let at = enterable(ux, uz).then_some(now);
+                self.hide_dig_heading = Some((ux, uz, base, at));
             }
             let mut ordered = Vec::with_capacity(4);
             if let Some(d) = committed {
@@ -1047,7 +1072,8 @@ impl Gear {
                     .hide_dig_heading
                     .is_none_or(|(cu, cuz, _, _)| (cu, cuz) != (ux, uz))
             {
-                self.hide_dig_heading = Some((ux, uz, base, now));
+                let at = enterable(ux, uz).then_some(now);
+                self.hide_dig_heading = Some((ux, uz, base, at));
                 self.hide_dig_tried.clear();
             }
             if !stepped
