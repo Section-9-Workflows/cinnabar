@@ -73,7 +73,7 @@ impl Gear {
         stream: &WorldStream,
         feet: [f32; 3],
         dark: bool,
-    ) -> Option<(u64, f32)> {
+    ) -> Option<(u64, String, f32)> {
         const SURFACE_REACH: f32 = 16.;
         stream
             .authority()
@@ -102,9 +102,13 @@ impl Gear {
             })
             .map(|a| {
                 let distance = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
-                (a.runtime_id, distance)
+                let identifier = match &a.kind {
+                    protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+                    _ => String::new(),
+                };
+                (a.runtime_id, identifier, distance)
             })
-            .min_by(|(_, da), (_, db)| da.total_cmp(db))
+            .min_by(|(_, _, da), (_, _, db)| da.total_cmp(db))
     }
 
     /// Whether the current hide must stay sealed because a hostile waits at
@@ -121,7 +125,9 @@ impl Gear {
         if starving {
             return false;
         }
-        let Some((actor, distance)) = self.surface_hold_threat(stream, feet, self.dark) else {
+        let Some((actor, identifier, distance)) =
+            self.surface_hold_threat(stream, feet, self.dark)
+        else {
             return false;
         };
         let since = *self.hide_surface_hold_at.get_or_insert(now);
@@ -132,7 +138,7 @@ impl Gear {
         if !self.hide_surface_hold_sent {
             self.events.push(serde_json::json!({
                 "kind":"hide_surface_hold", "actor":actor,
-                "distance":distance, "position":feet,
+                "identifier":identifier, "distance":distance, "position":feet,
             }));
             self.hide_surface_hold_sent = true;
         }

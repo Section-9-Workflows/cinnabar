@@ -353,9 +353,26 @@ impl Gear {
             return false;
         };
         let base = feet.map(|v| v.floor() as i32);
-        if self.hide.is_none() {
-            self.hide_deepen_to = None;
-            return false;
+        // A cobblestone plug is as good as the stone around it.
+        let solid = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p)
+                .is_some_and(|id| terrain::natural_solid(id) || PLUGS.contains(&id))
+        };
+        // Follow the player down: the gap to close is the last step it left. A
+        // straight drop leaves the cell overhead, which is not the way in, so
+        // the step beside the shaft stays the target. Record it even while a
+        // shallow shaft is deepening: the step left on the way down is the gap
+        // that has to be plugged once the player lands. This only updates the
+        // target, so it never re-affirms the old plug or cancels the descent.
+        if let Some(cell) = vacated.filter(|cell| {
+            cell[1] >= base[1]
+                && (cell[0], cell[2]) != (base[0], base[2])
+                && self.hide_dug.contains(cell)
+                && !solid(*cell)
+        }) {
+            self.hide_seal_target = Some(cell);
+            self.hide_seal_since = None;
+            self.hide_seal_retry = now;
         }
         // A shallow shaft is being deepened to gain a capwall. The old plug
         // is still solid, but re-sealing it here would cancel the descent:
@@ -368,11 +385,6 @@ impl Gear {
                 return false;
             }
         }
-        // A cobblestone plug is as good as the stone around it.
-        let solid = |p: [i32; 3]| {
-            terrain::identifier(stream, collisions, p)
-                .is_some_and(|id| terrain::natural_solid(id) || PLUGS.contains(&id))
-        };
         if self.hide_sealed {
             if self.hide_seal_target.is_some_and(solid) {
                 return self.cap_shaft(stream, collisions, player, base, now);
@@ -381,24 +393,45 @@ impl Gear {
             self.hide_sealed = false;
             self.hide_seal_retry = now;
         }
-        // Follow the player down: the gap to close is the last step it left. A
-        // straight drop leaves the cell overhead, which is not the way in, so
-        // the step beside the shaft stays the target.
-        if let Some(cell) = vacated.filter(|cell| {
-            cell[1] >= base[1]
-                && (cell[0], cell[2]) != (base[0], base[2])
-                && self.hide_dug.contains(cell)
-                && !solid(*cell)
-        }) {
-            self.hide_seal_target = Some(cell);
-            self.hide_seal_since = None;
-            self.hide_seal_retry = now;
-        }
         let Some(cell) = self.hide_seal_target else {
             return false;
         };
-        let adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
+        let mut adjacent = (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() == 1
             && (0..=1).contains(&(cell[1] - base[1]));
+        // After a deepening the remembered step can be two blocks above the
+        // new floor: it is solid and the player cannot reach it. Plug an open
+        // cell it cut beside the landing at feet or head height instead, so
+        // the side gap closes and `cap_shaft` can then roof the shaft.
+        let cell = if adjacent {
+            cell
+        } else {
+            let reachable = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .flat_map(|(dx, dz)| {
+                    [
+                        [base[0] + dx, base[1], base[2] + dz],
+                        [base[0] + dx, base[1] + 1, base[2] + dz],
+                    ]
+                })
+                .find(|p| {
+                    self.hide_dug.contains(p)
+                        && terrain::identifier(stream, collisions, *p) == Some("minecraft:air")
+                        && solid([p[0], p[1] - 1, p[2]])
+                });
+            match reachable {
+                Some(near) => {
+                    self.hide_seal_target = Some(near);
+                    self.hide_seal_since = None;
+                    self.hide_seal_retry = now;
+                    adjacent = true;
+                    near
+                }
+                None => {
+                    self.hide_seal_since = None;
+                    return self.give_up_open_shaft(base, now, "seal_no_reachable_cut");
+                }
+            }
+        };
         if solid(cell) && adjacent {
             if let Some(next) = self.cut_beside(stream, collisions, base) {
                 // A pocket can be open on more than one side.
