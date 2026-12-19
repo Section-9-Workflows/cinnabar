@@ -43,6 +43,10 @@ const RETREAT_BUDGET: Duration = Duration::from_millis(25);
 /// A player plugged into its own shaft answers only a mob this close.
 const COVER_REACH: f32 = 3.5;
 
+/// Threats in range at which the bot stops starting melee fights and
+/// retreats or digs in instead.
+const HORDE: usize = 3;
+
 /// Neutral mobs and custom actors require additional evidence before retaliation is safe.
 pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
     let protocol::ActorKind::Entity { identifier } = &actor.kind else {
@@ -446,6 +450,7 @@ impl Survival {
             })
             .collect();
         let close_count = nearby_threats.iter().filter(|(_, d)| *d < 7.5).count();
+        let outnumbered = nearby_threats.len() >= HORDE;
         let creeper_close = nearby_threats.iter().any(|(a, d)| {
             *d < 8.0
                 && matches!(
@@ -592,7 +597,12 @@ impl Survival {
             && (actor.position[1] - feet[1]).abs() <= 1.0
             && distance < if engage_latched { 3.5 } else { 2.5 }
             && close_count <= 1;
+        // Facing a horde, a sword fight with the nearest mob holds the
+        // bot in place while the rest close in: at night near the old
+        // home four zombies, three creepers and a skeleton killed it
+        // while it toggled between fighting one and fleeing.
         let can_engage = (armed || unarmed_shove)
+            && (!outnumbered || is_player_attacker)
             && !remembered_only
             && !creeper
             && !creeper_close
