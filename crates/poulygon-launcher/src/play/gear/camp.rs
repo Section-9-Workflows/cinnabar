@@ -246,6 +246,9 @@ impl Gear {
             if self.clear_fixture_cell(stream, collisions, player, table_pos) {
                 return true;
             }
+            if self.clear_fixture_stand(stream, collisions, player, table_pos) {
+                return true;
+            }
             self.place_owned(
                 stream,
                 collisions,
@@ -569,6 +572,58 @@ impl Gear {
         true
     }
 
+    /// Excavate a clear spot beside a fixture cell when the room has none yet.
+    /// Only our own planned cavity cells made of wild terrain are ever mined,
+    /// so another player's construction is never broken to make a stand.
+    fn clear_fixture_stand(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        target: [i32; 3],
+    ) -> bool {
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if !site.cavity.contains(&target)
+            || terrain::identifier(stream, collisions, target) != Some("minecraft:air")
+        {
+            return false;
+        }
+        let next = site
+            .cavity
+            .iter()
+            .filter(|q| {
+                q[1] == target[1]
+                    && (q[0] - target[0]).abs() + (q[2] - target[2]).abs() == 1
+                    && !self.camp.owned.iter().any(|(p, _)| p == *q)
+            })
+            .filter_map(|q| terrain::identifier(stream, collisions, *q).map(|id| (*q, id)))
+            .filter(|(_, id)| terrain::natural_solid(id))
+            .min_by_key(|(q, _)| {
+                (q[0] - site.mouth[0]).abs() + (q[2] - site.mouth[2]).abs()
+            });
+        let Some((p, id)) = next else {
+            return false;
+        };
+        select_tool(
+            player,
+            if matches!(
+                id,
+                "minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt"
+            ) {
+                "_shovel"
+            } else {
+                "_pickaxe"
+            },
+        );
+        self.mine = Some(p);
+        self.mine_exact = true;
+        self.goal = Some(p.map(|v| v as f32 + 0.5));
+        self.note("Clearing a spot inside the refuge to place the fixture");
+        true
+    }
+
     fn plan_room(
         &mut self,
         stream: &WorldStream,
@@ -747,15 +802,22 @@ impl Gear {
         id: &str,
         now: Duration,
     ) {
-        // From outside the door the cell cannot be reached: the walker circled
-        // the hill looking for another way in. Go through the door first.
-        let shut_out = self.shelter.as_ref().is_some_and(|site| {
-            (site.cavity.contains(&p) || p == site.cell(2, 0, 0))
-                && !site.contains(feet)
-                && site.has_door(stream, collisions)
+        // "Inside" must cover the whole planned room, not just the narrow vestibule:
+        // `contains` only checks the center and cavity cells, so a player working
+        // deeper in an unexcavated chamber read as outside and placement routed
+        // back into the closed door. Depth at or past the mouth is the real test.
+        let inside = self.shelter.as_ref().is_some_and(|site| {
+            let cell = feet.map(|v| v.floor() as i32);
+            let (d, h, a) = site.local_coords(cell);
+            d >= 0 && (0..=2).contains(&h) && a.abs() <= 3
         });
-        if shut_out {
-            self.build_shelter(stream, collisions, player, feet, now);
+        let interior = self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| site.cavity.contains(&p) || p == site.cell(2, 0, 0));
+        if interior && !inside {
+            self.goal = Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
+            self.note("Waiting to be inside the refuge before placing");
             return;
         }
         let actual = terrain::identifier(stream, collisions, p);
@@ -776,7 +838,31 @@ impl Gear {
         }
         let ground = [p[0], p[1] - 1, p[2]];
         // Stand beside `p` rather than on top of it so the player's hitbox never blocks solid placement.
-        let stand = terrain::stand_beside(stream, collisions, p, feet)
+        // `stand_beside` can fail for an interior cell while the surrounding room is still being
+        // excavated, so accept a confirmed-clear cavity cell next to `p` as the stand when the
+        // player is already inside. Both the cell and the stand stay inside our own refuge.
+        let interior_stand = self.shelter.as_ref().and_then(|site| {
+            if !inside {
+                return None;
+            }
+            site.cavity
+                .iter()
+                .filter(|q| **q != p)
+                .filter(|q| {
+                    q[1] == p[1]
+                        && (q[0] - p[0]).abs() + (q[2] - p[2]).abs() >= 1
+                        && (q[0] - p[0]).abs() + (q[2] - p[2]).abs() <= 2
+                        && terrain::identifier(stream, collisions, **q) == Some("minecraft:air")
+                })
+                .map(|q| [q[0] as f32 + 0.5, q[1] as f32, q[2] as f32 + 0.5])
+                .min_by(|a, b| {
+                    let da = (a[0] - feet[0]).hypot(a[2] - feet[2]);
+                    let db = (b[0] - feet[0]).hypot(b[2] - feet[2]);
+                    da.total_cmp(&db)
+                })
+        });
+        let stand = interior_stand
+            .or_else(|| terrain::stand_beside(stream, collisions, p, feet))
             .unwrap_or_else(|| [p[0] as f32 + 1.5, p[1] as f32, p[2] as f32 + 0.5]);
         let horizontal = (feet[0] - (p[0] as f32 + 0.5)).hypot(feet[2] - (p[2] as f32 + 0.5));
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
