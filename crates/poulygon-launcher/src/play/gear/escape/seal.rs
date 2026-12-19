@@ -268,14 +268,20 @@ impl Gear {
             if let Some((started, floor, start_floor)) = self.hide {
                 let lowest = (start_floor - 6.).max(44.);
                 if floor > lowest {
-                    self.hide = Some((started, (floor - 1.).max(lowest), start_floor));
+                    let next = (floor - 1.).max(lowest);
+                    // Keep this target until the player is actually a block
+                    // lower. Until then `seal_shaft` must not re-affirm the
+                    // old plug: it is still solid and adjacent at this y,
+                    // so re-sealing here looped forever without digging.
+                    self.hide_deepen_to = Some(next);
+                    self.hide = Some((started, next, start_floor));
                     self.hide_at_floor = false;
                     self.hide_sealed = false;
                     self.hide_cap = None;
                     self.goal = None;
                     self.pursue(Objective::Escape, HIDING);
                     self.note(HIDING);
-                    return true;
+                    return false;
                 }
             }
             return self.give_up_open_shaft(base, now, "roof_no_support");
@@ -347,6 +353,21 @@ impl Gear {
             return false;
         };
         let base = feet.map(|v| v.floor() as i32);
+        if self.hide.is_none() {
+            self.hide_deepen_to = None;
+            return false;
+        }
+        // A shallow shaft is being deepened to gain a capwall. The old plug
+        // is still solid, but re-sealing it here would cancel the descent:
+        // hold off until the player stands on the lower floor, then let the
+        // normal seal pick the new corner behind it.
+        if let Some(target) = self.hide_deepen_to {
+            if feet[1] <= target + 0.1 {
+                self.hide_deepen_to = None;
+            } else {
+                return false;
+            }
+        }
         // A cobblestone plug is as good as the stone around it.
         let solid = |p: [i32; 3]| {
             terrain::identifier(stream, collisions, p)
@@ -416,10 +437,19 @@ impl Gear {
             .filter(|(_, id, _)| PLUGS.contains(id))
             .map(|(slot, _, _)| slot)
             .min();
-        if !adjacent || !solid(support) || occupied || plug.is_none() {
+        if !adjacent || !solid(support) || occupied {
             self.hide_seal_since = None;
             self.hide_seal_retry = now + Duration::from_secs(1);
             return false;
+        }
+        if plug.is_none() {
+            // A fresh respawn holds no plug: cut one from the shaft wall
+            // instead of retrying the same blocked placement every second
+            // while the explorer digs out through the open step.
+            if self.mine_plug(stream, collisions, base, now) {
+                return true;
+            }
+            return self.give_up_open_shaft(base, now, "no_plug_to_seal");
         }
         let first = self.hide_seal_since.is_none();
         let since = *self.hide_seal_since.get_or_insert(now);

@@ -67,6 +67,7 @@ impl Gear {
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
         now: Duration,
     ) -> bool {
         if !self.enabled
@@ -86,26 +87,24 @@ impl Gear {
         {
             return false;
         }
-        let Some((_, floor_y, _)) = self.hide else {
-            return false;
-        };
         // A mob or another player that reached the shaft itself must be
         // fought or fled, not waited out: standing still lets it kill the
-        // player in its own cover. A threat still outside the plug is the
-        // reason to hold, so only actors inside the narrow shaft column
-        // count. `position` is the actor's feet; the roof cell gives the
-        // shaft's x/z centre and `floor_y` its depth.
-        let shaft = self.hide_roof.unwrap_or([0; 3]);
+        // player in its own cover. A threat at the mouth or behind the plug
+        // is the reason to hold, so only an actor whose box overlaps the
+        // player's own feet or head cell counts, as in `seal_shaft`.
+        let base = feet.map(|v| v.floor() as i32);
+        let cells = [[base[0], base[1], base[2]], [base[0], base[1] + 1, base[2]]];
         !stream.authority().remote_actors().any(|actor| {
             let threat = match &actor.kind {
                 protocol::ActorKind::Player { .. } => !actor.is_owned_or_tamed(),
                 protocol::ActorKind::Entity { .. } => crate::play::observer::hostile(actor),
             };
             threat
-                && (actor.position[0] - shaft[0] as f32).abs() < 1.7
-                && (actor.position[2] - shaft[2] as f32).abs() < 1.7
-                && actor.position[1] < floor_y + 3.0
-                && actor.position[1] > floor_y - 2.0
+                && actor.bounding_box().is_some_and(|(min, max)| {
+                    cells.iter().any(|cell| {
+                        (0..3).all(|i| max[i] > cell[i] as f32 && min[i] < cell[i] as f32 + 1.)
+                    })
+                })
         })
     }
 
@@ -159,6 +158,9 @@ impl Gear {
         // the trail whenever the hide ends, so a later shaft never seals
         // against stale coordinates.
         let base = feet.map(|v| v.floor() as i32);
+        if self.hide.is_none() {
+            self.hide_deepen_to = None;
+        }
         let vacated = if self.hide.is_some() {
             let vacated = self.hide_last_cell.filter(|c| *c != base);
             self.hide_last_cell = Some(base);
@@ -360,6 +362,7 @@ impl Gear {
             self.hide_sealed = false;
             self.hide_cap_mine_cell = None;
             self.hide_cap_shallow_sent = false;
+            self.hide_deepen_to = None;
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
             self.reuse_pocket(stream, collisions, player, feet, now);
@@ -698,7 +701,7 @@ impl Gear {
         // it. Total deepening is capped at six blocks below the start
         // floor so the climb back out stays short.
         // A plugged shaft is never deepened: the mob outside is walled off.
-        if followed && !self.hide_sealed {
+        if followed && !self.hide_sealed && self.hide_deepen_to.is_none() {
             if let Some((started, floor, start_floor)) = self.hide {
                 let lowest = (start_floor - 6.).max(44.);
                 if feet[1] <= floor + 0.1 && floor > lowest {

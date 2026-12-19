@@ -160,6 +160,10 @@ pub struct Gear {
     hide_cap_mine_cell: Option<[i32; 3]>,
     /// Whether the shallow-shaft event was emitted for this hide.
     hide_cap_shallow_sent: bool,
+    /// A shallow roof is being closed by deepening: the floor this hide is
+    /// waiting for. Until the player actually reaches it, the plug is not
+    /// re-sealed and the dig-in keeps stepping down.
+    hide_deepen_to: Option<f32>,
     /// The cell over the head of the player in its plugged shaft. The hide
     /// only holds still once this is closed.
     hide_roof: Option<[i32; 3]>,

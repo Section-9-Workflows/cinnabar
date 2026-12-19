@@ -27,6 +27,10 @@ pub struct Observer {
     pub excavation_safe: bool,
     /// The gear is sitting still in a sealed shaft; do not explore or dig.
     pub holding_cover: bool,
+    /// An emergency dig-in is active. While it lasts the observer must not
+    /// route or mine on its own: an unfinished shaft would be opened by the
+    /// route out, and a stuck hide would be walked away from.
+    pub hide_active: bool,
     /// Next planned route step must mine this natural block before walking.
     pub dig_request: Option<[i32; 3]>,
     dig_target: Option<[i32; 3]>,
@@ -82,6 +86,7 @@ impl Observer {
             response: None,
             excavation_safe: false,
             holding_cover: false,
+            hide_active: false,
             dig_request: None,
             dig_target: None,
             dig_since: Duration::ZERO,
@@ -420,6 +425,26 @@ impl Observer {
             self.wave_held = false;
             input.attack = ActionPhase::default();
             self.status = "Survival: holding still in sealed cover | O manual".into();
+            return;
+        }
+        // An active hide owns the tick. Without a fight or flee response and
+        // without gear work there is nothing for the explorer to do: routes
+        // and their digs only reopen the shaft or walk out of it. Hold here
+        // until the dig-in places its plug, the hide ends, water takes over
+        // or the time limit releases it. The melee branch above still wins.
+        if self.hide_active
+            && !in_water
+            && escape.is_none()
+            && self.work_goal.is_none()
+            && self.work_target.is_none()
+            && !self.recovering
+        {
+            self.navigation.clear_route();
+            self.waypoint = None;
+            self.wave = None;
+            self.wave_held = false;
+            input.attack = ActionPhase::default();
+            self.status = "Survival: holding still in dug shaft | O manual".into();
             return;
         }
         // Personality: wave at another player. When a player is 4-14 blocks
