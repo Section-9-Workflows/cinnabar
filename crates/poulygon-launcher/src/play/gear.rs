@@ -65,6 +65,10 @@ pub struct Gear {
     /// Emergency dig-in state: (started, floor elevation to reach,
     /// floor elevation where the hide began).
     hide: Option<(Duration, f32, f32)>,
+    /// Where this hide began and where its own cuts start in `hide_dug`, so
+    /// a flight far from the shaft ends the hide without counting older cuts.
+    hide_start_pos: Option<[f32; 3]>,
+    hide_start_cuts: usize,
     /// Whether the current hide ever reached its shaft floor. A hide
     /// that is still descending must not cancel as "climbed out" when
     /// the slope walks it two blocks up: on the crater rim that ended
@@ -879,9 +883,6 @@ impl Gear {
             Some("hide") if self.hide.is_none() => {
                 if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
                     self.record_brain_execution("hide", now);
-                    // Eating while the shaft is being sealed must not open
-                    // it, move the player or drop hide_sealed.
-                    self.nourish(stream, player, now, escaping);
                     return;
                 }
             }
@@ -1063,7 +1064,15 @@ impl Gear {
             if self.dig_in(
                 stream, collisions, player, feet, now, escaping, false, escaping,
             ) {
-                self.nourish(stream, player, now, escaping);
+                // Only eat when no mine or placement is pending: a bite must
+                // not swap the plug out of the player's hand mid-seal.
+                if self.covered()
+                    && self.mine.is_none()
+                    && self.use_block.is_none()
+                    && self.goal.is_none()
+                {
+                    self.nourish(stream, player, now, escaping);
+                }
                 return;
             }
             // Eat before door work when hurt: gating this on

@@ -96,6 +96,15 @@ impl Gear {
                 {
                     return false;
                 }
+                let horizontal = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                // A close hostile is a threat whatever the light at its
+                // position: shade, leaves or a hollow do not make it leave.
+                if horizontal <= 8.
+                    && a.position[1] >= feet[1] - 2.
+                    && a.position[1] - feet[1] <= 8.
+                {
+                    return true;
+                }
                 stream
                     .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
                     .is_some_and(|(_, sky)| sky >= 12)
@@ -508,6 +517,34 @@ impl Gear {
             .hypot(feet[2] - self.burrow_goal(stream, feet)[2])
             <= 6.;
         let burrow_digging = burrowing && !stay_under && !arrived;
+        // A fight or a fall can carry the player far from the shaft. Once it
+        // is off the built cover and none of this hide's cuts is near, the
+        // hide is over; otherwise `hide_active` keeps it standing still in
+        // the open and blocks a fresh dig-in.
+        if self.hide.is_some()
+            && !self.hide_sealed
+            && !burrowing
+            && self.hide_at_floor
+            && self
+                .hide_start_pos
+                .is_some_and(|start| (feet[0] - start[0]).hypot(feet[2] - start[2]) > 6.)
+            && !self.hide_dug[self.hide_start_cuts.min(self.hide_dug.len())..]
+                .iter()
+                .any(|c| {
+                    (feet[0] - c[0] as f32).hypot(feet[2] - c[2] as f32) <= 4.
+                        && (feet[1] - c[1] as f32).abs() <= 3.
+                })
+        {
+            self.hide = None;
+            self.hide_start_pos = None;
+            self.hide_seal_target = None;
+            self.hide_roof = None;
+            self.hide_sealed = false;
+            self.hide_retry_at = now + Duration::from_secs(3);
+            self.events.push(serde_json::json!({
+                "kind":"hide_ended", "reason":"left_shaft", "position":feet,
+            }));
+        }
         // Plug the step behind the bot once it is two blocks down: a follower
         // or an arrow cannot chase it into a sealed shaft. A burrow digging
         // on by day cuts fresh sides; its seam is resealed behind the player
@@ -700,6 +737,8 @@ impl Gear {
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
+            self.hide_start_pos = Some(feet);
+            self.hide_start_cuts = self.hide_dug.len();
             self.hide_at_floor = false;
             self.reset_surface_hold();
             self.hide_bend_steps = 0;
