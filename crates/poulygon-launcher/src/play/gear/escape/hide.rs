@@ -528,7 +528,7 @@ impl Gear {
             && self
                 .hide_start_pos
                 .is_some_and(|start| (feet[0] - start[0]).hypot(feet[2] - start[2]) > 6.)
-            && !self.hide_dug[self.hide_start_cuts.min(self.hide_dug.len())..]
+            && !self.hide_cuts
                 .iter()
                 .any(|c| {
                     (feet[0] - c[0] as f32).hypot(feet[2] - c[2] as f32) <= 4.
@@ -738,7 +738,7 @@ impl Gear {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
             self.hide_start_pos = Some(feet);
-            self.hide_start_cuts = self.hide_dug.len();
+            self.hide_cuts.clear();
             self.hide_at_floor = false;
             self.reset_surface_hold();
             self.hide_bend_steps = 0;

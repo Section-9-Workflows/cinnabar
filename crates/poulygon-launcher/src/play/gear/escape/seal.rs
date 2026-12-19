@@ -85,6 +85,14 @@ impl Gear {
     /// Record a block this player cut. Only such cells may be plugged.
     pub fn remember_cut(&mut self, cell: [i32; 3]) {
         self.own_plugs.retain(|(_, p)| *p != cell);
+        // Keep this hide's own cuts separately: `hide_dug` is capped and
+        // deduplicated, so an index into it cannot identify one hide's work.
+        if self.hide.is_some() && !self.hide_cuts.contains(&cell) {
+            if self.hide_cuts.len() >= CUT_MEMORY {
+                self.hide_cuts.remove(0);
+            }
+            self.hide_cuts.push(cell);
+        }
         if self.hide_dug.contains(&cell) {
             return;
         }

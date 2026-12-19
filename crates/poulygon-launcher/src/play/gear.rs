@@ -65,10 +65,10 @@ pub struct Gear {
     /// Emergency dig-in state: (started, floor elevation to reach,
     /// floor elevation where the hide began).
     hide: Option<(Duration, f32, f32)>,
-    /// Where this hide began and where its own cuts start in `hide_dug`, so
-    /// a flight far from the shaft ends the hide without counting older cuts.
+    /// Where this hide began and the cells it cut itself, so a flight far
+    /// from the shaft ends the hide without counting older cuts.
     hide_start_pos: Option<[f32; 3]>,
-    hide_start_cuts: usize,
+    hide_cuts: Vec<[i32; 3]>,
     /// Whether the current hide ever reached its shaft floor. A hide
     /// that is still descending must not cancel as "climbed out" when
     /// the slope walks it two blocks up: on the crater rim that ended
