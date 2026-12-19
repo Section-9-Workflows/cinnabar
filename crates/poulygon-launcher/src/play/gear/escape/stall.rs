@@ -52,6 +52,22 @@ impl LedgeRefusal {
         }
     }
 
+    fn stage(&self) -> u8 {
+        match self {
+            Self::Dark | Self::Health => 0,
+            Self::NoLanding => 1,
+            Self::Passage => 2,
+            Self::Hostile { .. } => 3,
+        }
+    }
+
+    fn tie(&self) -> f32 {
+        match self {
+            Self::Hostile { distance, .. } => *distance,
+            _ => 0.,
+        }
+    }
+
     /// Identity for change detection, without the mob's distance.
     pub(in super::super) fn key(&self) -> String {
         match self {
@@ -457,10 +473,19 @@ impl Gear {
         if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
             return false;
         }
-        let Ok((landing, edge)) =
-            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near, refusal)
-        else {
-            return false;
+        let (landing, edge) = match self.ledge_landing(
+            stream,
+            collisions,
+            feet,
+            self.dark,
+            self.dusk_near,
+            refusal,
+        ) {
+            Ok(found) => found,
+            Err(reason) => {
+                record_refusal(refusal, reason.stage(), reason.tie(), reason);
+                return false;
+            }
         };
         let drop = feet[1] - landing[1];
         self.ledge_exit = Some(LedgeExit {
