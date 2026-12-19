@@ -457,6 +457,31 @@ pub fn run(
                         "campaign": serde_json::to_value(&game.gear.campaign)
                             .unwrap_or(serde_json::Value::Null),
                         "candidates": candidates,
+                        // Raw executed-action telemetry: the action the gear
+                        // actually carried out for the latest brain decision,
+                        // with its execution time and the decision it answers.
+                        // Additive fields; existing trainer/dashboard fields
+                        // above are unchanged.
+                        "executed_action": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .map(|exec| exec.action.clone()),
+                        "executed_at": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .map(|exec| exec.at.as_secs_f64()),
+                        "answered_observation_seq": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .and_then(|exec| exec.answered_observation_seq),
+                        "answered_decision_id": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .and_then(|exec| exec.decision_id.clone()),
                         "sites": game.progress.map_sites(),
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),
@@ -471,16 +496,20 @@ pub fn run(
                     // Drive-mode brain decisions apply from the next
                     // tick, only while alive and to a candidate the gear just offered.
                     if alive {
-                        if let Some((candidate, mode, expires_ms)) = game.manders.decision()
+                        if let Some((candidate, mode, expires_ms, answered_seq, decision_id)) =
+                            game.manders.decision()
                             && mode == "drive"
                         {
                             game.gear.brain_choice = Some((
                                 candidate,
                                 started.elapsed() + std::time::Duration::from_millis(expires_ms),
+                                answered_seq,
+                                decision_id,
                             ));
                         }
                     } else {
                         game.gear.brain_choice = None;
+                        game.gear.executed_brain = None;
                         game.manders.clear_decision();
                     }
                 }
