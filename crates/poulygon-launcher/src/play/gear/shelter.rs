@@ -7,9 +7,14 @@ use player_state::PlayerState;
 use std::time::Duration;
 
 mod excavation;
+mod shell;
 use excavation::SITE_PATIENCE;
 
 const ROOM_DEPTH: i32 = 2;
+/// Patch attempts on a holed refuge shell before giving the refuge up.
+const SHELL_REPAIR_TRIES: u8 = 3;
+/// Least time between two patch attempts on the same shell.
+const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(60);
 /// Status while walking straight in through the open door.
 pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
@@ -764,7 +769,32 @@ impl Gear {
             self.note("Returning to the remembered shelter to load and check its terrain");
             return;
         }
-        if !site.intact_shell(stream, collisions) {
+        if site.intact_shell(stream, collisions) {
+            self.shell_repairs = 0;
+        } else {
+            // A remembered home with a hole is patched, not given up: the
+            // player re-fills only open air cells of its own shell, and gives
+            // the home up only when a few spaced attempts cannot close it.
+            if self.repair.is_some() {
+                return;
+            }
+            let holes = site.shell_holes(stream, collisions);
+            if !holes.is_empty() && self.shell_repairs < SHELL_REPAIR_TRIES {
+                if now < self.shell_repair_after {
+                    self.note("Waiting to patch the refuge shell again");
+                    return;
+                }
+                let (dimension, mouth) = (site.dimension, site.mouth);
+                self.shell_repairs += 1;
+                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+                self.events
+                    .push(serde_json::json!({"kind":"shelter_repair_started",
+                    "dimension":dimension,"mouth":mouth,"cells":&holes,
+                    "attempt":self.shell_repairs}));
+                self.begin_shell_repair(holes, mouth, now);
+                return;
+            }
+            self.shell_repairs = 0;
             self.events.push(serde_json::json!({"kind":"shelter_invalidated","dimension":site.dimension,"mouth":site.mouth}));
             self.rejected
                 .push((site.mouth, now + Duration::from_secs(300)));

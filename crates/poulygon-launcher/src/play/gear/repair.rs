@@ -10,7 +10,7 @@
 //! owner can see where it happened and whether it was sealed.
 
 use super::strategy::Objective;
-use super::{equip, items, terrain, Gear};
+use super::{Gear, equip, items, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -79,6 +79,28 @@ impl Gear {
         });
     }
 
+    /// Begin filling open `cells` of the player's own refuge shell, whose
+    /// door is at `mouth`. Uses the same fill job as a structure breach.
+    pub(super) fn begin_shell_repair(
+        &mut self,
+        cells: Vec<[i32; 3]>,
+        mouth: [i32; 3],
+        now: Duration,
+    ) {
+        if cells.is_empty() || self.repair.is_some() {
+            return;
+        }
+        let total = cells.len();
+        self.repair = Some(Repair {
+            cells,
+            anchor: mouth,
+            started: now,
+            target_since: now,
+            target: None,
+            total,
+        });
+    }
+
     fn end_repair(&mut self, job: &Repair, reason: &str) {
         self.events.push(serde_json::json!({
             "kind": "structure_repaired",
@@ -127,7 +149,9 @@ impl Gear {
             .iter()
             .filter(|c| **c != feet_cell && **c != [feet_cell[0], feet_cell[1] + 1, feet_cell[2]])
             .min_by_key(|c| {
-                (c[0] - job.anchor[0]).abs() + (c[1] - job.anchor[1]).abs() + (c[2] - job.anchor[2]).abs()
+                (c[0] - job.anchor[0]).abs()
+                    + (c[1] - job.anchor[1]).abs()
+                    + (c[2] - job.anchor[2]).abs()
             })
             .copied();
         let Some(target) = target else {
@@ -150,11 +174,16 @@ impl Gear {
             self.note("Preparing fill material");
             return true;
         }
-        let stand = terrain::stand_beside(stream, collisions, target, feet)
-            .unwrap_or_else(|| [target[0] as f32 + 1.5, target[1] as f32, target[2] as f32 + 0.5]);
+        let stand = terrain::stand_beside(stream, collisions, target, feet).unwrap_or_else(|| {
+            [
+                target[0] as f32 + 1.5,
+                target[1] as f32,
+                target[2] as f32 + 0.5,
+            ]
+        });
         self.goal = Some(stand);
-        let horizontal = (feet[0] - (target[0] as f32 + 0.5))
-            .hypot(feet[2] - (target[2] as f32 + 0.5));
+        let horizontal =
+            (feet[0] - (target[0] as f32 + 0.5)).hypot(feet[2] - (target[2] as f32 + 0.5));
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
         if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
