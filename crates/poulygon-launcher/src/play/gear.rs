@@ -110,6 +110,13 @@ pub struct Gear {
     /// after a quiet interval so the bot climbs out instead of holding
     /// the shaft until something kills it there.
     hide_threat_at: Duration,
+    /// When a surface hostile first started holding this hide closed, and
+    /// whether that hold was announced. Resets for each new hide, so the
+    /// daylight bound measures cumulative holding across the whole hide.
+    hide_surface_hold_at: Option<Duration>,
+    hide_surface_hold_sent: bool,
+    /// Whether the daylight surface-hold bound released the current hide.
+    hide_surface_bound_expired: bool,
     /// Sideways floor cells tunnelled in this hide to bend the shaft
     /// out of a follower's line of sight; capped per hide.
     hide_bend_steps: u8,

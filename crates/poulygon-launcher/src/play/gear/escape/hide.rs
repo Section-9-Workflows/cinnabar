@@ -54,7 +54,98 @@ pub(in super::super) const HIDING: &str = "Hiding in a dug shaft until the threa
 /// it for good. Longer than a night or an ordinary thunderstorm.
 const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
 
+/// Longest a hide stays sealed for a hostile waiting at the surface in
+/// daylight. After this the shaft ends on today's quiet timer anyway, so a
+/// live mob above can never pin the player underground forever.
+const SURFACE_HOLD_LIMIT: Duration = Duration::from_secs(240);
+
 impl Gear {
+    /// Nearest live hostile waiting near the shaft mouth on the surface.
+    ///
+    /// Tracked actors are checked without any line of sight, because the
+    /// plug hides the mob from the survival observer's `covered` rule. A
+    /// candidate is within `SURFACE_REACH` horizontally, is not deep below
+    /// the buried player, and stands where the sky is bright enough to be
+    /// open air rather than a cave. Spiders are neutral in daylight and are
+    /// skipped there, matching the survival observer's exception.
+    fn surface_hold_threat(
+        &self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        dark: bool,
+    ) -> Option<(u64, f32)> {
+        const SURFACE_REACH: f32 = 16.;
+        stream
+            .authority()
+            .remote_actors()
+            .filter(|a| crate::play::observer::hostile(a))
+            .filter(|a| a.position.iter().all(|v| v.is_finite()))
+            .filter(|a| {
+                let horizontal = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                horizontal <= SURFACE_REACH
+                    && a.position[1] >= feet[1] - 2.
+                    && a.position[1] - feet[1] < 16.
+            })
+            .filter(|a| {
+                if !dark
+                    && matches!(
+                        &a.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref() == "minecraft:spider"
+                    )
+                {
+                    return false;
+                }
+                stream
+                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
+                    .is_some_and(|(_, sky)| sky >= 12)
+            })
+            .map(|a| {
+                let distance = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                (a.runtime_id, distance)
+            })
+            .min_by(|(_, da), (_, db)| da.total_cmp(db))
+    }
+
+    /// Whether the current hide must stay sealed because a hostile waits at
+    /// the surface. A starving player keeps today's exit. Holding is bounded
+    /// to `SURFACE_HOLD_LIMIT` of daylight per hide; once it expires the
+    /// normal quiet exit applies. One event is emitted when a hold begins.
+    fn holds_for_surface(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+        starving: bool,
+    ) -> bool {
+        if starving {
+            return false;
+        }
+        let Some((actor, distance)) = self.surface_hold_threat(stream, feet, self.dark) else {
+            return false;
+        };
+        let since = *self.hide_surface_hold_at.get_or_insert(now);
+        if now.saturating_sub(since) >= SURFACE_HOLD_LIMIT {
+            self.hide_surface_bound_expired = true;
+            return false;
+        }
+        if !self.hide_surface_hold_sent {
+            self.events.push(serde_json::json!({
+                "kind":"hide_surface_hold", "actor":actor,
+                "distance":distance, "position":feet,
+            }));
+            self.hide_surface_hold_sent = true;
+        }
+        true
+    }
+
+    /// Clear the per-hide surface-hold memory when a new dig-in starts.
+    fn reset_surface_hold(&mut self) {
+        self.hide_surface_hold_at = None;
+        self.hide_surface_hold_sent = false;
+        self.hide_surface_bound_expired = false;
+    }
+
     /// Whether the bot should sit still behind its own shaft plug this tick.
     ///
     /// A hidden bot with no goal would otherwise be read as free to explore,
@@ -237,8 +328,11 @@ impl Gear {
                 }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
                     && now.saturating_sub(self.hide_threat_at) < Duration::from_secs(180)));
         // Quiet for half a minute: the swarm has moved on, so leave the
-        // shaft and let terrain recovery climb back to the surface.
-        if self.hide.is_some()
+        // shaft and let terrain recovery climb back to the surface. A
+        // hostile camped at the mouth is invisible to the survival observer
+        // once the shaft is plugged, so check tracked actors at the surface
+        // before trusting the stale quiet timer.
+        let quiet_ready = self.hide.is_some()
             && !threatened
             && !burrowing
             && !healing_hold
@@ -247,12 +341,18 @@ impl Gear {
             && !(self.hide_sealed && self.dusk_near)
             // Coming up at first light met the night's mobs at the top.
             && (!self.after_dawn || starving)
-            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
-        {
+            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
+        if quiet_ready && !self.holds_for_surface(stream, feet, now, starving) {
+            let held_seconds = self
+                .hide_surface_hold_at
+                .map_or(0, |at| now.saturating_sub(at).as_secs());
+            let bound_expired = self.hide_surface_bound_expired;
             self.hide = None;
             self.note_quiet_hide(feet, now);
-            self.events
-                .push(serde_json::json!({"kind":"hide_ended", "reason":"quiet", "position":feet}));
+            self.events.push(serde_json::json!({
+                "kind":"hide_ended", "reason":"quiet", "position":feet,
+                "held_seconds":held_seconds, "bound_expired":bound_expired,
+            }));
             return false;
         }
         let has_supplies_to_protect = count(player, super::super::log) > 0
@@ -352,6 +452,7 @@ impl Gear {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
             self.hide_at_floor = false;
+            self.reset_surface_hold();
             self.hide_bend_steps = 0;
             self.hide_bend_from = None;
             self.hide_last_cell = None;
@@ -992,10 +1093,13 @@ impl Gear {
             let bend_budget: u8 = if burrowing { 64 } else { 3 };
             // A mob is out of sight the moment the plug goes in. Ending the
             // burrow on that alone walked a dying player back to a witch.
+            // Check the surface as the quiet exit above does: the stale quiet
+            // timer cannot tell a mob camped above from one that left.
             let safe_to_surface = !threatened
                 && !stay_under
                 && !healing_hold
-                && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
+                && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
+                && !self.holds_for_surface(stream, feet, now, starving);
             let arrived = (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.;
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
