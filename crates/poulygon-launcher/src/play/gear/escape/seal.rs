@@ -121,6 +121,8 @@ impl Gear {
         if let Some(cell) = self.cut_beside(stream, collisions, base) {
             self.hide = Some((now, feet[1], feet[1]));
             self.hide_seal_target = Some(cell);
+            self.hide_roof = None;
+            self.hide_cap = None;
         }
     }
 
@@ -257,35 +259,8 @@ impl Gear {
             // arrows and mobs reach down the open column and killed the
             // player while it sat "holding still in sealed cover". Deepen
             // the shaft one block instead, so the head-height cell becomes
-            // the roof and has walls cap_shaft can use. Re-seal the new
-            // corner on the next pass; the plug already placed stays put.
-            if !self.hide_cap_shallow_sent {
-                self.hide_cap_shallow_sent = true;
-                self.events.push(serde_json::json!({
-                    "kind": "hide_cap_shallow", "cell": self.hide_seal_target,
-                }));
-            }
-            if let Some((started, floor, start_floor)) = self.hide {
-                let lowest = (start_floor - 6.).max(44.);
-                if floor > lowest {
-                    let next = (floor - 1.).max(lowest);
-                    // Keep this target until the player is actually a block
-                    // lower. Until then `seal_shaft` must not re-affirm the
-                    // old plug: it is still solid and adjacent at this y,
-                    // so re-sealing here looped forever without digging.
-                    self.hide_deepen_to = Some(next);
-                    self.hide = Some((started, next, start_floor));
-                    self.hide_at_floor = false;
-                    self.hide_sealed = false;
-                    self.hide_seal_column = None;
-                    self.hide_cap = None;
-                    self.goal = None;
-                    self.pursue(Objective::Escape, HIDING);
-                    self.note(HIDING);
-                    return false;
-                }
-            }
-            return self.give_up_open_shaft(base, now, "roof_no_support");
+            // the roof and has walls cap_shaft can use.
+            return self.deepen_for_roof(base, now);
         };
         let Some(slot) = plug else {
             // No carried plug: cut one from the shaft wall or floor and
@@ -323,6 +298,41 @@ impl Gear {
         true
     }
 
+    /// Deepen the current hide one block toward the bounded floor so the
+    /// next landing has earth on its sides and a wall to cap against. The
+    /// shallow notice is emitted once per hide; repeated deepening ticks do
+    /// not restart it. At the bound the hide ends through the existing
+    /// roof_no_support reason.
+    fn deepen_for_roof(&mut self, base: [i32; 3], now: Duration) -> bool {
+        if !self.hide_cap_shallow_sent {
+            self.hide_cap_shallow_sent = true;
+            self.events.push(serde_json::json!({
+                "kind": "hide_cap_shallow", "cell": self.hide_seal_target,
+            }));
+        }
+        if let Some((started, floor, start_floor)) = self.hide {
+            let lowest = (start_floor - 6.).max(44.);
+            if floor > lowest {
+                let next = (floor - 1.).max(lowest);
+                // Keep this target until the player is actually a block
+                // lower. Until then `seal_shaft` must not re-affirm the old
+                // plug: it is still solid and adjacent at this y, so
+                // re-sealing here looped forever without digging.
+                self.hide_deepen_to = Some(next);
+                self.hide = Some((started, next, start_floor));
+                self.hide_at_floor = false;
+                self.hide_sealed = false;
+                self.hide_seal_column = None;
+                self.hide_cap = None;
+                self.goal = None;
+                self.pursue(Objective::Escape, HIDING);
+                self.note(HIDING);
+                return false;
+            }
+        }
+        self.give_up_open_shaft(base, now, "roof_no_support")
+    }
+
     /// Record a completed seal once: freeze the hide floor, remember the
     /// column it covers, and announce it. Moving between columns clears the
     /// state first, so each new seal emits exactly one event.
@@ -342,6 +352,10 @@ impl Gear {
         self.hide_seal_target = Some(cell);
         self.hide_seal_since = None;
         self.hide_at_floor = true;
+        // Side-plug mining used hide_cap as its clock. Start the roof clock
+        // fresh so that time spent mining the side does not expire it.
+        self.hide_cap = None;
+        self.hide_roof = None;
         self.hide = Some((started, feet[1], start_floor));
         self.events.push(serde_json::json!({
             "kind": "hide_sealed", "cell": cell, "position": feet,
@@ -475,19 +489,41 @@ impl Gear {
                     return false;
                 }
                 None => {
-                    // Sides are uncut earth, the best outcome: nothing to plug.
-                    // Mark the column sealed and let cap_shaft close the roof.
-                    // Only existing cap reasons may end the hide here.
+                    // Only seal without a side plug if all four sides at feet
+                    // and head height really are closed. A natural opening
+                    // here is not cover: covered() would ignore a mob beyond
+                    // the plug's reach while the shaft is open on that side.
+                    // Never fill an opening the player did not cut.
+                    let closed = |p: [i32; 3]| {
+                        terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                            terrain::natural_solid(id)
+                                || PLUGS.contains(&id)
+                                || (id != "minecraft:air"
+                                    && !matches!(
+                                        id,
+                                        "minecraft:short_grass"
+                                            | "minecraft:tallgrass"
+                                            | "minecraft:fern"
+                                            | "minecraft:snow_layer"
+                                    ))
+                        })
+                    };
+                    let sides_closed = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(dx, dz)| {
+                        closed([base[0] + dx, base[1], base[2] + dz])
+                            && closed([base[0] + dx, base[1] + 1, base[2] + dz])
+                    });
                     let roof = [base[0], base[1] + 2, base[2]];
                     let wall = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
                         .into_iter()
                         .map(|(dx, dy, dz)| [roof[0] + dx, roof[1] + dy, roof[2] + dz])
                         .find(|p| solid(*p));
-                    if let Some(wall) = wall {
+                    if let Some(wall) = wall.filter(|_| sides_closed) {
                         self.mark_sealed(started, start_floor, feet, base, wall);
                         return false;
                     }
-                    return self.give_up_open_shaft(base, now, "roof_no_support");
+                    // Open natural side or no roof wall: deepen through the
+                    // same bounded path cap_shaft uses, not a new give-up.
+                    return self.deepen_for_roof(base, now);
                 }
             }
         };

@@ -464,6 +464,7 @@ impl Gear {
             self.hide_last_cell = None;
             self.hide_seal_target = None;
             self.hide_roof = None;
+            self.hide_cap = None;
             self.hide_seal_since = None;
             self.hide_seal_retry = now;
             self.hide_sealed = false;
