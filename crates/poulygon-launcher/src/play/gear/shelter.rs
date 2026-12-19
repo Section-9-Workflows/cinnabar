@@ -15,6 +15,9 @@ const ROOM_DEPTH: i32 = 2;
 const SHELL_REPAIR_TRIES: u8 = 3;
 /// Least time between two patch attempts on the same shell.
 const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(60);
+/// Horizontal distance from the shelter approach within which a shell
+/// repair attempt may start.
+const SHELL_REPAIR_REACH: f32 = 6.0;
 /// Status while walking straight in through the open door.
 pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
@@ -782,6 +785,20 @@ impl Gear {
             if !holes.is_empty() && self.shell_repairs < SHELL_REPAIR_TRIES {
                 if now < self.shell_repair_after {
                     self.note("Waiting to patch the refuge shell again");
+                    return;
+                }
+                // Tries count only once the player is home to place blocks.
+                let approach = site.cell(-2, 0, 0);
+                if (feet[0] - (approach[0] as f32 + 0.5))
+                    .hypot(feet[2] - (approach[2] as f32 + 0.5))
+                    > SHELL_REPAIR_REACH
+                {
+                    self.goal = Some([
+                        approach[0] as f32 + 0.5,
+                        approach[1] as f32,
+                        approach[2] as f32 + 0.5,
+                    ]);
+                    self.note("Returning home to patch the refuge shell");
                     return;
                 }
                 let (dimension, mouth) = (site.dimension, site.mouth);

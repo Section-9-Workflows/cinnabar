@@ -23,6 +23,8 @@ pub(super) struct Repair {
     pub target_since: Duration,
     pub target: Option<[i32; 3]>,
     pub total: usize,
+    /// Cells given up because no placement landed while in reach.
+    pub skipped: usize,
 }
 
 /// Solid blocks a fill may use, most expendable first.
@@ -76,6 +78,7 @@ impl Gear {
             target_since: now,
             target: None,
             total,
+            skipped: 0,
         });
     }
 
@@ -98,15 +101,22 @@ impl Gear {
             target_since: now,
             target: None,
             total,
+            skipped: 0,
         });
     }
 
     fn end_repair(&mut self, job: &Repair, reason: &str) {
+        let reason = if reason == "sealed" && job.skipped > 0 {
+            "skipped"
+        } else {
+            reason
+        };
         self.events.push(serde_json::json!({
             "kind": "structure_repaired",
             "position": job.anchor,
             "reason": reason,
-            "filled": job.total.saturating_sub(job.cells.len()),
+            "filled": job.total.saturating_sub(job.cells.len() + job.skipped),
+            "skipped": job.skipped,
             "remaining": job.cells.len(),
         }));
     }
@@ -161,13 +171,6 @@ impl Gear {
         if job.target != Some(target) {
             job.target = Some(target);
             job.target_since = now;
-        } else if now.saturating_sub(job.target_since) > Duration::from_secs(10) {
-            // Cannot place here (no face, no stance); skip the
-            // cell rather than stall the whole repair.
-            job.cells.retain(|c| *c != target);
-            job.target = None;
-            self.repair = Some(job);
-            return true;
         }
         if !equip(player, slot, stream.local_player_runtime_id()) {
             self.repair = Some(job);
@@ -187,7 +190,19 @@ impl Gear {
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
         if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
+            // The skip clock runs only while in reach; walking there is
+            // bounded by the job timeout instead.
+            job.target_since = now;
             self.note("Stepping into position to repair the excavation");
+            self.repair = Some(job);
+            return true;
+        }
+        if now.saturating_sub(job.target_since) > Duration::from_secs(10) {
+            // In reach but no placement lands (no face below); skip the
+            // cell rather than stall the whole repair.
+            job.cells.retain(|c| *c != target);
+            job.skipped += 1;
+            job.target = None;
             self.repair = Some(job);
             return true;
         }
