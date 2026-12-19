@@ -127,6 +127,12 @@ pub struct Gear {
     /// is reached, the seal plugs this corner behind the bot so nothing
     /// can chase it down the shaft.
     hide_last_cell: Option<[i32; 3]>,
+    /// Committed descent heading: direction, the base cell it was chosen
+    /// from, and when. Keeps the dig-in from flipping between two notches
+    /// while standing in the same cell.
+    hide_dig_heading: Option<(i32, i32, [i32; 3], Duration)>,
+    /// Headings already tried from the committed base cell.
+    hide_dig_tried: Vec<(i32, i32)>,
     /// Corner cell chosen for the hide seal, retried until placed or
     /// abandoned so a blocked aim cannot stall the dig forever.
     hide_seal_target: Option<[i32; 3]>,

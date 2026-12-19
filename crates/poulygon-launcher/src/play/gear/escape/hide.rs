@@ -462,6 +462,8 @@ impl Gear {
             self.hide_bend_steps = 0;
             self.hide_bend_from = None;
             self.hide_last_cell = None;
+            self.hide_dig_heading = None;
+            self.hide_dig_tried.clear();
             self.hide_seal_target = None;
             self.hide_roof = None;
             self.hide_cap = None;
@@ -840,7 +842,9 @@ impl Gear {
             // Try every heading, most goal-aligned first: a single chosen
             // direction whose front-below cell hangs over a cave ended
             // the hide on the spot, and it restarted every second in
-            // the spawn pit without ever digging.
+            // the spawn pit without ever digging. An already cut notch
+            // outranks fresh soil: cutting a second notch while standing
+            // beside an open one left the shaft open all night.
             let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
             dirs.sort_by_key(|(x, z)| {
                 let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
@@ -849,15 +853,66 @@ impl Gear {
                 // first. A soft step in any heading beats a stone step
                 // toward the goal.
                 let front = [base[0] + x, base[2] + z];
-                let soft =
-                    terrain::identifier(stream, collisions, [front[0], base[1] - 1, front[1]])
-                        .is_some_and(soft_clearable)
-                        || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
-                            .is_some_and(soft_clearable);
-                std::cmp::Reverse((dot * 100.) as i32 + if soft { 150 } else { 0 })
+                let below = [front[0], base[1] - 1, front[1]];
+                let soft = terrain::identifier(stream, collisions, below).is_some_and(soft_clearable)
+                    || terrain::identifier(stream, collisions, [front[0], base[1], front[1]])
+                        .is_some_and(soft_clearable);
+                let cut = terrain::identifier(stream, collisions, below) == Some("minecraft:air")
+                    && self.hide_dug.contains(&below);
+                std::cmp::Reverse(
+                    (dot * 100.) as i32 + if soft { 150 } else { 0 } + if cut { 250 } else { 0 },
+                )
             });
+            // Commit to one heading per standing cell. Re-pick only when the
+            // base cell changes, or an open notch has seen no progress for
+            // about eight seconds; then try each other heading once rather
+            // than flipping as the raw position drifts between two notches.
+            let mut recommit = false;
+            let committed = match self.hide_dig_heading {
+                Some((ux, uz, cell, at)) if cell == base => {
+                    let front = [base[0] + ux, base[2] + uz];
+                    let open = terrain::identifier(
+                        stream,
+                        collisions,
+                        [front[0], base[1] - 1, front[1]],
+                    ) == Some("minecraft:air");
+                    if open && now.saturating_sub(at) >= Duration::from_secs(8) {
+                        self.hide_dig_tried.push((ux, uz));
+                        self.hide_dig_heading = None;
+                        recommit = true;
+                        None
+                    } else {
+                        Some((ux, uz))
+                    }
+                }
+                _ => {
+                    self.hide_dig_tried.clear();
+                    self.hide_dig_heading = None;
+                    recommit = true;
+                    None
+                }
+            };
+            let committed = committed.or_else(|| {
+                dirs.iter()
+                    .copied()
+                    .find(|d| !self.hide_dig_tried.contains(d))
+            });
+            if recommit && let Some((ux, uz)) = committed {
+                self.hide_dig_heading = Some((ux, uz, base, now));
+            }
+            let mut ordered = Vec::with_capacity(4);
+            if let Some(d) = committed {
+                ordered.push(d);
+            }
+            let remaining: Vec<_> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !ordered.contains(d))
+                .collect();
+            ordered.extend(remaining);
+            let mut chosen = None;
             let mut stepped = false;
-            for (ux, uz) in dirs {
+            for (ux, uz) in ordered {
                 let front = [base[0] + ux, base[2] + uz];
                 let below_front = [front[0], base[1] - 1, front[1]];
                 // A solid front block at feet or head level blocks the
@@ -893,6 +948,7 @@ impl Gear {
                     self.mine = Some(cell);
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
+                    chosen = Some((ux, uz));
                     stepped = true;
                     break;
                 }
@@ -914,6 +970,7 @@ impl Gear {
                     self.mine = Some(head_cell);
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
+                    chosen = Some((ux, uz));
                     stepped = true;
                     break;
                 }
@@ -970,6 +1027,7 @@ impl Gear {
                     self.mine = Some(below_front);
                     self.goal =
                         Some([front[0] as f32 + 0.5, base[1] as f32, front[1] as f32 + 0.5]);
+                    chosen = Some((ux, uz));
                     stepped = true;
                     break;
                 }
@@ -979,9 +1037,18 @@ impl Gear {
                         (base[1] - 1) as f32,
                         front[1] as f32 + 0.5,
                     ]);
+                    chosen = Some((ux, uz));
                     stepped = true;
                     break;
                 }
+            }
+            if let Some((ux, uz)) = chosen
+                && self
+                    .hide_dig_heading
+                    .is_none_or(|(cu, cuz, _, _)| (cu, cuz) != (ux, uz))
+            {
+                self.hide_dig_heading = Some((ux, uz, base, now));
+                self.hide_dig_tried.clear();
             }
             if !stepped
                 && let Some((started, _, start_floor)) = self.hide
