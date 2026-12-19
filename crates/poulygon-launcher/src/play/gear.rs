@@ -139,6 +139,10 @@ pub struct Gear {
     /// Active repair of an excavation that broke beside
     /// another player's structure.
     repair: Option<repair::Repair>,
+    /// Repairs tried on the current refuge's shell since it was last
+    /// intact, and the earliest time for the next one.
+    shell_repairs: u8,
+    shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
     digging: bool,
@@ -882,9 +886,14 @@ impl Gear {
             {
                 let goal = self.nest_goal(nest, feet, nest_distance);
                 if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 10. {
-                    // A mob within reach picks the way out; its retreat
-                    // already leads away from this area.
-                    self.goal = retreat_goal.or(Some(goal));
+                    // A mob within reach may bend the way out, but not turn
+                    // it back: in a swarmed spawn some mob is always near,
+                    // and following each short retreat step kept the
+                    // player shuffling inside the nest until it was caught.
+                    // Holding the sprint leg outruns zombies.
+                    self.goal = retreat_goal
+                        .filter(|r| keeps_heading(feet, *r, goal))
+                        .or(Some(goal));
                     self.death_nest_leaving = true;
                     self.pursue(Objective::Escape, "Leaving the death nest for safer ground");
                     self.note("Leaving the death nest for safer ground");
@@ -1871,6 +1880,15 @@ impl Gear {
     }
 }
 
+/// Whether stepping from `feet` to `step` still heads broadly toward `goal`:
+/// at most a little past square to the goal's heading, never back.
+fn keeps_heading(feet: [f32; 3], step: [f32; 3], goal: [f32; 3]) -> bool {
+    let a = [step[0] - feet[0], step[2] - feet[2]];
+    let b = [goal[0] - feet[0], goal[2] - feet[2]];
+    let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+    la < 0.1 || lb < 0.1 || (a[0] * b[0] + a[1] * b[1]) / (la * lb) >= -0.3
+}
+
 /// Heading out of a death nest, given the player's offset `away` from its
 /// centre and the goal's offset `toward`. Straight out radially when that
 /// already faces the goal's side; otherwise out at a slant toward the goal,
@@ -1908,6 +1926,16 @@ mod nest_exit_tests {
         // The live case: respawned east of the nest, home 100 blocks west.
         let d = nest_exit([5., -1.], [-97., 60.]);
         assert!(d[0] < 0., "{d:?}");
+    }
+
+    #[test]
+    fn a_retreat_step_back_into_the_nest_is_not_followed() {
+        use super::keeps_heading;
+        let feet = [-100., 60., 0.];
+        let leg = [-124., 60., 0.];
+        assert!(!keeps_heading(feet, [-96., 60., 0.], leg));
+        assert!(keeps_heading(feet, [-100., 60., 4.], leg));
+        assert!(keeps_heading(feet, [-104., 60., 2.], leg));
     }
 
     #[test]
