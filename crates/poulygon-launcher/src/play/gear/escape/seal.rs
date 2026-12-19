@@ -119,11 +119,95 @@ impl Gear {
         }
     }
 
+    /// Dig a plug block out of the shaft wall or floor when the player
+    /// reached cover with no plug in its pack. A fresh respawn holds only
+    /// food, so the shaft used to be abandoned here and the player walked
+    /// back into the swarm. Only natural plug material next to the shaft is
+    /// cut: cells that would threaten another player's build are left
+    /// alone. The mined block drops into the pack, then `cap_shaft` places
+    /// it over the head. Returns true while a plug still has to be cut or
+    /// picked up.
+    fn mine_plug(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        now: Duration,
+    ) -> bool {
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let roof = [base[0], base[1] + 2, base[2]];
+        let since = *self.hide_cap.get_or_insert(now);
+        if now.saturating_sub(since) > Duration::from_secs(90) {
+            return false;
+        }
+        // Keep swinging at a plug cell already chosen until it breaks and the
+        // drop is picked up. An air cell means the cut finished: wait for the
+        // drop instead of stripping the whole wall for more plugs.
+        if let Some(cell) = self.mine {
+            if cell != roof && cell != self.hide_seal_target.unwrap_or([i32::MAX; 3]) {
+                self.note(SEALING);
+                return true;
+            }
+        }
+        let own = self.own_structure_cells(stream.current_dimension());
+        let wet = |cell: [i32; 3]| {
+            [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ]
+            .iter()
+            .any(|d| {
+                matches!(
+                    id([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]),
+                    Some("minecraft:water" | "minecraft:flowing_water" | "minecraft:lava" | "minecraft:flowing_lava")
+                )
+            })
+        };
+        let source = [
+            [base[0] + 1, base[1], base[2]],
+            [base[0] - 1, base[1], base[2]],
+            [base[0], base[1], base[2] + 1],
+            [base[0], base[1], base[2] - 1],
+            [base[0], base[1] - 1, base[2]],
+        ]
+        .into_iter()
+        .find(|cell| {
+            *cell != roof
+                && self.hide_seal_target != Some(*cell)
+                && id(*cell).is_some_and(|b| PLUGS.contains(&b))
+                && !wet(*cell)
+                && !terrain::threatens_structure(stream, collisions, *cell, &own)
+        });
+        if let Some(cell) = source {
+            // Only the plug supply is reserved here; the normal dig driver
+            // aims and swings, subject to its own structure guard at the
+            // block face.
+            self.mine = Some(cell);
+            self.use_block = None;
+            self.goal = Some([base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5]);
+            self.pursue(Objective::Escape, SEALING);
+            self.note(SEALING);
+            self.events.push(serde_json::json!({
+                "kind": "hide_cap_mine", "cell": cell, "position": [
+                    base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5
+                ],
+            }));
+            return true;
+        }
+        // Nothing safe to cut yet: hold under cover while a drop is picked up.
+        true
+    }
+
     /// Close the cell over the player's head against a solid block beside or
     /// above it. The plug alone leaves a gap that arrows, spiders and a line of
     /// sight fit through: a skeleton shot the player in a plugged shaft 17 s
-    /// after it was sealed. When the roof cannot be closed the shaft is given
-    /// up, so the player moves instead of waiting under the open column.
+    /// after it was sealed. With no plug in the pack, cut one from the shaft
+    /// instead of giving up. When the roof truly has no support the shaft is
+    /// given up, so the player moves instead of waiting under the open column.
     /// Returns true while placing needs the tick.
     fn cap_shaft(
         &mut self,
@@ -159,10 +243,26 @@ impl Gear {
             .filter(|(_, id, _)| PLUGS.contains(id))
             .map(|(slot, _, _)| slot)
             .min();
-        let (Some((wall, face)), Some(slot)) = (wall, plug) else {
-            return self.give_up_open_shaft(base, now, "roof_no_support_or_plug");
+        let Some((wall, face)) = wall else {
+            return self.give_up_open_shaft(base, now, "roof_no_support");
         };
-        let first = self.hide_cap.is_none();
+        let Some(slot) = plug else {
+            // No carried plug: cut one from the shaft wall or floor and
+            // keep the hide until it is placed, instead of surfacing into
+            // the night swarm. Only a timeout with no safe cut gives up.
+            if self.mine_plug(stream, collisions, base, now) {
+                return true;
+            }
+            return self.give_up_open_shaft(base, now, "roof_no_plug");
+        };
+        // A plug arrived: stop aiming at the old supply cell and place it.
+        // Mining shared hide_cap as its timer, so restart the placement clock.
+        let was_mining = self.mine.is_some();
+        self.mine = None;
+        let first = was_mining || self.hide_cap.is_none();
+        if was_mining {
+            self.hide_cap = None;
+        }
         let since = *self.hide_cap.get_or_insert(now);
         if first {
             self.events
