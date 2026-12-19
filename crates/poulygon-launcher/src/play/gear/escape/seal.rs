@@ -170,7 +170,7 @@ impl Gear {
             if eligible(feet) && supported(feet) {
                 return Some(feet);
             }
-            if eligible(head) && (supported(head) || eligible(feet)) {
+            if eligible(head) && supported(head) {
                 return Some(head);
             }
         }
@@ -517,6 +517,7 @@ impl Gear {
         feet: [f32; 3],
         vacated: Option<[i32; 3]>,
         now: Duration,
+        burrow_digging: bool,
     ) -> bool {
         let Some((started, _, start_floor)) = self.hide else {
             return false;
@@ -573,7 +574,7 @@ impl Gear {
                 self.hide_seal_since = None;
                 self.hide_seal_retry = now;
             } else if self.hide_seal_target.is_some_and(solid)
-                && Self::sides_closed(stream, collisions, base)
+                && (burrow_digging || Self::sides_closed(stream, collisions, base))
             {
                 return self.cap_shaft(stream, collisions, player, base, now);
             } else {
@@ -587,10 +588,11 @@ impl Gear {
         }
         // Any open side at feet or head height is the way in and must be
         // plugged before the shaft counts as sealed. Feet height first.
-        if landed && self.plug_open_side(stream, collisions, base, now) {
+        if landed && !burrow_digging && self.plug_open_side(stream, collisions, base, now) {
             return true;
         }
         if landed
+            && !burrow_digging
             && !Self::sides_closed(stream, collisions, base)
             && self.open_side(stream, collisions, base).is_none()
         {
@@ -598,7 +600,10 @@ impl Gear {
             return self.deepen_for_roof(base, now);
         }
         let Some(cell) = self.hide_seal_target else {
-            if landed && !Self::sides_closed(stream, collisions, base) {
+            if landed
+                && !burrow_digging
+                && !Self::sides_closed(stream, collisions, base)
+            {
                 return self.deepen_for_roof(base, now);
             }
             return false;
@@ -649,8 +654,11 @@ impl Gear {
                         .into_iter()
                         .map(|(dx, dy, dz)| [roof[0] + dx, roof[1] + dy, roof[2] + dz])
                         .find(|p| solid(*p));
-                    if let Some(wall) = wall.filter(|_| sides_closed) {
+                    if let Some(wall) = wall.filter(|_| sides_closed || burrow_digging) {
                         self.mark_sealed(started, start_floor, feet, base, wall);
+                        return false;
+                    }
+                    if burrow_digging {
                         return false;
                     }
                     // An open natural side or no roof wall deepens through
@@ -660,7 +668,7 @@ impl Gear {
             }
         };
         if solid(cell) && adjacent {
-            if !Self::sides_closed(stream, collisions, base) {
+            if !burrow_digging && !Self::sides_closed(stream, collisions, base) {
                 return self.deepen_for_roof(base, now);
             }
             if let Some(next) = self.cut_beside(stream, collisions, base) {

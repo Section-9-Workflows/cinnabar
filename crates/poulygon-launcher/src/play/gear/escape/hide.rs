@@ -145,6 +145,20 @@ impl Gear {
         true
     }
 
+    /// The cell a covered burrow tunnels toward. Shared so the seal step and
+    /// the floor driver agree on whether the burrow has arrived.
+    fn burrow_goal(&self, stream: &WorldStream, feet: [f32; 3]) -> [f32; 3] {
+        self.tree
+            .map(|t| [t[0] as f32 + 0.5, t[1] as f32 + 0.5, t[2] as f32 + 0.5])
+            .or_else(|| {
+                self.wood_site
+                    .filter(|(dimension, _)| *dimension == stream.current_dimension())
+                    .map(|(_, site)| site)
+            })
+            .or_else(|| self.shelter.as_ref().map(|s| s.center()))
+            .unwrap_or([feet[0], feet[1], feet[2] - 8.])
+    }
+
     /// Clear the per-hide surface-hold memory when a new dig-in starts.
     fn reset_surface_hold(&mut self) {
         self.hide_surface_hold_at = None;
@@ -473,11 +487,6 @@ impl Gear {
         if threatened && self.hide.is_some() {
             self.hide_threat_at = now;
         }
-        // Plug the step behind the bot once it is two blocks down: a follower
-        // or an arrow cannot chase it into a sealed shaft.
-        if self.seal_shaft(stream, collisions, player, feet, vacated, now) {
-            return true;
-        }
         // A starving, hurt bot with nothing to eat must not resurface
         // into the waiting swarm every thirty seconds of quiet: the
         // hide becomes a covered burrow toward wood (then food) and
@@ -495,6 +504,17 @@ impl Gear {
             && count(player, sword) > 0
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
         let burrowing = self.hide.is_some() && starving && !carried_food && hurt && !fit_to_leave;
+        let arrived = (feet[0] - self.burrow_goal(stream, feet)[0])
+            .hypot(feet[2] - self.burrow_goal(stream, feet)[2])
+            <= 6.;
+        let burrow_digging = burrowing && !stay_under && !arrived;
+        // Plug the step behind the bot once it is two blocks down: a follower
+        // or an arrow cannot chase it into a sealed shaft. A burrow digging
+        // on by day cuts fresh sides; its seam is resealed behind the player
+        // without treating the new cut as an opening to plug.
+        if self.seal_shaft(stream, collisions, player, feet, vacated, now, burrow_digging) {
+            return true;
+        }
         // Hurt and still able to regenerate (hunger near full): stay
         // under cover until healed instead of climbing out at a third
         // health into whatever waited at the shaft mouth. The quiet
@@ -1321,15 +1341,7 @@ impl Gear {
             }
             let mut bent = false;
             let bend_goal = if burrowing {
-                self.tree
-                    .map(|t| [t[0] as f32 + 0.5, t[1] as f32 + 0.5, t[2] as f32 + 0.5])
-                    .or_else(|| {
-                        self.wood_site
-                            .filter(|(dimension, _)| *dimension == stream.current_dimension())
-                            .map(|(_, site)| site)
-                    })
-                    .or_else(|| self.shelter.as_ref().map(|s| s.center()))
-                    .unwrap_or([feet[0], feet[1], feet[2] - 8.])
+                self.burrow_goal(stream, feet)
             } else {
                 self.shelter.as_ref().map(|s| s.center()).unwrap_or([
                     feet[0],
@@ -1347,7 +1359,6 @@ impl Gear {
                 && !healing_hold
                 && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
                 && !self.holds_for_surface(stream, feet, now, starving);
-            let arrived = (feet[0] - bend_goal[0]).hypot(feet[2] - bend_goal[2]) <= 6.;
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
             // surface when quiet; a visible swarm keeps the cover on.
