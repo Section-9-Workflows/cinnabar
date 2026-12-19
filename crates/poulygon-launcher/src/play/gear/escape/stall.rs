@@ -19,6 +19,17 @@ pub(in super::super) struct TunnelOut {
     cell_at: Duration,
 }
 
+/// A committed walk off a floating built ledge. `step` is a checked point
+/// on the ledge edge; the observer walks to it and gravity does the fall.
+#[derive(Clone, Copy)]
+pub(crate) struct LedgeExit {
+    pub(in super::super) from: [f32; 3],
+    pub(in super::super) to: [f32; 3],
+    pub(in super::super) step: [f32; 3],
+    pub(in super::super) since: Duration,
+    pub(in super::super) retries: u8,
+}
+
 impl Gear {
     /// Whether staying put is the plan: dug in or behind the refuge door
     /// through a night or storm, and dry.
@@ -51,7 +62,15 @@ impl Gear {
 
     /// Drop the current activity, its target and its spot. The remembered
     /// refuge stays. A repeat nearby also cuts a way up and out.
-    pub fn give_up_activity(&mut self, feet: [f32; 3], seconds: u64, again: bool, now: Duration) {
+    pub fn give_up_activity(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        seconds: u64,
+        again: bool,
+        now: Duration,
+    ) {
         self.events.push(serde_json::json!({
             "kind": "activity_abandoned",
             "activity": self.status,
@@ -92,7 +111,7 @@ impl Gear {
         self.recovery.abandon(now);
         if self.in_closed_refuge {
             self.cancel_recovery(now);
-        } else if again {
+        } else if !self.commit_ledge_exit(stream, collisions, feet, now, 0) && again {
             self.tunnel_out = Some(TunnelOut {
                 from: feet,
                 until: now + Duration::from_secs(60),
@@ -157,7 +176,7 @@ impl Gear {
         // A floating built ledge has no cuttable step: every side is open
         // air and walking sideways just paces the same cells. Try a verified
         // drop to known ground before the ordinary staircase search.
-        if self.ledge_exit(stream, collisions, feet, now) {
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0) {
             return true;
         }
         for turn in 0..HEADINGS.len() {
@@ -191,41 +210,38 @@ impl Gear {
         false
     }
 
-    /// Walk off a built ledge toward a known landing below. Only called
-    /// after ordinary routing stalled. The ledge itself is never cut or
-    /// filled; the landing is checked by the navigation standing search,
-    /// which rejects fluid, lava and blocked bodies. Emits one event when
-    /// committed. Returns true when this call takes the tick.
-    fn ledge_exit(
-        &mut self,
+    /// Look for a verified landing below a floating built ledge. The ledge
+    /// itself is never cut or filled; the navigation standing search rejects
+    /// fluid, lava and blocked bodies. Returns the landing and the point on
+    /// the edge to walk toward.
+    fn ledge_landing(
+        &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
-        now: Duration,
-    ) -> bool {
+        dark: bool,
+        dusk_near: bool,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        if dark || dusk_near {
+            return None;
+        }
         let base = feet.map(|v| v.floor() as i32);
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
-        // The support under the player must be a build, with an open shaft
-        // below it: natural ground is a normal walk, not a ledge escape.
-        if !id([base[0], base[1] - 1, base[2]]).is_some_and(terrain::is_constructed) {
-            return false;
-        }
-        if !matches!(
-            id([base[0], base[1] - 2, base[2]]),
-            Some("minecraft:air")
-        ) {
-            return false;
+        // Natural ground is a normal walk, not a ledge escape.
+        if !id([base[0], base[1] - 1, base[2]]).is_some_and(terrain::is_constructed)
+            || !matches!(id([base[0], base[1] - 2, base[2]]), Some("minecraft:air"))
+        {
+            return None;
         }
         let health = self.health_fraction.unwrap_or(1.);
         if health < 0.8 {
-            return false;
+            return None;
         }
         // Falls cost one heart per block beyond the first three. Keep at
-        // least six hearts after landing, and never plan more than eight
-        // blocks even at full health.
+        // least six hearts after landing; never plan more than eight blocks.
         let max_drop = (20. * health - 12.).clamp(0., 8.);
         if max_drop < 4. {
-            return false;
+            return None;
         }
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
@@ -241,8 +257,7 @@ impl Gear {
                 else {
                     continue;
                 };
-                let drop = feet[1] - landing[1];
-                if drop < 4.
+                if feet[1] - landing[1] < 4.
                     || crate::play::observer::navigation::passage_with_drop(
                         &world,
                         feet,
@@ -253,18 +268,107 @@ impl Gear {
                 {
                     continue;
                 }
-                self.goal = Some(landing);
-                self.mine = None;
-                self.use_block = None;
-                self.tunnel_out = None;
-                self.pursue(Objective::Escape, "Stepping off a built ledge");
-                self.note("Stepping off a built ledge");
-                self.events.push(serde_json::json!({
-                    "kind": "ledge_exit", "from": feet, "to": landing, "drop": drop,
-                }));
-                return true;
+                // A hostile at the landing would meet a wounded player on
+                // arrival; this exit is only a calm daylight fallback.
+                let [lx, ly, lz] = landing;
+                if stream.authority().remote_actors().any(|a| {
+                    crate::play::observer::hostile(a)
+                        && (a.position[0] - lx).hypot(a.position[2] - lz) < 12.
+                        && (a.position[1] - ly).abs() < 6.
+                }) {
+                    continue;
+                }
+                // The walk target sits just past the ledge edge at the
+                // current height, so ordinary route planning (3/5 drop) is
+                // untouched; the observer drives this step directly.
+                let edge = [
+                    feet[0] + dx as f32 * 1.6,
+                    feet[1],
+                    feet[2] + dz as f32 * 1.6,
+                ];
+                return Some((landing, edge));
             }
         }
-        false
+        None
+    }
+
+    /// Commit to a ledge exit once. Emits exactly one event per committed
+    /// exit, including a retry after the bound expires.
+    pub(in super::super) fn commit_ledge_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        retries: u8,
+    ) -> bool {
+        if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
+            return false;
+        }
+        let Some((landing, edge)) =
+            self.ledge_landing(stream, collisions, feet, self.dark, self.dusk_near)
+        else {
+            return false;
+        };
+        let drop = feet[1] - landing[1];
+        self.ledge_exit = Some(LedgeExit {
+            from: feet,
+            to: landing,
+            step: edge,
+            since: now,
+            retries,
+        });
+        self.tunnel_out = None;
+        self.mine = None;
+        self.use_block = None;
+        self.goal = Some(landing);
+        self.pursue(Objective::Escape, "Stepping off a built ledge");
+        self.note("Stepping off a built ledge");
+        self.events.push(serde_json::json!({
+            "kind": "ledge_exit", "from": feet, "to": landing, "drop": drop,
+        }));
+        true
+    }
+
+    /// Keep a committed ledge exit alive across ticks. The goal is restored
+    /// after `gear.update` clears it so gather and recovery cannot replace
+    /// it. Once landed, or after ten seconds, the commitment ends; one
+    /// other landing may be tried, then the fallback stops.
+    pub(in super::super) fn advance_ledge_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let Some(exit) = self.ledge_exit else {
+            if self
+                .ledge_exit_exhausted
+                .is_some_and(|ledge_y| feet[1] < ledge_y - 2.)
+            {
+                self.ledge_exit_exhausted = None;
+            }
+            return;
+        };
+        let landed = feet[1] <= exit.to[1] + 0.25
+            && (feet[0] - exit.to[0]).hypot(feet[2] - exit.to[2]) <= 3.;
+        if landed {
+            self.ledge_exit = None;
+            return;
+        }
+        if now.saturating_sub(exit.since) >= Duration::from_secs(10) {
+            let retries = exit.retries;
+            self.ledge_exit = None;
+            if retries == 0 {
+                self.commit_ledge_exit(stream, collisions, feet, now, 1);
+            } else {
+                self.ledge_exit_exhausted = Some(feet[1]);
+            }
+        }
+    }
+
+    /// Step the observer drives directly while a ledge exit is committed.
+    pub(crate) fn ledge_step(&self) -> Option<[f32; 3]> {
+        self.ledge_exit.map(|exit| exit.step)
     }
 }

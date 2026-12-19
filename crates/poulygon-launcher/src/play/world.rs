@@ -565,6 +565,7 @@ pub fn run(
                 }
                 game.observer
                     .protect_refuge(game.gear.refuge_shell(game.stream.current_dimension()));
+                game.observer.ledge_step = game.gear.ledge_step();
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,

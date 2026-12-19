@@ -89,6 +89,10 @@ pub struct Gear {
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
+    /// Committed walk off a floating built ledge to a verified landing.
+    ledge_exit: Option<escape::LedgeExit>,
+    /// Both ledge landings tried; stop offering this exit until we leave.
+    ledge_exit_exhausted: Option<f32>,
     trail: escape::Trail,
     /// Unarmed in the dark with no refuge to run to, as of the last update.
     bare_night: bool,
@@ -663,6 +667,23 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        // A committed ledge exit owns the goal until the player lands;
+        // ordinary recovery and gathering must not replace it mid-fall.
+        self.advance_ledge_exit(stream, collisions, feet, now);
+        if self.ledge_exit.is_none()
+            && !self.dark
+            && !self.dusk_near
+            && self.progress_age(now) >= 90
+            && self.commit_ledge_exit(stream, collisions, feet, now, 0)
+        {
+            // A floating built ledge with ninety seconds of no real progress
+            // gets one verified daylight exit before the general stall timer.
+        }
+        if let Some(exit) = self.ledge_exit {
+            self.goal = Some(exit.to);
+            self.pursue(Objective::Escape, "Stepping off a built ledge");
+            return;
+        }
         self.securing_refuge = false;
         self.in_closed_refuge = self
             .shelter

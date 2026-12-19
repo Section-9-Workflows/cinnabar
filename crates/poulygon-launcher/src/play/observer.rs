@@ -14,6 +14,9 @@ pub(super) const ARRIVAL_DISTANCE: f32 = 0.15;
 pub struct Observer {
     pub enabled: bool,
     pub work_goal: Option<[f32; 3]>,
+    /// Direct step for a committed built-ledge exit; bypasses the route
+    /// search whose drop limit cannot reach a landing far below the ledge.
+    pub(super) ledge_step: Option<[f32; 3]>,
     working: bool,
     swim: swim::Swim,
     swimming: bool,
@@ -74,6 +77,7 @@ impl Observer {
         Self {
             enabled,
             work_goal: None,
+            ledge_step: None,
             working: false,
             swim: Default::default(),
             swimming: false,
@@ -655,6 +659,26 @@ impl Observer {
                     "Explorer: stepping into water to cross to opposite shore | O manual".into();
                 return;
             }
+        }
+        // A committed ledge exit: the landing is far below the route search's
+        // drop limit, so drive the checked step off the edge directly. The
+        // gear owns the commitment and clears this when the player lands.
+        if let Some(step) = self.ledge_step
+            && escape.is_none()
+        {
+            let aim = [step[0], eye[1], step[2]];
+            steer(input, rotation, eye, aim, delta);
+            let yaw = (-(step[0] - feet[0])).atan2(step[2] - feet[2]).to_degrees();
+            let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+            input.movement = [sin, cos];
+            input.buttons = MovementButtons {
+                right: sin > 0.1,
+                left: sin < -0.1,
+                forward: cos > 0.1,
+                backward: cos < -0.1,
+            };
+            self.status = "Explorer: stepping off a built ledge to known ground | O manual".into();
+            return;
         }
         let vertical_motion = self
             .last_feet
