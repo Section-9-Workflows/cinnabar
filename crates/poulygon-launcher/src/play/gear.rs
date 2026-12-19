@@ -645,7 +645,11 @@ impl Gear {
         // Shut in at dawn, stay in for the dawn hold as a dug-in player does:
         // leaving for tools the second night ended met the night's mobs at
         // the door and cost half the player's health.
-        let prefer_refuge = prefer_refuge || (self.after_dawn && self.in_closed_refuge);
+        // The last minutes of daylight count as night: a player still out
+        // patching or fighting at nightfall met the night's first horde in
+        // the open five times in an hour.
+        let prefer_refuge =
+            prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
         if !self.enabled {
             self.pursue(Objective::Manual, "Automatic equipment work is disabled");
             return;
@@ -744,8 +748,9 @@ impl Gear {
         // every ordinary choice: seal the breach first. A retreat
         // outranks the repair: patching the home's shell at night
         // held the bot at the doorstep while zombies and a creeper
-        // closed in. The job waits, bounded by its own timeout.
-        if !escaping && self.repair_active(stream, collisions, player, feet, now) {
+        // closed in. The job waits, bounded by its own timeout, and
+        // waits out the night too.
+        if !escaping && !self.dark && self.repair_active(stream, collisions, player, feet, now) {
             return;
         }
         let blocked = escaping || self.dark || in_water;
@@ -1192,7 +1197,11 @@ impl Gear {
                 && remembered_home.is_some_and(|c| {
                     (feet[0] - c[0]).hypot(feet[2] - c[2]) > 64.
                 }));
+        // At night a holed home is not worth the walk; dig in instead and
+        // patch it by day.
+        let home_holed = self.home_holed(stream, collisions);
         let go_home = remembered_home.is_some()
+            && !(prefer_refuge && home_holed)
             && !escaping
             && !finishing_starter_wood
             && !self.in_closed_refuge
@@ -1278,10 +1287,12 @@ impl Gear {
         // Armed but far from any refuge, darkness is still lethal on
         // the long forest routes: wait it out underground instead of
         // walking home through the mob spawn.
-        let far_from_refuge = self.shelter.as_ref().is_none_or(|site| {
-            let center = site.center();
-            (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.
-        });
+        // A home with a known hole in its shell is no cover for the night.
+        let far_from_refuge = home_holed
+            || self.shelter.as_ref().is_none_or(|site| {
+                let center = site.center();
+                (feet[0] - center[0]).hypot(feet[2] - center[2]) > 32.
+            });
         let night_exposed = prefer_refuge && !finishing_starter_wood && (!armed || far_from_refuge);
         // The route to the selected tree was blocked. Digging a shaft
         // here is how an unarmed wood trip dies under the swarm, still

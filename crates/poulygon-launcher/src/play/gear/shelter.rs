@@ -582,6 +582,19 @@ impl Gear {
         }
     }
 
+    /// The remembered home is loaded here and its shell has a hole.
+    pub(super) fn home_holed(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        self.shelter.as_ref().is_some_and(|s| {
+            s.dimension == stream.current_dimension()
+                && s.loaded(stream, collisions)
+                && !s.intact_shell(stream, collisions)
+        })
+    }
+
     pub(super) fn can_secure_refuge(
         &self,
         stream: &WorldStream,
