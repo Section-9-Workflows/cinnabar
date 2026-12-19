@@ -93,6 +93,9 @@ pub struct Gear {
     ledge_exit: Option<escape::LedgeExit>,
     /// Both ledge landings tried; stop offering this exit until we leave.
     ledge_exit_exhausted: Option<f32>,
+    /// Confinement clock for the built-ledge exit: anchor feet position and
+    /// when it was set. Pacing inside the box does not reset it.
+    ledge_confined: Option<([f32; 3], Duration)>,
     trail: escape::Trail,
     /// Unarmed in the dark with no refuge to run to, as of the last update.
     bare_night: bool,
@@ -670,14 +673,22 @@ impl Gear {
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);
+        self.note_ledge_confinement(
+            stream,
+            collisions,
+            feet,
+            now,
+            alive,
+            self.waiting_craft.is_some(),
+            self.waiting_in_cover(),
+            self.in_closed_refuge,
+        );
         if self.ledge_exit.is_none()
-            && !self.dark
-            && !self.dusk_near
-            && self.progress_age(now) >= 90
+            && self.ledge_confinement(now) >= 90
             && self.commit_ledge_exit(stream, collisions, feet, now, 0)
         {
-            // A floating built ledge with ninety seconds of no real progress
-            // gets one verified daylight exit before the general stall timer.
+            // Ninety seconds confined to a built ledge gets one verified
+            // daylight exit; pacing inside the box does not reset the clock.
         }
         if let Some(exit) = self.ledge_exit {
             self.goal = Some(exit.to);

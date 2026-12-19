@@ -210,6 +210,62 @@ impl Gear {
         false
     }
 
+    /// Whether the player stands on a built block with open air below it.
+    /// Cheap geometry check used by the confinement clock; the full landing
+    /// search runs only once the clock has elapsed.
+    pub(in super::super) fn on_floating_ledge(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        id([base[0], base[1] - 1, base[2]]).is_some_and(terrain::is_constructed)
+            && matches!(id([base[0], base[1] - 2, base[2]]), Some("minecraft:air"))
+    }
+
+    /// Advance the ledge-specific confinement clock. Pacing inside a small
+    /// box keeps the clock running; leaving it restarts the anchor. Crafting,
+    /// cover, a closed refuge and a pending respawn suspend it.
+    pub(in super::super) fn note_ledge_confinement(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+        waiting_craft: bool,
+        in_cover: bool,
+        in_refuge: bool,
+    ) {
+        if !alive
+            || waiting_craft
+            || in_cover
+            || in_refuge
+            || self.dark
+            || self.dusk_near
+            || !self.on_floating_ledge(stream, collisions, feet)
+        {
+            self.ledge_confined = None;
+            return;
+        }
+        let outside = self.ledge_confined.is_some_and(|(anchor, _)| {
+            (feet[0] - anchor[0]).abs() > 3.
+                || (feet[2] - anchor[2]).abs() > 3.
+                || (feet[1] - anchor[1]).abs() > 1.5
+        });
+        if outside || self.ledge_confined.is_none() {
+            self.ledge_confined = Some((feet, now));
+        }
+    }
+
+    /// Seconds confined to the current built ledge box.
+    pub(in super::super) fn ledge_confinement(&self, now: Duration) -> u64 {
+        self.ledge_confined
+            .map_or(0, |(_, since)| now.saturating_sub(since).as_secs())
+    }
+
     /// Look for a verified landing below a floating built ledge. The ledge
     /// itself is never cut or filled; the navigation standing search rejects
     /// fluid, lava and blocked bodies. Returns the landing and the point on
@@ -278,14 +334,11 @@ impl Gear {
                 }) {
                     continue;
                 }
-                // The walk target sits just past the ledge edge at the
-                // current height, so ordinary route planning (3/5 drop) is
-                // untouched; the observer drives this step directly.
-                let edge = [
-                    feet[0] + dx as f32 * 1.6,
-                    feet[1],
-                    feet[2] + dz as f32 * 1.6,
-                ];
+                // Walk to the landing's own column at the current height:
+                // stopping 1.6 blocks out could leave the player on the
+                // ledge when the landing is two or three cells away. Its
+                // x/z path is already swept by passage_with_drop above.
+                let edge = [landing[0], feet[1], landing[2]];
                 return Some((landing, edge));
             }
         }
