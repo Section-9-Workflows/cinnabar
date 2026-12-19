@@ -741,8 +741,11 @@ impl Gear {
             return;
         }
         // Repairing an accidental structure encounter outranks
-        // every ordinary choice: seal the breach first.
-        if self.repair_active(stream, collisions, player, feet, now) {
+        // every ordinary choice: seal the breach first. A retreat
+        // outranks the repair: patching the home's shell at night
+        // held the bot at the doorstep while zombies and a creeper
+        // closed in. The job waits, bounded by its own timeout.
+        if !escaping && self.repair_active(stream, collisions, player, feet, now) {
             return;
         }
         let blocked = escaping || self.dark || in_water;
