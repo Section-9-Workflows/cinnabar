@@ -259,9 +259,7 @@ impl Gear {
             // observer waits for the dig, the dig waits for a clear
             // aim, and neither moves. Walk up to the block so the
             // ray can reach it, as a player would.
-            let is_dig_request = dig_request.is_some()
-                && self.mine == dig_request
-                && !route_active;
+            let is_dig_request = dig_request.is_some() && self.mine == dig_request;
             if !is_dig_request && route_active {
                 return;
             }
