@@ -12,6 +12,11 @@ pub(super) const MAX_DROP: f32 = 2.;
 /// Largest planned fall: three blocks costs no health in vanilla.
 pub(super) const PLANNED_DROP: f32 = 3.;
 const MAX_NODES: usize = 2048;
+const WIDE_RADIUS: i32 = 48;
+const WIDE_NODES: usize = 8192;
+const STALL_GOAL_DISTANCE: f32 = 32.;
+const STALL_IMPROVEMENT: f32 = 4.;
+const STALL_TIME: Duration = Duration::from_secs(45);
 const MEMORY_CELLS: usize = 8192;
 /// Search time per frame. The player stands still until the search
 /// ends, and a slow machine spends over a millisecond on one step, so
@@ -527,6 +532,9 @@ struct Search {
     cache_hits: usize,
     cache_misses: usize,
     started_at: Instant,
+    radius: i32,
+    max_nodes: usize,
+    wide: bool,
 }
 impl Search {
     fn new(
@@ -564,6 +572,9 @@ impl Search {
             started_at: Instant::now(),
             detour: 0,
             detour_score: f32::NEG_INFINITY,
+            radius: RADIUS,
+            max_nodes: MAX_NODES,
+            wide: false,
         }
     }
     fn route(&self) -> (VecDeque<[f32; 3]>, VecDeque<Vec<Cell>>) {
@@ -624,6 +635,12 @@ pub struct Navigator {
     /// wide search that still routes one step is a scoring stall.
     last_expanded: usize,
     finished: Option<FinishedSearch>,
+    progress_goal: Option<[f32; 3]>,
+    progress_best: f32,
+    progress_at: Duration,
+    progress_cell: Option<[i32; 3]>,
+    progress_last_seen: Duration,
+    stalled: bool,
     last_route_len: usize,
     last_reached: bool,
     last_fail_standing: usize,
@@ -758,6 +775,49 @@ impl Navigator {
         self.search.is_some()
     }
 
+    /// Track the closest approach to a far goal and whether it has stalled.
+    /// Short trips for another goal keep the record for five minutes.
+    fn note_progress(&mut self, goal: Option<[f32; 3]>, feet: [f32; 3], now: Duration) {
+        let Some(goal) = goal else {
+            return;
+        };
+        let horizontal_goal = horizontal(feet, goal);
+        if horizontal_goal <= STALL_GOAL_DISTANCE {
+            return;
+        }
+        let same = self.progress_goal.is_some_and(|g| horizontal(g, goal) <= 8.);
+        let recent = now.saturating_sub(self.progress_last_seen) <= Duration::from_secs(300);
+        let jumped = self.progress_cell.is_some_and(|c| {
+            (c[0] as f32 - feet[0]).hypot(c[2] as f32 - feet[2]) >= 8.
+        });
+        if !same || !recent || jumped {
+            self.progress_goal = Some(goal);
+            self.progress_best = horizontal_goal;
+            self.progress_at = now;
+            self.stalled = false;
+        } else {
+            self.progress_last_seen = now;
+            if horizontal_goal + STALL_IMPROVEMENT < self.progress_best {
+                self.progress_best = horizontal_goal;
+                self.progress_at = now;
+                self.stalled = false;
+            } else if self.stalled {
+                self.stalled = horizontal_goal > self.progress_best - STALL_IMPROVEMENT;
+            } else if now.saturating_sub(self.progress_at) >= STALL_TIME {
+                self.stalled = true;
+            }
+        }
+        self.progress_cell = Some(feet.map(|v| v.floor() as i32));
+    }
+
+    /// Whether the current goal has stalled and the terrain safe to search wide.
+    fn wide_search(&self) -> bool {
+        self.stalled
+            && !self.descend_only
+            && !self.require_return
+            && self.allow_dig
+    }
+
     /// The last finished search. Read-only; never an in-progress one.
     pub fn finished(&self) -> Option<&FinishedSearch> {
         self.finished.as_ref()
@@ -777,6 +837,7 @@ impl Navigator {
             return;
         }
         self.blocked.retain(|_, expiry| *expiry > now);
+        self.note_progress(goal, feet, now);
         if self.search.is_none() {
             // The server rests the bot on thin passable cover
             // (snow and similar) that the collision registry does
@@ -880,11 +941,26 @@ impl Navigator {
             self.last_wait = None;
             self.destination = goal;
             // Keep the requested destination stable while following a remembered intermediate step.
-            let local_goal = goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g));
+            let wide = self.wide_search();
+            let local_goal = if wide {
+                goal
+            } else {
+                goal.map(|g| self.routes_memory.waypoint(world, feet, g).unwrap_or(g))
+            };
             if local_goal != goal {
                 tracing::info!(requested = ?goal, waypoint = ?local_goal, "Following remembered route step");
             }
             let mut search = Search::new(start, local_goal, interaction, yaw);
+            if wide {
+                search.radius = WIDE_RADIUS;
+                search.max_nodes = WIDE_NODES;
+                search.wide = true;
+                tracing::info!(
+                    start = ?start,
+                    goal = ?local_goal,
+                    "Observer starting wide stalled route search"
+                );
+            }
             // Grid jumps need a centred launch point inside the cleared headroom.
             if let Some(center) = standing(
                 world,
@@ -919,7 +995,8 @@ impl Navigator {
         let mut finished = false;
         let mut reached_goal = false;
         // A slice bounds CPU work, not travel distance; later frames continue the same search.
-        for _ in 0..24 {
+        let slice = if search.wide { 96 } else { 24 };
+        for _ in 0..slice {
             let Some(Reverse((_, index))) = search.open.pop() else {
                 finished = true;
                 break;
@@ -983,7 +1060,7 @@ impl Navigator {
                     break;
                 }
             }
-            if search.nodes.len() >= MAX_NODES {
+            if search.nodes.len() >= search.max_nodes {
                 finished = true;
                 break;
             }
@@ -1004,8 +1081,8 @@ impl Navigator {
             ] {
                 let x = base[0] + dx;
                 let z = base[2] + dz;
-                if (x - start[0].floor() as i32).abs() > RADIUS
-                    || (z - start[2].floor() as i32).abs() > RADIUS
+                if (x - start[0].floor() as i32).abs() > search.radius
+                    || (z - start[2].floor() as i32).abs() > search.radius
                 {
                     continue;
                 }
@@ -1031,7 +1108,12 @@ impl Navigator {
                         None
                     }
                 };
-                if candidate.is_none() && !diagonal && self.allow_dig && !self.descend_only {
+                if candidate.is_none()
+                    && !diagonal
+                    && self.allow_dig
+                    && !self.descend_only
+                    && !search.wide
+                {
                     candidate = dig_candidate(
                         world,
                         stream,
@@ -1173,9 +1255,9 @@ impl Navigator {
                 }
                 let (sin, cos) = search.heading.to_radians().sin_cos();
                 let destination = search.goal.unwrap_or([
-                    start[0] - sin * RADIUS as f32,
+                    start[0] - sin * search.radius as f32,
                     start[1],
-                    start[2] + cos * RADIUS as f32,
+                    start[2] + cos * search.radius as f32,
                 ]);
                 let priority = cost + (horizontal(next, destination) * 10.) as u32;
                 let next_index = search.nodes.len();
@@ -1203,6 +1285,39 @@ impl Navigator {
                 && search.detour != 0;
             if detour {
                 search.best = search.detour;
+            }
+            if search.wide && !reached_goal {
+                let start = search.nodes[0].point;
+                let edges: Vec<usize> = (0..search.nodes.len())
+                    .filter(|&i| {
+                        let p = search.nodes[i].point;
+                        (p[0] - start[0]).abs() >= 47. || (p[2] - start[2]).abs() >= 47.
+                    })
+                    .collect();
+                let chosen = search.goal.and_then(|goal| {
+                    edges
+                        .iter()
+                        .copied()
+                        .min_by(|&a, &b| {
+                            let sa = horizontal(search.nodes[a].point, goal)
+                                + search.nodes[a].cost as f32 * 0.02;
+                            let sb = horizontal(search.nodes[b].point, goal)
+                                + search.nodes[b].cost as f32 * 0.02;
+                            sa.total_cmp(&sb)
+                        })
+                });
+                if let Some(index) = chosen {
+                    search.best = index;
+                }
+                tracing::info!(
+                    start = ?start,
+                    goal = ?search.goal,
+                    expanded = search.expanded,
+                    edge_cells = edges.len(),
+                    chosen = ?search.nodes[search.best].point,
+                    elapsed_ms = search.started_at.elapsed().as_millis(),
+                    "Observer wide stalled search finished"
+                );
             }
             let exhausted = search.open.is_empty();
             let best_point = search.nodes[search.best].point;
