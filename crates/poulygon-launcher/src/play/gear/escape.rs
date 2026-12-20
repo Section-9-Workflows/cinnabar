@@ -360,8 +360,20 @@ impl Gear {
                 && escape
                     .destination
                     .is_some_and(|goal| goal[1] < 61.0 && feet[1] > goal[1] + 1.0);
+        let saved_in_shell = self
+            .shelter
+            .as_ref()
+            .filter(|site| site.dimension == stream.current_dimension())
+            .filter(|site| !site.contains(feet))
+            .is_some_and(|site| {
+                let cell = escape
+                    .destination
+                    .map(|goal| goal.map(|v| v.floor() as i32));
+                cell.is_some_and(|c| site.shell_cells().binary_search(&c).is_ok())
+            });
         if !escape.fixed
             && (stale_pit_goal
+                || saved_in_shell
                 || escape
                     .destination
                     .is_some_and(|goal| !destination::usable(stream, collisions, goal)))
@@ -436,6 +448,19 @@ impl Gear {
             } else {
                 None
             };
+            let shell: Vec<[i32; 3]> = if self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.dimension == stream.current_dimension())
+                && self.shelter.as_ref().is_some_and(|site| !site.contains(feet))
+            {
+                let mut cells = self.shelter.as_ref().unwrap().shell_cells();
+                cells.sort_unstable();
+                cells.dedup();
+                cells
+            } else {
+                Vec::new()
+            };
             escape.destination = recovery.search.poll(
                 stream,
                 collisions,
@@ -443,6 +468,7 @@ impl Gear {
                 retreat_goal.or(learned_exit).or(work_goal),
                 &recovery.rejected_destinations,
                 &recovery.visited,
+                &shell,
                 now,
             );
             let Some(goal) = escape.destination else {

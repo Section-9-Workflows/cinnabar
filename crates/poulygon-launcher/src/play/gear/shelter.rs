@@ -99,7 +99,7 @@ impl Shelter {
 
     /// Cells a travel route must not cut: the interior and the blocks around
     /// it. The doorstep outside the mouth stays free.
-    fn shell_cells(&self) -> Vec<[i32; 3]> {
+    pub(super) fn shell_cells(&self) -> Vec<[i32; 3]> {
         let mut cells: Vec<_> = self
             .interior()
             .flat_map(|p| {

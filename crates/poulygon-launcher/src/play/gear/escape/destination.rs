@@ -89,6 +89,7 @@ impl Search {
         preferred: Option<[f32; 3]>,
         rejected: &[([f32; 3], Duration)],
         visited: &HashSet<[i32; 3]>,
+        shell: &[[i32; 3]],
         now: Duration,
     ) -> Option<[f32; 3]> {
         if now < self.retry {
@@ -116,6 +117,7 @@ impl Search {
             let min_gap = if underground { 3. } else { 6. };
             let hostile_margin = if underground { 12. } else { 16. };
             let not_rejected = !rejected.iter().any(|(q, _)| distance(*q, p) < 6.);
+            let in_shell = shell.binary_search(&[x, y, z]).is_ok();
             let visit_ok = underground
                 || !(-2..=2).any(|dx| {
                     (-2..=2)
@@ -123,6 +125,7 @@ impl Search {
                 });
             (feet[0] - p[0]).hypot(feet[2] - p[2]) >= min_gap
                 && not_rejected
+                && !in_shell
                 && visit_ok
                 && usable(stream, collisions, p)
                 && !stream.authority().remote_actors().any(|a| {
