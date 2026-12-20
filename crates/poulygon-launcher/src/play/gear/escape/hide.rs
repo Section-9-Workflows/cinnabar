@@ -724,7 +724,6 @@ impl Gear {
         let step_up = |d: (i32, i32)| {
             let front = [base[0] + d.0, base[1], base[2] + d.1];
             id(front).is_some_and(terrain::natural_solid)
-                && !guarded(front)
         };
         for &(dx, dz) in dirs {
             if !step_up((dx, dz)) || self.pocket_tried.contains(&(dx, dz)) {
@@ -754,6 +753,7 @@ impl Gear {
             if !ok {
                 continue;
             }
+            self.pocket_dir = Some((dx, dz));
             cuts.sort_by_key(|c| (c[1] - (feet[1] + 1.62).floor() as i32).abs());
             close(player);
             if let Some(cell) = cuts.first() {
@@ -766,16 +766,29 @@ impl Gear {
             self.note("Climbing out of a pit");
             return true;
         }
-        // Water exit: a side cell at feet level holding water with open space
-        // at head height and a column of water/open to sky within six blocks.
+        // Water exit: a side cell at feet level holding water, or a one-block
+        // pool with two open cells above it, reaching open air within six.
         if self
             .pit_swim
-            .is_none_or(|(_, until)| now >= until)
+            .is_some_and(|(cell, until)| now < until
+                && (feet[0] - cell[0] as f32).hypot(feet[2] - cell[2] as f32) > 0.8)
         {
+            let (cell, _) = self.pit_swim.unwrap();
+            self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+            self.pursue(super::super::strategy::Objective::Escape, "Swimming out of a pit");
+            self.note("Swimming out of a pit");
+            return true;
+        }
+        if self.pit_swim.is_some_and(|(_, until)| now >= until) {
+            if let Some((cell, started)) = self.pit_swim.take() {
+                self.pit_swim_blocked.push((cell, now + Duration::from_secs(120)));
+                let _ = started;
+            }
+        }
+        if self.pit_swim.is_none() {
             for &(dx, dz) in dirs {
                 let cell = [base[0] + dx, base[1], base[2] + dz];
                 if !matches!(id(cell), Some("minecraft:water" | "minecraft:flowing_water"))
-                    || !open([cell[0], cell[1] + 1, cell[2]])
                     || self
                         .pit_swim_blocked
                         .iter()
@@ -783,35 +796,37 @@ impl Gear {
                 {
                     continue;
                 }
-                for up in 1..=6 {
-                    let above = [cell[0], cell[1] + up, cell[2]];
-                    if matches!(id(above), Some("minecraft:lava" | "minecraft:flowing_lava")) {
-                        break;
-                    }
-                    if open(above)
-                        || matches!(id(above), Some("minecraft:water" | "minecraft:flowing_water"))
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                if stream
-                    .solved_light_at([cell[0] as f32 + 0.5, (cell[1] + 7) as f32, cell[2] as f32 + 0.5])
-                    .is_none_or(|(_, sky)| sky < 10)
-                {
+                let shallow = open([cell[0], cell[1] + 1, cell[2]])
+                    && open([cell[0], cell[1] + 2, cell[2]]);
+                let deep = (1..=6).any(|up| {
+                    open([cell[0], cell[1] + up, cell[2]])
+                        && matches!(id([cell[0], cell[1] + up - 1, cell[2]]),
+                            Some("minecraft:water" | "minecraft:flowing_water"))
+                });
+                if !shallow && !deep {
                     continue;
                 }
-                self.pit_swim = Some((cell, now + Duration::from_secs(30)));
+                let surface_y = if shallow { cell[1] + 2 } else { cell[1] + 6 };
+                let neighbors = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|(ax, az)| {
+                    [
+                        [cell[0] + ax, cell[1], cell[2] + az],
+                        [cell[0] + ax, cell[1] + 1, cell[2] + az],
+                        [cell[0] + ax, cell[1] + 2, cell[2] + az],
+                    ]
+                    .map(|p| id(p).unwrap_or("unknown").to_owned())
+                });
+                self.pit_swim = Some((cell, now + Duration::from_secs(10)));
                 self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
                 self.pursue(super::super::strategy::Objective::Escape, "Swimming out of a pit");
                 self.note("Swimming out of a pit");
                 self.events.push(serde_json::json!({
-                    "kind": "pit_swim_out", "cell": cell, "surface_y": cell[1] + 6,
+                    "kind": "pit_swim_out", "cell": cell, "surface_y": surface_y,
+                    "neighbours": neighbors,
                 }));
                 return true;
             }
         }
-        let _ = (goal, player);
+        let _ = goal;
         false
     }
 
@@ -1291,6 +1306,7 @@ impl Gear {
                 });
                 if self.pocket_cell != Some(base) && !near_old_cell {
                     self.pocket_cell = Some(base);
+                    self.boxed_in_sent = false;
                     self.pocket_tried.clear();
                     self.pocket_dir = None;
                     self.pocket_attempt_at = now;
@@ -1429,6 +1445,7 @@ impl Gear {
                     // at an unreachable cell forever on a ledge. Clear the
                     // obstructing front block first, as a staircase does.
                     let head = [front[0], base[1] + 1, front[1]];
+                    let mut guard_refused = false;
                     let front_blocked = front_order(
                         terrain::identifier(stream, collisions, head),
                         head,
@@ -1444,7 +1461,9 @@ impl Gear {
                         })
                     })
                     .filter(|cell| {
-                        !terrain::threatens_structure(stream, collisions, *cell, &pit_own)
+                        let refused = terrain::threatens_structure(stream, collisions, *cell, &pit_own);
+                        guard_refused |= refused;
+                        !refused
                     });
                     if let Some(cell) = front_blocked {
                         self.pocket_dir = Some((dx, dz));
@@ -1476,7 +1495,11 @@ impl Gear {
                     }
                     if terrain::identifier(stream, collisions, below_front)
                         .is_some_and(|id| clearable(id) || soft_clearable(id))
-                        && !terrain::threatens_structure(stream, collisions, below_front, &pit_own)
+                        && {
+                            let refused = terrain::threatens_structure(stream, collisions, below_front, &pit_own);
+                            guard_refused |= refused;
+                            !refused
+                        }
                     {
                         self.pocket_dir = Some((dx, dz));
                         if !home_inside {
@@ -1503,6 +1526,11 @@ impl Gear {
                             );
                             self.note("Dropping off a stuck ledge toward the goal");
                             return true;
+                        }
+                    }
+                    if guard_refused && self.mine.is_none() && self.goal.is_none() {
+                        if !self.pocket_tried.contains(&(dx, dz)) {
+                            self.pocket_tried.push((dx, dz));
                         }
                     }
                 }
@@ -1569,6 +1597,7 @@ impl Gear {
                 && !self.boxed_in_sent
             {
                 self.boxed_in_sent = true;
+                self.pocket_attempt_at = now + Duration::from_secs(60);
                 let id = |p: [i32; 3]| {
                     terrain::identifier(stream, collisions, p)
                         .unwrap_or("unknown")

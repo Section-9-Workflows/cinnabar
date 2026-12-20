@@ -326,6 +326,10 @@ impl Observer {
         self.response = response;
     }
 
+    pub fn navigation_route_empty(&self) -> bool {
+        self.navigation.route.is_empty()
+    }
+
     pub fn update(
         &mut self,
         stream: &WorldStream,

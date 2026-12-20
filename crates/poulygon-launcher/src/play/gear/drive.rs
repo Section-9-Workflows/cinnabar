@@ -107,6 +107,22 @@ impl Gear {
         }
         // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
         // onto a checked landing whose drop exceeds normal A* walking height limits.
+        // A committed swim out of a pit must reach the water even when a
+        // route-less retreat owns movement; a retreat with a route keeps
+        // priority.
+        let pit_swim_drive = self.status == PIT_SWIM
+            && self.retreat_has_route.is_none_or(|has| !has);
+        if pit_swim_drive && let Some(goal) = self.goal {
+            crate::play::observer::steer(input, rotation, eye, [goal[0], eye[1], goal[2]], delta);
+            let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();
+            let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+            input.movement = [sin, cos];
+            input.buttons = semantic_input::MovementButtons {
+                right: sin > 0.1, left: sin < -0.1, forward: cos > 0.1, backward: cos < -0.1,
+            };
+            input.jump = Default::default();
+            return;
+        }
         // The walker counts a goal 0.7 blocks away as reached, so it stops on
         // the rim of a dig-in's finished hole; step in from there as well.
         let direct_drop = self.status == STUCK_LEDGE
