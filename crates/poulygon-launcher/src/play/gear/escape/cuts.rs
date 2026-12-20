@@ -111,6 +111,7 @@ fn unrecognised_cell(
     target: [i32; 3],
     exempt: &[[i32; 3]],
     wide: bool,
+    plug_ok: bool,
 ) -> Option<(String, [i32; 3])> {
     (-1..=1).flat_map(|x| {
         (-1..=1).flat_map(move |z| {
@@ -124,6 +125,21 @@ fn unrecognised_cell(
         let Some(id) = terrain::identifier(stream, collisions, cell) else {
             return Some(("unknown".to_owned(), cell));
         };
+        // Reopening an own plug ignores a constructed block that only sits at
+        // an edge or corner of the 3x3x3 neighbourhood. Face contact and the
+        // block above were already refused by own_plug_reopen. Unknown cells
+        // and every other unrecognised block still refuse.
+        if plug_ok && cell != target {
+            let face = cell
+                .iter()
+                .zip(target.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+                == 1;
+            if !face && terrain::is_constructed(id) {
+                return None;
+            }
+        }
         let ok = clearable(id)
             || (wide && soft_clearable(id))
             || tree_support(id)
@@ -140,7 +156,6 @@ fn unrecognised_cell(
     })
 }
 
-/// The first reason a proposed cut is refused, in the order the checks run.
 /// Whether this cell is a plug this player both cut and placed itself, and
 /// may be reopened despite a constructed block in the wider structure range.
 /// A constructed block touching any of its six faces, or above it, still
@@ -202,12 +217,13 @@ pub(super) fn cut_blocker(
     if !dry_cut(world, target) {
         return Some(CutBlock::Fluid);
     }
-    if !own_plug_reopen(stream, collisions, target, own_plugs, dimension) {
+    let plug_ok = own_plug_reopen(stream, collisions, target, own_plugs, dimension);
+    if !plug_ok {
         if let Some((id, cell)) = terrain::first_constructed(stream, collisions, target, exempt) {
             return Some(CutBlock::Structure(id, cell));
         }
     }
-    unrecognised_cell(stream, collisions, target, exempt, wide)
+    unrecognised_cell(stream, collisions, target, exempt, wide, plug_ok)
         .map(|(id, cell)| CutBlock::Unknown(id, cell))
 }
 
