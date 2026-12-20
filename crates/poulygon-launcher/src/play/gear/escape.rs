@@ -16,7 +16,7 @@ use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 pub(super) use cuts::own_plug_reopen;
-pub(in crate::play) use way_out::actor_sees_cells;
+pub(in crate::play) use way_out::{actor_sees_cells, actor_sees_cell};
 use cuts::{
     clearable, cut_blocker, dry_cut, falling_above, CutBlock, natural_surroundings_exempt, soft_clearable,
     tree_support,
@@ -295,14 +295,11 @@ impl Gear {
             };
             material_ok && (!evading || cornered_stalled || (excavation_safe && soft_clearable(id)))
         };
-        let mob_seen: Vec<[i32; 3]> = if self.dig_out_active {
-            let base = feet.map(|v| v.floor() as i32);
-            (-3..=3)
-                .flat_map(|x| (-3..=3).flat_map(move |z| (-1..=4).map(move |y| [base[0] + x, base[1] + y, base[2] + z])))
-                .filter(|cell| self.dig_mob_sees(stream, collisions, *cell))
-                .collect()
+        let mob_actor = if self.dig_out_active {
+            self.surface_hold_mob_id
+                .and_then(|id| stream.authority().actor(id))
         } else {
-            Vec::new()
+            None
         };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
@@ -928,7 +925,7 @@ impl Gear {
                 for p in cuts.filter(|p| {
                     terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                 }) {
-                    if mob_seen.contains(&p) {
+                    if mob_actor.is_some_and(|a| actor_sees_cell(stream, collisions, a, p)) {
                         blocked = Some("mob sees this cut".to_owned());
                         break;
                     }

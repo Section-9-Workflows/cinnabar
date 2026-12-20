@@ -91,13 +91,12 @@ impl Trail {
     }
 }
 
-/// Whether a hostile has a clear line to the player's own body or head.
-/// An unknown block on the ray counts as clear, so doubt keeps cover on.
-pub(in crate::play) fn actor_sees_cells(
+/// A clear line to one exact cell, used for a single proposed cut.
+pub(in crate::play) fn actor_sees_cell(
     stream: &WorldStream,
     collisions: &gameplay::movement::PhysicsCollisionRegistries,
     actor: &client_world::ActorSnapshot,
-    cells: &[[i32; 3]],
+    cell: [i32; 3],
 ) -> bool {
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
@@ -109,36 +108,28 @@ pub(in crate::play) fn actor_sees_cells(
         (actor.position[1] + 1.62).into(),
         actor.position[2].into(),
     );
-    cells.iter().any(|cell| {
-        [0, 1].into_iter().any(|dy| {
-            let target = [
-                cell[0] as f32 + 0.5,
-                cell[1] as f32 + 0.5 + dy as f32,
-                cell[2] as f32 + 0.5,
-            ];
-            let delta = [
-                target[0] - actor.position[0],
-                target[1] - actor.position[1] - 1.62,
-                target[2] - actor.position[2],
-            ];
-            let len = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-            if len < 0.01 {
-                return true;
-            }
-            match world.block_interaction_ray_current(
-                eye,
-                sim::Vec3::new(
-                    (delta[0] / len).into(),
-                    (delta[1] / len).into(),
-                    (delta[2] / len).into(),
-                ),
-                f64::from(len) + 0.01,
-            ) {
-                Err(_) | Ok(None) => true,
-                Ok(Some(hit)) => hit.block_pos == *cell,
-            }
-        })
-    })
+    let target = [cell[0] as f32 + 0.5, cell[1] as f32 + 0.5, cell[2] as f32 + 0.5];
+    let delta = [
+        target[0] - actor.position[0],
+        target[1] - actor.position[1] - 1.62,
+        target[2] - actor.position[2],
+    ];
+    let len = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if len < 0.01 {
+        return true;
+    }
+    match world.block_interaction_ray_current(
+        eye,
+        sim::Vec3::new(
+            (delta[0] / len).into(),
+            (delta[1] / len).into(),
+            (delta[2] / len).into(),
+        ),
+        f64::from(len) + 0.01,
+    ) {
+        Err(_) | Ok(None) => true,
+        Ok(Some(hit)) => hit.block_pos == cell,
+    }
 }
 
 /// Whether a hostile has a clear line to the player's own body or head.
@@ -425,6 +416,7 @@ impl Gear {
             && terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
                 .is_some_and(|id| id != "minecraft:air");
         let wait_closed = self.trail.wait.is_some() && wait_cell_closed(stream, collisions, base);
+        let budget = self.daylight_budget_seconds(stream, collisions, feet, now);
         if !blocked && (closed || wait_closed) {
             let attacked = self
                 .hurt_at
@@ -434,7 +426,7 @@ impl Gear {
                 let timed_out = self
                     .trail
                     .wait_started
-                    .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(240));
+                    .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(budget));
                 if moved || attacked || timed_out {
                     let condition = if moved {
                         "moved"
@@ -556,7 +548,7 @@ impl Gear {
         if let Some(reason) = failure {
             let spent = self
                 .hide_daylight_anchor
-                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(240));
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(budget));
             if reason == "mob_at_the_way_out"
                 && spent
                 && !self.dusk_near
@@ -594,7 +586,7 @@ impl Gear {
                 && self
                     .trail
                     .wait_started
-                    .is_none_or(|at| now.saturating_sub(at) < Duration::from_secs(240))
+                    .is_none_or(|at| now.saturating_sub(at) < Duration::from_secs(budget))
             {
                 let steps = self
                     .trail

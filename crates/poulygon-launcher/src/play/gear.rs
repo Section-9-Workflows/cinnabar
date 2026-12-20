@@ -203,6 +203,7 @@ pub struct Gear {
     surface_hold_identifier: Option<String>,
     surface_hold_mob_position: Option<[f32; 3]>,
     surface_hold_mob_id: Option<u64>,
+    daylight_budget_expired: std::cell::Cell<bool>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -492,6 +493,39 @@ impl Gear {
             })
     }
 
+    /// One daylight budget per hide, shared by the surface hold and the
+    /// way-out wait. Once spent it stays spent, so a later drop below the
+    /// dusk threshold cannot restart a fresh 240 s hold.
+    pub(in crate::play) fn daylight_budget_seconds(
+        &self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> u64 {
+        if self.daylight_budget_expired.get() {
+            return 60;
+        }
+        let cell = feet.map(|v| v.floor() as i32);
+        let closed = Self::sides_closed(stream, collisions, cell)
+            && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
+                .is_some_and(|id| id != "minecraft:air");
+        let holding_mob = self
+            .surface_hold_identifier
+            .as_deref()
+            .filter(|id| !id.is_empty());
+        let short = holding_mob.is_some_and(|id| id == "minecraft:creeper")
+            || (closed
+                && holding_mob.is_some_and(|id| id != "minecraft:creeper")
+                && self.seconds_until_dusk.is_some_and(|s| s >= 120.));
+        let budget = if short { 60 } else { 240 };
+        let anchor = self.hide_daylight_anchor.unwrap_or(now);
+        if now.saturating_sub(anchor) >= Duration::from_secs(budget) {
+            self.daylight_budget_expired.set(true);
+        }
+        budget
+    }
+
     fn end_dig_out(&mut self, reason: &str, feet: [f32; 3], now: Duration) {
         if !self.dig_out_active {
             return;
@@ -506,6 +540,7 @@ impl Gear {
         self.dig_out_no_dest_since = None;
     }
 
+    /// Whether a small health drop is the spider eye's ordinary poison.
     pub(in crate::play) fn last_resort_poison(&self, now: Duration) -> bool {
         self.last_resort_poison_until.is_some_and(|until| now < until)
     }
@@ -1259,14 +1294,6 @@ impl Gear {
         {
             self.end_dig_out("cover_or_done", feet, now);
         }
-        let hold_60 = self
-            .hide_surface_hold_at
-            .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(60))
-            && self
-                .surface_hold_identifier
-                .as_deref()
-                .is_some_and(|id| id != "minecraft:creeper" && !id.is_empty())
-            && self.seconds_until_dusk.is_some_and(|s| s >= 120.);
         let dig_conditions = !self.dark
             && !self.dusk_near
             && !escaping
@@ -1275,9 +1302,8 @@ impl Gear {
             && !self.in_closed_refuge
             && !self.in_own_refuge(stream, collisions, feet)
             && closed_cell
-            && (hold_60
-                || ((route_blocked || self.retreat_has_route == Some(false))
-                    && self.seconds_until_dusk.is_none_or(|s| s >= 60.)));
+            && (route_blocked || self.retreat_has_route == Some(false))
+            && self.seconds_until_dusk.is_none_or(|s| s >= 60.);
         if !escaping && !in_water && (dig_conditions || self.dig_out_active) {
             if self.dig_out_no_dest_since.is_none() {
                 self.dig_out_no_dest_since.get_or_insert(now);

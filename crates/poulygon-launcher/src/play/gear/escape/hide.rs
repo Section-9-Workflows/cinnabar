@@ -518,9 +518,12 @@ impl Gear {
         };
         self.surface_clear_since = None;
         self.hide_daylight_anchor.get_or_insert(now);
-        // A short limit needs every current holder to be a creeper: a skeleton
-        // that outlasted 60 s must not be cut short by a creeper arriving.
-        let limit_seconds = if all_creepers { 60 } else { 240 };
+        let held = stream.authority().actor(actor);
+        let mob_position = held.map(|a| a.position);
+        self.surface_hold_identifier = Some(identifier.clone());
+        self.surface_hold_mob_position = mob_position;
+        self.surface_hold_mob_id = Some(actor);
+        let limit_seconds = self.daylight_budget_seconds(stream, collisions, feet, now);
         self.surface_hold_limit_seconds = limit_seconds;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
         if now.saturating_sub(since) >= Duration::from_secs(limit_seconds) {
@@ -528,11 +531,6 @@ impl Gear {
             return false;
         }
         if !self.hide_surface_hold_sent {
-            let held = stream.authority().actor(actor);
-            let mob_position = held.map(|a| a.position);
-            self.surface_hold_identifier = Some(identifier.clone());
-            self.surface_hold_mob_position = mob_position;
-            self.surface_hold_mob_id = Some(actor);
             let sky = held.and_then(|a| {
                 stream
                     .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
@@ -926,6 +924,10 @@ impl Gear {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
         self.surface_ignored_sent.set(false);
+        self.surface_hold_identifier = None;
+        self.surface_hold_mob_position = None;
+        self.surface_hold_mob_id = None;
+        self.daylight_budget_expired.set(false);
         self.hide_daylight_anchor = None;
         self.hide_surface_bound_expired = false;
         self.surface_hold_limit_seconds = 240;

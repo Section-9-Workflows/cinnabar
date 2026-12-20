@@ -159,7 +159,9 @@ pub(in crate::play) fn own_plug_reopen(
         return false;
     }
     let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
-    if !id(target).is_some_and(super::seal::is_own_plug_block) {
+    if !id(target).is_some_and(|block| {
+        super::seal::is_own_plug_block(block) || block == "minecraft:grass_block"
+    }) {
         return false;
     }
     let faces = [
@@ -182,6 +184,7 @@ pub(in crate::play) fn own_plug_reopen(
     )
 }
 
+/// The first reason a proposed cut is refused, in the order the checks run.
 pub(super) fn cut_blocker(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
