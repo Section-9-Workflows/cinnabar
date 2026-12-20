@@ -33,12 +33,18 @@ pub(in super::super) struct Trail {
     /// One clock for all waits in the current dig-in; reset only when a new
     /// hide starts or the player leaves the cell.
     wait_started: Option<Duration>,
+    ignored_wait_blocker_sent: bool,
 }
 
 impl Trail {
+    pub(in crate::play) fn way_out_waiting(&self) -> bool {
+        self.trail.wait.is_some()
+    }
+
     pub(in super::super) fn clear_wait(&mut self) {
         self.wait = None;
         self.wait_started = None;
+        self.ignored_wait_blocker_sent = false;
     }
 }
 
@@ -53,6 +59,8 @@ pub(in super::super) struct WayOut {
     /// refilled them. Two refills per cell per minute bound a sand loop.
     seen_open: Vec<[i32; 3]>,
     refills: Vec<([i32; 3], Duration, u8)>,
+    ignored_blocker_sent: bool,
+    last_blocker: Option<(u64, [f32; 3], f32, bool)>,
     /// Lowest number of shut cells seen for the current step and its
     /// headroom, used to credit a block that really opened.
     lowest_shut: Option<(Vec<[i32; 3]>, usize)>,
@@ -84,6 +92,101 @@ impl Trail {
         }
         self.cells.push(cell);
     }
+}
+
+/// A hostile that can actually reach or shoot the way out. Creepers keep
+/// the plain distance rule; other mobs behind solid rock do not count. An
+/// unloaded cell on the ray counts as clear, so doubt keeps the player in.
+fn way_out_blocker(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    world: &sim::PaletteWorld<'_>,
+    steps: &[[i32; 3]],
+    feet: [f32; 3],
+) -> Option<(u64, [f32; 3], f32, bool)> {
+    let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+    let open = |p: [i32; 3]| {
+        matches!(
+            id(p),
+            Some(
+                "minecraft:air"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+            )
+        )
+    };
+    stream
+        .authority()
+        .remote_actors()
+        .filter(|a| crate::play::observer::hostile(a) && !a.life().dead)
+        .filter_map(|a| {
+            let near = steps.iter().any(|c| {
+                (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
+                    < 4.
+                    && (a.position[1] - c[1] as f32).abs() < 3.
+            });
+            if !near {
+                return None;
+            }
+            let distance = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+            let creeper = matches!(
+                &a.kind,
+                protocol::ActorKind::Entity { identifier }
+                    if identifier.as_ref() == "minecraft:creeper"
+            );
+            let clear = if creeper {
+                true
+            } else {
+                let eye = sim::Vec3::new(
+                    a.position[0].into(),
+                    (a.position[1] + 1.62).into(),
+                    a.position[2].into(),
+                );
+                steps
+                    .iter()
+                    .filter(|c| open(**c))
+                    .any(|c| {
+                        let mob_cell = [
+                            a.position[0].floor() as i32,
+                            a.position[1].floor() as i32,
+                            a.position[2].floor() as i32,
+                        ];
+                        if mob_cell == *c {
+                            return true;
+                        }
+                        [0, 1].into_iter().any(|dy| {
+                            let target = [c[0] as f32 + 0.5, c[1] as f32 + 0.5 + dy as f32, c[2] as f32 + 0.5];
+                            let delta = [
+                                target[0] - a.position[0],
+                                target[1] - a.position[1] - 1.62,
+                                target[2] - a.position[2],
+                            ];
+                            let len = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            if len < 0.01 {
+                                return true;
+                            }
+                            let hit = world.block_interaction_ray_current(
+                                eye,
+                                sim::Vec3::new(
+                                    (delta[0] / len).into(),
+                                    (delta[1] / len).into(),
+                                    (delta[2] / len).into(),
+                                ),
+                                f64::from(len) + 0.01,
+                            );
+                            match hit {
+                                // Error means unloaded; doubt keeps the player in.
+                                Err(_) | Ok(None) => true,
+                                Ok(Some(h)) => h.block_pos == *c,
+                            }
+                        })
+                    })
+            };
+            Some((a.runtime_id, a.position, distance, clear))
+        })
+        .min_by(|(_, _, a, _), (_, _, b, _)| a.total_cmp(b))
 }
 
 impl Gear {
@@ -185,15 +288,25 @@ impl Gear {
                     self.trail.clear_wait();
                     self.trail.out = None;
                 } else {
-                    let hostile = stream.authority().remote_actors().any(|a| {
-                        crate::play::observer::hostile(a)
-                            && wait.steps.iter().any(|c| {
-                                (a.position[0] - c[0] as f32 - 0.5)
-                                    .hypot(a.position[2] - c[2] as f32 - 0.5)
-                                    < 4.
-                                    && (a.position[1] - c[1] as f32).abs() < 3.
-                            })
-                    });
+                    let world = sim::PaletteWorld::for_movement(
+                        stream.collision_store(),
+                        collisions.registry(stream.network_id_mode()),
+                        stream.current_dimension(),
+                    );
+                    let blocker = way_out_blocker(
+                        stream, collisions, &world, &wait.steps, feet,
+                    );
+                    if let Some((actor, position, distance, false)) = blocker {
+                        if !self.trail.ignored_wait_blocker_sent {
+                            self.events.push(serde_json::json!({
+                                "kind": "way_out_hostile_ignored", "mob": actor,
+                                "position": position, "distance": distance,
+                                "line_clear": false,
+                            }));
+                            self.trail.ignored_wait_blocker_sent = true;
+                        }
+                    }
+                    let hostile = blocker.is_some_and(|(_, _, _, clear)| clear);
                     if !hostile && now >= wait.next_plan {
                         let planned = self.way_out(stream, base, now);
                         if planned.is_some() {
@@ -257,10 +370,20 @@ impl Gear {
                     next_plan: now + Duration::from_secs(20),
                 });
             }
+            let last_blocker = self.trail.out.as_ref().and_then(|out| out.last_blocker);
             self.trail.out = None;
-            self.events.push(serde_json::json!({
+            let mut event = serde_json::json!({
                 "kind": "way_out_ended", "reason": reason, "position": feet,
-            }));
+            });
+            if reason == "mob_at_the_way_out" {
+                if let Some((actor, position, distance, clear)) = last_blocker {
+                    event["mob"] = serde_json::json!(actor);
+                    event["mob_position"] = serde_json::json!(position);
+                    event["distance"] = serde_json::json!(distance);
+                    event["line_clear"] = serde_json::json!(clear);
+                }
+            }
+            self.events.push(event);
             return self.trail.wait.is_some() && !blocked;
         }
         self.pursue(Objective::Escape, LEAVING);
@@ -295,6 +418,8 @@ impl Gear {
             detour: None,
             seen_open: Vec::new(),
             refills: Vec::new(),
+            ignored_blocker_sent: false,
+            last_blocker: None,
             lowest_shut: None,
         })
     }
@@ -318,21 +443,33 @@ impl Gear {
         );
         let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
         let existing = self.trail.out.as_ref()?;
-        let mob = stream.authority().remote_actors().find(|a| {
-            crate::play::observer::hostile(a)
-                && existing.steps.iter().any(|c| {
-                    (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
-                        < 4.
-                        && (a.position[1] - c[1] as f32).abs() < 3.
-                })
-        });
-        let new_detour = if mob.is_some() && existing.detour.is_none() {
+        let existing_detour = existing.detour;
+        let blocker = way_out_blocker(
+            stream,
+            collisions,
+            &world,
+            &existing.steps,
+            feet,
+        );
+        self.trail.out.as_mut().expect("way out active").last_blocker = blocker;
+        let mob = blocker.filter(|(_, _, _, clear)| *clear);
+        if let Some((actor, position, distance, false)) = blocker {
+            let out = self.trail.out.as_mut().expect("way out active");
+            if !out.ignored_blocker_sent {
+                self.events.push(serde_json::json!({
+                    "kind": "way_out_hostile_ignored", "mob": actor,
+                    "position": position, "distance": distance, "line_clear": false,
+                }));
+                out.ignored_blocker_sent = true;
+            }
+        }
+        let new_detour = if mob.is_some() && existing_detour.is_none() {
             self.detour_heading(
                 stream,
                 collisions,
                 player,
                 feet,
-                mob.map(|a| a.position).unwrap_or(feet),
+                mob.map(|(_, position, _, _)| position).unwrap_or(feet),
             )
         } else {
             None
@@ -353,10 +490,17 @@ impl Gear {
         }
         if let Some(cell) = new_detour {
             out.detour = Some(cell);
-            self.events.push(serde_json::json!({
-                "kind": "way_out_detour", "reason": "mob_at_the_way_out",
-                "position": feet, "step": cell,
-            }));
+                let mut event = serde_json::json!({
+                    "kind": "way_out_detour", "reason": "mob_at_the_way_out",
+                    "position": feet, "step": cell,
+                });
+                if let Some((actor, position, distance, clear)) = mob {
+                    event["mob"] = serde_json::json!(actor);
+                    event["mob_position"] = serde_json::json!(position);
+                    event["distance"] = serde_json::json!(distance);
+                    event["line_clear"] = serde_json::json!(clear);
+                }
+                self.events.push(event);
         } else if mob.is_some() && out.detour.is_none() {
             return Some("mob_at_the_way_out".to_owned());
         }

@@ -731,7 +731,8 @@ impl Progress {
             || !observer.enabled
             || !gear.enabled
             || observer.holding_cover
-            || gear.waiting_in_cover();
+            || gear.waiting_in_cover()
+            || gear.way_out_waiting();
         if let Some(held) = self.stall.observe(feet, health, worked, waiting, now) {
             gear.give_up_activity(stream, collisions, feet, held.seconds, held.again, now);
             observer.replan();
