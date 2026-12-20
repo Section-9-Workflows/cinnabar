@@ -303,6 +303,11 @@ impl Gear {
         } else {
             None
         };
+        let blocking = if self.dig_out_active {
+            self.dig_out_block_centroid()
+        } else {
+            None
+        };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
             recovery.visited.clear();
@@ -536,11 +541,6 @@ impl Gear {
                 cells
             } else {
                 Vec::new()
-            };
-            let blocking = if self.dig_out_active {
-                self.dig_out_block_centroid()
-            } else {
-                None
             };
             let away_goal = blocking.map(|block| {
                 let dx = feet[0] - block[0];

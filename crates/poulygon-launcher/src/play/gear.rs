@@ -568,13 +568,13 @@ impl Gear {
             if gap < 4.5 {
                 continue;
             }
-            let unsafe = stream.authority().remote_actors().any(|a| {
+            let hostile_near = stream.authority().remote_actors().any(|a| {
                 crate::play::observer::hostile(a)
                     && !a.life().dead
                     && ((a.position[0] - position[0]).hypot(a.position[2] - position[2]) < 3.
                         || escape::actor_sees_cells(stream, collisions, a, &[cell]))
             });
-            if unsafe {
+            if hostile_near {
                 continue;
             }
             if best.is_none_or(|(_, score)| gap > score) {
