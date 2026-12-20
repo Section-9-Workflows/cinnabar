@@ -109,7 +109,7 @@ impl Gear {
                 let aim = super::super::terrain::block_center(&world, p);
                 let toward = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i]);
                 let distance = toward.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if distance > f64::from(super::INTERACTION_DISTANCE) as f32 {
+                if distance > f64::from(super::super::INTERACTION_DISTANCE) as f32 {
                     continue;
                 }
                 let direction = toward.map(|v| v / distance.max(0.01));
@@ -117,7 +117,7 @@ impl Gear {
                     .block_interaction_ray_current(
                         sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
                         sim::Vec3::new(direction[0].into(), direction[1].into(), direction[2].into()),
-                        f64::from(super::INTERACTION_DISTANCE),
+                        f64::from(super::super::INTERACTION_DISTANCE),
                     )
                     .ok()
                     .flatten();
