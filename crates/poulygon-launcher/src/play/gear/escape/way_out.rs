@@ -207,6 +207,27 @@ impl Gear {
         now: Duration,
     ) -> Option<&'static str> {
         let shell = self.refuge_shell(stream.current_dimension());
+        let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
+        let existing = self.trail.out.as_ref()?;
+        let mob = stream.authority().remote_actors().find(|a| {
+            crate::play::observer::hostile(a)
+                && existing.steps.iter().any(|c| {
+                    (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
+                        < 4.
+                        && (a.position[1] - c[1] as f32).abs() < 3.
+                })
+        });
+        let new_detour = if mob.is_some() && existing.detour.is_none() {
+            self.detour_heading(
+                stream,
+                collisions,
+                player,
+                feet,
+                mob.map(|a| a.position).unwrap_or(feet),
+            )
+        } else {
+            None
+        };
         let out = self.trail.out.as_mut()?;
         // Also drop steps the walker skipped.
         if let Some(reached) = out
@@ -221,34 +242,14 @@ impl Gear {
             out.detour = None;
             out.since = now;
         }
-        let steps = &out.steps;
-        let mob = stream.authority().remote_actors().find(|a| {
-            crate::play::observer::hostile(a)
-                && steps.iter().any(|c| {
-                    (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
-                        < 4.
-                        && (a.position[1] - c[1] as f32).abs() < 3.
-                })
-        });
-        if let Some(mob) = mob {
-            if out.detour.is_none() {
-                let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
-                let detour = self.detour_heading(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    mob.position,
-                );
-                out.detour = detour;
-                self.events.push(serde_json::json!({
-                    "kind": "way_out_detour", "reason": "mob_at_the_way_out",
-                    "position": feet, "step": out.detour,
-                }));
-            }
-            if out.detour.is_none() {
-                return Some("mob_at_the_way_out");
-            }
+        if let Some(cell) = new_detour {
+            out.detour = Some(cell);
+            self.events.push(serde_json::json!({
+                "kind": "way_out_detour", "reason": "mob_at_the_way_out",
+                "position": feet, "step": cell,
+            }));
+        } else if mob.is_some() && out.detour.is_none() {
+            return Some("mob_at_the_way_out");
         }
         let detour = out.detour;
         let Some(next) = detour.or_else(|| out.steps.last().copied()) else {
