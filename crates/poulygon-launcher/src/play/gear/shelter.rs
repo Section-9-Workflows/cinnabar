@@ -754,6 +754,19 @@ impl Gear {
             "complete":known==required && clear==required && shell && has_door && open==Some(false)})
     }
 
+    /// A remembered home with a hole whose next patch is not due yet: the
+    /// shelter branch must not claim the tick, so other work continues.
+    pub(super) fn home_patch_not_due(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        now: Duration,
+    ) -> bool {
+        self.shelter.as_ref().is_some_and(|site| {
+            !site.intact_shell(stream, collisions) && now < self.shell_repair_after
+        })
+    }
+
     pub(super) fn build_shelter(
         &mut self,
         stream: &WorldStream,
@@ -762,16 +775,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        // Between patch tries, and when a doored home keeps its hole while
-        // tries are spent, the shelter branch must not claim the tick: other
-        // work, food, craft and night cover continue until the next try.
-        let patch_waiting = self.shelter.as_ref().is_some_and(|site| {
-            !site.intact_shell(stream, collisions)
-                && (now < self.shell_repair_after
-                    || (site.has_door(stream, collisions)
-                        && self.shell_repairs >= SHELL_REPAIR_TRIES))
-        });
-        if patch_waiting {
+        if self.home_patch_not_due(stream, collisions, now) {
             return false;
         }
         self.build_shelter_inner(stream, collisions, player, feet, now);
@@ -811,6 +815,7 @@ impl Gear {
         }
         if site.intact_shell(stream, collisions) {
             self.shell_repairs = 0;
+            self.shell_skip_streak = 0;
         } else {
             // A remembered home with a hole is patched, not given up: the
             // player re-fills only open air cells of its own shell, and gives
@@ -841,26 +846,39 @@ impl Gear {
                 }
                 let (dimension, mouth) = (site.dimension, site.mouth);
                 // Only a patch that actually sent a placement counts as a
-                // try; a skipped cell keeps the site and lets other work on.
+                // try; consecutive jobs with no placement are counted apart
+                // and lead to a long wait, never to dropping the home.
                 if self.shell_repair_sent {
                     self.shell_repairs += 1;
+                    self.shell_skip_streak = 0;
+                } else {
+                    self.shell_skip_streak = self.shell_skip_streak.saturating_add(1);
                 }
+                let no_placement = !self.shell_repair_sent;
                 self.shell_repair_sent = false;
-                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+                self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+                self.shell_repair_after = now
+                    + if no_placement && self.shell_skip_streak >= SHELL_REPAIR_TRIES {
+                        self.shell_skip_streak = 0;
+                        Duration::from_secs(300)
+                    } else {
+                        SHELL_REPAIR_SPACING
+                    };
                 self.events
                     .push(serde_json::json!({"kind":"shelter_repair_started",
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
-                    "attempt":self.shell_repairs}));
+                    "attempt":self.shell_attempt_seq}));
                 self.begin_shell_repair(holes, mouth, now);
                 return;
             }
             // A roof hole is not a lost home while the door still stands:
             // keep the site and retry after the usual spacing instead.
             if door {
-                let skipped_all = self.shell_repairs >= SHELL_REPAIR_TRIES;
+                let spent = self.shell_repairs >= SHELL_REPAIR_TRIES;
                 self.shell_repairs = 0;
+                self.shell_skip_streak = 0;
                 self.shell_repair_after = now
-                    + if skipped_all {
+                    + if spent {
                         Duration::from_secs(300)
                     } else {
                         SHELL_REPAIR_SPACING

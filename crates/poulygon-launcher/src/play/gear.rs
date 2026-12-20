@@ -185,6 +185,10 @@ pub struct Gear {
     shell_repairs: u8,
     /// Whether the latest shell repair actually sent a placement.
     pub(super) shell_repair_sent: bool,
+    /// Consecutive shell-patch jobs that sent no placement, and a rising
+    /// attempt number for the journal when a hole keeps being skipped.
+    shell_skip_streak: u8,
+    shell_attempt_seq: u32,
     shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
@@ -890,11 +894,13 @@ impl Gear {
                     .as_ref()
                     .map(|site| site.contains(feet))
                     .unwrap_or(true);
-                if !inside {
+                if !inside
+                    && !self.home_patch_not_due(stream, collisions, now)
+                    && self.build_shelter(stream, collisions, player, feet, now)
+                {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: return home");
                     self.record_brain_execution("return_home", now);
-                    self.build_shelter(stream, collisions, player, feet, now);
                     return;
                 }
             }
@@ -1147,6 +1153,8 @@ impl Gear {
         // A nearby refuge is useful progress even when open ground is unreachable.
         if !escaping
             && !self.recovering()
+            && self.hide.is_none()
+            && !self.home_patch_not_due(stream, collisions, now)
             && count(player, sword) > 0
             && count(player, |id| id.ends_with("_pickaxe")) > 0
             && count(player, door) > 0

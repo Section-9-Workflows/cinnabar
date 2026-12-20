@@ -203,23 +203,39 @@ impl Gear {
         let below = [target[0], target[1] - 1, target[2]];
         let full_solid = |p: [i32; 3]| {
             terrain::identifier(stream, collisions, p).is_some_and(|id| {
-                !matches!(
-                    id,
-                    "minecraft:air"
-                        | "minecraft:water"
-                        | "minecraft:flowing_water"
-                        | "minecraft:lava"
-                        | "minecraft:flowing_lava"
-                ) && !matches!(
-                    id,
-                    "minecraft:vine" | "minecraft:leaf_litter" | "minecraft:snow_layer"
-                ) && !super::door(id)
+                (terrain::natural_solid(id)
+                    || terrain::shelter_shell_solid(id)
+                    || matches!(
+                        id,
+                        "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
+                    ))
+                    && !matches!(
+                        id,
+                        "minecraft:air"
+                            | "minecraft:water"
+                            | "minecraft:flowing_water"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                            | "minecraft:short_grass"
+                            | "minecraft:tallgrass"
+                            | "minecraft:fern"
+                            | "minecraft:snow_layer"
+                            | "minecraft:vine"
+                            | "minecraft:leaf_litter"
+                    )
+                    && !id.contains("flower")
+                    && !id.contains("torch")
+                    && !id.ends_with("_carpet")
                     && !id.ends_with("_slab")
+                    && !super::door(id)
             })
         };
-        // Keep the chosen face and stance for this target until it changes;
-        // the stance search is too costly to repeat on every tick.
-        if job.plan.as_ref().is_none_or(|(t, _, _, _)| *t != target) {
+        // Keep the chosen face and stance for this target until the target
+        // or its support changes; the stance search is too costly to repeat.
+        let stale = job.plan.as_ref().is_none_or(|(t, support, _, _)| {
+            *t != target || !full_solid(*support)
+        });
+        if stale {
             let mut plan = None;
             if full_solid(below) {
                 if let Some(stand) = terrain::stand_beside(stream, collisions, target, feet) {
@@ -227,8 +243,8 @@ impl Gear {
                 }
             } else {
                 // A roof hole opens into the passage below: the top of that
-                // block cannot be clicked. Find a real solid neighbour and
-                // the face that looks into the hole, as cap_shaft does.
+                // block cannot be clicked. Find a solid neighbour and the
+                // face that looks into the hole, as cap_shaft does.
                 let options = [
                     ([target[0] + 1, target[1], target[2]], 4),
                     ([target[0] - 1, target[1], target[2]], 5),
@@ -249,9 +265,34 @@ impl Gear {
             }
             job.plan = plan;
         }
+        self.goal = job.plan.map(|(_, _, _, stand)| stand);
+        let horizontal =
+            (feet[0] - (target[0] as f32 + 0.5)).hypot(feet[2] - (target[2] as f32 + 0.5));
+        // The skip clock runs only near the cell; walking there from afar
+        // is bounded by the job timeout instead.
+        if horizontal > SKIP_RANGE {
+            job.target_since = now;
+        }
+        // A stance that cannot be reached must not hold the tick for the
+        // whole job: the ten-second limit runs even while walking.
+        let expired = now.saturating_sub(job.target_since) > Duration::from_secs(10);
+        if expired {
+            let face_seen = job.plan.is_some();
+            job.cells.retain(|c| *c != target);
+            job.skipped += 1;
+            job.skip_reason = Some(if face_seen {
+                "face_chosen_but_no_landed_placement"
+            } else {
+                "stance_not_reached"
+            }.into());
+            job.target = None;
+            job.plan = None;
+            self.repair = Some(job);
+            return true;
+        }
         let Some((_, support, face, stand)) = job.plan else {
-            // Nothing can be clicked for this cell: skip it now, with a
-            // reason that distinguishes no support from no visible face.
+            // No solid neighbour gives a face at all, or the below cell is
+            // solid but no stance can see its top: skip once with the reason.
             let reason = if full_solid(below) {
                 "no_visible_face"
             } else {
@@ -265,16 +306,8 @@ impl Gear {
             self.repair = Some(job);
             return true;
         };
-        self.goal = Some(stand);
-        let horizontal =
-            (feet[0] - (target[0] as f32 + 0.5)).hypot(feet[2] - (target[2] as f32 + 0.5));
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
-        // The skip clock runs only near the cell; walking there from afar
-        // is bounded by the job timeout instead.
-        if horizontal > SKIP_RANGE {
-            job.target_since = now;
-        }
         // Place only from a stance that can really hit the chosen face, or
         // from the chosen stance itself. The interaction ray is the same one
         // drive.rs uses, so a click from here will not be silently discarded.
@@ -299,25 +332,12 @@ impl Gear {
         };
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
         if !at_stance && !face_visible(feet) {
-            if horizontal < 0.95 && !at_stance {
-                // A passage stance can sit directly under the hole; the old
-                // 0.95 minimum must not reject it.
-                self.note("Stepping into position to repair the excavation");
-            } else {
-                self.note("Stepping into position to repair the excavation");
-            }
+            self.note("Stepping into position to repair the excavation");
             self.repair = Some(job);
             return true;
         }
-        if now.saturating_sub(job.target_since) > Duration::from_secs(10) {
-            job.cells.retain(|c| *c != target);
-            job.skipped += 1;
-            job.skip_reason = Some("face_chosen_but_no_landed_placement".into());
-            job.target = None;
-            job.plan = None;
-            self.repair = Some(job);
-            return true;
-        }
+        self.use_block = Some((support, true));
+        self.use_face = Some(face);
         self.pursue(Objective::Escape, "Repairing an accidental excavation");
         self.note(&format!(
             "Sealing the excavation with {}",
