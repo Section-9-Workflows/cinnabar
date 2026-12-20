@@ -17,6 +17,7 @@ use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 pub(super) use cuts::own_plug_reopen;
 pub(super) use cuts::isolated_cut_ok;
+pub(super) use cuts::isolation_verdict;
 pub(in crate::play) use way_out::{actor_sees_cells, actor_sees_cell};
 use cuts::{
     clearable, cut_blocker, dry_cut, falling_above, CutBlock, natural_surroundings_exempt, soft_clearable,
@@ -930,13 +931,35 @@ impl Gear {
                         blocked = Some("mob sees this cut".to_owned());
                         break;
                     }
+                    if self.dig_out_active {
+                        let verdict = isolation_verdict(stream, collisions, p, &own_cells);
+                        if !verdict.allowed && verdict.reason.is_some() {
+                            if let Some((id, cell)) = &verdict.block {
+                                super::record_structure_refusal(
+                                    &self.dig_out_refusals, id, *cell, verdict.reason.clone(),
+                                );
+                                blocked = Some(format!(
+                                    "structure {} at {:?}: {}",
+                                    id, cell, verdict.reason.as_deref().unwrap_or(""),
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     if let Some(reason) = cut_blocker(
                         stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), self.dig_out_active,
                     ) {
                         if let CutBlock::Structure(id, cell) = &reason {
-                            super::record_structure_refusal(&self.dig_out_refusals, id, *cell);
+                            super::record_structure_refusal(&self.dig_out_refusals, id, *cell, None);
                         }
-                        blocked = Some(reason.label());
+                        let label = if self.dig_out_active
+                            && isolation_verdict(stream, collisions, p, &own_cells).allowed
+                        {
+                            format!("isolated ok but {}", reason.label())
+                        } else {
+                            reason.label()
+                        };
+                        blocked = Some(label);
                         break;
                     }
                     if falling_above(stream, collisions, p, feet) {
@@ -1115,12 +1138,31 @@ impl Gear {
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
+            let verdict = if self.dig_out_active {
+                Some(isolation_verdict(stream, collisions, target, &own_cells))
+            } else {
+                None
+            };
+            if verdict.as_ref().is_some_and(|v| !v.allowed && v.reason.is_some()) {
+                if let Some((id, cell)) = verdict.as_ref().and_then(|v| v.block.as_ref()) {
+                    super::record_structure_refusal(
+                        &self.dig_out_refusals, id, *cell, verdict.as_ref().and_then(|v| v.reason.clone()),
+                    );
+                    recovery.failed_steps.push((step, now + Duration::from_secs(120)));
+                    recovery.step = None;
+                    tracing::info!(
+                        reason = ?verdict.as_ref().and_then(|v| v.reason.clone()),
+                        "Escape cut refused by isolated-block rule"
+                    );
+                    return true;
+                }
+            }
             let blocker = cut_blocker(
                 stream, collisions, &world, target, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), self.dig_out_active,
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {
-                    super::record_structure_refusal(&self.dig_out_refusals, id, *cell);
+                    super::record_structure_refusal(&self.dig_out_refusals, id, *cell, None);
                 }
                 reason.label()
             })

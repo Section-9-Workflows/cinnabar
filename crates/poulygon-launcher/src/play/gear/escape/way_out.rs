@@ -912,7 +912,7 @@ impl Gear {
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {
-                    super::super::record_structure_refusal(&self.dig_out_refusals, id, *cell);
+                    super::super::record_structure_refusal(&self.dig_out_refusals, id, *cell, None);
                 }
                 reason.label()
             })

@@ -249,6 +249,95 @@ pub(in crate::play) fn isolated_constructed(
     Some((id, block))
 }
 
+/// The isolation verdict for the single placed block in a cut's structure
+/// window. `allowed` is the block that passes; `block` is the block that was
+/// examined; `reason` explains a refusal under the isolated-block exception.
+pub struct Isolation {
+    pub allowed: bool,
+    pub block: Option<(String, [i32; 3])>,
+    pub reason: Option<String>,
+}
+
+impl Isolation {
+    fn refused(block: Option<(String, [i32; 3])>, reason: String) -> Self {
+        Self { allowed: false, block, reason: Some(reason) }
+    }
+}
+
+/// The verdict for a proposed cut, used in refusal logs during a dig-out.
+pub(in crate::play) fn isolation_verdict(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Isolation {
+    let mut found: Vec<(String, [i32; 3])> = Vec::new();
+    for dy in -6..=12 {
+        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                let cell = [target[0] + x, target[1] + dy, target[2] + z];
+                if exempt.contains(&cell) {
+                    continue;
+                }
+                if let Some(id) = terrain::identifier(stream, collisions, cell) {
+                    if terrain::is_constructed(id) {
+                        found.push((id.to_owned(), cell));
+                    }
+                }
+            }
+        }
+    }
+    if found.len() > 1 {
+        let (id, cell) = found[1].clone();
+        return Isolation::refused(
+            Some(found[0].clone()),
+            format!("second constructed {id} at {cell:?}"),
+        );
+    }
+    let Some(block) = found.first().cloned() else {
+        return Isolation { allowed: false, block: None, reason: None };
+    };
+    for x in -4..=4 {
+        for y in -4..=4 {
+            for z in -4..=4 {
+                let cell = [block.1[0] + x, block.1[1] + y, block.1[2] + z];
+                if exempt.contains(&cell) || cell == block.1 {
+                    continue;
+                }
+                match terrain::identifier(stream, collisions, cell) {
+                    None => {
+                        return Isolation::refused(
+                            Some(block.clone()),
+                            format!("unknown cell {cell:?}"),
+                        );
+                    }
+                    Some(id) if terrain::is_constructed(id) => {
+                        return Isolation::refused(
+                            Some(block.clone()),
+                            format!("second constructed {id} at {cell:?}"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some(ground) = terrain::identifier(stream, collisions, target) else {
+        return Isolation::refused(Some(block.clone()), format!("unknown cell {target:?}"));
+    };
+    if !(terrain::natural_solid(ground) || matches!(ground, "minecraft:gravel" | "minecraft:sand")) {
+        return Isolation::refused(Some(block.clone()), format!("not natural {ground}"));
+    }
+    if target.iter().zip(block.1.iter()).all(|(a, b)| (a - b).abs() <= 1) {
+        return Isolation::refused(Some(block.clone()), "neighbour of B".to_owned());
+    }
+    if target[0] == block.1[0] && target[2] == block.1[2] && target[1] < block.1[1] {
+        return Isolation::refused(Some(block.clone()), "below B".to_owned());
+    }
+    Isolation { allowed: true, block: Some(block), reason: None }
+}
+
 /// Whether this natural cut may be made beside one isolated placed block.
 pub(in crate::play) fn isolated_cut_ok(
     stream: &WorldStream,

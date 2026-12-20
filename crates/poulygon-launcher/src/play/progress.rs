@@ -610,6 +610,12 @@ impl Progress {
             // and let it seal the breach and back out.
             {
                 let own = gear.own_structure_cells(stream.current_dimension());
+                // Reopening one of our own cut, plugged or walked cells is
+                // not an accidental break into another player's build.
+                if gear.is_own_excavation_cell(p, dimension) {
+                    self.pending.remove(&(d, p));
+                    continue;
+                }
                 let mut anchor: Option<[i32; 3]> = None;
                 'scan: for dx in -2..=2 {
                     for dy in -2..=2 {
@@ -642,7 +648,8 @@ impl Progress {
                                     ];
                                     ((q[0] - p[0]).abs() <= 4
                                         && (q[1] - p[1]).abs() <= 4
-                                        && (q[2] - p[2]).abs() <= 4)
+                                        && (q[2] - p[2]).abs() <= 4
+                                        && !gear.is_own_excavation_cell(q, dimension))
                                         .then_some(q)
                                 })
                                 .collect()

@@ -198,7 +198,7 @@ pub struct Gear {
     dig_out_active: bool,
     dig_out_started_at: Option<Duration>,
     dig_out_no_dest_since: Option<Duration>,
-    dig_out_refusals: std::cell::RefCell<Vec<(String, [i32; 3])>>,
+    dig_out_refusals: std::cell::RefCell<Vec<(String, [i32; 3], Option<String>)>>,
     dig_out_refused_sent: std::cell::Cell<bool>,
     surface_hold_identifier: Option<String>,
     surface_hold_mob_position: Option<[f32; 3]>,
@@ -457,12 +457,13 @@ fn sword(id: &str) -> bool {
 
 /// Record a distinct structure-refusal pair for the current dig-out.
 pub(in crate::play) fn record_structure_refusal(
-    pairs: &std::cell::RefCell<Vec<(String, [i32; 3])>>,
+    pairs: &std::cell::RefCell<Vec<(String, [i32; 3], Option<String>)>>,
     id: &str,
     cell: [i32; 3],
+    reason: Option<String>,
 ) {
     let mut pairs = pairs.borrow_mut();
-    let pair = (id.to_owned(), cell);
+    let pair = (id.to_owned(), cell, reason);
     if !pairs.contains(&pair) && pairs.len() < 8 {
         pairs.push(pair);
     }
@@ -492,6 +493,17 @@ impl Gear {
             .is_some_and(|a| {
                 escape::actor_sees_cells(stream, collisions, a, &[cell])
             })
+    }
+
+    /// A cell this player cut, plugged or walked as part of its own tunnel.
+    pub(in crate::play) fn is_own_excavation_cell(
+        &self,
+        cell: [i32; 3],
+        dimension: i32,
+    ) -> bool {
+        self.own_structure_cells(dimension).contains(&cell)
+            || self.hide_dug.contains(&cell)
+            || self.trail.cells.contains(&cell)
     }
 
     /// One daylight budget per hide, shared by the surface hold and the
