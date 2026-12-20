@@ -195,6 +195,9 @@ pub struct Gear {
     /// Point away from the mob when the way-out budget is spent; used as the
     /// dig fallback's work goal until the player leaves the cell or re-hides.
     fallback_away: Option<[f32; 3]>,
+    dig_out_active: bool,
+    dig_out_started_at: Option<Duration>,
+    dig_out_no_dest_since: Option<Duration>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -458,6 +461,20 @@ impl Gear {
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
+    fn end_dig_out(&mut self, reason: &str, feet: [f32; 3], now: Duration) {
+        if !self.dig_out_active {
+            return;
+        }
+        self.dig_out_active = false;
+        self.recovery.cancel_active();
+        self.events.push(serde_json::json!({
+            "kind": "dig_out_ended", "reason": reason, "position": feet,
+            "seconds": self.dig_out_started_at.map_or(0, |at| now.saturating_sub(at).as_secs()),
+        }));
+        self.dig_out_started_at = None;
+        self.dig_out_no_dest_since = None;
+    }
+
     pub(in crate::play) fn last_resort_poison(&self, now: Duration) -> bool {
         self.last_resort_poison_until.is_some_and(|until| now < until)
     }
@@ -1193,27 +1210,73 @@ impl Gear {
         if !self.dark && self.hide.is_none() && closed_cell && self.nourish(stream, collisions, player, feet, now, escaping) {
             return;
         }
-        if !self.dark
+        if self.dig_out_active
+            && (self.dark
+                || self.dusk_near
+                || self.hide.is_some()
+                || self.in_closed_refuge
+                || self.in_own_refuge(stream, collisions, feet)
+                || !alive
+                || !self.recovery.has_active())
+        {
+            self.end_dig_out("cover_or_done", feet, now);
+        }
+        let dig_conditions = !self.dark
+            && !self.dusk_near
+            && !escaping
+            && !in_water
             && self.hide.is_none()
             && !self.in_closed_refuge
             && !self.in_own_refuge(stream, collisions, feet)
             && closed_cell
             && (route_blocked || self.retreat_has_route == Some(false))
-            && self.seconds_until_dusk.is_none_or(|s| s >= 60.)
-            && self.recover_ground(
+            && self.seconds_until_dusk.is_none_or(|s| s >= 60.);
+        if !escaping && !in_water && (dig_conditions || self.dig_out_active) {
+            if self.dig_out_no_dest_since.is_none() {
+                self.dig_out_no_dest_since.get_or_insert(now);
+            }
+            let no_dest = self
+                .dig_out_no_dest_since
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(30));
+            let work_goal = if no_dest {
+                self.fallback_away.or_else(|| {
+                    self.tree
+                        .map(|t| [t[0] as f32 + 0.5, t[1] as f32 + 0.5, t[2] as f32 + 0.5])
+                })
+            } else {
+                self.fallback_away
+            };
+            let handled = self.recover_ground(
                 stream,
                 collisions,
                 player,
                 feet,
                 now,
                 true,
-                false,
+                true,
                 None,
                 None,
-                self.fallback_away,
-            )
-        {
-            return;
+                work_goal,
+            );
+            if self.recovery.has_active() {
+                if !self.dig_out_active {
+                    self.dig_out_active = true;
+                    self.dig_out_started_at = Some(now);
+                    self.dig_out_no_dest_since = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "dig_out_started", "position": feet,
+                        "seconds_until_dusk": self.seconds_until_dusk,
+                    }));
+                }
+            } else {
+                if self.dig_out_active {
+                    self.end_dig_out("no_route", feet, now);
+                }
+                self.dig_out_no_dest_since.get_or_insert(now);
+            }
+            if handled {
+                return;
+            }
         }
         // Manders drive choice: the brain picked one of the offered
         // candidates. Local skills still execute it; an active fight

@@ -1779,6 +1779,7 @@ impl Gear {
             self.reset_surface_hold();
             self.clear_burrow_away();
             self.end_wait("hide_started", None, feet, now);
+            self.end_dig_out("hide", feet, now);
             self.fallback_away = None;
             self.burrow_away_used = false;
             self.burrow_camped = false;

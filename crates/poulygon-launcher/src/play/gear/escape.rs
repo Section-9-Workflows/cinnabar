@@ -44,6 +44,15 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
+    pub(super) fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn cancel_active(&mut self) {
+        self.active = None;
+        self.step = None;
+    }
+
     pub(super) fn leaving_site(&self) -> bool {
         self.requested || self.active.as_ref().is_some_and(|escape| !escape.fixed)
     }
