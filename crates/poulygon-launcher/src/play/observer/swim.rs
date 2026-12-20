@@ -428,6 +428,15 @@ impl Swim {
                             continue;
                         }
                     }
+                    // The centroid can sit near the departure bank; refuse a
+                    // landing there as well so the swimmer is not sent back.
+                    if let Some(crossing) = crossing {
+                        if (crossing.launch[0] - bank[0]).hypot(crossing.launch[2] - bank[2])
+                            < 9.0
+                        {
+                            continue;
+                        }
+                    }
                     if let Some(shore) = target_shore {
                         let bank_to_shore = (bank[0] - shore[0]).hypot(bank[2] - shore[2]);
                         let feet_to_shore = (feet[0] - shore[0]).hypot(feet[2] - shore[2]);

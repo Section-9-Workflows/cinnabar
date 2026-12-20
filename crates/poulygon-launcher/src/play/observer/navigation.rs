@@ -327,8 +327,7 @@ fn dig_candidate(
     point: [f32; 3],
     dx: i32,
     dz: i32,
-    fail: &mut [usize; 5],
-    support_samples: &mut Vec<String>,
+    cache: &mut Search,
 ) -> Option<([f32; 3], Vec<Cell>)> {
     use sim::CollisionWorld;
     let nx = point[0].floor() as i32 + dx;
@@ -337,10 +336,10 @@ fn dig_candidate(
         let support = [nx, (feet_y - 0.05).floor() as i32, nz];
         let support_id = super::super::gear::terrain::identifier(stream, collisions, support);
         if !solid_ground(support_id) {
-            fail[0] += 1;
+            cache.dig_fail[0] += 1;
             let sample = format!("{support:?}={support_id:?}");
-            if support_samples.len() < 5 && !support_samples.contains(&sample) {
-                support_samples.push(sample);
+            if cache.support_samples.len() < 5 && !cache.support_samples.contains(&sample) {
+                cache.support_samples.push(sample);
             }
             continue;
         }
@@ -383,7 +382,7 @@ fn dig_candidate(
             }
         }
         if !feasible || breaks.is_empty() {
-            fail[if feasible { 3 } else { 2 }] += 1;
+            cache.dig_fail[if feasible { 3 } else { 2 }] += 1;
             continue;
         }
         // Never mine where fluid or lava would pour into the opening.
@@ -402,30 +401,49 @@ fn dig_candidate(
                 })
         });
         if !dry {
-            fail[4] += 1;
+            cache.dig_fail[4] += 1;
             continue;
         }
         // The structure checks read hundreds of blocks, so they run last,
         // only for a cut that is otherwise possible. The player stands
         // still until the search ends.
-        if super::super::gear::terrain::constructed_near(
-            stream,
-            collisions,
-            [nx, support[1] + 1, nz],
-            2,
-        ) {
-            fail[1] += 1;
+        let guard_cell = [nx, support[1] + 1, nz];
+        let constructed = if let Some(hit) = cache.constructed_cache.get(&guard_cell) {
+            cache.cache_hits += 1;
+            *hit
+        } else {
+            cache.cache_misses += 1;
+            let hit = super::super::gear::terrain::constructed_near(
+                stream,
+                collisions,
+                guard_cell,
+                2,
+            );
+            cache.constructed_cache.insert(guard_cell, hit);
+            hit
+        };
+        if constructed {
+            cache.dig_fail[1] += 1;
             continue;
         }
         // Nor may the planned cut undermine a build standing
         // above the column it opens.
-        if super::super::gear::terrain::threatens_structure(
-            stream,
-            collisions,
-            [nx, support[1] + 1, nz],
-            &[],
-        ) {
-            fail[1] += 1;
+        let threat = if let Some(hit) = cache.threat_cache.get(&guard_cell) {
+            cache.cache_hits += 1;
+            *hit
+        } else {
+            cache.cache_misses += 1;
+            let hit = super::super::gear::terrain::threatens_structure(
+                stream,
+                collisions,
+                guard_cell,
+                &[],
+            );
+            cache.threat_cache.insert(guard_cell, hit);
+            hit
+        };
+        if threat {
+            cache.dig_fail[1] += 1;
             continue;
         }
         // Mine from eye level outward: at close range the eye-level
@@ -455,6 +473,15 @@ struct Search {
     fail_passage: usize,
     dig_fail: [usize; 5],
     support_samples: Vec<String>,
+    /// Cell-local structure veto results, valid only for this search. The
+    /// two guards are cached separately to keep their fail-count order.
+    constructed_cache: HashMap<[i32; 3], bool>,
+    threat_cache: HashMap<[i32; 3], bool>,
+    /// Berry body cost by cell; the start cell is fixed for one search.
+    berry_cache: HashMap<[i32; 3], u32>,
+    cache_hits: usize,
+    cache_misses: usize,
+    started_at: Instant,
 }
 impl Search {
     fn new(
@@ -484,6 +511,12 @@ impl Search {
             fail_passage: 0,
             dig_fail: [0; 5],
             support_samples: Vec::new(),
+            constructed_cache: HashMap::new(),
+            threat_cache: HashMap::new(),
+            berry_cache: HashMap::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+            started_at: Instant::now(),
             detour: 0,
             detour_score: f32::NEG_INFINITY,
         }
@@ -944,8 +977,7 @@ impl Navigator {
                         point,
                         dx,
                         dz,
-                        &mut search.dig_fail,
-                        &mut search.support_samples,
+                        search,
                     )
                     .filter(|(_, breaks)| {
                         !breaks
@@ -983,7 +1015,17 @@ impl Navigator {
                     .sum::<u32>();
                 // A bush costs health each tick: prefer any other landing,
                 // but keep it as a last resort when it is the only way.
-                hazard += berry_body_cost(world, next, point);
+                let berry_cell = cell(next);
+                let berry = if let Some(hit) = search.berry_cache.get(&berry_cell) {
+                    search.cache_hits += 1;
+                    *hit
+                } else {
+                    search.cache_misses += 1;
+                    let cost = berry_body_cost(world, next, point);
+                    search.berry_cache.insert(berry_cell, cost);
+                    cost
+                };
+                hazard += berry;
                 let cur_sky = stream
                     .solved_light_at([point[0], point[1] + 1.0, point[2]])
                     .map_or(15, |(_, s)| s);
@@ -1134,6 +1176,13 @@ impl Navigator {
             self.last_fail_passage = search.fail_passage;
             self.last_dig_fail = search.dig_fail;
             self.last_support_samples = search.support_samples.clone();
+            tracing::info!(
+                elapsed_ms = search.started_at.elapsed().as_millis(),
+                expanded = search.expanded,
+                cache_hits = search.cache_hits,
+                cache_misses = search.cache_misses,
+                "Observer route search finished"
+            );
             tracing::debug!(expanded = search.expanded, waypoints = self.route.len(), detour, goal = ?self.route.back(), requested = ?search.goal, interaction = ?search.interaction, "Observer route planned");
             self.search = None;
             if self.route.is_empty() {

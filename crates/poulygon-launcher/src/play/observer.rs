@@ -591,12 +591,14 @@ impl Observer {
             self.navigation.clear_route();
             self.swimming = false;
             if let Some(c) = self.crossing {
-                let away = (feet[0] - c.avoid_origin[0]).hypot(feet[2] - c.avoid_origin[2]);
-                if away >= 6.5 {
-                    tracing::info!(?feet, shore = ?c.shore, away, "Observer completed water crossing onto new shore");
+                let shore_dist = (feet[0] - c.shore[0]).hypot(feet[2] - c.shore[2]);
+                let launch_dist = (feet[0] - c.launch[0]).hypot(feet[2] - c.launch[2]);
+                let far_bank = shore_dist < launch_dist && launch_dist >= 6.5;
+                if far_bank {
+                    tracing::info!(?feet, shore = ?c.shore, launch_dist, "Observer completed water crossing onto new shore");
                     self.crossing = None;
                 } else if c.entered_water {
-                    tracing::info!(?feet, shore = ?c.shore, away, "Observer climbed back onto departure shore; retrying another crossing");
+                    tracing::info!(?feet, shore = ?c.shore, launch_dist, "Observer climbed back onto departure shore; retrying another crossing");
                     self.crossing = None;
                     self.navigation
                         .avoid_shore(c.shore, elapsed + Duration::from_secs(90));
