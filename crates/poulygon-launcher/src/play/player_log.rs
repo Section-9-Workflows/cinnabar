@@ -226,7 +226,7 @@ impl PlayerLog {
             tracked.last_sample = Some(now);
             let position = tracked.position;
             Self::emit(events, json!({
-                "kind": "player_near_sample", "uuid": Self::uuid_hex(uuid), "username": tracked.username,
+                "kind": "player_near_sample", "uuid": Self::uuid_hex(&uuid), "username": tracked.username,
                 "position": position, "our_position": feet, "distance": distance,
                 "health": health, "objective": objective,
                 "hide_active": hidden, "hide_sealed": sealed,
