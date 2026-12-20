@@ -233,13 +233,14 @@ impl Gear {
         if let Some(mob) = mob {
             if out.detour.is_none() {
                 let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
-                out.detour = self.detour_heading(
+                let detour = self.detour_heading(
                     stream,
                     collisions,
                     player,
                     feet,
                     mob.position,
                 );
+                out.detour = detour;
                 self.events.push(serde_json::json!({
                     "kind": "way_out_detour", "reason": "mob_at_the_way_out",
                     "position": feet, "step": out.detour,
