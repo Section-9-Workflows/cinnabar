@@ -158,7 +158,9 @@ impl Gear {
                 return;
             }
             if !open {
-                self.door_close_since = None;
+                if self.door_close_since.is_some_and(|(cell, _)| cell == p) {
+                    self.door_close_since = None;
+                }
                 self.door_close_wait.retain(|(cell, _)| *cell != p);
             }
             // During a refuge return the mouth door is handled by
