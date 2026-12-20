@@ -628,7 +628,25 @@ impl Survival {
         // bot in place while the rest close in: at night near the old
         // home four zombies, three creepers and a skeleton killed it
         // while it toggled between fighting one and fleeing.
-        let can_engage = (armed || unarmed_shove)
+        // A close shooter with no checked exit gives retreat only free hits.
+        // Compute the exit once, and only for a mob that already passed the
+        // other gates, so ordinary ticks do not pay for a path search.
+        let nowhere_to_go = armed
+            && ranged(actor)
+            && !creeper
+            && !remembered_only
+            && !outnumbered
+            && close_count <= 1
+            && (actor.position[1] - feet[1]).abs() <= 1.5
+            && distance < if engage_latched { 3.5 } else { 3.0 }
+            && retreat(stream, world, feet, actor, self.avoid, feet[1])
+                .1
+                .iter()
+                .map(|p| (p[0] - feet[0]).hypot(p[2] - feet[2]))
+                .max()
+                .unwrap_or(0.)
+                < 3.0;
+        let can_engage = (armed || unarmed_shove || nowhere_to_go)
             && (!outnumbered || is_player_attacker)
             && !remembered_only
             && !creeper
@@ -639,7 +657,10 @@ impl Survival {
             } else if is_player_attacker {
                 hp >= 8. && distance < if engage_latched { 12. } else { 10. }
             } else if ranged(actor) {
-                hp >= 12. && close_count <= 1 && distance < if engage_latched { 14. } else { 11. }
+                nowhere_to_go
+                    || (hp >= 12.
+                        && close_count <= 1
+                        && distance < if engage_latched { 14. } else { 11. })
             } else {
                 // A lone melee mob is fought through a hit: dropping
                 // the fight at eight health let a doorstep zombie
