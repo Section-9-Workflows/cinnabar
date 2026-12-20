@@ -136,6 +136,14 @@ pub struct Gear {
     /// Soft ground being walked to for a night dig-in, and since when.
     night_spot: Option<([f32; 3], Duration)>,
     night_search: Duration,
+    pub(in super::super) night_hold: Option<([i32; 3], Duration, Duration)>,
+    night_hold_until: Option<Duration>,
+    night_hold_started: Option<Duration>,
+    night_hold_dropped: Option<[f32; 3]>,
+    night_hold_expanded: usize,
+    night_hold_step_taken: bool,
+    pub finished_search: Option<crate::play::observer::navigation::FinishedSearch>,
+    pub night_hold_blocked: bool,
     /// Unarmed by day, away from the refuge: wood for a weapon comes first.
     wood_first: bool,
     /// Where daylight dig-ins ended quietly, and when.
@@ -625,6 +633,12 @@ impl Gear {
             self.wading_shallow = false;
             self.wade_last_tick = None;
         }
+    }
+
+    /// Whether damage arrived within the last second.
+    pub(in super::super) fn hurt_recently(&self, now: Duration) -> bool {
+        self.hurt_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(1))
     }
 
     /// Whether the player sits in its own shaft behind a placed plug.

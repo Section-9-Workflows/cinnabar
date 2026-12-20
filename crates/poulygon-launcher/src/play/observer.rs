@@ -330,6 +330,14 @@ impl Observer {
         self.response = response;
     }
 
+    /// Whether a movement that outranks a cut-off platform hold is active.
+    pub fn night_hold_blocked(&self) -> bool {
+        self.swimming
+            || self.crossing.is_some()
+            || self.navigation.pending_crossing.is_some()
+            || self.retreat_goal.is_some()
+    }
+
     pub fn navigation_route_empty(&self) -> bool {
         self.navigation.route.is_empty()
     }

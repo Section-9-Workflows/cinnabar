@@ -486,6 +486,16 @@ fn dig_candidate(
     }
     None
 }
+/// Outcome of the most recently finished search, kept for cut-off
+/// detection. An unfinished search never replaces it.
+#[derive(Clone, Copy)]
+pub struct FinishedSearch {
+    pub goal: Option<[f32; 3]>,
+    pub start: Cell,
+    pub expanded: usize,
+    pub exhausted: bool,
+}
+
 struct Search {
     nodes: Vec<Node>,
     seen: HashMap<Cell, usize>,
@@ -613,6 +623,7 @@ pub struct Navigator {
     /// expands a handful of nodes is closed terrain, while a
     /// wide search that still routes one step is a scoring stall.
     last_expanded: usize,
+    finished: Option<FinishedSearch>,
     last_route_len: usize,
     last_reached: bool,
     last_fail_standing: usize,
@@ -745,6 +756,11 @@ impl Navigator {
     }
     pub fn planning(&self) -> bool {
         self.search.is_some()
+    }
+
+    /// The last finished search. Read-only; never an in-progress one.
+    pub fn finished(&self) -> Option<&FinishedSearch> {
+        self.finished.as_ref()
     }
     pub fn plan(
         &mut self,
@@ -1229,6 +1245,12 @@ impl Navigator {
                 }
             }
             (self.route, self.route_breaks) = search.route();
+            self.finished = Some(FinishedSearch {
+                goal: search.goal,
+                start: cell(feet),
+                expanded: search.expanded,
+                exhausted: exhausted && !reached_goal,
+            });
             self.last_expanded = search.expanded;
             self.last_route_len = self.route.len();
             self.last_reached = reached_goal;

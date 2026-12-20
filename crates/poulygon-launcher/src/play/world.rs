@@ -376,6 +376,8 @@ pub fn run(
                     .undead_burn(game.stream.current_dimension());
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
+                game.gear.finished_search = game.observer.navigation.finished().copied();
+                game.gear.night_hold_blocked = game.observer.night_hold_blocked();
                 game.gear.decide_wade(
                     &game.stream,
                     &resources.collisions,

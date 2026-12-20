@@ -102,7 +102,10 @@ impl Gear {
     /// Whether staying put is the plan: dug in or behind the refuge door
     /// through a night or storm, and dry.
     pub fn waiting_in_cover(&self) -> bool {
-        (self.dark || self.after_dawn)
+        // A cut-off platform hold is deliberate stillness, not a stuck
+        // activity: treat it as waiting so no-progress never starts tunnelling.
+        self.night_hold.is_some()
+            || (self.dark || self.after_dawn)
             && self.hide_flooded.is_none()
             && (self.sheltered()
                 || self
