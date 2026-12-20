@@ -423,18 +423,26 @@ impl Swim {
                     }
                     // When intentionally crossing away from an island, refuse banks on that island
                     // or banks behind our direction of travel.
-                    if let Some(origin) = avoid_origin {
-                        if (origin[0] - bank[0]).hypot(origin[2] - bank[2]) < 9.0 {
-                            continue;
+                    let shore_near = target_shore.is_some_and(|shore| {
+                        (shore[0] - bank[0]).hypot(shore[2] - bank[2]) <= 2.5
+                    });
+                    if !shore_near {
+                        if let Some(origin) = avoid_origin {
+                            if (origin[0] - bank[0]).hypot(origin[2] - bank[2]) < 9.0 {
+                                continue;
+                            }
                         }
-                    }
-                    // The centroid can sit near the departure bank; refuse a
-                    // landing there as well so the swimmer is not sent back.
-                    if let Some(crossing) = crossing {
-                        if (crossing.launch[0] - bank[0]).hypot(crossing.launch[2] - bank[2])
-                            < 9.0
-                        {
-                            continue;
+                        // Refuse the departure bank by comparison, not by a
+                        // fixed radius: a narrow crossing starts four blocks
+                        // from a shore that is itself close to the launch.
+                        if let Some(crossing) = crossing {
+                            let to_launch = (crossing.launch[0] - bank[0])
+                                .hypot(crossing.launch[2] - bank[2]);
+                            let to_shore = (crossing.shore[0] - bank[0])
+                                .hypot(crossing.shore[2] - bank[2]);
+                            if to_launch < to_shore {
+                                continue;
+                            }
                         }
                     }
                     if let Some(shore) = target_shore {

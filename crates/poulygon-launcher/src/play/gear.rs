@@ -161,6 +161,9 @@ pub struct Gear {
     hide_dig_heading: Option<(i32, i32, [i32; 3], Option<Duration>)>,
     /// Headings already tried from the committed base cell.
     hide_dig_tried: Vec<(i32, i32)>,
+    /// Cell where a plug placement was sent, and when, so a late server
+    /// confirmation is remembered even after the target changed.
+    plug_pending: Option<([i32; 3], i32, Duration)>,
     /// Corner cell chosen for the hide seal, retried until placed or
     /// abandoned so a blocked aim cannot stall the dig forever.
     hide_seal_target: Option<[i32; 3]>,

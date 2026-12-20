@@ -301,6 +301,30 @@ impl Gear {
         true
     }
 
+    /// Remember a plug whose placement was sent once the server shows it,
+    /// even if the seal target has changed or the hide ended meanwhile.
+    fn check_pending_plug(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        now: Duration,
+    ) {
+        let Some((cell, dimension, sent_at)) = self.plug_pending else {
+            return;
+        };
+        if stream.current_dimension() != dimension
+            || now.saturating_sub(sent_at) > Duration::from_secs(5)
+        {
+            self.plug_pending = None;
+            return;
+        }
+        if terrain::identifier(stream, collisions, cell).is_some_and(|id| PLUGS.contains(&id))
+        {
+            self.remember_plug(dimension, cell);
+            self.plug_pending = None;
+        }
+    }
+
     /// A dig-in that starts inside an older roofed pocket closes the way in
     /// first. Digging deeper by hand with it open took a minute in stone and
     /// let a mob walk in. Call once the new dig-in is set up.
@@ -453,6 +477,7 @@ impl Gear {
         base: [i32; 3],
         now: Duration,
     ) -> bool {
+        self.check_pending_plug(stream, collisions, now);
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
         self.hide_roof = Some(roof);
@@ -522,6 +547,7 @@ impl Gear {
             close(player);
             self.use_block = Some((wall, true));
             self.use_face = Some(face);
+            self.plug_pending = Some((wall, stream.current_dimension(), now));
         }
         true
     }
@@ -620,10 +646,21 @@ impl Gear {
         now: Duration,
         burrow_digging: bool,
     ) -> bool {
+        self.check_pending_plug(stream, collisions, now);
         let Some((started, _, start_floor)) = self.hide else {
             return false;
         };
         let base = feet.map(|v| v.floor() as i32);
+        // Remember a plug confirmed in the target cell before any early
+        // return can drop the proof of placing.
+        if self.hide_seal_since.is_some()
+            && self
+                .hide_seal_target
+                .is_some_and(|cell| terrain::identifier(stream, collisions, cell).is_some_and(|b| PLUGS.contains(&b)))
+        {
+            let cell = self.hide_seal_target.unwrap();
+            self.remember_plug(stream.current_dimension(), cell);
+        }
         // A cobblestone plug is as good as the stone around it.
         let solid = |p: [i32; 3]| {
             terrain::identifier(stream, collisions, p)
@@ -843,6 +880,7 @@ impl Gear {
         } else if plug.is_some_and(|slot| equip(player, slot, stream.local_player_runtime_id())) {
             close(player);
             self.use_block = Some((support, true));
+            self.plug_pending = Some((support, stream.current_dimension(), now));
         }
         true
     }

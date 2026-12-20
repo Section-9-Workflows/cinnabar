@@ -594,7 +594,7 @@ impl Observer {
                 let shore_dist = (feet[0] - c.shore[0]).hypot(feet[2] - c.shore[2]);
                 let launch_dist = (feet[0] - c.launch[0]).hypot(feet[2] - c.launch[2]);
                 let far_bank = shore_dist < launch_dist && launch_dist >= 6.5;
-                if far_bank {
+                if shore_dist <= 2.5 || far_bank {
                     tracing::info!(?feet, shore = ?c.shore, launch_dist, "Observer completed water crossing onto new shore");
                     self.crossing = None;
                 } else if c.entered_water {

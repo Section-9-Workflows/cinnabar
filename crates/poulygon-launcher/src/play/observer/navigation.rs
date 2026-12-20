@@ -477,7 +477,10 @@ struct Search {
     /// two guards are cached separately to keep their fail-count order.
     constructed_cache: HashMap<[i32; 3], bool>,
     threat_cache: HashMap<[i32; 3], bool>,
-    /// Berry body cost by cell; the start cell is fixed for one search.
+    /// Berry body cost by landing cell. The excluded start cell is the
+    /// expanded node, not a fixed point, but a landing in another column is
+    /// never the current node's cell, so the same landing always gets the
+    /// same cost within this search.
     berry_cache: HashMap<[i32; 3], u32>,
     cache_hits: usize,
     cache_misses: usize,
