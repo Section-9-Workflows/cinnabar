@@ -201,6 +201,10 @@ pub struct Gear {
     hide_cap_mine_cell: Option<[i32; 3]>,
     /// Short wait for a hand-dropped plug to enter the pack after its cut.
     plug_drop_until: Option<Duration>,
+    /// One-per-session cover resume after login: 0 pending, 1 waiting for
+    /// terrain, 2 decided. `cover_resume_at` bounds the wait at ten seconds.
+    cover_resume_state: u8,
+    cover_resume_at: Option<Duration>,
     /// Whether the shallow-shaft event was emitted for this hide.
     hide_cap_shallow_sent: bool,
     /// A shallow roof is being closed by deepening: the floor this hide is
@@ -689,6 +693,15 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        // One session check before any recovery, breakout, gathering or
+        // brain choice may cut or move: a restart must not dig out of its
+        // own closed shaft while the player is still inside it.
+        if self.enabled
+            && alive
+            && self.resume_sealed_cover(stream, collisions, player, feet, now)
+        {
+            return;
+        }
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);

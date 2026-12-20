@@ -185,6 +185,94 @@ impl Gear {
         None
     }
 
+    /// Once per session after login, resume a sealed hide if the player is
+    /// still inside its own plug-closed shaft. Returns true when the tick
+    /// must be spent holding still (terrain pending or cover resumed).
+    pub(in super::super) fn resume_sealed_cover(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.cover_resume_state == 2 {
+            return false;
+        }
+        if self.cover_resume_state == 0 {
+            self.cover_resume_state = 1;
+            self.cover_resume_at = Some(now);
+        }
+        if self.hide.is_some() {
+            self.cover_resume_state = 2;
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        // Unknown terrain is not a verdict: hold still briefly for streaming.
+        let cells: Vec<[i32; 3]> = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .flat_map(|(dx, dz)| {
+                [
+                    [base[0] + dx, base[1], base[2] + dz],
+                    [base[0] + dx, base[1] + 1, base[2] + dz],
+                ]
+            })
+            .chain([[base[0], base[1] + 2, base[2]]])
+            .collect();
+        if cells.iter().any(|cell| id(*cell).is_none()) {
+            if self
+                .cover_resume_at
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(10))
+            {
+                self.cover_resume_state = 2;
+            }
+            return true;
+        }
+        self.cover_resume_state = 2;
+        let roof = [base[0], base[1] + 2, base[2]];
+        let own_plug = |p: [i32; 3]| {
+            self.own_plugs
+                .iter()
+                .any(|(dimension, cell)| *dimension == stream.current_dimension() && *cell == p)
+        };
+        if !Self::sides_closed(stream, collisions, base)
+            || id(roof).is_none_or(|b| b == "minecraft:air")
+            || !cells.iter().chain(std::iter::once(&roof)).any(|cell| own_plug(*cell))
+        {
+            return false;
+        }
+        let target = cells
+            .iter()
+            .copied()
+            .find(|cell| own_plug(*cell) && cell[1] <= base[1] + 1)
+            .unwrap_or(roof);
+        self.hide = Some((now, feet[1], feet[1]));
+        self.hide_sealed = true;
+        self.hide_seal_target = Some(target);
+        self.hide_roof = Some(roof);
+        self.hide_seal_column = Some([base[0], base[2]]);
+        self.hide_at_floor = true;
+        self.hide_threat_at = now;
+        self.hide_retry_at = now;
+        self.hide_surface_hold_at = None;
+        self.hide_surface_hold_sent = false;
+        self.hide_surface_bound_expired = false;
+        self.hide_heal_hold_at = None;
+        self.hide_heal_hold_progress = None;
+        self.hide_start_pos = Some(feet);
+        self.hide_cuts.clear();
+        self.goal = None;
+        self.mine = None;
+        self.use_block = None;
+        self.pursue(Objective::Escape, "Resuming sealed cover after login");
+        self.note("Resuming sealed cover after login");
+        self.events.push(serde_json::json!({
+            "kind": "hide_resumed", "position": feet,
+        }));
+        true
+    }
+
     /// Retarget to an open side that may be plugged. Returns true when the
     /// tick is spent on that plug instead of sealing.
     fn plug_open_side(
