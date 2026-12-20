@@ -8,6 +8,7 @@ mod stall;
 mod way_out;
 pub(super) use hide::HIDING;
 pub(super) use seal::SEALING;
+pub(super) use hide::BurrowAway;
 pub(super) use stall::{LedgeExit, LedgeWalk, TunnelOut};
 pub(super) use way_out::Trail;
 

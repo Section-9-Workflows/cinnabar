@@ -137,7 +137,7 @@ impl Gear {
         let hidden = self.hide.is_some();
         let left = self.trail.was_hidden && !hidden;
         self.trail.was_hidden = hidden;
-        if left {
+        if left && !self.burrow_away_used {
             self.trail.out = self.way_out(stream, base, now);
         }
         if self.trail.out.is_none() || hidden {

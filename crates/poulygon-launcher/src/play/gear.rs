@@ -153,6 +153,11 @@ pub struct Gear {
     hide_surface_hold_sent: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
+    /// Active covered tunnel away from a mob at the exit, and whether one was
+    /// used in this hide (the latter survives the tunnel ending).
+    burrow_away: Option<escape::BurrowAway>,
+    burrow_away_used: bool,
+    burrow_clear_since: Option<Duration>,
     /// Seconds allowed for the current surface hold: 60 for a creeper, 240 otherwise.
     surface_hold_limit_seconds: u64,
     /// When the surface last became clear of a tracked threat, so a quiet

@@ -59,6 +59,16 @@ const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
 /// live mob above can never pin the player underground forever.
 const SURFACE_HOLD_LIMIT: Duration = Duration::from_secs(240);
 
+/// A covered tunnel away from a mob that outlasted a surface hold.
+pub(crate) struct BurrowAway {
+    pub started: Duration,
+    pub origin: [f32; 3],
+    pub mob: u64,
+    pub goal: [f32; 3],
+    pub last_cell: [i32; 3],
+    pub cells: u8,
+}
+
 impl Gear {
     /// Nearest live hostile waiting near the shaft mouth on the surface.
     ///
@@ -215,6 +225,132 @@ impl Gear {
             self.hide_surface_hold_sent = true;
         }
         true
+    }
+
+    /// Begin a covered tunnel away when the surface hold expired with a mob
+    /// still in view. Called from the quiet branch before the hide ends; only
+    /// one heading has to pass the same checks the bend loop uses.
+    fn start_burrow_away(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.hide.is_none()
+            || self.dusk_near
+            || self.dark
+            || self.burrow_away_used
+        {
+            return false;
+        }
+        let Some((actor, _, _, _)) = self.surface_hold_threat(
+            stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+        ) else {
+            return false;
+        };
+        let base = feet.map(|v| v.floor() as i32);
+        let goal = self.burrow_goal(stream, feet);
+        let mob = stream.authority().actor(actor).map(|a| a.position);
+        let goal = match mob {
+            Some(m)
+                if (goal[0] - feet[0]) * (feet[0] - m[0])
+                    + (goal[2] - feet[2]) * (feet[2] - m[2]) < 0. =>
+            {
+                [feet[0] - (m[0] - feet[0]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01),
+                 feet[1],
+                 feet[2] - (m[2] - feet[2]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01)]
+            }
+            _ => goal,
+        };
+        let soft = |cell: [i32; 3]| {
+            terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable)
+        };
+        let has_heading = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+            let below = [base[0] + dx, base[1] - 1, base[2] + dz];
+            let feet_cell = [base[0] + dx, base[1], base[2] + dz];
+            terrain::identifier(stream, collisions, below).is_some_and(terrain::natural_solid)
+                && terrain::identifier(stream, collisions, feet_cell).is_some_and(|id| {
+                    clearable(id) || soft_clearable(id)
+                })
+                && self.may_open(stream, collisions, feet_cell)
+        });
+        if !has_heading {
+            return false;
+        }
+        self.burrow_away = Some(BurrowAway {
+            started: now,
+            origin: feet,
+            mob: actor,
+            goal,
+            last_cell: base,
+            cells: 0,
+        });
+        self.burrow_away_used = true;
+        self.burrow_clear_since = None;
+        self.events.push(serde_json::json!({
+            "kind": "burrow_away_started", "position": feet, "mob": actor,
+            "distance": (stream.authority().actor(actor).map_or(0., |a| {
+                (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
+            })), "goal": goal,
+        }));
+        let _ = soft;
+        true
+    }
+
+    /// Check the tunnel's bounds and clear-surface condition every tick.
+    /// Returns the end reason when it is time to stop digging.
+    fn advance_burrow_away(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<&'static str> {
+        let away = self.burrow_away.as_ref()?;
+        if self.dusk_near || self.dark {
+            return Some("dusk");
+        }
+        let threat = self.surface_hold_threat(
+            stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+        );
+        if threat.is_some() {
+            self.burrow_clear_since = None;
+        } else {
+            self.burrow_clear_since.get_or_insert(now);
+        }
+        let traveled = (feet[0] - away.origin[0]).hypot(feet[2] - away.origin[2]);
+        let reason = if now.saturating_sub(away.started) >= Duration::from_secs(100) {
+            Some("time")
+        } else if away.cells >= 14 {
+            Some("cells")
+        } else if traveled >= 8.
+            && self
+                .burrow_clear_since
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(3))
+        {
+            Some("clear")
+        } else if (feet[0] - away.goal[0]).hypot(feet[2] - away.goal[2]) <= 3.
+            && threat.is_none()
+        {
+            Some("goal")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            let away = self.burrow_away.take().unwrap();
+            self.events.push(serde_json::json!({
+                "kind": "burrow_away_ended", "reason": reason.unwrap(),
+                "cells": away.cells, "seconds": now.saturating_sub(away.started).as_secs(),
+                "position": feet, "mob": away.mob,
+                "distance": (feet[0] - away.origin[0]).hypot(feet[2] - away.origin[2]),
+            }));
+        }
+        reason
+    }
+
+    fn clear_burrow_away(&mut self) {
+        self.burrow_away = None;
+        self.burrow_clear_since = None;
     }
 
     /// The cell a covered burrow tunnels toward. Shared so the seal step and
@@ -591,10 +727,14 @@ impl Gear {
         let fit_to_leave = !stay_under
             && count(player, sword) > 0
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
-        let burrowing = self.hide.is_some() && starving && !carried_food && hurt && !fit_to_leave;
-        let arrived = (feet[0] - self.burrow_goal(stream, feet)[0])
-            .hypot(feet[2] - self.burrow_goal(stream, feet)[2])
-            <= 6.;
+        let burrowing = self.hide.is_some()
+            && (self.burrow_away.is_some()
+                || (starving && !carried_food && hurt && !fit_to_leave));
+        let goal_here = self
+            .burrow_away
+            .as_ref()
+            .map_or_else(|| self.burrow_goal(stream, feet), |b| b.goal);
+        let arrived = (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2]) <= 6.;
         let burrow_digging = burrowing && !stay_under && !arrived;
         // A fight or a fall can carry the player far from the shaft. Once it
         // is off the built cover and none of this hide's cuts is near, the
@@ -707,12 +847,23 @@ impl Gear {
             // Coming up at first light met the night's mobs at the top.
             && (!self.after_dawn || starving)
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
-        if quiet_ready && !self.holds_for_surface(stream, feet, now, starving) {
+        if quiet_ready {
+            let holds = self.holds_for_surface(stream, feet, now, starving);
+            if !holds
+                && self.hide_surface_bound_expired
+                && self.start_burrow_away(stream, collisions, feet, now)
+            {
+                self.pursue(super::super::strategy::Objective::Escape, "Tunnelling away from the surface mob");
+                self.note("Tunnelling away from the surface mob");
+                return true;
+            }
+            if !holds {
             let held_seconds = self
                 .hide_surface_hold_at
                 .map_or(0, |at| now.saturating_sub(at).as_secs());
             let bound_expired = self.hide_surface_bound_expired;
             self.hide = None;
+            self.clear_burrow_away();
             self.note_quiet_hide(feet, now);
             self.events.push(serde_json::json!({
                 "kind":"hide_ended", "reason":"quiet", "position":feet,
@@ -720,6 +871,7 @@ impl Gear {
                 "limit_seconds":self.surface_hold_limit_seconds,
             }));
             return false;
+            }
         }
         let has_supplies_to_protect = count(player, super::super::log) > 0
             || count(player, super::super::planks) > 0
@@ -872,6 +1024,8 @@ impl Gear {
             self.hide_cuts.clear();
             self.hide_at_floor = false;
             self.reset_surface_hold();
+            self.clear_burrow_away();
+            self.burrow_away_used = false;
             self.surface_hold_limit_seconds = 240;
             self.surface_clear_since = None;
             self.hide_bend_steps = 0;
@@ -1565,8 +1719,16 @@ impl Gear {
                 self.hide_bend_steps = self.hide_bend_steps.saturating_add(1);
                 self.hide_bend_from = None;
             }
+            if let Some(away) = self.burrow_away.as_mut() {
+                if away.last_cell != base {
+                    away.cells = away.cells.saturating_add(1);
+                    away.last_cell = base;
+                }
+            }
             let mut bent = false;
-            let bend_goal = if burrowing {
+            let bend_goal = if self.burrow_away.is_some() {
+                goal_here
+            } else if burrowing {
                 self.burrow_goal(stream, feet)
             } else {
                 self.shelter.as_ref().map(|s| s.center()).unwrap_or([
@@ -1575,7 +1737,13 @@ impl Gear {
                     feet[2] - 8.,
                 ])
             };
-            let bend_budget: u8 = if burrowing { 64 } else { 3 };
+            let bend_budget: u8 = if self.burrow_away.is_some() {
+                14
+            } else if burrowing {
+                64
+            } else {
+                3
+            };
             // A mob is out of sight the moment the plug goes in. Ending the
             // burrow on that alone walked a dying player back to a witch.
             // Check the surface as the quiet exit above does: the stale quiet
@@ -1588,8 +1756,9 @@ impl Gear {
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
             // surface when quiet; a visible swarm keeps the cover on.
-            if burrowing && safe_to_surface && arrived {
+            if burrowing && self.burrow_away.is_none() && safe_to_surface && arrived {
                 self.hide = None;
+                self.clear_burrow_away();
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
                     serde_json::json!({"kind":"hide_ended", "reason":"burrow_reached_goal_area", "position":feet}),
@@ -1601,7 +1770,11 @@ impl Gear {
             // ground forever: once the surface is quiet, end the hide
             // where it is and let terrain recovery walk the rest.
             // Not before full day: the burrow is the night's cover.
-            if burrowing && safe_to_surface && self.hide_bend_steps >= bend_budget {
+            if burrowing
+                && self.burrow_away.is_none()
+                && safe_to_surface
+                && self.hide_bend_steps >= bend_budget
+            {
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(10);
                 self.events.push(
@@ -1612,19 +1785,54 @@ impl Gear {
             // Waiting still costs no hunger. Tunnelling all night wore out the
             // only pickaxe and could have opened onto a hillside.
             let dig_on = burrowing && !stay_under && !arrived;
+            if self.burrow_away.is_some() {
+                if let Some(reason) = self.advance_burrow_away(stream, feet, now) {
+                    if reason != "dusk" {
+                        self.clear_burrow_away();
+                        if reason != "no_heading" {
+                            self.hide = None;
+                            self.hide_retry_at = now + Duration::from_secs(3);
+                        }
+                    } else {
+                        self.clear_burrow_away();
+                    }
+                    return reason == "dusk";
+                }
+            }
             if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+                let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
+                let soft = |cell: [i32; 3]| {
+                    terrain::identifier(stream, collisions, cell)
+                        .is_some_and(soft_clearable)
+                };
+                let back = self.burrow_away.as_ref().and_then(|b| {
+                    let dx = base[0] - b.last_cell[0];
+                    let dz = base[2] - b.last_cell[2];
+                    ((dx.abs() + dz.abs()) == 1).then_some((-dx, -dz))
+                });
                 dirs.sort_by_key(|(x, z)| {
+                    let front = [base[0] + x, base[1], base[2] + z];
                     let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
-                    std::cmp::Reverse((dot * 100.) as i32)
+                    let soil = no_pickaxe && (soft([front[0], base[1] - 1, front[2]]) || soft(front));
+                    std::cmp::Reverse(
+                        (soil as i32) * 400 + (dot * 100.) as i32
+                            - if back == Some((*x, *z)) { 1000 } else { 0 },
+                    )
                 });
                 for (ux, uz) in dirs {
+                    if back == Some((ux, uz)) {
+                        continue;
+                    }
                     let front = [base[0] + ux, base[2] + uz];
                     let below_front = [front[0], base[1] - 1, front[1]];
                     // Never bend back into the sealed corner: reopening
                     // the plug would hand the follower the shaft again.
-                    if self.hide_seal_target == Some([front[0], base[1] + 1, front[1]]) {
+                    if self.hide_seal_target == Some([front[0], base[1] + 1, front[1]])
+                        || self.hide_seal_target == Some([front[0], base[1], front[1]])
+                        || self.hide_seal_target == Some(below_front)
+                    {
                         continue;
                     }
                     if !terrain::identifier(stream, collisions, below_front)
@@ -1693,6 +1901,24 @@ impl Gear {
                     );
                     self.note("Bending the hide shaft out of sight");
                 }
+            } else if self.burrow_away.is_some()
+                && no_pickaxe
+                && ![(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                    let f = [base[0] + dx, base[1], base[2] + dz];
+                    terrain::identifier(stream, collisions, [f[0], base[1] - 1, f[2]])
+                        .is_some_and(soft_clearable)
+                        || terrain::identifier(stream, collisions, f).is_some_and(soft_clearable)
+                })
+            {
+                self.clear_burrow_away();
+                self.events.push(serde_json::json!({
+                    "kind": "burrow_away_ended", "reason": "no_soft_heading",
+                    "cells": self.hide_bend_steps,
+                    "seconds": 0, "position": feet, "mob": 0, "distance": 0.,
+                }));
+                self.hide = None;
+                self.hide_retry_at = now + Duration::from_secs(3);
+                return false;
             } else if dig_on {
                 // No mineable or walkable heading on any side. If the
                 // surface has been quiet for a while and the bot is not
