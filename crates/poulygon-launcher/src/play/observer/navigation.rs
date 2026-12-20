@@ -75,6 +75,38 @@ pub(crate) fn standing(
 /// uses a three-block limit: a three-block fall is the largest that
 /// costs no health, and ravine crossings need it as a planned move
 /// rather than an accidental fall.
+/// Whether a diagonal step is unsafe because one of the two cells sharing an
+/// edge with both ends drops into a pit. A solid cell, water and unknown
+/// terrain are all acceptable; only a known air column deeper than MAX_DROP
+/// below the lower end is refused. Straight steps never call this.
+pub(crate) fn diagonal_pit(
+    world: &impl CollisionWorld,
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    from: [i32; 3],
+    dx: i32,
+    dz: i32,
+    lower_y: f32,
+) -> bool {
+    let sides = [[from[0] + dx, from[2]], [from[0], from[2] + dz]];
+    sides.into_iter().any(|[x, z]| {
+        if standing_with_drop(world, x as f32 + 0.5, z as f32 + 0.5, lower_y, MAX_DROP).is_some() {
+            return false;
+        }
+        let mut known_air = false;
+        for down in 0..=MAX_DROP as i32 + 1 {
+            let cell = [x, lower_y.floor() as i32 - down, z];
+            match super::super::gear::terrain::identifier(stream, collisions, cell) {
+                None => return false,
+                Some("minecraft:water" | "minecraft:flowing_water") => return false,
+                Some("minecraft:air") => known_air = true,
+                Some(_) => return false,
+            }
+        }
+        known_air
+    })
+}
+
 pub(crate) fn standing_with_drop(
     world: &impl CollisionWorld,
     x: f32,
@@ -775,6 +807,17 @@ impl Navigator {
                         (p[1] - feet[1]).abs() <= 1.05
                             && horizontal(*p, feet) > super::ARRIVAL_DISTANCE * 2.
                             && !self.blocked.contains_key(&cell(*p))
+                            && !(dx != 0
+                                && dz != 0
+                                && diagonal_pit(
+                                    world,
+                                    stream,
+                                    collisions,
+                                    [bx, feet[1].floor() as i32, bz],
+                                    dx,
+                                    dz,
+                                    feet[1].min(p[1]),
+                                ))
                     })
                 })
                 .min_by(|a, b| {
@@ -992,6 +1035,20 @@ impl Navigator {
                 let Some((next, breaks, jump)) = candidate else {
                     continue;
                 };
+                if diagonal
+                    && diagonal_pit(
+                        world,
+                        stream,
+                        collisions,
+                        cell(point),
+                        dx,
+                        dz,
+                        point[1].min(next[1]),
+                    )
+                {
+                    search.fail_passage += 1;
+                    continue;
+                }
                 let key = cell(next);
                 let surface_to_surface =
                     point[1] >= 62.0 && search.goal.is_none_or(|g| g[1] >= 62.0);
