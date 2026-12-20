@@ -204,6 +204,20 @@ impl Gear {
         let own_cells = self.own_structure_cells(stream.current_dimension());
         let surroundings_ok =
             |target: [i32; 3]| natural_surroundings_exempt(stream, collisions, target, &own_cells);
+        let shell: Vec<[i32; 3]> = self
+            .shelter
+            .as_ref()
+            .filter(|site| site.dimension == stream.current_dimension())
+            .filter(|site| !site.contains(feet))
+            .filter(|site| site.has_door(stream, collisions))
+            .map(|site| {
+                let mut cells = site.shell_cells();
+                cells.sort_unstable();
+                cells.dedup();
+                cells
+            })
+            .unwrap_or_default();
+        let in_shell = |cell: [i32; 3]| shell.binary_search(&cell).is_ok();
         let base = feet.map(|v| v.floor() as i32);
         let floor = terrain::identifier(stream, collisions, [base[0], base[1] - 1, base[2]]);
         let on_tree = floor.is_some_and(tree_support);
@@ -773,6 +787,10 @@ impl Gear {
                 }
                 // Store the supporting block; the landing is always one block above it.
                 let step = [base[0] + x, base[1] + rise, base[2] + z];
+                if in_shell(step) {
+                    rejections.push((rise, x, z, "inside refuge shell"));
+                    continue;
+                }
                 // A fixed shelter destination must not be reached by mining
                 // through the refuge shell. Steps outside the mouth plane
                 // (negative depth) are the hillside approach, though: the
@@ -836,7 +854,7 @@ impl Gear {
                     .filter(|p| {
                         terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                     })
-                    .all(|p| dry_cut(&world, p) && surroundings_ok(p))
+                    .all(|p| !in_shell(*p) && dry_cut(&world, p) && surroundings_ok(p))
                 {
                     rejections.push((rise, x, z, "cut borders fluid or protected terrain"));
                     continue;
@@ -884,12 +902,14 @@ impl Gear {
                         [base[0], base[1] - 1, base[2]],
                         now + Duration::from_secs(20),
                     ));
-                    recovery.step = Some((step, now + Duration::from_secs(12), base));
-                    recovery.moved_at = now;
-                    tracing::info!(
-                        ?step,
-                        "Stepping into adjacent open cell to unblock wall-edge stance"
-                    );
+                    if !in_shell(step) {
+                        recovery.step = Some((step, now + Duration::from_secs(12), base));
+                        recovery.moved_at = now;
+                        tracing::info!(
+                            ?step,
+                            "Stepping into adjacent open cell to unblock wall-edge stance"
+                        );
+                    }
                 }
             }
             if recovery.step.is_none() {
@@ -922,7 +942,7 @@ impl Gear {
             let under = [base[0], base[1] - 1, base[2]];
             let leaf_under = terrain::identifier(stream, collisions, under)
                 .is_some_and(|id| id.ends_with("_leaves"));
-            if leaf_under {
+            if leaf_under && !in_shell(under) {
                 let world = sim::PaletteWorld::for_movement(
                     stream.collision_store(),
                     collisions.registry(stream.network_id_mode()),
@@ -999,7 +1019,7 @@ impl Gear {
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            if !dry_cut(&world, target) || !surroundings_ok(target) {
+            if in_shell(target) || !dry_cut(&world, target) || !surroundings_ok(target) {
                 recovery
                     .failed_steps
                     .push((step, now + Duration::from_secs(120)));
