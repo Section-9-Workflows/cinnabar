@@ -204,12 +204,19 @@ impl Gear {
                 super::escape::isolated_cut_ok(stream, collisions, target, &own_cells)
             }).flatten();
             let allowed = plug_allowed || isolated.is_some();
-            if let Some((id, block)) = isolated {
+            if let Some(cut) = isolated.as_ref() {
                 if self.isolated_cut_event_cell != Some(target) {
                     self.isolated_cut_event_cell = Some(target);
+                    let blocks: Vec<serde_json::Value> = cut
+                        .blocks
+                        .iter()
+                        .map(|(id, cell)| {
+                            serde_json::json!({"identifier": id, "cell": cell})
+                        })
+                        .collect();
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_isolated_cut", "position": target,
-                        "identifier": id, "block_cell": block,
+                        "rule": cut.rule, "blocks": blocks,
                     }));
                 }
             }
