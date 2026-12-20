@@ -131,6 +131,8 @@ struct Escape {
     canopy: bool,
     staircasing: bool,
     stair_dir: Option<(i32, i32)>,
+    level_run: u8,
+    level_rejections: Vec<([i32; 3], &'static str)>,
     best_y: f32,
     climbed_at: Duration,
 }
@@ -344,6 +346,8 @@ impl Gear {
                 canopy,
                 staircasing: false,
                 stair_dir: None,
+                level_run: 0,
+                level_rejections: Vec::new(),
                 best_y: feet[1],
                 climbed_at: now,
             });
@@ -654,6 +658,19 @@ impl Gear {
             if now > until || reached || unreachable {
                 let climbed_uphill = reached && step[1] >= approach[1];
                 let stayed_level = reached && step[1] + 1 >= approach[1];
+                if reached && climbed_uphill {
+                    escape.level_run = 0;
+                    escape.level_rejections.clear();
+                } else if reached && stayed_level {
+                    escape.level_run = escape.level_run.saturating_add(1);
+                    if escape.level_run == 4 {
+                        tracing::info!(
+                            cells = ?escape.level_rejections,
+                            "Four level staircase steps in a row; uphill steps were refused"
+                        );
+                        escape.level_rejections.clear();
+                    }
+                }
                 if !reached {
                     recovery
                         .failed_steps
@@ -770,7 +787,9 @@ impl Gear {
                         } else {
                             0.
                         };
-                        let straight = if escape.stair_dir == Some((x, z)) {
+                        let straight = if escape.stair_dir == Some((x, z))
+                            && (rise != 0 || escape.level_run < 4)
+                        {
                             -8.
                         } else {
                             0.
@@ -959,6 +978,13 @@ impl Gear {
                                 })
                                 .collect::<Vec<_>>(),
                         )
+                    })
+                    .collect();
+                escape.level_rejections = rejections
+                    .iter()
+                    .filter(|(rise, _, _, _)| *rise == 0)
+                    .map(|(_, x, z, reason)| {
+                        ([base[0] + x, base[1], base[2] + z], *reason)
                     })
                     .collect();
                 let reason = format!("{base:?} {states:?} {rejections:?}");
