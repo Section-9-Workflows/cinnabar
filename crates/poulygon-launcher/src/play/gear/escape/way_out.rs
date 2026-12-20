@@ -281,7 +281,7 @@ fn wait_cell_closed(
             )
         )
     };
-    !(1..=2).any(|dy| {
+    !(0..=1).any(|dy| {
         [(1, 0), (-1, 0), (0, 1), (0, -1)]
             .into_iter()
             .any(|(dx, dz)| open([base[0] + dx, base[1] + dy, base[2] + dz]))
@@ -297,15 +297,21 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
-        if self.trail.wait.take().is_none() {
+        if condition == "hide_started" {
+            self.trail.clear_wait();
             return;
         }
+        let Some(_wait) = self.trail.wait.take() else {
+            return;
+        };
         let seconds = self
             .trail
             .wait_started
             .map_or(0, |at| now.saturating_sub(at).as_secs());
-        if condition != "hide_started" {
+        if condition == "moved" {
             self.trail.clear_wait();
+        } else {
+            self.trail.ignored_wait_blocker_sent = false;
         }
         self.events.push(serde_json::json!({
             "kind": "way_out_wait_ended", "condition": condition,
@@ -475,7 +481,7 @@ impl Gear {
         }
         if self.trail.out.is_none() || hidden {
             if self.trail.wait.is_some() {
-                let open_cell = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+                let open_cell = [(1, 0), (-1, 0), (0, 1), (0, -1)]
                     .into_iter()
                     .flat_map(|(dx, dz)| [(dx, dz, 0), (dx, dz, 1)])
                     .chain([(0, 0, 2)])
@@ -492,19 +498,27 @@ impl Gear {
                             )
                         )
                     });
-                let condition = if !closed && open_cell.is_some() {
-                    "cell_open"
-                } else if base != self.trail.wait.as_ref().map_or(base, |w| w.cell) {
-                    "moved"
+                let moved = base != self.trail.wait.as_ref().map_or(base, |w| w.cell);
+                if open_cell.is_some() || moved {
+                    let condition = if open_cell.is_some() {
+                        "cell_open"
+                    } else {
+                        "moved"
+                    };
+                    let detail = open_cell.map(|p| {
+                        terrain::identifier(stream, collisions, p)
+                            .unwrap_or("unknown")
+                            .to_owned()
+                    });
+                    self.end_wait(condition, detail, feet, now);
                 } else {
-                    "replanned"
-                };
-                let detail = open_cell.map(|p| {
-                    terrain::identifier(stream, collisions, p)
-                        .unwrap_or("unknown")
-                        .to_owned()
-                });
-                self.end_wait(condition, detail, feet, now);
+                    // A passing blocked tick does not end the wait or its
+                    // shared daylight clock.
+                    self.goal = None;
+                    self.pursue(Objective::Escape, LEAVING);
+                    self.note(LEAVING);
+                    return true;
+                }
             }
             self.trail.out = None;
             self.trail.record(base);

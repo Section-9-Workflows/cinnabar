@@ -1186,8 +1186,13 @@ impl Gear {
         let closed_cell = Self::sides_closed(stream, collisions, cell)
             && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
                 .is_some_and(|id| id != "minecraft:air");
+        if !self.dark && self.hide.is_none() && closed_cell && self.nourish(stream, collisions, player, feet, now, escaping) {
+            return;
+        }
         if !self.dark
             && self.hide.is_none()
+            && !self.in_closed_refuge
+            && !self.in_own_refuge(stream, collisions, feet)
             && closed_cell
             && (route_blocked || self.retreat_has_route == Some(false))
             && self.recover_ground(
