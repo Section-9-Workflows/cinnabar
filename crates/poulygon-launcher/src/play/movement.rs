@@ -390,18 +390,33 @@ impl Movement {
                     backward: movement[1] < -0.1,
                 };
             }
+            let mut jump_cancelled = false;
             if automatic && input.is_some() {
                 movement = self.pulse.press(movement, self.ticker.completed_tick());
                 let turned = (yaw + movement[0].atan2(movement[1]).to_degrees()).to_radians();
+                let heading = [-turned.sin(), turned.cos()];
                 if movement != [0.; 2]
                     && !input.is_some_and(|i| i.jump.held)
                     && !gear.stepping_off()
                     && self.feet().is_some_and(|feet| {
-                        let heading = [-turned.sin(), turned.cos()];
                         steps::hole_ahead(&world, stream, collisions, feet, heading)
                     })
                 {
                     movement = [0.; 2];
+                }
+                // A jump bypasses the walking guard, so sample the whole arc.
+                // Fleeing is included: a jump into a nine-block pit is worse
+                // than staying on the rim.
+                if movement != [0.; 2]
+                    && input.is_some_and(|i| i.jump.held)
+                    && !gear.stepping_off()
+                    && self.feet().is_some_and(|feet| {
+                        steps::standing_under(&world, feet)
+                            && steps::jump_hole_ahead(&world, stream, collisions, feet, heading)
+                    })
+                {
+                    movement = [0.; 2];
+                    jump_cancelled = true;
                 }
                 if movement == [0.; 2] {
                     buttons = Default::default();
@@ -423,7 +438,11 @@ impl Movement {
                     pitch,
                     camera_orientation: [-sy * cp, -sp, cy * cp],
                     input_mode: protocol::PlayerInputMode::Mouse,
-                    jump: input.map_or(Default::default(), |i| i.jump),
+                    jump: if jump_cancelled {
+                        Default::default()
+                    } else {
+                        input.map_or(Default::default(), |i| i.jump)
+                    },
                     sprint: input.map_or(Default::default(), |i| i.sprint),
                     sneak: input.map_or(Default::default(), |i| i.sneak),
                     toggle_sprint: false,
