@@ -783,7 +783,11 @@ impl Gear {
             self.waiting_in_cover(),
             self.in_closed_refuge,
         );
-        if self.ledge_exit.is_none() && !escaping && self.ledge_confinement(now) >= 30 {
+        if self.ledge_exit.is_none()
+            && self.ledge_walk.is_none()
+            && !escaping
+            && self.ledge_confinement(now) >= 30
+        {
             // Thirty seconds confined to a built ledge gets one verified
             // daylight exit; pacing across the ledge does not reset it.
             self.try_ledge_exit(stream, collisions, feet, now);
