@@ -664,7 +664,7 @@ impl Survival {
             && distance <= if engage_latched { 5. } else { 4. };
         let can_engage = (armed || unarmed_shove || nowhere_to_go || witch_close)
             && (!outnumbered || is_player_attacker)
-            && (!remembered_only || nowhere_to_go || engage_latched)
+            && (!remembered_only || nowhere_to_go || witch_close)
             && !creeper
             && !creeper_close
             && close_count <= 2

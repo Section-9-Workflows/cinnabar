@@ -793,7 +793,7 @@ impl Gear {
             "position": feet, "mob": away.mob, "distance": distance,
         }));
         self.burrow_clear_since = None;
-        if self.decoy_active && matches!(reason, "cells" | "time") {
+        if self.decoy_active && reason != "clear" {
             self.decoy_camped = true;
         }
         self.decoy_active = false;
@@ -1313,7 +1313,7 @@ impl Gear {
         self.dig_refusal = None;
         // The camped hold is a daylight measure only: it ends at the next
         // dark and does not come back in the same hide.
-        if self.dark {
+        if self.dark && self.burrow_camped {
             self.burrow_camped = false;
             self.burrow_camped_expired = true;
         }
@@ -2739,6 +2739,14 @@ impl Gear {
                 })
             {
                 self.end_burrow_away(stream, feet, now, "no_soft_heading");
+                if self.decoy_camped || self.burrow_camped {
+                    // The cover still has a mob or attacker beside it: keep
+                    // the seal and let the normal hold rules decide next tick.
+                    self.goal = None;
+                    self.pursue(super::super::strategy::Objective::Escape, HIDING);
+                    self.note(HIDING);
+                    return true;
+                }
                 self.events.push(serde_json::json!({
                     "kind":"hide_ended", "reason":"burrow_away", "position":feet,
                 }));
