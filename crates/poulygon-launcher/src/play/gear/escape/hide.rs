@@ -74,7 +74,7 @@ impl Gear {
         feet: [f32; 3],
         dark: bool,
         hp: f32,
-    ) -> Option<(u64, String, f32)> {
+    ) -> Option<(u64, String, f32, bool)> {
         const SURFACE_REACH: f32 = 16.;
         // Present limits: a surface threat is within 16 horizontally and
         // from 2 below to 16 above the player; a close one within 8/8 needs
@@ -142,7 +142,20 @@ impl Gear {
                 };
                 (a.runtime_id, identifier, distance)
             })
-            .min_by(|(_, _, da), (_, _, db)| da.total_cmp(db))
+            .fold(None, |best, item| {
+                let all_creepers = match &best {
+                    None => item.1 == "minecraft:creeper",
+                    Some((_, _, _, all)) => *all && item.1 == "minecraft:creeper",
+                };
+                let best = match best {
+                    None => (item.0, item.1.clone(), item.2, all_creepers),
+                    Some((id, name, d, _)) => {
+                        if item.2 < d { (item.0, item.1, item.2, all_creepers) }
+                        else { (id, name, d, all_creepers) }
+                    }
+                };
+                Some(best)
+            })
     }
 
     /// Whether the current hide must stay sealed because a hostile waits at
@@ -159,7 +172,7 @@ impl Gear {
         if starving {
             return false;
         }
-        let Some((actor, identifier, distance)) =
+        let Some((actor, identifier, distance, all_creepers)) =
             self.surface_hold_threat(
                 stream,
                 feet,
@@ -184,7 +197,9 @@ impl Gear {
             return now.saturating_sub(clear_since) < Duration::from_secs(30);
         };
         self.surface_clear_since = None;
-        let limit_seconds = if identifier.as_str() == "minecraft:creeper" { 60 } else { 240 };
+        // A short limit needs every current holder to be a creeper: a skeleton
+        // that outlasted 60 s must not be cut short by a creeper arriving.
+        let limit_seconds = if all_creepers { 60 } else { 240 };
         self.surface_hold_limit_seconds = limit_seconds;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
         if now.saturating_sub(since) >= Duration::from_secs(limit_seconds) {
