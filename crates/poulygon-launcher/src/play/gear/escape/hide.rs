@@ -2340,6 +2340,11 @@ impl Gear {
             } else if self.burrow_away.is_some()
                 && no_pickaxe
                 && ![(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                    let back = self.burrow_away.as_ref().and_then(|b| b.came_from).map(|old| {
+                        let dx = base[0] - old[0];
+                        let dz = base[2] - old[2];
+                        (-dx, -dz)
+                    });
                     self.usable_burrow_heading(
                         stream,
                         collisions,
