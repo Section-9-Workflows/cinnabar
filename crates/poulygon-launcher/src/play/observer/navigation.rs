@@ -639,7 +639,7 @@ pub struct Navigator {
     progress_best: f32,
     progress_at: Duration,
     progress_last_seen: Duration,
-    progress_candidate: Option<([f32; 3], Duration)>,
+    progress_candidate: Option<([f32; 3], Duration, Duration)>,
     wide_retry_at: Duration,
     stalled: bool,
     last_route_len: usize,
@@ -787,9 +787,27 @@ impl Navigator {
         if horizontal_goal <= STALL_GOAL_DISTANCE {
             return;
         }
+        let since_seen = now.saturating_sub(self.progress_last_seen);
         let same = self.progress_goal.is_some_and(|g| horizontal(g, goal) <= 8.);
-        let recent = now.saturating_sub(self.progress_last_seen) <= Duration::from_secs(300);
-        if !same || !recent {
+        if !same {
+            let since = match self.progress_candidate {
+                Some((c, since, seen))
+                    if horizontal(c, goal) <= 8.
+                        && now.saturating_sub(seen) <= Duration::from_secs(1) =>
+                {
+                    since
+                }
+                _ => now,
+            };
+            let replace = self.progress_goal.is_none()
+                || since_seen > Duration::from_secs(300)
+                || now.saturating_sub(since) >= Duration::from_secs(10);
+            if !replace {
+                self.progress_candidate = Some((goal, since, now));
+                return;
+            }
+        }
+        if !same || since_seen > Duration::from_secs(300) {
             self.progress_goal = Some(goal);
             self.progress_best = horizontal_goal;
             self.progress_at = now;
@@ -798,22 +816,11 @@ impl Navigator {
             self.stalled = false;
             return;
         }
-        self.progress_last_seen = now;
-        if !same {
-            let candidate = self
-                .progress_candidate
-                .filter(|(candidate, since)| horizontal(*candidate, goal) <= 8. && now - *since >= Duration::from_secs(10));
-            if candidate.is_some() {
-                self.progress_goal = Some(goal);
-                self.progress_best = horizontal_goal;
-                self.progress_at = now;
-                self.progress_candidate = None;
-                self.stalled = false;
-                return;
-            }
-            self.progress_candidate = Some((goal, now));
-            return;
+        // Time spent on something else does not count as time without progress.
+        if since_seen > Duration::from_secs(2) {
+            self.progress_at += since_seen;
         }
+        self.progress_last_seen = now;
         self.progress_candidate = None;
         if horizontal_goal + STALL_IMPROVEMENT < self.progress_best {
             self.progress_best = horizontal_goal;
@@ -1019,6 +1026,7 @@ impl Navigator {
         let mut finished = false;
         let mut reached_goal = false;
         let mut limit_hit = false;
+        let mut edge_found = false;
         // A slice bounds CPU work, not travel distance; later frames continue the same search.
         let slice = if search.wide { 96 } else { 24 };
         for _ in 0..slice {
@@ -1040,6 +1048,7 @@ impl Navigator {
                     || (point[2] - start[2]).abs() >= 47.)
             {
                 search.best = index;
+                edge_found = true;
                 finished = true;
                 break;
             }
@@ -1343,25 +1352,18 @@ impl Navigator {
                 });
                 if let Some(index) = chosen {
                     search.best = index;
-                } else {
+                    edge_found = true;
+                }
+            }
+            if search.wide && !reached_goal {
+                if !edge_found {
                     self.wide_retry_at = now + Duration::from_secs(30);
                 }
-                tracing::info!(
-                    start = ?start,
-                    goal = ?search.goal,
-                    expanded = search.expanded,
-                    edge_cells = edges.len(),
-                    chosen = ?search.nodes[search.best].point,
-                    elapsed_ms = search.started_at.elapsed().as_millis(),
-                    "Observer wide stalled search finished"
-                );
-            } else if search.wide && !reached_goal {
-                self.wide_retry_at = now + Duration::from_secs(30);
                 tracing::info!(
                     start = ?search.nodes[0].point,
                     goal = ?search.goal,
                     expanded = search.expanded,
-                    edge_cells = 0usize,
+                    edge_found,
                     chosen = ?search.nodes[search.best].point,
                     elapsed_ms = search.started_at.elapsed().as_millis(),
                     "Observer wide stalled search finished"
