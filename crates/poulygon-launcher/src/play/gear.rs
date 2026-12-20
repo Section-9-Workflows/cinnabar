@@ -47,6 +47,7 @@ pub struct Gear {
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
     pub eating: bool,
+    pub retreat_has_route: Option<bool>,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
     sightings: prey::Sightings,
@@ -768,14 +769,21 @@ impl Gear {
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);
+        let marked_walk = self.ledge_walk_while_escaping();
         let walk_interrupted = !alive
-            || escaping
+            || (escaping && !marked_walk)
             || self.dark
             || self.dusk_near
             || self.eating
             || self.waiting_in_cover()
             || self.in_closed_refuge;
         if walk_interrupted {
+            self.end_ledge_walk_for(feet, now);
+        } else if marked_walk
+            && self
+                .hurt_at
+                .is_some_and(|at| at > self.ledge_walk.as_ref().map_or(now, |w| w.since))
+        {
             self.end_ledge_walk_for(feet, now);
         } else {
             self.advance_ledge_walk(stream, collisions, feet, now);

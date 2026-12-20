@@ -789,10 +789,10 @@ impl Gear {
         }
         if now.saturating_sub(exit.since) >= Duration::from_secs(10) {
             let retries = exit.retries;
+            let marked = exit.while_escaping;
             self.ledge_exit = None;
             if retries == 0 {
                 let mut refusal = None;
-                let marked = self.ledge_exit.as_ref().is_some_and(|e| e.while_escaping);
                 self.commit_ledge_exit(stream, collisions, feet, now, 1, &mut refusal, marked);
             } else {
                 self.ledge_exit_exhausted = Some(feet[1]);
