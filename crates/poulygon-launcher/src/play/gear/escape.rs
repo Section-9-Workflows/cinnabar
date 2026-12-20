@@ -948,7 +948,7 @@ impl Gear {
                         .iter()
                         .filter(|(level, _, _, _)| *level == 0)
                         .map(|(_, x, z, reason)| {
-                            ([base[0] + x, base[1], base[2] + z], *reason)
+                            ([base[0] + x, base[1], base[2] + z], reason.clone())
                         })
                         .collect();
                 }

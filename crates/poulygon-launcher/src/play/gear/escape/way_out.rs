@@ -274,7 +274,7 @@ impl Gear {
         player: &mut PlayerState,
         base: [i32; 3],
         now: Duration,
-    ) -> Option<&'static str> {
+    ) -> Option<String> {
         let dimension = stream.current_dimension();
         let shell = self.refuge_shell(dimension);
         let own_cells = self.own_structure_cells(dimension);
