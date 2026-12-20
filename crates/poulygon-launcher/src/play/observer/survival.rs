@@ -646,13 +646,30 @@ impl Survival {
                 .max_by(f32::total_cmp)
                 .unwrap_or(0.)
                 < 3.0;
-        let can_engage = (armed || unarmed_shove || nowhere_to_go)
+        // A witch that has us at potion range punishes every step away with
+        // another lingering potion. Inside four blocks, armed and not
+        // outnumbered, closing and finishing it beats walking away at any
+        // health; retreating only buys the witch free throws.
+        let witch_close = armed
+            && matches!(
+                &actor.kind,
+                protocol::ActorKind::Entity { identifier }
+                    if identifier.as_ref() == "minecraft:witch"
+            )
+            && !outnumbered
+            && !creeper_close
+            && close_count <= 1
+            && (actor.position[1] - feet[1]).abs() <= 1.5
+            && distance <= if engage_latched { 5. } else { 4. };
+        let can_engage = (armed || unarmed_shove || nowhere_to_go || witch_close)
             && (!outnumbered || is_player_attacker)
-            && (!remembered_only || nowhere_to_go)
+            && (!remembered_only || nowhere_to_go || witch_close)
             && !creeper
             && !creeper_close
             && close_count <= 2
-            && if unarmed_shove {
+            && if witch_close {
+                true
+            } else if unarmed_shove {
                 true
             } else if is_player_attacker {
                 hp >= 8. && distance < if engage_latched { 12. } else { 10. }

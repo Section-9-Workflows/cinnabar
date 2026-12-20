@@ -181,9 +181,52 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         starving: bool,
+        player: &PlayerState,
     ) -> bool {
         if starving {
             return false;
+        }
+        // A burrow that ended with the mob still close must not trade a
+        // safe shaft for the same mob standing six blocks away at a third
+        // health. Keep the cover sealed unless armed and nearly whole, and
+        // only while the threat is actually still near. Dusk owns its own
+        // path and is never held here.
+        if self.burrow_camped && !self.dusk_near && !self.dark {
+            let hp = self.health_fraction.unwrap_or(1.);
+            let close_threat = stream
+                .authority()
+                .remote_actors()
+                .filter(|a| crate::play::observer::hostile(a))
+                .filter(|a| {
+                    !matches!(
+                        &a.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref() == "minecraft:creeper"
+                    )
+                })
+                .map(|a| {
+                    (
+                        a.runtime_id,
+                        (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]),
+                    )
+                })
+                .filter(|(_, d)| *d <= 8.)
+                .min_by(|(_, a), (_, b)| a.total_cmp(b));
+            match close_threat {
+                Some((actor, distance)) if distance <= 6. => {
+                    if !(count(player, sword) > 0 && hp >= 0.8) {
+                        if !self.burrow_camped_sent {
+                            self.events.push(serde_json::json!({
+                                "kind": "burrow_away_camped", "mob": actor,
+                                "distance": distance, "health": hp, "position": feet,
+                            }));
+                            self.burrow_camped_sent = true;
+                        }
+                        return true;
+                    }
+                }
+                _ => self.burrow_camped = false,
+            }
         }
         let Some((actor, identifier, distance, all_creepers)) =
             self.surface_hold_threat(
@@ -228,6 +271,39 @@ impl Gear {
             self.hide_surface_hold_sent = true;
         }
         true
+    }
+
+    /// Emit one `hide_hold_reason` when the set of daylight reasons holding a
+    /// sealed player in changes, at most once every ten seconds. Night holds
+    /// are ordinary cover and are not reported.
+    fn note_hide_hold_reason(
+        &mut self,
+        reasons: &[String],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.dark || self.hide.is_none() || reasons.is_empty() {
+            return;
+        }
+        let mut reasons = reasons.to_vec();
+        reasons.sort();
+        reasons.dedup();
+        let key = reasons.join(",");
+        let changed = self
+            .hide_hold_reason_last
+            .as_ref()
+            .is_none_or(|(last, _)| *last != key);
+        let due = self
+            .hide_hold_reason_last
+            .as_ref()
+            .is_none_or(|(_, at)| now.saturating_sub(*at) >= Duration::from_secs(10));
+        if !changed || !due {
+            return;
+        }
+        self.hide_hold_reason_last = Some((key.clone(), now));
+        self.events.push(serde_json::json!({
+            "kind": "hide_hold_reason", "reasons": reasons, "position": feet,
+        }));
     }
 
     /// Whether cutting a heading leaves the new cell covered overhead and
@@ -488,6 +564,13 @@ impl Gear {
             "position": feet, "mob": away.mob, "distance": distance,
         }));
         self.burrow_clear_since = None;
+        // A tunnel stopped by its cell/time budget with a mob still close
+        // must not open the cover into a potion or a sword at low health.
+        // Dusk and a confirmed clear are ordinary endings, not a camp.
+        if !matches!(reason, "clear" | "dusk" | "goal") {
+            self.burrow_camped = true;
+            self.burrow_camped_sent = false;
+        }
     }
 
     fn clear_burrow_away(&mut self) {
@@ -553,6 +636,9 @@ impl Gear {
         self.hide_surface_bound_expired = false;
         self.surface_hold_limit_seconds = 240;
         self.surface_clear_since = None;
+        self.burrow_camped = false;
+        self.burrow_camped_sent = false;
+        self.hide_hold_reason_last = None;
     }
 
     /// Whether the bot should sit still behind its own shaft plug this tick.
@@ -1087,6 +1173,10 @@ impl Gear {
         // without treating the new cut as an opening to plug.
         if self.seal_shaft(stream, collisions, player, feet, vacated, now, burrow_digging) {
             self.dig_refusal = Some("returned_early");
+            self.note_hide_hold_reason(
+                &["returned_before_quiet_ready=seal_shaft".to_owned()],
+                feet, now,
+            );
             return true;
         }
         // Hurt and still able to regenerate (hunger near full): stay
@@ -1094,15 +1184,17 @@ impl Gear {
         // health into whatever waited at the shaft mouth. The quiet
         // timer only proves the swarm lost sight, not that it left.
         // Regen-capable hurt holds until healed; critical hurt that
-        // cannot regenerate (hunger too low) holds only three quiet
-        // minutes for the swarm to wander off, then must break for
-        // food or wood rather than wait in the shaft forever.
+        // cannot regenerate (hunger too low) holds only three minutes
+        // from the start of this hide, then must break for food or wood.
+        // The threat stamp refreshes on every called threat, so using it
+        // here pinned a hurt player underground for a whole day.
+        let hide_started = self.hide.map_or(now, |(started, _, _)| started);
         let mut healing_hold =
             self.health_recovery
                 && (player.facts.hunger().is_some_and(|h| {
                     u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
                 }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
-                    && now.saturating_sub(self.hide_threat_at) < Duration::from_secs(180)));
+                    && now.saturating_sub(hide_started) < Duration::from_secs(180)));
         // In sealed cover, keep waiting while food that nourish would eat is
         // still carried and health or hunger can improve. A food that cannot
         // actually be used must not hold the player underground: after three
@@ -1164,8 +1256,38 @@ impl Gear {
             // Coming up at first light met the night's mobs at the top.
             && (!self.after_dawn || starving)
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
+        let mut hold_reasons: Vec<String> = Vec::new();
+        if threatened {
+            hold_reasons.push("threatened".into());
+        }
+        if healing_hold {
+            hold_reasons.push("healing_hold".into());
+        }
+        if cover_food_hold {
+            hold_reasons.push("cover_food_hold".into());
+        }
+        if self.after_dawn {
+            hold_reasons.push("after_dawn".into());
+        }
+        if self.dusk_near {
+            hold_reasons.push("dusk_near".into());
+        }
+        hold_reasons.push(format!(
+            "hide_threat_ago={}",
+            now.saturating_sub(self.hide_threat_at).as_secs()
+        ));
+        if starving {
+            hold_reasons.push("starving".into());
+        }
+        if burrowing {
+            hold_reasons.push("burrowing".into());
+        }
+        if self.burrow_camped {
+            hold_reasons.push("burrow_camped".into());
+        }
+        self.note_hide_hold_reason(&hold_reasons, feet, now);
         if quiet_ready {
-            let holds = self.holds_for_surface(stream, feet, now, starving);
+            let holds = self.holds_for_surface(stream, feet, now, starving, player);
             if !holds
                 && self.hide_surface_bound_expired
                 && self.start_burrow_away(stream, collisions, player, feet, now)
@@ -1343,6 +1465,8 @@ impl Gear {
             self.reset_surface_hold();
             self.clear_burrow_away();
             self.burrow_away_used = false;
+            self.burrow_camped = false;
+            self.burrow_camped_sent = false;
             self.surface_hold_limit_seconds = 240;
             self.surface_clear_since = None;
             self.hide_bend_steps = 0;
@@ -2142,9 +2266,9 @@ impl Gear {
             // timer cannot tell a mob camped above from one that left.
             let safe_to_surface = !threatened
                 && !stay_under
-                && !healing_hold
+                    && !healing_hold
                 && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
-                && !self.holds_for_surface(stream, feet, now, starving);
+                && !self.holds_for_surface(stream, feet, now, starving, player);
             // Surfacing beside the burrow target ends the dig: normal
             // gathering and recovery take over at the wood area. Only
             // surface when quiet; a visible swarm keeps the cover on.

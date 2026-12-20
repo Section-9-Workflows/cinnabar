@@ -185,7 +185,13 @@ pub struct Gear {
     /// used in this hide (the latter survives the tunnel ending).
     burrow_away: Option<escape::BurrowAway>,
     burrow_away_used: bool,
+    /// A tunnel that ended while a threat was still near must not hand the
+    /// player back to it at low health; keep the cover sealed instead.
+    burrow_camped: bool,
+    burrow_camped_sent: bool,
     burrow_clear_since: Option<Duration>,
+    /// One event per changed daylight hold-reason set, at most every 10 s.
+    hide_hold_reason_last: Option<(String, Duration)>,
     /// Seconds allowed for the current surface hold: 60 for a creeper, 240 otherwise.
     surface_hold_limit_seconds: u64,
     /// When the surface last became clear of a tracked threat, so a quiet
