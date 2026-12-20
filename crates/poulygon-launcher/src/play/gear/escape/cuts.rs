@@ -88,6 +88,7 @@ pub(super) fn natural_surroundings_exempt(
                 exempt.contains(&cell)
                     || terrain::identifier(stream, collisions, cell).is_some_and(|id| {
                         clearable(id)
+                            || soft_clearable(id)
                             || tree_support(id)
                             || matches!(
                                 id,
@@ -102,6 +103,110 @@ pub(super) fn natural_surroundings_exempt(
             })
         })
     })
+}
+
+/// A cell whose block the natural-surroundings rule does not recognise.
+fn unrecognised_cell(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Option<(String, [i32; 3])> {
+    (-1..=1).flat_map(|x| {
+        (-1..=1).flat_map(move |z| {
+            (-1..=1).map(move |y| [target[0] + x, target[1] + y, target[2] + z])
+        })
+    })
+    .find_map(|cell| {
+        if exempt.contains(&cell) {
+            return None;
+        }
+        let id = terrain::identifier(stream, collisions, cell)?;
+        let ok = clearable(id)
+            || soft_clearable(id)
+            || tree_support(id)
+            || matches!(
+                id,
+                "minecraft:air"
+                    | "minecraft:water"
+                    | "minecraft:flowing_water"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+            );
+        (!ok).then(|| (id.to_owned(), cell))
+    })
+}
+
+/// The first reason a proposed cut is refused, in the order the checks run.
+pub(super) fn cut_blocker(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    world: &impl CollisionWorld,
+    target: [i32; 3],
+    shell: &[[i32; 3]],
+    exempt: &[[i32; 3]],
+) -> Option<CutBlock> {
+    if shell.binary_search(&target).is_ok() {
+        return Some(CutBlock::Shell);
+    }
+    if !dry_cut(world, target) {
+        return Some(CutBlock::Fluid);
+    }
+    if terrain::threatens_structure(stream, collisions, target, exempt) {
+        return Some(CutBlock::Structure);
+    }
+    unrecognised_cell(stream, collisions, target, exempt)
+        .map(|(id, cell)| CutBlock::Unknown(id, cell))
+}
+
+/// A block that can fall into the player's own column if the cell below it
+/// is opened. Gravel and sand are never cut from above a low-health player.
+pub(super) fn falling_above(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cut: [i32; 3],
+    feet: [f32; 3],
+) -> bool {
+    let column = feet.map(|v| v.floor() as i32);
+    cut[0] == column[0]
+        && cut[2] == column[2]
+        && matches!(
+            terrain::identifier(stream, collisions, [cut[0], cut[1] + 1, cut[2]]),
+            Some("minecraft:gravel" | "minecraft:sand" | "minecraft:red_sand")
+        )
+}
+
+/// Whether a block above this cell can fall into the opened space.
+pub(super) fn fall_above(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cut: [i32; 3],
+) -> bool {
+    matches!(
+        terrain::identifier(stream, collisions, [cut[0], cut[1] + 1, cut[2]]),
+        Some("minecraft:gravel" | "minecraft:sand" | "minecraft:red_sand")
+    )
+}
+
+/// Why a proposed cut is not allowed, split so a stuck player can tell a
+/// protected build from a block the cut rules do not recognise.
+pub(super) enum CutBlock {
+    Shell,
+    Fluid,
+    Structure,
+    Unknown(String, [i32; 3]),
+}
+
+impl CutBlock {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Shell => "refuge shell".to_owned(),
+            Self::Fluid => "fluid".to_owned(),
+            Self::Structure => "structure".to_owned(),
+            Self::Unknown(id, cell) => format!("unrecognised block {id} at {cell:?}"),
+        }
+    }
 }
 
 /// Reuse excavation's fluid and structure checks for resource gathering.

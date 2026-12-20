@@ -15,7 +15,10 @@ pub(super) use way_out::Trail;
 use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
-use cuts::{clearable, dry_cut, natural_surroundings_exempt, soft_clearable, tree_support};
+use cuts::{
+    clearable, cut_blocker, dry_cut, falling_above, natural_surroundings_exempt, soft_clearable,
+    tree_support,
+};
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use sim::CollisionWorld;
@@ -132,7 +135,7 @@ struct Escape {
     staircasing: bool,
     stair_dir: Option<(i32, i32)>,
     level_run: u8,
-    level_rejections: Vec<([i32; 3], &'static str)>,
+    level_rejections: Vec<([i32; 3], String)>,
     best_y: f32,
     climbed_at: Duration,
 }
@@ -808,7 +811,7 @@ impl Gear {
                 };
                 score(ar, ax, az).total_cmp(&score(br, bx, bz))
             });
-            let mut rejections: Vec<(i32, i32, i32, &'static str)> = Vec::new();
+            let mut rejections: Vec<(i32, i32, i32, String)> = Vec::new();
             let mut clear_level_fallback: Option<[i32; 3]> = None;
             // On a ledge the level and uphill steps all lack a supporting
             // block; a checked downward step is then the only way off.
@@ -837,7 +840,7 @@ impl Gear {
                     && (!flat_supported || (feet[1] >= 60.0 && (stalled || circling)))
                     && rise < -1;
                 if !ledge_descent && (digs_deeper || not_closer) {
-                    rejections.push((rise, x, z, "not closer or would dig deeper"));
+                    rejections.push((rise, x, z, "not closer or would dig deeper".to_owned()));
                     continue;
                 }
                 // Store the supporting block; the landing is always one block above it.
@@ -853,7 +856,7 @@ impl Gear {
                         .as_ref()
                         .is_some_and(|site| site.near_shell(step) && site.local_coords(step).0 >= 0)
                 {
-                    rejections.push((rise, x, z, "near refuge shell"));
+                    rejections.push((rise, x, z, "near refuge shell".to_owned()));
                     continue;
                 }
                 if recovery
@@ -861,11 +864,11 @@ impl Gear {
                     .iter()
                     .any(|(failed, _)| *failed == step)
                 {
-                    rejections.push((rise, x, z, "previously failed"));
+                    rejections.push((rise, x, z, "previously failed".to_owned()));
                     continue;
                 }
                 if !terrain::identifier(stream, collisions, step).is_some_and(support) {
-                    rejections.push((rise, x, z, "no supported block"));
+                    rejections.push((rise, x, z, "no supported block".to_owned()));
                     continue;
                 }
                 let top = if rise < -1 { base[1] + 1 } else { step[1] + 2 };
@@ -876,7 +879,7 @@ impl Gear {
                     .iter()
                     .all(|id| id.is_some_and(|id| diggable(id) || id == "minecraft:air"))
                 {
-                    rejections.push((rise, x, z, "passage not clearable"));
+                    rejections.push((rise, x, z, "passage not clearable".to_owned()));
                     continue;
                 }
                 if rise == -1 && !passage.iter().any(|id| id.is_some_and(diggable)) {
@@ -894,20 +897,30 @@ impl Gear {
                     {
                         clear_level_fallback = Some(step);
                     }
-                    rejections.push((rise, x, z, "level step has no diggable block"));
+                    rejections.push((rise, x, z, "level step has no diggable block".to_owned()));
                     continue;
                 }
                 // Nearby water does not block every exit; check what each cut would expose.
                 let cuts = (step[1] + 1..=top)
                     .map(|y| [step[0], y, step[2]])
                     .chain((rise == 0).then_some([base[0], base[1] + 2, base[2]]));
-                if !cuts
-                    .filter(|p| {
-                        terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
-                    })
-                    .all(|p| !in_shell(p) && dry_cut(&world, p) && surroundings_ok(p))
-                {
-                    rejections.push((rise, x, z, "cut borders fluid or protected terrain"));
+                let mut blocked = None;
+                for p in cuts.filter(|p| {
+                    terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
+                }) {
+                    if let Some(reason) = cut_blocker(
+                        stream, collisions, &world, p, &shell, &own_cells,
+                    ) {
+                        blocked = Some(reason.label());
+                        break;
+                    }
+                    if falling_above(stream, collisions, p, feet) {
+                        blocked = Some("falling block above the player".to_owned());
+                        break;
+                    }
+                }
+                if let Some(reason) = blocked {
+                    rejections.push((rise, x, z, reason));
                     continue;
                 }
                 if !(step[1]..=base[1] + 1).all(|y| {
@@ -920,14 +933,14 @@ impl Gear {
                             })
                         })
                 }) {
-                    rejections.push((rise, x, z, "support has fluid"));
+                    rejections.push((rise, x, z, "support has fluid".to_owned()));
                     continue;
                 }
                 if rise == 0
                     && !terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
                         .is_some_and(|id| diggable(id) || id == "minecraft:air")
                 {
-                    rejections.push((rise, x, z, "uphill headroom not clearable"));
+                    rejections.push((rise, x, z, "uphill headroom not clearable".to_owned()));
                     continue;
                 }
                 if rise == -1 {
@@ -1077,12 +1090,21 @@ impl Gear {
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            if in_shell(target) || !dry_cut(&world, target) || !surroundings_ok(target) {
+            let blocker = cut_blocker(
+                stream, collisions, &world, target, &shell, &own_cells,
+            )
+            .map(|reason| reason.label())
+            .or_else(|| {
+                falling_above(stream, collisions, target, feet)
+                    .then(|| "falling block above the player".to_owned())
+            });
+            if let Some(reason) = blocker {
                 recovery
                     .failed_steps
                     .push((step, now + Duration::from_secs(120)));
                 recovery.step = None;
-                self.note("Escape cut borders fluid or protected terrain; choosing another route");
+                tracing::info!(%reason, "Escape cut refused; choosing another route");
+                self.note("Escape cut refused; choosing another route");
                 return true;
             }
             select_tool(

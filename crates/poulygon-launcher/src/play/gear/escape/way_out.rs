@@ -1,6 +1,6 @@
 //! Leaving a dig-in by the way the player came in.
 use super::super::{Gear, close, select_tool, strategy::Objective, terrain};
-use super::cuts::{clearable, natural_surroundings_exempt, soft_clearable};
+use super::cuts::{clearable, cut_blocker, fall_above, falling_above, soft_clearable};
 use super::hide::beside_fluid;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -15,12 +15,21 @@ const OUTSIDE: u8 = 10;
 /// Longest time on one step. A cobblestone plug takes about ten seconds by hand.
 const STEP_LIMIT: Duration = Duration::from_secs(15);
 
+/// Waiting out a hostile at the way out before replanning the same trail.
+struct WayOutWait {
+    cell: [i32; 3],
+    steps: Vec<[i32; 3]>,
+    since: Duration,
+    next_plan: Duration,
+}
+
 #[derive(Default)]
 pub(in super::super) struct Trail {
     /// Cells walked through, oldest first, without loops.
     cells: Vec<[i32; 3]>,
     was_hidden: bool,
     pub(in super::super) out: Option<WayOut>,
+    wait: Option<WayOutWait>,
 }
 
 pub(in super::super) struct WayOut {
@@ -30,6 +39,10 @@ pub(in super::super) struct WayOut {
     /// One committed step away from a mob found at the way out, instead of
     /// opening several sides of the same cell on successive attempts.
     detour: Option<[i32; 3]>,
+    /// Falling blocks that refilled a cut, with when and how often. Two
+    /// refills in a minute bound a sand or gravel loop without stalling a
+    /// genuine exit.
+    refills: Vec<([i32; 3], Duration, u8)>,
     /// Lowest number of shut cells seen for the current step and its
     /// headroom, used to credit a block that really opened.
     lowest_shut: Option<(Vec<[i32; 3]>, usize)>,
@@ -143,6 +156,47 @@ impl Gear {
         let hidden = self.hide.is_some();
         let left = self.trail.was_hidden && !hidden;
         self.trail.was_hidden = hidden;
+        let attacked = self
+            .hurt_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
+        if let Some(wait) = self.trail.wait.take() {
+            let moved = wait.cell != base;
+            let timed_out = now.saturating_sub(wait.since) >= Duration::from_secs(240);
+            if moved || attacked || timed_out {
+                self.trail.out = None;
+            } else {
+                let hostile = stream.authority().remote_actors().any(|a| {
+                    crate::play::observer::hostile(a)
+                        && wait.steps.iter().any(|c| {
+                            (a.position[0] - c[0] as f32 - 0.5)
+                                .hypot(a.position[2] - c[2] as f32 - 0.5)
+                                < 4.
+                                && (a.position[1] - c[1] as f32).abs() < 3.
+                        })
+                });
+                if !hostile && now >= wait.next_plan {
+                    let planned = self.way_out(stream, base, now);
+                    if planned.is_some() {
+                        self.trail.out = planned;
+                    } else {
+                        self.trail.wait = Some(WayOutWait {
+                            cell: wait.cell,
+                            steps: wait.steps,
+                            since: wait.since,
+                            next_plan: now + Duration::from_secs(20),
+                        });
+                    }
+                } else {
+                    self.trail.wait = Some(wait);
+                }
+                if self.trail.wait.is_some() {
+                    self.goal = None;
+                    self.pursue(Objective::Escape, LEAVING);
+                    self.note(LEAVING);
+                    return true;
+                }
+            }
+        }
         if left && !self.burrow_away_used {
             self.trail.out = self.way_out(stream, base, now);
         }
@@ -152,16 +206,30 @@ impl Gear {
             return false;
         }
         let failure = if blocked {
-            Some("threat")
+            Some("threat".to_owned())
         } else {
             self.step_out(stream, collisions, player, base, now)
         };
         if let Some(reason) = failure {
+            if reason == "mob_at_the_way_out" || reason == "threat" {
+                let steps = self
+                    .trail
+                    .out
+                    .as_ref()
+                    .map(|out| out.steps.clone())
+                    .unwrap_or_default();
+                self.trail.wait = Some(WayOutWait {
+                    cell: base,
+                    steps,
+                    since: now,
+                    next_plan: now + Duration::from_secs(20),
+                });
+            }
             self.trail.out = None;
             self.events.push(serde_json::json!({
                 "kind": "way_out_ended", "reason": reason, "position": feet,
             }));
-            return false;
+            return self.trail.wait.is_some();
         }
         self.pursue(Objective::Escape, LEAVING);
         self.note(LEAVING);
@@ -193,6 +261,7 @@ impl Gear {
             steps,
             since: now,
             detour: None,
+            refills: Vec::new(),
             lowest_shut: None,
         })
     }
@@ -206,7 +275,14 @@ impl Gear {
         base: [i32; 3],
         now: Duration,
     ) -> Option<&'static str> {
-        let shell = self.refuge_shell(stream.current_dimension());
+        let dimension = stream.current_dimension();
+        let shell = self.refuge_shell(dimension);
+        let own_cells = self.own_structure_cells(dimension);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            dimension,
+        );
         let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
         let existing = self.trail.out.as_ref()?;
         let mob = stream.authority().remote_actors().find(|a| {
@@ -249,11 +325,11 @@ impl Gear {
                 "position": feet, "step": cell,
             }));
         } else if mob.is_some() && out.detour.is_none() {
-            return Some("mob_at_the_way_out");
+            return Some("mob_at_the_way_out".to_owned());
         }
         let detour = out.detour;
         let Some(next) = detour.or_else(|| out.steps.last().copied()) else {
-            return Some("outside");
+            return Some("outside".to_owned());
         };
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let open = |p: [i32; 3]| {
@@ -288,15 +364,35 @@ impl Gear {
             }
             _ => out.lowest_shut = Some((cells.clone(), shut_count)),
         }
+        for cell in &shut_cells {
+            if !fall_above(stream, collisions, *cell) {
+                continue;
+            }
+            let found = out.refills.iter().position(|(c, _, _)| c == cell);
+            let index = found.unwrap_or_else(|| {
+                out.refills.push((*cell, now, 0));
+                out.refills.len() - 1
+            });
+            let (_, at, count) = &mut out.refills[index];
+            if now.saturating_sub(*at) >= Duration::from_secs(60) {
+                *at = now;
+                *count = 0;
+            }
+            *count += 1;
+            out.since = now;
+            if *count > 2 {
+                return Some("falling refills".to_owned());
+            }
+        }
         if now.saturating_sub(out.since) > STEP_LIMIT {
-            return Some("no_progress");
+            return Some("no_progress".to_owned());
         }
         if detour.is_none()
             && ((next[0] - base[0]).abs() > 1
                 || (next[2] - base[2]).abs() > 1
                 || next[1] > base[1] + 1)
         {
-            return Some("off_the_way");
+            return Some("off_the_way".to_owned());
         }
         let shut = shut_cells.into_iter().next();
         if let Some(cell) = shut {
@@ -321,17 +417,27 @@ impl Gear {
             );
             plugs.sort_unstable();
             plugs.dedup();
-            let legal = (plugs.contains(&cell)
-                || id(cell).is_some_and(|id| clearable(id) || soft_clearable(id)))
-                && shell.binary_search(&cell).is_err()
-                && !beside_fluid(stream, collisions, cell, true)
-                && natural_surroundings_exempt(stream, collisions, cell, &plugs);
+            let legal = plugs.contains(&cell)
+                || id(cell).is_some_and(|id| clearable(id) || soft_clearable(id));
             if !legal {
-                return Some(if beside_fluid(stream, collisions, cell, true) {
-                    "flooded"
+                let id = id(cell).unwrap_or("unknown");
+                let reason = if super::super::terrain::is_constructed(id) {
+                    format!("structure {id} at {cell:?}")
                 } else {
-                    "closed"
-                });
+                    format!("unrecognised block {id} at {cell:?}")
+                };
+                return Some(reason);
+            }
+            let blocker = cut_blocker(
+                stream, collisions, &world, cell, &shell, &plugs,
+            )
+            .map(|reason| reason.label())
+            .or_else(|| {
+                falling_above(stream, collisions, cell, feet)
+                    .then(|| "falling block above the player".to_owned())
+            });
+            if let Some(reason) = blocker {
+                return Some(reason);
             }
         }
         close(player);
