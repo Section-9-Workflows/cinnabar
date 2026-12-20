@@ -187,7 +187,7 @@ pub struct Gear {
     /// daylight bound measures cumulative holding across the whole hide.
     hide_surface_hold_at: Option<Duration>,
     hide_surface_hold_sent: bool,
-    surface_ignored_sent: bool,
+    surface_ignored_sent: std::cell::Cell<bool>,
     /// One daylight anchor per hide, shared by the surface hold and way-out
     /// wait so their 240 s budget cannot be spent twice.
     hide_daylight_anchor: Option<Duration>,

@@ -212,7 +212,7 @@ impl Gear {
     /// open air rather than a cave. Spiders are neutral in daylight and are
     /// skipped there, matching the survival observer's exception.
     fn surface_hold_threat(
-        &mut self,
+        &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
@@ -289,8 +289,8 @@ impl Gear {
                         a,
                         feet,
                     );
-                if enclosed && !self.surface_ignored_sent {
-                    self.surface_ignored_sent = true;
+                if enclosed && !self.surface_ignored_sent.get() {
+                    self.surface_ignored_sent.set(true);
                     self.events.push(serde_json::json!({
                         "kind": "way_out_hostile_ignored", "mob": a.runtime_id,
                         "position": a.position,
@@ -892,7 +892,7 @@ impl Gear {
     fn reset_surface_hold(&mut self) {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
-        self.surface_ignored_sent = false;
+        self.surface_ignored_sent.set(false);
         self.hide_daylight_anchor = None;
         self.hide_surface_bound_expired = false;
         self.surface_hold_limit_seconds = 240;
