@@ -788,7 +788,7 @@ impl Gear {
                             0.
                         };
                         let straight = if escape.stair_dir == Some((x, z))
-                            && (rise != 0 || escape.level_run < 4)
+                            && (rise != -1 || escape.level_run < 4)
                         {
                             -8.
                         } else {
@@ -930,6 +930,15 @@ impl Gear {
                     rejections.push((rise, x, z, "uphill headroom not clearable"));
                     continue;
                 }
+                if rise == -1 {
+                    escape.level_rejections = rejections
+                        .iter()
+                        .filter(|(level, _, _, _)| *level == 0)
+                        .map(|(_, x, z, reason)| {
+                            ([base[0] + x, base[1], base[2] + z], *reason)
+                        })
+                        .collect();
+                }
                 recovery.step = Some((step, now + Duration::from_secs(45), base));
                 recovery.moved_at = now;
                 escape.progress_at = now;
@@ -978,13 +987,6 @@ impl Gear {
                                 })
                                 .collect::<Vec<_>>(),
                         )
-                    })
-                    .collect();
-                escape.level_rejections = rejections
-                    .iter()
-                    .filter(|(rise, _, _, _)| *rise == 0)
-                    .map(|(_, x, z, reason)| {
-                        ([base[0] + x, base[1], base[2] + z], *reason)
                     })
                     .collect();
                 let reason = format!("{base:?} {states:?} {rejections:?}");
