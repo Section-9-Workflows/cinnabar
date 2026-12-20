@@ -203,8 +203,22 @@ impl Gear {
             self.cover_resume_state = 1;
             self.cover_resume_at = Some(now);
         }
+        self.resume_sealed_cover_now(stream, collisions, player, feet, now, "login")
+    }
+
+    /// Resume a sealed cover now, without the once-per-login state gate.
+    /// Dusk needs this because a login attempt earlier in the session has
+    /// already consumed that state.
+    pub(in super::super) fn resume_sealed_cover_now(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        reason: &str,
+    ) -> bool {
         if self.hide.is_some() {
-            self.cover_resume_state = 2;
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
@@ -271,10 +285,10 @@ impl Gear {
         self.goal = None;
         self.mine = None;
         self.use_block = None;
-        self.pursue(Objective::Escape, "Resuming sealed cover after login");
-        self.note("Resuming sealed cover after login");
+        self.pursue(Objective::Escape, "Resuming sealed cover");
+        self.note("Resuming sealed cover");
         self.events.push(serde_json::json!({
-            "kind": "hide_resumed", "position": feet,
+            "kind": "hide_resumed", "reason": reason, "position": feet,
         }));
         true
     }

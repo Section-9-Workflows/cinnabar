@@ -192,6 +192,9 @@ pub struct Gear {
     /// wait so their 240 s budget cannot be spent twice.
     hide_daylight_anchor: Option<Duration>,
     pub(in crate::play) seconds_until_dusk: Option<f32>,
+    /// Point away from the mob when the way-out budget is spent; used as the
+    /// dig fallback's work goal until the player leaves the cell or re-hides.
+    fallback_away: Option<[f32; 3]>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -1031,17 +1034,18 @@ impl Gear {
             return;
         }
         self.dark = prefer_refuge;
-        if (self.dusk_near || self.dark) && self.hide.is_none() {
+        if (self.dusk_near || self.dark)
+            && self.hide.is_none()
+            && !self.in_closed_refuge
+            && !self.in_own_refuge(stream, collisions, feet)
+        {
             let cell = feet.map(|v| v.floor() as i32);
             let closed_cell = Self::sides_closed(stream, collisions, cell)
                 && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
                     .is_some_and(|id| id != "minecraft:air");
             if closed_cell
-                && self.resume_sealed_cover(stream, collisions, player, feet, now)
+                && self.resume_sealed_cover_now(stream, collisions, player, feet, now, "dusk")
             {
-                self.events.push(serde_json::json!({
-                    "kind": "hide_resumed", "reason": "dusk", "position": feet,
-                }));
                 return;
             }
         }
@@ -1195,6 +1199,7 @@ impl Gear {
             && !self.in_own_refuge(stream, collisions, feet)
             && closed_cell
             && (route_blocked || self.retreat_has_route == Some(false))
+            && self.seconds_until_dusk.is_none_or(|s| s >= 60.)
             && self.recover_ground(
                 stream,
                 collisions,
@@ -1205,7 +1210,7 @@ impl Gear {
                 false,
                 None,
                 None,
-                None,
+                self.fallback_away,
             )
         {
             return;

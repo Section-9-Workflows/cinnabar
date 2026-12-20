@@ -219,8 +219,15 @@ impl Gear {
         feet: [f32; 3],
         dark: bool,
         hp: f32,
+        trail_cells: &[[i32; 3]],
     ) -> Option<(u64, String, f32, bool)> {
         const SURFACE_REACH: f32 = 16.;
+        let base = feet.map(|v| v.floor() as i32);
+        let view_cells: Vec<[i32; 3]> = trail_cells
+            .iter()
+            .copied()
+            .chain([base, [base[0], base[1] + 1, base[2]]])
+            .collect();
         // Present limits: a surface threat is within 16 horizontally and
         // from 2 below to 16 above the player; a close one within 8/8 needs
         // no sky light. A wounded player also counts a ranged mob at 24.
@@ -255,6 +262,37 @@ impl Gear {
                     return false;
                 }
                 let horizontal = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                let light = stream
+                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]]);
+                let creeper = matches!(
+                    &a.kind,
+                    protocol::ActorKind::Entity { identifier }
+                        if identifier.as_ref() == "minecraft:creeper"
+                );
+                // Test enclosure first: a rock-bound mob cannot hold the
+                // player even when it is close or the player is wounded.
+                // Unknown light or terrain remains a threat.
+                let enclosed = !creeper
+                    && light.is_some_and(|(_, sky)| sky == 0)
+                    && !super::way_out::actor_sees_cells(
+                        stream, collisions, a, &view_cells,
+                    );
+                if enclosed && !self.surface_ignored_sent.get() {
+                    self.surface_ignored_sent.set(true);
+                    self.events.push(serde_json::json!({
+                        "kind": "way_out_hostile_ignored", "mob": a.runtime_id,
+                        "identifier": match &a.kind {
+                            protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+                            _ => String::new(),
+                        },
+                        "position": a.position,
+                        "distance": horizontal,
+                        "line_clear": false,
+                    }));
+                }
+                if enclosed {
+                    return false;
+                }
                 // A close hostile is a threat whatever the light at its
                 // position: shade, leaves or a hollow do not make it leave.
                 if horizontal <= 8.
@@ -275,31 +313,7 @@ impl Gear {
                 {
                     return true;
                 }
-                let light = stream
-                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]]);
-                let creeper = matches!(
-                    &a.kind,
-                    protocol::ActorKind::Entity { identifier }
-                        if identifier.as_ref() == "minecraft:creeper"
-                );
-                let enclosed = !creeper
-                    && light.is_some_and(|(_, sky)| sky < 12)
-                    && !super::way_out::actor_sees_player(
-                        stream,
-                        collisions,
-                        a,
-                        feet,
-                    );
-                if enclosed && !self.surface_ignored_sent.get() {
-                    self.surface_ignored_sent.set(true);
-                    self.events.push(serde_json::json!({
-                        "kind": "way_out_hostile_ignored", "mob": a.runtime_id,
-                        "position": a.position,
-                        "distance": horizontal,
-                        "line_clear": false,
-                    }));
-                }
-                !enclosed && light.is_none_or(|(_, sky)| sky >= 12)
+                light.is_none_or(|(_, sky)| sky >= 12)
             })
             .map(|a| {
                 let distance = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
@@ -482,7 +496,7 @@ impl Gear {
                 collisions,
                 feet,
                 self.dark,
-                self.health_fraction.unwrap_or(1.),
+                self.health_fraction.unwrap_or(1.), &self.trail.cells,
             )
         else {
             // Only a hide that has actually seen a threat waits for the
@@ -672,7 +686,7 @@ impl Gear {
             return false;
         }
         let Some((actor, _, _, _)) = self.surface_hold_threat(
-            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
         ) else {
             return false;
         };
@@ -743,7 +757,7 @@ impl Gear {
             return Some("dusk");
         }
         let threat = self.surface_hold_threat(
-            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
         );
         let decoy_near = self.decoy_near(stream, feet);
         if threat.is_some() || decoy_near.is_some() {
@@ -1528,6 +1542,7 @@ impl Gear {
             || healing_hold
         {
             self.hide_surface_hold_at = None;
+            self.hide_daylight_anchor = None;
             self.surface_hold_limit_seconds = 240;
             self.surface_clear_since = None;
             self.hide_surface_hold_sent = false;
@@ -1761,6 +1776,7 @@ impl Gear {
             self.reset_surface_hold();
             self.clear_burrow_away();
             self.end_wait("hide_started", None, feet, now);
+            self.fallback_away = None;
             self.burrow_away_used = false;
             self.burrow_camped = false;
             self.burrow_camped_sent = false;
@@ -2602,7 +2618,7 @@ impl Gear {
             if self.burrow_away.is_some()
                 && arrived
                 && self.surface_hold_threat(
-                    stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
+                    stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
                 ).is_some()
                 && self
                     .burrow_away

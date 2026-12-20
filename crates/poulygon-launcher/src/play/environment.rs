@@ -42,17 +42,22 @@ impl Environment {
     pub fn dusk_near(&self, dimension: i32) -> bool {
         dimension == 0 && (NIGHTFALL - 0.1..NIGHTFALL).contains(&self.phase())
     }
-    /// The first three minutes of daylight, when the night's mobs are still
-    /// about.
+    /// Daylight remaining before dusk, wrapping across dawn. None at night
+    /// and once dusk itself has begun.
     pub fn seconds_until_dusk(&self, dimension: i32) -> Option<f32> {
         if dimension != 0 {
             return None;
         }
         let phase = self.phase();
         let dusk = NIGHTFALL - 0.1;
-        (phase < dusk).then(|| ((dusk - phase) * 1200.) as f32)
+        if (dusk..1.).contains(&phase) || phase >= NIGHTFALL {
+            return None;
+        }
+        Some(((dusk - phase).rem_euclid(1.) * 1200.) as f32)
     }
 
+    /// The first three minutes of daylight, when the night's mobs are still
+    /// about.
     pub fn after_dawn(&self, dimension: i32) -> bool {
         dimension == 0 && (self.phase() - DAYBREAK).rem_euclid(1.) < 0.15
     }

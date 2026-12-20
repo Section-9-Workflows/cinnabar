@@ -93,27 +93,29 @@ impl Trail {
 
 /// Whether a hostile has a clear line to the player's own body or head.
 /// An unknown block on the ray counts as clear, so doubt keeps cover on.
-pub(in super::super) fn actor_sees_player(
+pub(in super::super) fn actor_sees_cells(
     stream: &WorldStream,
     collisions: &gameplay::movement::PhysicsCollisionRegistries,
     actor: &client_world::ActorSnapshot,
-    feet: [f32; 3],
+    cells: &[[i32; 3]],
 ) -> bool {
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
-    let base = feet.map(|v| v.floor() as i32);
     let eye = sim::Vec3::new(
         actor.position[0].into(),
         (actor.position[1] + 1.62).into(),
         actor.position[2].into(),
     );
-    [[base[0], base[1], base[2]], [base[0], base[1] + 1, base[2]]]
-        .into_iter()
-        .any(|cell| {
-            let target = [cell[0] as f32 + 0.5, cell[1] as f32 + 0.5, cell[2] as f32 + 0.5];
+    cells.iter().any(|cell| {
+        [0, 1].into_iter().any(|dy| {
+            let target = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32 + 0.5 + dy as f32,
+                cell[2] as f32 + 0.5,
+            ];
             let delta = [
                 target[0] - actor.position[0],
                 target[1] - actor.position[1] - 1.62,
@@ -133,9 +135,21 @@ pub(in super::super) fn actor_sees_player(
                 f64::from(len) + 0.01,
             ) {
                 Err(_) | Ok(None) => true,
-                Ok(Some(hit)) => hit.block_pos == cell,
+                Ok(Some(hit)) => hit.block_pos == *cell,
             }
         })
+    })
+}
+
+/// Whether a hostile has a clear line to the player's own body or head.
+pub(in super::super) fn actor_sees_player(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    actor: &client_world::ActorSnapshot,
+    feet: [f32; 3],
+) -> bool {
+    let base = feet.map(|v| v.floor() as i32);
+    actor_sees_cells(stream, collisions, actor, &[[base, [base[0], base[1] + 1, base[2]]]])
 }
 
 /// A hostile that can actually reach or shoot the way out. Creepers keep
@@ -511,6 +525,9 @@ impl Gear {
                             .to_owned()
                     });
                     self.end_wait(condition, detail, feet, now);
+                    if condition == "moved" {
+                        self.fallback_away = None;
+                    }
                 } else {
                     // A passing blocked tick does not end the wait or its
                     // shared daylight clock.
@@ -556,6 +573,7 @@ impl Gear {
                         feet[2] - (position[2] - feet[2]) * 14.,
                     ];
                     self.goal = Some(away);
+                    self.fallback_away = Some(away);
                 }
                 self.trail.out = None;
                 self.events.push(serde_json::json!({
