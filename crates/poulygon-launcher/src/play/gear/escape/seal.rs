@@ -248,6 +248,7 @@ impl Gear {
             .find(|cell| own_plug(*cell) && cell[1] <= base[1] + 1)
             .unwrap_or(roof);
         self.hide = Some((now, feet[1], feet[1]));
+        self.adopt_pending_trail(stream.current_dimension(), feet);
         if self.tree.is_some() {
             self.tree_threatened = true;
         }

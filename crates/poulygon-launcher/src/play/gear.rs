@@ -111,6 +111,10 @@ pub struct Gear {
     hide_heal_hold_at: Option<Duration>,
     hide_heal_hold_progress: Option<(f32, u32)>,
     trail: escape::Trail,
+    /// Trail restored from progress but held aside until cover is resumed in
+    /// the same dimension and at the same shaft, so `Trail::record` cannot
+    /// clear it while terrain loads.
+    pending_trail: Option<(i32, Vec<[i32; 3]>)>,
     /// Unarmed in the dark with no refuge to run to, as of the last update.
     bare_night: bool,
     /// Soft ground being walked to for a night dig-in, and since when.

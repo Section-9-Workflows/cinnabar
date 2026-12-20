@@ -800,6 +800,7 @@ impl Gear {
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
+            self.pending_trail = None;
             if self.tree.is_some() {
                 self.tree_threatened = true;
             }
@@ -954,6 +955,21 @@ impl Gear {
                             .is_some_and(|id| clearable(id) || soft_clearable(id))
                     });
                     if let Some(cell) = blocked {
+                        // The drive guard would refuse this cut later, after
+                        // twenty seconds waiting on a mine that never starts.
+                        // Mark the heading tried now instead of flipping
+                        // between refused headings every tick.
+                        let own = self.own_structure_cells(stream.current_dimension());
+                        if terrain::threatens_structure(stream, collisions, cell, &own) {
+                            if !self.pocket_tried.contains(&(ux, uz)) {
+                                self.pocket_tried.push((ux, uz));
+                            }
+                            self.pocket_dir = None;
+                            self.pocket_attempt_at = now;
+                            // With all four refused, keep the wait: the
+                            // ordinary twenty-second retry clears the list.
+                            continue;
+                        }
                         self.pocket_dir = Some((ux, uz));
                         if home_inside {
                             // Walk another heading first; the enclosure

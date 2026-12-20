@@ -215,6 +215,7 @@ impl Progress {
             gear.remember_safe_exit(&self.data["safe_exit"]);
         }
         gear.restore_plugs(&self.data["own_plugs"]);
+        gear.restore_trail(&self.data["trail"]);
         if self.data["wood_site"].is_object() {
             gear.remember_wood(&self.data["wood_site"]);
         } else if let Some(site) = self.data["excavations"]
@@ -769,6 +770,7 @@ impl Progress {
         self.data["last_loss"] = gear.loss_snapshot().clone();
         self.data["safe_exit"] = gear.safe_exit_snapshot();
         self.data["own_plugs"] = gear.plugs_snapshot();
+        self.data["trail"] = gear.trail_snapshot(dimension);
         self.data["current"] = json!({"time":stamp(),"position":feet,"dimension":dimension,
             "alive":alive,"health":health,"hunger":player.facts.hunger().map(|h| (h.current(),h.maximum())),"phase":phase,"equipment":gear.status,
             "observer_enabled":observer.enabled,"equipment_enabled":gear.enabled,

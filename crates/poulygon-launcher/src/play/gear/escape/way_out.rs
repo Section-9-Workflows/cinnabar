@@ -58,6 +58,65 @@ impl Trail {
 }
 
 impl Gear {
+    /// Trail cells saved next to `own_plugs`, with their dimension.
+    pub(crate) fn trail_snapshot(&self, dimension: i32) -> serde_json::Value {
+        serde_json::json!({
+            "dimension": dimension,
+            "cells": self.trail.cells,
+        })
+    }
+
+    /// Validate a saved trail. A wrong shape, an over-long list or a missing
+    /// dimension gives an empty trail rather than a panic.
+    pub(crate) fn restore_trail(&mut self, value: &serde_json::Value) {
+        self.pending_trail = None;
+        let Some(dimension) = value["dimension"].as_i64().and_then(|d| i32::try_from(d).ok())
+        else {
+            return;
+        };
+        let Some(cells) = value["cells"].as_array() else {
+            return;
+        };
+        if cells.len() > TRAIL {
+            return;
+        }
+        let cells: Option<Vec<[i32; 3]>> = cells
+            .iter()
+            .map(|v| serde_json::from_value::<[i32; 3]>(v.clone()).ok())
+            .collect();
+        if let Some(cells) = cells {
+            self.pending_trail = Some((dimension, cells));
+        }
+    }
+
+    /// Adopt the restored trail only when cover was resumed in the same
+    /// dimension and the player is still in its last cell.
+    pub(in super::super) fn adopt_pending_trail(
+        &mut self,
+        dimension: i32,
+        feet: [f32; 3],
+    ) {
+        let Some((saved_dim, cells)) = self.pending_trail.take() else {
+            return;
+        };
+        if saved_dim != dimension {
+            return;
+        }
+        let Some(last) = cells.last() else {
+            return;
+        };
+        let column = feet.map(|v| v.floor() as i32);
+        if (last[0] - column[0]).abs() > 0
+            || (last[2] - column[2]).abs() > 0
+            || (last[1] - column[1]).abs() > 1
+        {
+            return;
+        }
+        self.trail.cells = cells;
+        self.trail.was_hidden = true;
+        self.trail.out = None;
+    }
+
     /// After a dig-in ends, open its plugs and walk back out along the steps
     /// that led in. Returns true while that needs the tick. Gives up, leaving
     /// the ordinary tunnelling to take over, when a mob or fluid is in the way.
@@ -194,12 +253,23 @@ impl Gear {
         if let Some(cell) = shut {
             // Cobblestone counts as someone's build, except where it fills a
             // hole this player cut: that is its own plug.
-            let plugs: Vec<_> = self
+            let dimension = stream.current_dimension();
+            let mut plugs: Vec<_> = self
                 .hide_dug
                 .iter()
                 .copied()
                 .filter(|&p| id(p) == Some("minecraft:cobblestone"))
                 .collect();
+            // After a restart hide_dug is empty, but a cobblestone plug this
+            // player placed is remembered in own_plugs and may be reopened.
+            plugs.extend(
+                self.own_plugs
+                    .iter()
+                    .filter(|(d, p)| *d == dimension && *p == cell)
+                    .map(|(_, p)| *p),
+            );
+            plugs.sort_unstable();
+            plugs.dedup();
             let legal = (plugs.contains(&cell)
                 || id(cell).is_some_and(|id| clearable(id) || soft_clearable(id)))
                 && shell.binary_search(&cell).is_err()
