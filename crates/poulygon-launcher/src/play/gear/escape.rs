@@ -294,6 +294,15 @@ impl Gear {
             };
             material_ok && (!evading || cornered_stalled || (excavation_safe && soft_clearable(id)))
         };
+        let mob_seen: Vec<[i32; 3]> = if self.dig_out_active {
+            let base = feet.map(|v| v.floor() as i32);
+            (-3..=3)
+                .flat_map(|x| (-3..=3).flat_map(move |z| (-1..=4).map(move |y| [base[0] + x, base[1] + y, base[2] + z])))
+                .filter(|cell| self.dig_mob_sees(stream, collisions, *cell))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
             recovery.visited.clear();
@@ -918,7 +927,7 @@ impl Gear {
                 for p in cuts.filter(|p| {
                     terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                 }) {
-                    if self.dig_out_active && self.dig_mob_sees(stream, collisions, p) {
+                    if mob_seen.contains(&p) {
                         blocked = Some("mob sees this cut".to_owned());
                         break;
                     }
@@ -926,7 +935,7 @@ impl Gear {
                         stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(),
                     ) {
                         if let CutBlock::Structure(id, cell) = &reason {
-                            self.note_structure_refusal(id, *cell, feet);
+                            self.note_structure_refusal(id, *cell);
                         }
                         blocked = Some(reason.label());
                         break;
@@ -1112,7 +1121,7 @@ impl Gear {
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {
-                    self.note_structure_refusal(id, *cell, feet);
+                    self.note_structure_refusal(id, *cell);
                 }
                 reason.label()
             })

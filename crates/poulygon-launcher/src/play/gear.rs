@@ -198,8 +198,8 @@ pub struct Gear {
     dig_out_active: bool,
     dig_out_started_at: Option<Duration>,
     dig_out_no_dest_since: Option<Duration>,
-    dig_out_refusals: Vec<(String, [i32; 3])>,
-    dig_out_refused_sent: bool,
+    dig_out_refusals: std::cell::RefCell<Vec<(String, [i32; 3])>>,
+    dig_out_refused_sent: std::cell::Cell<bool>,
     surface_hold_identifier: Option<String>,
     surface_hold_mob_position: Option<[f32; 3]>,
     surface_hold_mob_id: Option<u64>,
@@ -475,30 +475,19 @@ impl Gear {
         self.surface_hold_mob_id
             .and_then(|id| stream.authority().actor(id))
             .is_some_and(|a| {
-                super::escape::way_out::actor_sees_cells(stream, collisions, a, &[cell])
+                escape::way_out::actor_sees_cells(stream, collisions, a, &[cell])
             })
     }
 
     pub(in super::super) fn note_structure_refusal(
-        &mut self,
+        &self,
         id: &str,
         cell: [i32; 3],
-        feet: [f32; 3],
     ) {
+        let mut pairs = self.dig_out_refusals.borrow_mut();
         let pair = (id.to_owned(), cell);
-        if !self.dig_out_refusals.contains(&pair) && self.dig_out_refusals.len() < 8 {
-            self.dig_out_refusals.push(pair);
-            if !self.dig_out_refused_sent {
-                self.dig_out_refused_sent = true;
-                self.events.push(serde_json::json!({
-                    "kind": "dig_out_refused", "position": feet,
-                    "blocks": self.dig_out_refusals.clone(),
-                }));
-            } else if let Some(event) = self.events.iter_mut().rev().find(|e| {
-                e["kind"] == "dig_out_refused"
-            }) {
-                event["blocks"] = serde_json::json!(self.dig_out_refusals.clone());
-            }
+        if !pairs.contains(&pair) && pairs.len() < 8 {
+            pairs.push(pair);
         }
     }
 
@@ -1251,6 +1240,13 @@ impl Gear {
         if !self.dark && self.hide.is_none() && closed_cell && self.nourish(stream, collisions, player, feet, now, escaping) {
             return;
         }
+        if !self.dig_out_refused_sent.get() && !self.dig_out_refusals.borrow().is_empty() {
+            self.dig_out_refused_sent.set(true);
+            self.events.push(serde_json::json!({
+                "kind": "dig_out_refused", "position": feet,
+                "blocks": self.dig_out_refusals.borrow().clone(),
+            }));
+        }
         if self.dig_out_active
             && (self.dark
                 || self.dusk_near
@@ -1318,8 +1314,8 @@ impl Gear {
                     self.dig_out_active = true;
                     self.dig_out_started_at = Some(now);
                     self.dig_out_no_dest_since = None;
-                    self.dig_out_refusals.clear();
-                    self.dig_out_refused_sent = false;
+                    self.dig_out_refusals.borrow_mut().clear();
+                    self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,
                         "seconds_until_dusk": self.seconds_until_dusk,

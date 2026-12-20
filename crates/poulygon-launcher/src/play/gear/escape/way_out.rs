@@ -871,7 +871,7 @@ impl Gear {
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {
-                    self.note_structure_refusal(id, *cell, feet);
+                    self.note_structure_refusal(id, *cell);
                 }
                 reason.label()
             })

@@ -145,7 +145,7 @@ fn unrecognised_cell(
 /// may be reopened despite a constructed block in the wider structure range.
 /// A constructed block touching any of its six faces, or above it, still
 /// protects the other player's build. Unknown above also refuses.
-pub(super) fn own_plug_reopen(
+pub(in crate::play) fn own_plug_reopen(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     target: [i32; 3],
