@@ -145,6 +145,8 @@ pub struct Gear {
     pub finished_search: Option<crate::play::observer::navigation::FinishedSearch>,
     pub night_hold_blocked: bool,
     pub(in super::super) holding_now: bool,
+    door_close_since: Option<([i32; 3], Duration)>,
+    door_close_wait: Vec<([i32; 3], Duration)>,
     /// Unarmed by day, away from the refuge: wood for a weapon comes first.
     wood_first: bool,
     /// Where daylight dig-ins ended quietly, and when.

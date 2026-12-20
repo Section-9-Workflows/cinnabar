@@ -5,11 +5,19 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        player: &mut player_state::PlayerState,
         feet: [f32; 3],
+        eye: [f32; 3],
+        rotation: [f32; 2],
+        now: std::time::Duration,
     ) {
         if !self.enabled || self.eating {
             return;
         }
+        let owned_job = self.mine.is_some()
+            || self.use_block.is_some()
+            || self.tunnel_out.is_some()
+            || self.repair_active(stream, collisions, player, feet, now);
         let Some(mut goal) = self.goal else {
             return;
         };
@@ -83,30 +91,81 @@ impl Gear {
                 }
                 continue;
             }
+            if open && !crosses && distance > 1.2 {
+                if self.securing_refuge || self.recovering() || owned_job {
+                    continue;
+                }
+                if self.door_close_wait.iter().any(|(cell, until)| *cell == p && now < *until) {
+                    continue;
+                }
+                let world = sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                );
+                let reach = f64::from(gameplay::mining::survival_reach(
+                    protocol::PlayerInputMode::Mouse,
+                ));
+                let (sy, cy) = rotation[1].to_radians().sin_cos();
+                let (sp, cp) = rotation[0].to_radians().sin_cos();
+                let ray = world
+                    .block_interaction_ray_current(
+                        sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                        sim::Vec3::new((-sy * cp).into(), (-sp).into(), (cy * cp).into()),
+                        reach,
+                    )
+                    .ok()
+                    .flatten();
+                let hit = ray.filter(|hit| {
+                    hit.block_pos == p
+                        || (hit.block_pos == [p[0], p[1] + 1, p[2]]
+                            && collisions
+                                .block_identifier(stream.network_id_mode(), hit.runtime_id)
+                                .is_some_and(super::super::door))
+                });
+                if hit.is_none() {
+                    let began = self
+                        .door_close_since
+                        .filter(|(cell, _)| *cell == p)
+                        .map(|(_, at)| at)
+                        .unwrap_or(now);
+                    if now.saturating_sub(began) >= std::time::Duration::from_secs(3) {
+                        self.door_close_wait.retain(|(cell, _)| *cell != p);
+                        self.door_close_wait.push((p, now + std::time::Duration::from_secs(30)));
+                        self.door_close_since = None;
+                        self.events.push(serde_json::json!({
+                            "kind": "door_close_given_up", "door": p, "position": feet,
+                            "ray_hit": ray.is_some(),
+                            "hit": ray.map(|h| h.block_pos),
+                        }));
+                    } else {
+                        self.door_close_since = Some((p, began));
+                    }
+                    continue;
+                }
+                self.door_close_since = None;
+                self.mine = None;
+                self.use_block = Some((p, false));
+                // Hold position inside while closing the shelter door so we
+                // do not drift out through the open doorway.
+                self.goal = None;
+                if !self.recovering() {
+                    self.note("Closing the entrance behind us");
+                }
+                return;
+            }
+            if open {
+                self.door_close_since = None;
+            }
             // During a refuge return the mouth door is handled by
             // the shelter logic, but doors further up the neck were
             // nobody's job and deadlocked the entry: opening on the
             // route stays allowed while securing, closing waits.
-            if (!open && crosses)
-                || (!self.securing_refuge
-                    && !self.recovering()
-                    && open
-                    && !crosses
-                    && distance > 1.2)
-            {
+            if !open && crosses {
                 self.mine = None;
                 self.use_block = Some((p, false));
-                if open {
-                    // Hold position inside while closing the shelter door so we
-                    // do not drift out through the open doorway.
-                    self.goal = None;
-                }
                 if !self.recovering() {
-                    self.note(if open {
-                        "Closing the entrance behind us"
-                    } else {
-                        "Opening the owned entrance on the work route"
-                    });
+                    self.note("Opening the owned entrance on the work route");
                 }
                 return;
             }
