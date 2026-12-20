@@ -374,6 +374,7 @@ pub fn tree(
     collisions: &PhysicsCollisionRegistries,
     feet: [f32; 3],
     rejected: &[([i32; 3], std::time::Duration)],
+    own: &[[i32; 3]],
 ) -> Option<[i32; 3]> {
     let base = feet.map(|v| v.floor() as i32);
     let dim = stream.current_dimension();
@@ -536,6 +537,10 @@ pub fn tree(
                         skip(p, h2, "no leaves");
                     } else if constructed_near(stream, collisions, p, 3) {
                         skip(p, h2, "structure");
+                    } else if threatens_structure(stream, collisions, p, own) {
+                        // Wide guard last: it reads hundreds of cells, so it
+                        // runs only for a candidate that would become best.
+                        skip(p, h2, "structure_wide");
                     } else {
                         best = Some((p, total_score));
                     }

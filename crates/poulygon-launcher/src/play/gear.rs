@@ -252,6 +252,15 @@ pub struct Gear {
     tree_travel: f32,
     tree_start_distance: f32,
     tree_since: Duration,
+    /// When the current tree first came within approach range; unlike the
+    /// trip timer, drifting out and back does not reset it.
+    tree_near_since: Option<Duration>,
+    /// Last wide structure recheck for the selected tree, and whether the
+    /// on-arrival recheck has already run.
+    tree_wide_checked_at: Option<Duration>,
+    tree_wide_arrival: bool,
+    /// Failed approaches by trunk column (x, dimension, z), with counts.
+    tree_failures: Vec<([i32; 3], u8)>,
     tree_swim_bounces: u8,
     was_in_water: bool,
     /// Swim mode holds through brief dry ticks: bobbing at a pond
@@ -334,7 +343,7 @@ fn count(player: &PlayerState, matches: impl Fn(&str) -> bool) -> u32 {
 fn planks(id: &str) -> bool {
     id.starts_with("minecraft:") && id.ends_with("_planks")
 }
-fn log(id: &str) -> bool {
+pub(crate) fn log(id: &str) -> bool {
     id.starts_with("minecraft:") && id.ends_with("_log") && !id.contains("stripped")
 }
 pub(super) fn door(id: &str) -> bool {
@@ -1586,6 +1595,7 @@ impl Gear {
             if self.tree.is_some() {
                 self.tree_anchor = feet;
                 self.tree_since = now;
+                self.tree_near_since = None;
             }
             close(player);
             self.note("Evading hostiles before gathering");

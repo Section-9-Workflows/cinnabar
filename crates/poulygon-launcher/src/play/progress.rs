@@ -571,6 +571,9 @@ impl Progress {
                 "previous_block":block,"purpose":purpose,"time":stamp()});
             self.event(event.clone())?;
             gear.remember_cut(p);
+            if gear::log(&block) {
+                gear.clear_tree_failure(p, d);
+            }
             let loc = location(d, p);
             let is_new = !self.data["excavations"][&loc].is_object();
             self.data["excavations"][loc] = event;

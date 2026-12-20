@@ -4,6 +4,49 @@ use chunk_pipeline::WorldStream;
 use std::time::Duration;
 
 impl Gear {
+    /// Column key for a failed approach, independent of the trunk's height.
+    fn tree_column(tree: [i32; 3], dimension: i32) -> [i32; 3] {
+        [tree[0], dimension, tree[2]]
+    }
+
+    /// A log was actually cut in this column: it is not a hopeless tree.
+    pub(crate) fn clear_tree_failure(&mut self, cell: [i32; 3], dimension: i32) {
+        let column = Self::tree_column(cell, dimension);
+        self.tree_failures.retain(|(c, _)| *c != column);
+    }
+
+    /// Reject a tree for a duration, remembering repeated failed approaches
+    /// by column so a hopeless spot is not retried every three minutes.
+    fn reject_tree_column(
+        &mut self,
+        tree: [i32; 3],
+        dimension: i32,
+        now: Duration,
+        seconds: u64,
+        reason: &str,
+    ) {
+        self.rejected.push((tree, now + Duration::from_secs(seconds)));
+        let column = Self::tree_column(tree, dimension);
+        let count = self
+            .tree_failures
+            .iter()
+            .find(|(c, _)| *c == column)
+            .map_or(1, |(_, n)| n + 1);
+        self.tree_failures.retain(|(c, _)| *c != column);
+        if self.tree_failures.len() >= 64 {
+            self.tree_failures.remove(0);
+        }
+        self.tree_failures.push((column, count));
+        if count >= 2 {
+            self.rejected
+                .push((tree, now + Duration::from_secs(1800)));
+            self.events.push(serde_json::json!({
+                "kind": "tree_column_rejected", "column": column,
+                "reason": reason, "failures": count,
+            }));
+        }
+    }
+
     pub(super) fn gather(
         &mut self,
         stream: &WorldStream,
@@ -13,15 +56,35 @@ impl Gear {
     ) {
         self.rejected.retain(|(_, until)| *until > now);
         if let Some(tree) = self.tree {
-            // Safety veto, rechecked every tick: built structures can appear
-            // or be discovered after selection, and this trunk may be part
-            // of a cabin or treehouse rather than a natural tree.
-            if terrain::constructed_near(stream, collisions, tree, 3) {
+            // Cheap veto every tick; the wide guard reads hundreds of cells,
+            // so repeat it at most once a second and once on arrival.
+            let distance_now = ((tree[0] as f32 + 0.5 - feet[0]).powi(2)
+                + (tree[2] as f32 + 0.5 - feet[2]).powi(2))
+            .sqrt();
+            let arrived = distance_now < 7.;
+            let due = self
+                .tree_wide_checked_at
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(1))
+                || (arrived && !self.tree_wide_arrival);
+            if due {
+                self.tree_wide_checked_at = Some(now);
+                self.tree_wide_arrival |= arrived;
+            }
+            if terrain::constructed_near(stream, collisions, tree, 3)
+                || (due
+                    && terrain::threatens_structure(
+                        stream,
+                        collisions,
+                        tree,
+                        &self.own_structure_cells(stream.current_dimension()),
+                    ))
+            {
                 tracing::info!(
                     ?tree,
                     "Gathering left a tree beside built structures untouched"
                 );
-                self.rejected.push((tree, now + Duration::from_secs(3600)));
+                self.rejected
+                    .push((tree, now + Duration::from_secs(3600)));
                 self.tree = None;
                 self.tree_swim_bounces = 0;
                 self.next_search = now + Duration::from_secs(5);
@@ -73,8 +136,12 @@ impl Gear {
                 // never expired and no log was ever cut: close to
                 // the tree for a full minute without reaching it is
                 // an approach failure, not a detour.
-                let stalled_near =
-                    distance < 7. && now.saturating_sub(self.tree_since) > Duration::from_secs(60);
+                if distance < 7. && self.tree_near_since.is_none() {
+                    self.tree_near_since = Some(now);
+                }
+                let stalled_near = self
+                    .tree_near_since
+                    .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(60));
                 // Walking three times the direct distance plus a
                 // margin without arriving means the terrain between
                 // here and the trunk is not passable on foot: pick a
@@ -88,13 +155,30 @@ impl Gear {
                     || walked_out
                     || now.saturating_sub(self.last_progress) > Duration::from_secs(timeout)
                 {
+                    let reason = if self.tree_swim_bounces >= 2 {
+                        "swim_bounces"
+                    } else if trip_expired {
+                        "trip_expired"
+                    } else if stalled_near {
+                        "stalled_near"
+                    } else if walked_out {
+                        "walked_out"
+                    } else {
+                        "no_progress"
+                    };
                     tracing::info!(
                         ?tree,
                         distance,
                         swim_bounces = self.tree_swim_bounces,
                         "Gathering abandoned tree after no approach or harvest progress"
                     );
-                    self.rejected.push((tree, now + Duration::from_secs(180)));
+                    self.reject_tree_column(
+                        tree,
+                        stream.current_dimension(),
+                        now,
+                        180,
+                        reason,
+                    );
                     self.tree = None;
                     self.tree_swim_bounces = 0;
                     let p = feet.map(|v| v.floor() as i32);
@@ -139,8 +223,12 @@ impl Gear {
         }
         if self.tree.is_none() && now >= self.next_search {
             self.next_search = now + Duration::from_secs(2);
-            self.tree = terrain::tree(stream, collisions, feet, &self.rejected);
+            let own = self.own_structure_cells(stream.current_dimension());
+            self.tree = terrain::tree(stream, collisions, feet, &self.rejected, &own);
             self.tree_interruptions = 0;
+            self.tree_near_since = None;
+            self.tree_wide_checked_at = None;
+            self.tree_wide_arrival = false;
             self.best_distance = f32::INFINITY;
             self.last_progress = now;
             self.tree_anchor = feet;
