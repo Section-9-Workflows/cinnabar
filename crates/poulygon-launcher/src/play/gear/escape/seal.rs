@@ -304,7 +304,7 @@ impl Gear {
     /// Record a plug placement that was really sent into an empty cell.
     /// Only the landing cell is recorded: a support block that already holds
     /// a plug belongs to whoever put it there, not to this player.
-    fn add_pending_plug(
+    pub(in super::super) fn add_pending_plug(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

@@ -1,5 +1,5 @@
 //! Giving up an activity that holds the player in place, and tunnelling out.
-use super::super::{Gear, close, select_tool, strategy::Objective, terrain};
+use super::super::{Gear, close, equip, items, select_tool, strategy::Objective, terrain};
 use super::cuts::{clearable, natural_surroundings, soft_clearable};
 use super::hide::beside_fluid;
 use chunk_pipeline::WorldStream;
@@ -17,6 +17,17 @@ pub(in super::super) struct TunnelOut {
     heading: usize,
     cell: [i32; 3],
     cell_at: Duration,
+}
+
+/// One-block climb out of an open-topped pocket: place a carried block into
+/// `cell` from above so it becomes a normal step.
+pub(in super::super) struct PocketClimb {
+    pub cell: [i32; 3],
+    pub support: [i32; 3],
+    pub block: String,
+    pub slot: u8,
+    pub started: Duration,
+    pub aimed: bool,
 }
 
 /// Why this ledge stay could not supply an exit. Reported once per reason.
@@ -183,6 +194,145 @@ impl Gear {
 
     /// Cut and climb a staircase until clear of the spot. Other players'
     /// structures, the refuge shell and blocks holding back fluid stay.
+    /// Try a one-block climb out of an open pocket. The climb cuts nothing
+    /// and never touches another build: only an empty cell with a solid
+    /// support and clear jump headroom is a candidate.
+    pub(in super::super) fn pocket_climb(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        dark: bool,
+    ) -> bool {
+        if self.hide.is_some()
+            || self.hide_sealed
+            || self.pending_trail.is_some()
+            || self.in_closed_refuge
+            || now < self.pocket_climb_wait_until
+            || self.pocket_climb_tries >= 3
+        {
+            return false;
+        }
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        if let Some(climb) = self.pocket_climb.take() {
+            let floor = (climb.support[1] + 1) as f32;
+            let body_clear = (feet[0] - climb.cell[0] as f32).abs() >= 0.6
+                || (feet[2] - climb.cell[2] as f32).abs() >= 0.6;
+            if now.saturating_sub(climb.started) > Duration::from_secs(8)
+                || id(climb.cell) != Some("minecraft:air")
+                || !body_clear
+            {
+                self.end_climb(climb.cell, "not_confirmed");
+                return false;
+            }
+            // Hold the aim first so the turn finishes before the jump.
+            self.goal = Some([
+                climb.support[0] as f32 + 0.5,
+                feet[1],
+                climb.support[2] as f32 + 0.5,
+            ]);
+            if climb.aimed && feet[1] >= floor + 1.0 {
+                self.use_block = Some((climb.support, true));
+                self.use_face = Some(1);
+                let found = items(player)
+                    .find(|(slot, _, _)| *slot == climb.slot)
+                    .map(|(slot, _, _)| slot);
+                if let Some(slot) = found {
+                    equip(player, slot, stream.local_player_runtime_id());
+                }
+                close(player);
+                self.pocket_climb_sends += 1;
+                if self.pocket_climb_sends >= 3 {
+                    self.pocket_climb_wait_until = now + Duration::from_secs(30);
+                    self.pocket_climb_sends = 0;
+                    self.end_climb(climb.cell, "sends_exhausted");
+                    return false;
+                }
+            } else {
+                self.pocket_climb = Some(PocketClimb { aimed: true, ..climb });
+            }
+            return true;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let hurt = self.health_fraction.is_some_and(|h| h < 1.);
+        if dark && !hurt {
+            return false;
+        }
+        if !hurt
+            && stream.authority().remote_actors().any(|a| {
+                crate::play::observer::hostile(a)
+                    && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 8.
+                    && (a.position[1] - feet[1]).abs() < 6.
+            })
+        {
+            return false;
+        }
+        let plugs = ["minecraft:dirt", "minecraft:cobblestone"];
+        let Some((slot, block)) = items(player)
+            .filter(|(_, id, n)| {
+                *n > 0
+                    && (terrain::natural_solid(id) || plugs.contains(&id))
+            })
+            .min_by_key(|(_, id, _)| if *id == "minecraft:cobblestone" { 1 } else { 0 })
+            .map(|(slot, id, _)| (slot, id.to_owned()))
+        else {
+            return false;
+        };
+        for (dx, dz) in HEADINGS {
+            let cell = [base[0] + dx, base[1] + 1, base[2] + dz];
+            let support = [cell[0], cell[1] - 1, cell[2]];
+            if id(cell) != Some("minecraft:air")
+                || !id(support).is_some_and(|b| terrain::natural_solid(b) || plugs.contains(&b))
+            {
+                continue;
+            }
+            let body_clear = (0..=3).all(|dy| {
+                matches!(
+                    id([cell[0], cell[1] + dy, cell[2]]),
+                    Some("minecraft:air")
+                )
+            }) && matches!(id([base[0], base[1] + 2, base[2]]), Some("minecraft:air"))
+                && matches!(id([base[0], base[1] + 3, base[2]]), Some("minecraft:air"));
+            if !body_clear || beside_fluid(stream, collisions, cell, true) {
+                continue;
+            }
+            if self
+                .refuge_shell(stream.current_dimension())
+                .binary_search(&cell)
+                .is_ok()
+            {
+                continue;
+            }
+            if block == "minecraft:cobblestone" {
+                self.add_pending_plug(stream, collisions, cell, now);
+            }
+            self.pocket_climb = Some(PocketClimb {
+                cell,
+                support,
+                block: block.clone(),
+                slot,
+                started: now,
+                aimed: false,
+            });
+            self.pocket_climb_sends = 0;
+            self.events.push(serde_json::json!({
+                "kind": "pocket_climb_started", "cell": cell, "block": block,
+            }));
+            return true;
+        }
+        false
+    }
+
+    fn end_climb(&mut self, cell: [i32; 3], result: &str) {
+        self.pocket_climb = None;
+        self.pocket_climb_tries = self.pocket_climb_tries.saturating_add(1);
+        self.events.push(serde_json::json!({
+            "kind": "pocket_climb_ended", "cell": cell, "result": result,
+        }));
+    }
+
     pub(in super::super) fn cut_tunnel_out(
         &mut self,
         stream: &WorldStream,
@@ -231,6 +381,12 @@ impl Gear {
                 && !beside_fluid(stream, collisions, p, !in_water)
                 && natural_surroundings(stream, collisions, p)
         };
+        // Climb out before the cut and ledge loops: in a walled pocket with
+        // an owner-placed plug nearby every cut is refused, so those loops
+        // would otherwise spin forever.
+        if self.pocket_climb(stream, collisions, player, feet, now, self.dark) {
+            return true;
+        }
         // A floating built ledge has no cuttable step: every side is open
         // air and walking sideways just paces the same cells. Try a verified
         // drop to known ground before the ordinary staircase search.

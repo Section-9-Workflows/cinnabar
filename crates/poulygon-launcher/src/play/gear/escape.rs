@@ -8,7 +8,7 @@ mod stall;
 mod way_out;
 pub(super) use hide::HIDING;
 pub(super) use seal::SEALING;
-pub(super) use stall::{LedgeExit, TunnelOut};
+pub(super) use stall::{LedgeExit, PocketClimb, TunnelOut};
 pub(super) use way_out::Trail;
 
 use super::{Gear, select_tool, terrain};
