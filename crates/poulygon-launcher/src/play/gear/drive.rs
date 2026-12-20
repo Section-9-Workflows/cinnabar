@@ -45,6 +45,8 @@ impl Gear {
         delta: Duration,
         in_water: bool,
         waving: bool,
+        dig_request: Option<[i32; 3]>,
+        route_active: bool,
     ) {
         if !self.enabled || (in_water && self.mine.is_none()) {
             return;
@@ -257,6 +259,12 @@ impl Gear {
             // observer waits for the dig, the dig waits for a clear
             // aim, and neither moves. Walk up to the block so the
             // ray can reach it, as a player would.
+            let is_dig_request = dig_request.is_some()
+                && self.mine == dig_request
+                && !route_active;
+            if !is_dig_request && route_active {
+                return;
+            }
             if self.mine.is_some() && !in_water && distance <= super::INTERACTION_DISTANCE + 2.5 {
                 let target = [aim[0], eye[1], aim[2]];
                 crate::play::observer::steer(input, rotation, eye, target, delta);

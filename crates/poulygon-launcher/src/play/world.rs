@@ -640,6 +640,8 @@ pub fn run(
                     delta,
                     game.movement.in_water(),
                     game.observer.waving(),
+                    game.observer.dig_request,
+                    !game.observer.navigation_route_empty() || game.observer.navigation.planning(),
                 );
             }
             if game.playing && !game.ui.chat_focused() {
