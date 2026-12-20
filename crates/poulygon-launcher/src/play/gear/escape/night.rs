@@ -55,6 +55,7 @@ impl Gear {
             && !self.in_closed_refuge
             && !self.refuge_near(feet);
         if !self.bare_night {
+            self.end_night_platform_hold(now, if self.dark { "armed_or_refuge" } else { "daylight" });
             self.night_spot = None;
             return false;
         }
@@ -62,6 +63,7 @@ impl Gear {
             return true;
         }
         if self.dig_in(stream, collisions, player, feet, now, true, true, escaping) {
+            self.end_night_platform_hold(now, "dug_in");
             self.night_spot = None;
             return true;
         }
@@ -255,6 +257,21 @@ impl Gear {
         found
     }
 
+    /// End a platform hold once, with one event and every field cleared.
+    pub(in super::super) fn end_night_platform_hold(&mut self, now: Duration, reason: &str) {
+        let Some((_, _, started)) = self.night_hold.take() else {
+            return;
+        };
+        self.events.push(serde_json::json!({
+            "kind": "night_platform_hold_ended",
+            "seconds": now.saturating_sub(started).as_secs_f32(),
+            "reason": reason,
+        }));
+        self.night_hold_until = None;
+        self.night_hold_step = None;
+        self.holding_now = false;
+    }
+
     /// Detect a cut-off night spot from the last finished search and hold on
     /// the platform instead of pacing toward unreachable ground. Retreats,
     /// committed exits, crossings and swimming keep priority; the caller has
@@ -272,27 +289,20 @@ impl Gear {
             (feet[0] - cell[0] as f32).hypot(feet[2] - cell[2] as f32) <= 6.
                 && (feet[1] - cell[1] as f32).abs() <= 3.
         });
-        if near_hold.is_none() {
-            if let Some((_, _, started)) = self.night_hold.take() {
-                self.events.push(serde_json::json!({
-                    "kind": "night_platform_hold_ended",
-                    "seconds": now.saturating_sub(started).as_secs_f32(),
-                    "reason": "left_area",
-                }));
+        if near_hold.is_none() && self.night_hold.is_some() {
+            if let Some((cell, _, _)) = self.night_hold {
+                self.end_night_platform_hold(now, "left_area");
+                let _ = cell;
             }
-            self.night_hold_until = None;
-            self.night_hold_started = None;
-            self.night_hold_step_taken = false;
         }
-        let cut_off = if !self.dark
-            || escaping
+        let interrupted = escaping
             || self.night_hold_blocked
             || self.ledge_exit.is_some()
             || self.ledge_walk.is_some()
             || self.pit_swim.is_some()
             || self.pit_swim_exclude.is_some()
-            || self.hurt_recently(now)
-        {
+            || self.hurt_recently(now);
+        let cut_off = if !self.dark || interrupted {
             None
         } else {
             self.night_spot.and_then(|(spot, _)| {
@@ -310,82 +320,68 @@ impl Gear {
                     .night_hold
                     .is_some_and(|(cell, _, _)| cell != finished.start)
             {
-                self.avoid_spot(self.night_spot.map(|(s, _)| s).unwrap_or(feet), now);
+                self.avoid_spot(
+                    self.night_spot.map(|(s, _)| s).unwrap_or(feet),
+                    now,
+                );
+                self.night_hold = Some((finished.start, now, now));
+                self.night_hold_until = Some(now + Duration::from_secs(20));
+                self.night_hold_step = None;
+                self.holding_now = true;
                 self.events.push(serde_json::json!({
                     "kind": "night_platform_hold", "position": feet,
                     "dropped": self.night_spot.map(|(s, _)| s),
                     "expanded": finished.expanded,
                 }));
-                self.night_hold = Some((finished.start, now, now));
-                self.night_hold_until = Some(now + Duration::from_secs(20));
-                self.night_hold_started = Some(now);
-                self.night_hold_dropped = self.night_spot.map(|(s, _)| s);
-                self.night_hold_expanded = finished.expanded;
-                self.night_hold_step_taken = false;
             }
             self.night_spot = None;
             self.night_search = now + Duration::from_secs(20);
         }
-        let Some((_, _, started)) = self.night_hold else {
+        let Some((_, held_since, started)) = self.night_hold else {
             return false;
         };
-        let stop = |gear: &mut Self, reason: &str, now: Duration| {
-            gear.events.push(serde_json::json!({
-                "kind": "night_platform_hold_ended",
-                "seconds": now.saturating_sub(started).as_secs_f32(),
-                "reason": reason,
-            }));
-            gear.night_hold = None;
-            gear.night_hold_until = None;
-            gear.night_hold_started = None;
-            gear.night_hold_step_taken = false;
-        };
-        if !self.dark
-            || escaping
-            || self.night_hold_blocked
-            || self.ledge_exit.is_some()
-            || self.ledge_walk.is_some()
-            || self.pit_swim.is_some()
-            || self.pit_swim_exclude.is_some()
-            || self.hurt_recently(now)
-        {
-            let reason = if !self.dark {
-                "daylight"
-            } else if escaping || self.night_hold_blocked {
-                "retreat_or_movement"
-            } else {
+        if interrupted {
+            let reason = if self.hurt_recently(now) {
                 "hurt"
+            } else {
+                "retreat_or_movement"
             };
-            stop(self, reason, now);
+            self.end_night_platform_hold(now, reason);
             return false;
         }
+        if let Some((goal, at)) = self.night_hold_step {
+            let reached = (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.3;
+            if reached || now.saturating_sub(at) >= Duration::from_secs(3) {
+                self.night_hold_step = None;
+            } else {
+                self.note("Holding on a cut-off platform");
+                self.holding_now = true;
+                self.goal = Some(goal);
+                return true;
+            }
+        }
         if self.night_hold_until.is_some_and(|until| now >= until) {
-            self.events.push(serde_json::json!({
-                "kind": "night_platform_hold_ended",
-                "seconds": now.saturating_sub(started).as_secs_f32(),
-                "reason": "retry",
-            }));
-            self.night_hold = None;
-            self.night_hold_until = None;
-            self.night_hold_started = None;
-            self.night_hold_step_taken = false;
+            self.end_night_platform_hold(now, "retry");
             self.night_search = now;
             return false;
         }
-        if !self.night_hold_step_taken {
+        if held_since == now {
+            self.night_hold_step = None;
+        }
+        if self.night_hold_step.is_none() {
             let base = feet.map(|v| v.floor() as i32);
             let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
-            let open_below = |x: i32, z: i32| {
-                (1..=4).all(|dy| {
-                    matches!(
-                        id([x, base[1] - dy, z]),
-                        Some("minecraft:air")
-                    )
+            let solid = |x: i32, z: i32| {
+                id([x, base[1] - 1, z]).is_some_and(|b| {
+                    !matches!(b, "minecraft:air" | "minecraft:water" | "minecraft:flowing_water")
                 })
             };
-            let standable = |x: i32, z: i32| {
-                id([x, base[1] - 1, z]).is_some_and(terrain::is_constructed)
-                    && matches!(id([x, base[1], z]), Some("minecraft:air"))
+            let open = |x: i32, z: i32| {
+                matches!(id([x, base[1], z]), Some("minecraft:air"))
+                    && matches!(id([x, base[1] + 1, z]), Some("minecraft:air"))
+            };
+            let open_below = |x: i32, z: i32| {
+                (1..=4).all(|dy| matches!(id([x, base[1] - dy, z]), Some("minecraft:air")))
             };
             let edge_distance = |x: i32, z: i32| {
                 [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -394,27 +390,31 @@ impl Gear {
                     .count()
             };
             let here_edge = edge_distance(base[0], base[2]);
-            if here_edge > 0 {
-                let step = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            let step = if here_edge > 0 {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)]
                     .into_iter()
                     .map(|(dx, dz)| (base[0] + dx, base[2] + dz))
-                    .filter(|(x, z)| standable(*x, *z))
-                    .min_by_key(|(x, z)| edge_distance(*x, *z));
-                if let Some((x, z)) = step {
-                    if edge_distance(x, z) < here_edge {
-                        self.goal = Some([x as f32 + 0.5, base[1] as f32, z as f32 + 0.5]);
-                        self.note("Holding on a cut-off platform");
-                        self.night_hold_step_taken = true;
-                        close(player);
-                        return true;
-                    }
-                }
+                    .filter(|(x, z)| solid(*x, *z) && open(*x, *z))
+                    .min_by_key(|(x, z)| edge_distance(*x, *z))
+            } else {
+                None
+            };
+            if let Some((x, z)) = step.filter(|(x, z)| edge_distance(*x, *z) < here_edge) {
+                let goal = [x as f32 + 0.5, base[1] as f32, z as f32 + 0.5];
+                self.night_hold_step = Some((goal, now));
+                self.note("Holding on a cut-off platform");
+                self.holding_now = true;
+                self.goal = Some(goal);
+                close(player);
+                return true;
             }
-            self.night_hold_step_taken = true;
+            self.night_hold_step = None;
         }
+        self.note("Holding on a cut-off platform");
+        self.holding_now = true;
         self.goal = None;
         self.pursue(Objective::Escape, "Holding on a cut-off platform");
-        self.note("Holding on a cut-off platform");
         true
     }
-}
+
+

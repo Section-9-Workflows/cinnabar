@@ -103,8 +103,9 @@ impl Gear {
     /// through a night or storm, and dry.
     pub fn waiting_in_cover(&self) -> bool {
         // A cut-off platform hold is deliberate stillness, not a stuck
-        // activity: treat it as waiting so no-progress never starts tunnelling.
-        self.night_hold.is_some()
+        // activity: count it only on ticks it was actually held, so a stale
+        // hold never suppresses the no-progress check after dawn.
+        self.holding_now
             || (self.dark || self.after_dawn)
             && self.hide_flooded.is_none()
             && (self.sheltered()

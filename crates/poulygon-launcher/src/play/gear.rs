@@ -144,6 +144,7 @@ pub struct Gear {
     night_hold_step_taken: bool,
     pub finished_search: Option<crate::play::observer::navigation::FinishedSearch>,
     pub night_hold_blocked: bool,
+    pub(in super::super) holding_now: bool,
     /// Unarmed by day, away from the refuge: wood for a weapon comes first.
     wood_first: bool,
     /// Where daylight dig-ins ended quietly, and when.
@@ -870,6 +871,7 @@ impl Gear {
         prefer_refuge: bool,
     ) {
         self.excavation_safe = excavation_safe;
+        self.holding_now = false;
         let travelling_to_work = self.goal.is_some() && !self.digging;
         self.mine = None;
         self.mine_exact = false;
@@ -982,6 +984,7 @@ impl Gear {
             return;
         }
         if !alive {
+            self.end_night_platform_hold(now, "death");
             self.pursue(Objective::Respawn, "Waiting for server-confirmed recovery");
             self.tree = None;
             self.waiting_craft = None;
