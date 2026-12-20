@@ -2,7 +2,6 @@
 use super::{Gear, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
-use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
