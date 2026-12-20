@@ -643,7 +643,7 @@ impl Survival {
                 .1
                 .iter()
                 .map(|p| (p[0] - feet[0]).hypot(p[2] - feet[2]))
-                .max()
+                .max_by(f32::total_cmp)
                 .unwrap_or(0.)
                 < 3.0;
         let can_engage = (armed || unarmed_shove || nowhere_to_go)
