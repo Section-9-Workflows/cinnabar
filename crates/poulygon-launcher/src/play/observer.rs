@@ -18,13 +18,14 @@ pub struct Observer {
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
     pub pit_swim_exclude: Option<([i32; 3], Duration)>,
+    pub wading_shallow: bool,
     pub(super) ledge_exit_marked: bool,
     pub(super) ledge_walk_marked: bool,
     pub(super) ledge_walk_step: Option<[f32; 3]>,
     working: bool,
     swim: swim::Swim,
     swimming: bool,
-    crossing: Option<swim::WaterCrossing>,
+    pub(super) crossing: Option<swim::WaterCrossing>,
     pub status: String,
     pub target: Option<i64>,
     work_target: Option<[i32; 3]>,
@@ -83,6 +84,7 @@ impl Observer {
             work_goal: None,
             ledge_step: None,
             pit_swim_exclude: None,
+            wading_shallow: false,
             ledge_exit_marked: false,
             ledge_walk_marked: false,
             ledge_walk_step: None,
@@ -540,7 +542,7 @@ impl Observer {
                 }
             }
         }
-        if in_water {
+        if in_water && !self.wading_shallow {
             if !self.swimming {
                 self.navigation.clear_route();
                 self.swim = Default::default();
@@ -601,7 +603,9 @@ impl Observer {
             return;
         }
         if self.swimming {
-            self.navigation.clear_route();
+            if !self.wading_shallow {
+                self.navigation.clear_route();
+            }
             self.swimming = false;
             if let Some(c) = self.crossing {
                 let shore_dist = (feet[0] - c.shore[0]).hypot(feet[2] - c.shore[2]);

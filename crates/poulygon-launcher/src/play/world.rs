@@ -376,6 +376,20 @@ pub fn run(
                     .undead_burn(game.stream.current_dimension());
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
+                game.gear.decide_wade(
+                    &game.stream,
+                    &resources.collisions,
+                    game.movement.feet().unwrap_or(game.position),
+                    game.position,
+                    game.movement.in_water(),
+                    game.movement.on_ground(),
+                    game.observer.escaping,
+                    game.observer.engaging,
+                    game.observer.crossing.is_some(),
+                    game.gear.pit_swim_exclude.is_some(),
+                    started.elapsed(),
+                );
+                game.observer.wading_shallow = game.gear.wading_shallow;
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,

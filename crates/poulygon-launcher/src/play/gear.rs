@@ -49,6 +49,10 @@ pub struct Gear {
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
     pub eating: bool,
+    pub wading_shallow: bool,
+    wade_wet_since: Option<Duration>,
+    wade_dry_since: Option<Duration>,
+    wade_spent: bool,
     pub retreat_has_route: Option<bool>,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
@@ -524,6 +528,68 @@ impl Gear {
         close(player);
         self.note(message);
     }
+    /// Decide once per tick whether shallow contact counts as walking. Both
+    /// gear and the observer read `wading_shallow`, so neither can act a tick
+    /// early. A spent wade stays off until two fully dry seconds.
+    pub fn decide_wade(
+        &mut self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        eye: [f32; 3],
+        in_water: bool,
+        on_ground: bool,
+        escaping: bool,
+        engaging: bool,
+        crossing_active: bool,
+        pit_swim_active: bool,
+        now: Duration,
+    ) {
+        let eye_cell = eye.map(|v| v.floor() as i32);
+        let eye_water = terrain::identifier(stream, collisions, eye_cell)
+            .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"));
+        let eligible = in_water
+            && on_ground
+            && !eye_water
+            && !escaping
+            && !engaging
+            && !crossing_active
+            && !pit_swim_active
+            && self.tree.is_some()
+            && self.goal.is_some()
+            && !self.wade_spent;
+        if eligible {
+            self.wade_dry_since = None;
+            let since = *self.wade_wet_since.get_or_insert(now);
+            self.wading_shallow = now.saturating_sub(since) < Duration::from_secs(1);
+            if !self.wading_shallow {
+                self.wade_spent = true;
+                self.wade_wet_since = None;
+                self.events.push(serde_json::json!({
+                    "kind": "shallow_wade", "position": feet,
+                    "seconds": 1.0_f32, "ended": "swim",
+                }));
+            }
+        } else {
+            if in_water {
+                self.wade_dry_since = None;
+            } else {
+                let dry = *self.wade_dry_since.get_or_insert(now);
+                if now.saturating_sub(dry) >= Duration::from_secs(2) {
+                    self.wade_spent = false;
+                    self.wade_wet_since = None;
+                }
+            }
+            if !in_water && self.wade_wet_since.take().is_some() {
+                self.events.push(serde_json::json!({
+                    "kind": "shallow_wade", "position": feet,
+                    "seconds": 0.0_f32, "ended": "dry",
+                }));
+            }
+            self.wading_shallow = false;
+        }
+    }
+
     /// Whether the player sits in its own shaft behind a placed plug.
     pub(super) fn covered(&self) -> bool {
         self.hide.is_some() && self.hide_sealed
@@ -881,7 +947,9 @@ impl Gear {
                 if now.saturating_sub(dry_since) >= Duration::from_secs(1) {
                     self.events.push(serde_json::json!({
                         "kind": "pit_swim_ended", "position": feet,
-                        "seconds": now.saturating_sub(until.saturating_sub(Duration::from_secs(30))),
+                        "seconds": now
+                            .saturating_sub(until.saturating_sub(Duration::from_secs(30)))
+                            .as_secs_f32(),
                         "back_in_pit": (feet[0].floor() as i32, feet[2].floor() as i32)
                             == (cell[0], cell[2]),
                     }));
@@ -912,7 +980,7 @@ impl Gear {
         // the objective every two seconds, cleared the route each time,
         // and left the bot waddling through puddles instead of digging.
         // A shaft that stays flooded is given up above.
-        if in_water && self.hide.is_none() {
+        if in_water && self.hide.is_none() && !self.wading_shallow {
             self.water_until = now + Duration::from_secs(2);
             if !self.was_in_water && self.tree.is_some() {
                 self.tree_swim_bounces = self.tree_swim_bounces.saturating_add(1);

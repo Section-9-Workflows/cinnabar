@@ -68,6 +68,10 @@ impl Movement {
         self.physics.in_water()
     }
 
+    pub fn on_ground(&self) -> bool {
+        self.physics.state().is_some_and(|s| s.on_ground)
+    }
+
     pub fn feet(&self) -> Option<[f32; 3]> {
         let position = self.physics.state()?.position;
         Some([position.x as f32, position.y as f32, position.z as f32])
