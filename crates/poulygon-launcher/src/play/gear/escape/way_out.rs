@@ -528,13 +528,12 @@ impl Gear {
                     if condition == "moved" {
                         self.fallback_away = None;
                     }
-                } else {
-                    // A passing blocked tick does not end the wait or its
-                    // shared daylight clock.
-                    self.goal = None;
-                    self.pursue(Objective::Escape, LEAVING);
-                    self.note(LEAVING);
-                    return true;
+                } else if self.dusk_near || self.dark {
+                    self.end_wait("dusk", None, feet, now);
+                } else if blocked || hidden {
+                    // A passing blocked tick or an active hide keeps the wait
+                    // and its clock, but must not take the tick.
+                    return false;
                 }
             }
             self.trail.out = None;
