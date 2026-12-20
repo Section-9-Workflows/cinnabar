@@ -81,6 +81,38 @@ impl Gear {
                 .map(|spot| (spot, now));
         }
         let Some((spot, _)) = self.night_spot else {
+            let dig = self.dig_refusal.unwrap_or("other");
+            let fail = self.night_ground_fail;
+            let key = format!(
+                "{}:{}/{}/{}/{}/{}/{}",
+                dig, fail[0], fail[1], fail[2], fail[3], fail[4], fail[5]
+            );
+            let due = self
+                .night_refusal_at
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10));
+            if due && self.night_refusal_key.as_deref() != Some(key.as_str()) {
+                self.night_refusal_at = Some(now);
+                self.night_refusal_key = Some(key.clone());
+                let id = |p: [i32; 3]| {
+                    terrain::identifier(stream, collisions, p)
+                        .unwrap_or("unknown")
+                        .to_owned()
+                };
+                let base = feet.map(|v| v.floor() as i32);
+                let around = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|(dx, dz)| {
+                    [base[0] + dx, base[1], base[2] + dz]
+                });
+                self.events.push(serde_json::json!({
+                    "kind": "night_dig_refused", "reason": dig,
+                    "not_soft": fail[0], "not_open": fail[1], "spot_avoided": fail[2],
+                    "no_dry_step": fail[3], "structure_guard": fail[4], "check_cap": fail[5],
+                    "position": feet,
+                    "under": id([base[0], base[1] - 1, base[2]]),
+                    "around": around.iter().map(|p| id(*p)).collect::<Vec<_>>(),
+                    "below_around": around.iter()
+                        .map(|p| id([p[0], p[1] - 1, p[2]])).collect::<Vec<_>>(),
+                }));
+            }
             return false;
         };
         close(player);
@@ -126,7 +158,7 @@ impl Gear {
 
     /// The nearest open standing cell whose next two steps down clear by hand.
     fn soft_ground(
-        &self,
+        &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
@@ -155,9 +187,20 @@ impl Gear {
         // The structure check is wide, and beside a large build every cell
         // fails it, so only the nearest few candidates are tried.
         let checks = std::cell::Cell::new(0_u8);
+        let fail = std::cell::Cell::new([0_u32; 6]);
         let unguarded = |p: [i32; 3]| {
-            checks.set(checks.get().saturating_add(1));
-            checks.get() <= 32 && natural_surroundings(stream, collisions, p)
+            let n = checks.get().saturating_add(1);
+            checks.set(n);
+            if n > 32 {
+                let mut f = fail.get(); f[5] += 1; fail.set(f);
+                return false;
+            }
+            if natural_surroundings(stream, collisions, p) {
+                true
+            } else {
+                let mut f = fail.get(); f[4] += 1; fail.set(f);
+                false
+            }
         };
         let mut cells: Vec<(i32, [i32; 3])> = (-REACH..=REACH)
             .flat_map(|x| {
@@ -172,23 +215,40 @@ impl Gear {
             })
             .collect();
         cells.sort_unstable();
-        cells
+        let found = cells
             .into_iter()
             .map(|(_, p)| p)
             .find(|&[x, y, z]| {
-                soft([x, y - 1, z])
-                    && open([x, y, z])
-                    && open([x, y + 1, z])
-                    && self.may_dig_in_at([x as f32 + 0.5, y as f32, z as f32 + 0.5], now)
-                    && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
-                        let first = [x + dx, y - 1, z + dz];
-                        open([first[0], y, first[2]])
-                            && soft(first)
-                            && soft([first[0], y - 2, first[2]])
-                            && dry_cut(&world, first)
-                            && unguarded(first)
-                    })
+                if !soft([x, y - 1, z]) {
+                    let mut f = fail.get(); f[0] += 1; fail.set(f);
+                    return false;
+                }
+                if !open([x, y, z]) || !open([x, y + 1, z]) {
+                    let mut f = fail.get(); f[1] += 1; fail.set(f);
+                    return false;
+                }
+                if !self.may_dig_in_at([x as f32 + 0.5, y as f32, z as f32 + 0.5], now) {
+                    let mut f = fail.get(); f[2] += 1; fail.set(f);
+                    return false;
+                }
+                let mut dry = false;
+                let step = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
+                    let first = [x + dx, y - 1, z + dz];
+                    if !open([first[0], y, first[2]]) || !soft(first)
+                        || !soft([first[0], y - 2, first[2]]) || !dry_cut(&world, first)
+                    {
+                        return false;
+                    }
+                    dry = true;
+                    unguarded(first)
+                });
+                if !dry {
+                    let mut f = fail.get(); f[3] += 1; fail.set(f);
+                }
+                step
             })
-            .map(|[x, y, z]| [x as f32 + 0.5, y as f32, z as f32 + 0.5])
+            .map(|[x, y, z]| [x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+        self.night_ground_fail = fail.get();
+        found
     }
 }
