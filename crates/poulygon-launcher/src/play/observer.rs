@@ -17,7 +17,6 @@ pub struct Observer {
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
-    pub(super) ledge_walk_step: Option<[f32; 3]>,
     working: bool,
     swim: swim::Swim,
     swimming: bool,
@@ -79,7 +78,6 @@ impl Observer {
             enabled,
             work_goal: None,
             ledge_step: None,
-            ledge_walk_step: None,
             working: false,
             swim: Default::default(),
             swimming: false,
@@ -663,25 +661,6 @@ impl Observer {
                     "Explorer: stepping into water to cross to opposite shore | O manual".into();
                 return;
             }
-        }
-        // Walking to another platform cell before the exit: the next checked
-        // step owns movement, then the local search runs again at the cell.
-        if let Some(step) = self.ledge_walk_step
-            && escape.is_none()
-        {
-            let aim = [step[0], eye[1], step[2]];
-            steer(input, rotation, eye, aim, delta);
-            let yaw = (-(step[0] - feet[0])).atan2(step[2] - feet[2]).to_degrees();
-            let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
-            input.movement = [sin, cos];
-            input.buttons = MovementButtons {
-                right: sin > 0.1,
-                left: sin < -0.1,
-                forward: cos > 0.1,
-                backward: cos < -0.1,
-            };
-            self.status = "Explorer: walking to a platform cell with a safe drop | O manual".into();
-            return;
         }
         // A committed ledge exit: the landing is far below the route search's
         // drop limit, so drive the checked step off the edge directly. The
