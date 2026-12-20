@@ -16,6 +16,11 @@ pub struct Observer {
     pub work_goal: Option<[f32; 3]>,
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
+    /// Whether shallow puddle contact is treated as walking, shared with gear.
+    pub wading_shallow: bool,
+    pub shallow_wade_ended: Option<([f32; 3], f32, String)>,
+    shallow_wet_since: Option<Duration>,
+    shallow_dry_since: Option<Duration>,
     pub(super) ledge_step: Option<[f32; 3]>,
     pub(super) ledge_exit_marked: bool,
     pub(super) ledge_walk_marked: bool,
@@ -80,6 +85,10 @@ impl Observer {
         Self {
             enabled,
             work_goal: None,
+            wading_shallow: false,
+            shallow_wade_ended: None,
+            shallow_wet_since: None,
+            shallow_dry_since: None,
             ledge_step: None,
             ledge_exit_marked: false,
             ledge_walk_marked: false,
@@ -534,7 +543,33 @@ impl Observer {
                 }
             }
         }
-        if in_water {
+        // Shallow puddle contact is walking for one second, so a tree route
+        // is not dropped and dry-ground recovery does not take the tick.
+        let on_bottom = in_water && eye[1] > feet[1] + 1.2;
+        let eligible = on_bottom
+            && !self.escaping
+            && self.crossing.is_none()
+            && !self.navigation.route.is_empty();
+        if eligible {
+            self.shallow_dry_since = None;
+            let since = *self.shallow_wet_since.get_or_insert(elapsed);
+            self.wading_shallow = elapsed.saturating_sub(since) < Duration::from_secs(1);
+            if !self.wading_shallow && self.shallow_wet_since.is_some() {
+                self.shallow_wade_ended = Some((
+                    feet, elapsed.saturating_sub(since).as_secs_f32(), "swim".into(),
+                ));
+                self.shallow_wet_since = None;
+            }
+        } else {
+            if let Some(since) = self.shallow_wet_since.take() {
+                self.shallow_wade_ended = Some((
+                    feet, elapsed.saturating_sub(since).as_secs_f32(), "dry".into(),
+                ));
+            }
+            self.shallow_dry_since.get_or_insert(elapsed);
+            self.wading_shallow = false;
+        }
+        if in_water && !self.wading_shallow {
             if !self.swimming {
                 self.navigation.clear_route();
                 self.swim = Default::default();
@@ -594,7 +629,9 @@ impl Observer {
             return;
         }
         if self.swimming {
-            self.navigation.clear_route();
+            if !self.wading_shallow {
+                self.navigation.clear_route();
+            }
             self.swimming = false;
             if let Some(c) = self.crossing {
                 let shore_dist = (feet[0] - c.shore[0]).hypot(feet[2] - c.shore[2]);

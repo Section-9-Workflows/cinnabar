@@ -374,6 +374,13 @@ pub fn run(
                 game.gear.undead_burn = game
                     .environment
                     .undead_burn(game.stream.current_dimension());
+                game.gear.wading_shallow = game.observer.wading_shallow;
+                if let Some((position, seconds, ended)) = game.observer.shallow_wade_ended.take() {
+                    game.gear.events.push(serde_json::json!({
+                        "kind": "shallow_wade", "position": position,
+                        "seconds": seconds, "ended": ended,
+                    }));
+                }
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
