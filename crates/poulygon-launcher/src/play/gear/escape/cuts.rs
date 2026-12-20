@@ -112,6 +112,7 @@ fn unrecognised_cell(
     exempt: &[[i32; 3]],
     wide: bool,
     plug_ok: bool,
+    isolated_b: Option<[i32; 3]>,
 ) -> Option<(String, [i32; 3])> {
     (-1..=1).flat_map(|x| {
         (-1..=1).flat_map(move |z| {
@@ -119,7 +120,7 @@ fn unrecognised_cell(
         })
     })
     .find_map(|cell| {
-        if exempt.contains(&cell) {
+        if exempt.contains(&cell) || isolated_b == Some(cell) {
             return None;
         }
         let Some(id) = terrain::identifier(stream, collisions, cell) else {
@@ -199,6 +200,77 @@ pub(in crate::play) fn own_plug_reopen(
     )
 }
 
+/// The single constructed block in the structure window that is isolated from
+/// every other constructed block and unknown cell in its 9x9x9 neighbourhood.
+/// Own structure cells and own plugs never count.
+pub(in crate::play) fn isolated_constructed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Option<(String, [i32; 3])> {
+    let mut found: Vec<(String, [i32; 3])> = Vec::new();
+    for dy in -6..=12 {
+        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                let cell = [target[0] + x, target[1] + dy, target[2] + z];
+                if exempt.contains(&cell) {
+                    continue;
+                }
+                if let Some(id) = terrain::identifier(stream, collisions, cell) {
+                    if terrain::is_constructed(id) {
+                        found.push((id.to_owned(), cell));
+                    }
+                }
+            }
+        }
+    }
+    let (id, block) = found.pop()?;
+    if !found.is_empty() {
+        return None;
+    }
+    for x in -4..=4 {
+        for y in -4..=4 {
+            for z in -4..=4 {
+                let cell = [block[0] + x, block[1] + y, block[2] + z];
+                if exempt.contains(&cell) || cell == block {
+                    continue;
+                }
+                let Some(other) = terrain::identifier(stream, collisions, cell) else {
+                    return None;
+                };
+                if terrain::is_constructed(other) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((id, block))
+}
+
+/// Whether this natural cut may be made beside one isolated placed block.
+pub(in crate::play) fn isolated_cut_ok(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Option<(String, [i32; 3])> {
+    let (id, block) = isolated_constructed(stream, collisions, target, exempt)?;
+    let ground = terrain::identifier(stream, collisions, target)?;
+    if !(terrain::natural_solid(ground)
+        || matches!(ground, "minecraft:gravel" | "minecraft:sand"))
+    {
+        return None;
+    }
+    let neighbour = target.iter().zip(block.iter()).all(|(a, b)| (a - b).abs() <= 1);
+    let below_column = target[0] == block[0] && target[2] == block[2] && target[1] < block[1];
+    if neighbour || below_column {
+        return None;
+    }
+    Some((id, block))
+}
+
 /// The first reason a proposed cut is refused, in the order the checks run.
 pub(super) fn cut_blocker(
     stream: &WorldStream,
@@ -210,6 +282,7 @@ pub(super) fn cut_blocker(
     wide: bool,
     own_plugs: &[(i32, [i32; 3])],
     dimension: i32,
+    allow_isolated: bool,
 ) -> Option<CutBlock> {
     if shell.binary_search(&target).is_ok() {
         return Some(CutBlock::Shell);
@@ -218,12 +291,13 @@ pub(super) fn cut_blocker(
         return Some(CutBlock::Fluid);
     }
     let plug_ok = own_plug_reopen(stream, collisions, target, own_plugs, dimension);
-    if !plug_ok {
+    let isolated = allow_isolated.then(|| isolated_cut_ok(stream, collisions, target, exempt)).flatten();
+    if !plug_ok && isolated.is_none() {
         if let Some((id, cell)) = terrain::first_constructed(stream, collisions, target, exempt) {
             return Some(CutBlock::Structure(id, cell));
         }
     }
-    unrecognised_cell(stream, collisions, target, exempt, wide, plug_ok)
+    unrecognised_cell(stream, collisions, target, exempt, wide, plug_ok, isolated.map(|(_, b)| b))
         .map(|(id, cell)| CutBlock::Unknown(id, cell))
 }
 

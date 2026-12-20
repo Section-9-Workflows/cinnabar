@@ -908,7 +908,7 @@ impl Gear {
                 return Some("mob_sees_cut".to_owned());
             }
             let blocker = cut_blocker(
-                stream, collisions, &world, cell, &shell, &plugs, true, &self.own_plugs, stream.current_dimension(),
+                stream, collisions, &world, cell, &shell, &plugs, true, &self.own_plugs, stream.current_dimension(), false,
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {

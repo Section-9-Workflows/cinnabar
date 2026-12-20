@@ -204,6 +204,7 @@ pub struct Gear {
     surface_hold_mob_position: Option<[f32; 3]>,
     surface_hold_mob_id: Option<u64>,
     daylight_budget_expired: std::cell::Cell<bool>,
+    isolated_cut_event_cell: Option<[i32; 3]>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -538,6 +539,7 @@ impl Gear {
         }));
         self.dig_out_started_at = None;
         self.dig_out_no_dest_since = None;
+        self.isolated_cut_event_cell = None;
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1342,6 +1344,7 @@ impl Gear {
                     self.dig_out_started_at = Some(now);
                     self.dig_out_no_dest_since = None;
                     self.dig_out_refusals.borrow_mut().clear();
+                    self.isolated_cut_event_cell = None;
                     self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,

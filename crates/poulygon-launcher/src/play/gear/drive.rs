@@ -193,13 +193,26 @@ impl Gear {
         if self.mine == Some(target) {
             let dimension = stream.current_dimension();
             let own_cells = self.own_structure_cells(dimension);
-            let allowed = super::escape::own_plug_reopen(
+            let plug_allowed = super::escape::own_plug_reopen(
                 stream,
                 collisions,
                 target,
                 &self.own_plugs,
                 dimension,
             );
+            let isolated = self.dig_out_active.then(|| {
+                super::escape::isolated_cut_ok(stream, collisions, target, &own_cells)
+            }).flatten();
+            let allowed = plug_allowed || isolated.is_some();
+            if let Some((id, block)) = isolated {
+                if self.isolated_cut_event_cell != Some(target) {
+                    self.isolated_cut_event_cell = Some(target);
+                    self.events.push(serde_json::json!({
+                        "kind": "dig_out_isolated_cut", "position": target,
+                        "identifier": id, "block_cell": block,
+                    }));
+                }
+            }
             let blocker = (!allowed).then(|| {
                 super::terrain::first_constructed(stream, collisions, target, &own_cells)
             }).flatten();
