@@ -191,7 +191,7 @@ pub struct Gear {
     /// One daylight anchor per hide, shared by the surface hold and way-out
     /// wait so their 240 s budget cannot be spent twice.
     hide_daylight_anchor: Option<Duration>,
-    seconds_until_dusk: Option<f32>,
+    pub(in crate::play) seconds_until_dusk: Option<f32>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was

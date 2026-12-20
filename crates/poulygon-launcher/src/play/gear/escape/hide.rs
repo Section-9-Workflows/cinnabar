@@ -212,7 +212,7 @@ impl Gear {
     /// open air rather than a cave. Spiders are neutral in daylight and are
     /// skipped there, matching the survival observer's exception.
     fn surface_hold_threat(
-        &self,
+        &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
