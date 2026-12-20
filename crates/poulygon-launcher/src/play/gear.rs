@@ -1163,7 +1163,14 @@ impl Gear {
                     || (!escaping && self.progress_age(now) > 120)
             });
         match brain.as_deref() {
-            Some("return_home") if !self.in_closed_refuge => {
+            Some("return_home")
+                if !self.in_closed_refuge
+                    && !self.still.is_some_and(|(_, since)| {
+                        now.saturating_sub(since) > Duration::from_secs(20)
+                    })
+                    && !self.recovering()
+                    && self.tunnel_out.is_none() =>
+            {
                 let inside = self
                     .shelter
                     .as_ref()
