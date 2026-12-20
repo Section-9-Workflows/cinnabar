@@ -858,6 +858,7 @@ impl Gear {
                 if (feet[0] - (approach[0] as f32 + 0.5))
                     .hypot(feet[2] - (approach[2] as f32 + 0.5))
                     > SHELL_REPAIR_REACH
+                    || (feet[1] - approach[1] as f32).abs() > 2.5
                 {
                     self.goal = Some([
                         approach[0] as f32 + 0.5,

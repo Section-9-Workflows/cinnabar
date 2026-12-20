@@ -268,9 +268,13 @@ impl Gear {
         self.goal = job.plan.map(|(_, _, _, stand)| stand);
         let horizontal =
             (feet[0] - (target[0] as f32 + 0.5)).hypot(feet[2] - (target[2] as f32 + 0.5));
+        let stance_y = job
+            .plan
+            .map_or(target[1] as f32, |(_, _, _, stand)| stand[1]);
         // The skip clock runs only near the cell; walking there from afar
-        // is bounded by the job timeout instead.
-        if horizontal > SKIP_RANGE {
+        // is bounded by the job timeout instead. A player far above or
+        // below the stance is not near the cell even when x/z overlap.
+        if horizontal > SKIP_RANGE || (feet[1] - stance_y).abs() > 2.5 {
             job.target_since = now;
         }
         // A stance that cannot be reached must not hold the tick for the
