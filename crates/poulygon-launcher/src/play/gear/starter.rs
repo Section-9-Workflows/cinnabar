@@ -69,12 +69,15 @@ impl Gear {
         // Arm first: two logs make a table, sticks and a wooden sword.
         // Waiting for pickaxe and door wood as one batch repeatedly
         // lost the whole harvest to a death before anything was craft.
-        let head_boards = starter_tool(player, pick).1;
+        let for_pickaxe = !weapon && pick;
+        let head_boards = starter_tool(player, for_pickaxe).1;
         let boards_needed = if weapon || pick {
             head_boards
                 + table_boards
+                // Batching the door with it left a bot holding three logs,
+                // enough for a pickaxe and its table, still gathering at nightfall.
                 + if count(player, |id| id == "minecraft:stick")
-                    < if pick { 2 } else { 1 }
+                    < if for_pickaxe { 2 } else { 1 }
                 {
                     2
                 } else {
