@@ -232,6 +232,7 @@ impl Gear {
         });
         if let Some(mob) = mob {
             if out.detour.is_none() {
+                let feet = [base[0] as f32 + 0.5, base[1] as f32, base[2] as f32 + 0.5];
                 out.detour = self.detour_heading(
                     stream,
                     collisions,
@@ -249,7 +250,7 @@ impl Gear {
             }
         }
         let detour = out.detour;
-        let Some(&next) = detour.or_else(|| out.steps.last().copied()) else {
+        let Some(next) = detour.or_else(|| out.steps.last().copied()) else {
             return Some("outside");
         };
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
