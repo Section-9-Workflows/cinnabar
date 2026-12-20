@@ -778,7 +778,13 @@ impl Gear {
             self.advance_ledge_walk(stream, collisions, feet, now);
         }
         if escaping
-            && self.ledge_exit.is_some_and(|exit| feet[1] > exit.from[1] - 0.5)
+            && self.ledge_exit.is_some_and(|exit| {
+                feet[1] > exit.from[1] - 0.5
+                    && (!exit.while_escaping
+                        || self
+                            .hurt_at
+                            .is_some_and(|at| at > exit.since))
+            })
         {
             // A threat before the fall: the ordinary escaping branch below
             // owns the tick, so the exit must not keep the deep-hole guard
@@ -798,14 +804,21 @@ impl Gear {
             self.waiting_in_cover(),
             self.in_closed_refuge,
         );
+        let escape_search = escaping
+            && self.ledge_confinement(now) >= 30
+            && !self.dark
+            && !self.dusk_near
+            && self
+                .hurt_at
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30));
         if self.ledge_exit.is_none()
             && self.ledge_walk.is_none()
-            && !escaping
+            && (!escaping || escape_search)
             && self.ledge_confinement(now) >= 30
         {
             // Thirty seconds confined to a built ledge gets one verified
             // daylight exit; pacing across the ledge does not reset it.
-            self.try_ledge_exit(stream, collisions, feet, now);
+            self.try_ledge_exit(stream, collisions, feet, now, escape_search);
         }
         if let Some(exit) = self.ledge_exit {
             self.goal = Some(exit.to);

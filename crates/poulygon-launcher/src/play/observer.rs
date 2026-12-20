@@ -17,6 +17,8 @@ pub struct Observer {
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
+    pub(super) ledge_exit_marked: bool,
+    pub(super) ledge_walk_marked: bool,
     pub(super) ledge_walk_step: Option<[f32; 3]>,
     working: bool,
     swim: swim::Swim,
@@ -79,6 +81,8 @@ impl Observer {
             enabled,
             work_goal: None,
             ledge_step: None,
+            ledge_exit_marked: false,
+            ledge_walk_marked: false,
             ledge_walk_step: None,
             working: false,
             swim: Default::default(),
@@ -668,7 +672,7 @@ impl Observer {
         // drop limit, so drive the checked step off the edge directly. The
         // gear owns the commitment and clears this when the player lands.
         if let Some(step) = self.ledge_step
-            && escape.is_none()
+            && (escape.is_none() || self.ledge_exit_marked)
         {
             let aim = [step[0], eye[1], step[2]];
             steer(input, rotation, eye, aim, delta);
@@ -686,7 +690,7 @@ impl Observer {
         }
         // Walking to another platform cell: the checked step owns movement.
         if let Some(step) = self.ledge_walk_step
-            && escape.is_none()
+            && (escape.is_none() || self.ledge_walk_marked)
         {
             let aim = [step[0], eye[1], step[2]];
             steer(input, rotation, eye, aim, delta);

@@ -18,6 +18,11 @@ pub struct Survival {
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
+    /// Closest the player has come to the current goal, and when that
+    /// improved by half a block; unlike `progress` this is not reset by
+    /// any small movement, so it detects pacing beside the same goal.
+    best_goal_distance: f32,
+    best_goal_at: Duration,
     /// The current goal is only a heading, not a checked landing.
     unchecked: bool,
     /// Area of repeated deaths; retreats lead out of it.
@@ -306,6 +311,16 @@ fn retreat(
 }
 
 impl Survival {
+    fn reset_goal_progress(&mut self, now: Duration) {
+        self.best_goal_distance = f32::INFINITY;
+        self.best_goal_at = now;
+    }
+
+    fn set_goal(&mut self, goal: Option<[f32; 3]>, now: Duration) {
+        self.goal = goal;
+        self.reset_goal_progress(now);
+    }
+
     pub fn can_excavate(
         &self,
         stream: &chunk_pipeline::WorldStream,
@@ -374,7 +389,7 @@ impl Survival {
         if covered && !stream.authority().remote_actors().any(reached) {
             self.threat = None;
             self.threat_memory = None;
-            self.goal = None;
+            self.set_goal(None, now);
             self.engaging = false;
             self.engage_target = None;
             self.retreat_origin = None;
@@ -549,7 +564,7 @@ impl Survival {
                             feet[1],
                             feet[2] + dz / length * super::navigation::RADIUS as f32,
                         ];
-                        self.goal = Some(goal);
+                        self.set_goal(Some(goal), now);
                     }
                     return Some(Response {
                         goal,
@@ -563,7 +578,7 @@ impl Survival {
             }
             self.threat = None;
             self.threat_memory = None;
-            self.goal = None;
+            self.set_goal(None, now);
             self.engaging = false;
             self.retreat_origin = None;
             self.retreat_started = None;
@@ -661,7 +676,7 @@ impl Survival {
                 self.threat_memory = None;
                 self.engaging = false;
                 self.engage_target = None;
-                self.goal = None;
+                self.set_goal(None, now);
                 self.clear_since = None;
                 return None;
             }
@@ -670,7 +685,7 @@ impl Survival {
             self.retreat_origin = None;
             self.retreat_started = None;
             self.threat = Some(actor.runtime_id);
-            self.goal = Some(actor.position);
+            self.set_goal(Some(actor.position), now);
             if changed {
                 tracing::info!(
                     actor = actor.runtime_id,
@@ -743,7 +758,7 @@ impl Survival {
                 .push((actor.runtime_id, now + Duration::from_secs(45)));
             self.threat = None;
             self.threat_memory = None;
-            self.goal = None;
+            self.set_goal(None, now);
             self.engaging = false;
             self.retreat_origin = None;
             self.retreat_started = None;
@@ -773,11 +788,22 @@ impl Survival {
         let goal_reached = self
             .goal
             .is_some_and(|g| (g[0] - feet[0]).hypot(g[2] - feet[2]) <= 3.);
+        if let Some(goal) = self.goal {
+            let distance = (goal[0] - feet[0]).hypot(goal[2] - feet[2]);
+            if distance + 0.5 < self.best_goal_distance {
+                self.best_goal_distance = distance;
+                self.best_goal_at = now;
+            }
+        }
+        let no_nearer = self
+            .goal
+            .is_some_and(|_| now.saturating_sub(self.best_goal_at) >= Duration::from_secs(8));
         let recompute = self.engaging
             || self.retreat_origin.is_none()
             || goal_reached
             || (stalled && now.saturating_sub(self.goal_at) >= Duration::from_secs(4))
-            || (!useful_goal && now.saturating_sub(self.goal_at) >= Duration::from_secs(8));
+            || (!useful_goal && now.saturating_sub(self.goal_at) >= Duration::from_secs(8))
+            || no_nearer;
         let mut changed = self.engaging || self.retreat_origin.is_none();
         let mut path = Vec::new();
         // A heading chosen in mid-fall or against a wall is only a guess: look
@@ -819,7 +845,7 @@ impl Survival {
                     (old[0] - next_goal[0]).hypot(old[2] - next_goal[2]) > 0.5
                         || (old[1] - next_goal[1]).abs() > 0.5
                 });
-            self.goal = Some(next_goal);
+            self.set_goal(Some(next_goal), now);
             self.goal_at = now;
             self.retreat_origin.get_or_insert(feet);
             self.retreat_started.get_or_insert(now);

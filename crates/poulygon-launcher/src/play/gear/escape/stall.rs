@@ -21,6 +21,7 @@ pub(in super::super) struct TunnelOut {
 
 /// A walk to another reachable platform cell before committing an exit.
 pub(crate) struct LedgeWalk {
+    pub while_escaping: bool,
     pub to: [f32; 3],
     pub landing: [f32; 3],
     pub path: Vec<[f32; 3]>,
@@ -94,6 +95,7 @@ pub(crate) struct LedgeExit {
     pub(in super::super) step: [f32; 3],
     pub(in super::super) since: Duration,
     pub(in super::super) retries: u8,
+    pub(in super::super) while_escaping: bool,
 }
 
 impl Gear {
@@ -177,7 +179,7 @@ impl Gear {
         self.recovery.abandon(now);
         if self.in_closed_refuge {
             self.cancel_recovery(now);
-        } else if !self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None) && again {
+        } else if !self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None, false) && again {
             self.tunnel_out = Some(TunnelOut {
                 from: feet,
                 until: now + Duration::from_secs(60),
@@ -242,7 +244,7 @@ impl Gear {
         // A floating built ledge has no cuttable step: every side is open
         // air and walking sideways just paces the same cells. Try a verified
         // drop to known ground before the ordinary staircase search.
-        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None) {
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut None, false) {
             return true;
         }
         for turn in 0..HEADINGS.len() {
@@ -484,6 +486,7 @@ impl Gear {
         now: Duration,
         retries: u8,
         refusal: &mut Option<RefusalRecord>,
+        while_escaping: bool,
     ) -> bool {
         if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
             return false;
@@ -504,6 +507,7 @@ impl Gear {
         };
         let drop = feet[1] - landing[1];
         self.ledge_exit = Some(LedgeExit {
+            while_escaping,
             from: feet,
             to: landing,
             step: edge,
@@ -518,6 +522,7 @@ impl Gear {
         self.note("Stepping off a built ledge");
         self.events.push(serde_json::json!({
             "kind": "ledge_exit", "from": feet, "to": landing, "drop": drop,
+            "while_escaping": while_escaping,
         }));
         true
     }
@@ -532,6 +537,7 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
         now: Duration,
+        while_escaping: bool,
     ) {
         if self.ledge_exit.is_some()
             || self.ledge_exit_exhausted.is_some()
@@ -545,7 +551,7 @@ impl Gear {
             return;
         }
         let mut refusal = None;
-        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal) {
+        if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal, while_escaping) {
             return;
         }
         let reason = refusal
@@ -562,6 +568,7 @@ impl Gear {
             self.ledge_refusal = Some((key, count));
             let mut event = serde_json::json!({
                 "kind": "ledge_exit_refused", "reason": label, "position": feet,
+                "while_escaping": while_escaping,
             });
             if let LedgeRefusal::Hostile { ref identifier, distance } = reason {
                 event["identifier"] = serde_json::json!(identifier);
@@ -569,7 +576,7 @@ impl Gear {
             }
             self.events.push(event);
         }
-        self.try_ledge_walk(stream, collisions, feet, now, &reason);
+        self.try_ledge_walk(stream, collisions, feet, now, &reason, while_escaping);
     }
 
     /// Search the reachable platform cells when the local search can only
@@ -581,6 +588,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         reason: &LedgeRefusal,
+        while_escaping: bool,
     ) {
         if !matches!(reason, LedgeRefusal::NoLanding | LedgeRefusal::Passage)
             || self.ledge_walk.is_some()
@@ -629,6 +637,7 @@ impl Gear {
                         .any(|(c, until)| *c == cell && *until > now)
                     {
                         self.ledge_walk = Some(LedgeWalk {
+                            while_escaping,
                             to: point,
                             landing,
                             path,
@@ -698,7 +707,8 @@ impl Gear {
             && (feet[0] - walk.to[0]).hypot(feet[2] - walk.to[2]) <= 0.3;
         if at_target {
             let mut refusal = None;
-            if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal) {
+            let marked = self.ledge_walk.as_ref().is_some_and(|w| w.while_escaping);
+            if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal, marked) {
                 self.events.push(serde_json::json!({
                     "kind": "ledge_walk_ended", "position": feet, "reason": "committed",
                 }));
@@ -782,7 +792,8 @@ impl Gear {
             self.ledge_exit = None;
             if retries == 0 {
                 let mut refusal = None;
-                self.commit_ledge_exit(stream, collisions, feet, now, 1, &mut refusal);
+                let marked = self.ledge_exit.as_ref().is_some_and(|e| e.while_escaping);
+                self.commit_ledge_exit(stream, collisions, feet, now, 1, &mut refusal, marked);
             } else {
                 self.ledge_exit_exhausted = Some(feet[1]);
             }
