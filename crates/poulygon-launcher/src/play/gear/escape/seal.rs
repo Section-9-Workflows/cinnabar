@@ -262,6 +262,7 @@ impl Gear {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
         self.hide_surface_bound_expired = false;
+        self.surface_hold_limit_seconds = 240;
         self.surface_clear_since = None;
         self.hide_heal_hold_at = None;
         self.hide_heal_hold_progress = None;

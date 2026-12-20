@@ -173,10 +173,10 @@ impl Gear {
             if !self.hide_surface_hold_sent {
                 return false;
             }
-            if self
-                .hide_surface_hold_at
-                .is_some_and(|at| now.saturating_sub(at) >= SURFACE_HOLD_LIMIT)
-            {
+            if self.hide_surface_hold_at.is_some_and(|at| {
+                now.saturating_sub(at)
+                    >= Duration::from_secs(self.surface_hold_limit_seconds.max(60))
+            }) {
                 self.hide_surface_bound_expired = true;
                 return false;
             }
@@ -184,8 +184,10 @@ impl Gear {
             return now.saturating_sub(clear_since) < Duration::from_secs(30);
         };
         self.surface_clear_since = None;
+        let limit_seconds = if identifier.as_str() == "minecraft:creeper" { 60 } else { 240 };
+        self.surface_hold_limit_seconds = limit_seconds;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
-        if now.saturating_sub(since) >= SURFACE_HOLD_LIMIT {
+        if now.saturating_sub(since) >= Duration::from_secs(limit_seconds) {
             self.hide_surface_bound_expired = true;
             return false;
         }
@@ -193,6 +195,7 @@ impl Gear {
             self.events.push(serde_json::json!({
                 "kind":"hide_surface_hold", "actor":actor,
                 "identifier":identifier, "distance":distance, "position":feet,
+                "limit_seconds":limit_seconds,
             }));
             self.hide_surface_hold_sent = true;
         }
@@ -218,6 +221,7 @@ impl Gear {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
         self.hide_surface_bound_expired = false;
+        self.surface_hold_limit_seconds = 240;
         self.surface_clear_since = None;
     }
 
@@ -660,6 +664,7 @@ impl Gear {
             || healing_hold
         {
             self.hide_surface_hold_at = None;
+            self.surface_hold_limit_seconds = 240;
             self.surface_clear_since = None;
             self.hide_surface_hold_sent = false;
             self.hide_surface_bound_expired = false;
@@ -692,6 +697,7 @@ impl Gear {
             self.events.push(serde_json::json!({
                 "kind":"hide_ended", "reason":"quiet", "position":feet,
                 "held_seconds":held_seconds, "bound_expired":bound_expired,
+                "limit_seconds":self.surface_hold_limit_seconds,
             }));
             return false;
         }
@@ -754,6 +760,32 @@ impl Gear {
             (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 9.
                 && (feet[1] - center[1]).abs() <= 6.
         });
+        // Diagnose from the same values the start condition below uses, so
+        // the journal cannot drift from the decision.
+        let dig_refusal = if self.hide.is_some() {
+            None
+        } else if at_home_doorstep {
+            Some("at_home_doorstep")
+        } else if slow_bare_handed {
+            Some("slow_bare_handed")
+        } else if !hand_plug_heading {
+            Some("no_hand_plug_heading")
+        } else if !self.dark && hostile_close && !critical {
+            Some("hostile_close")
+        } else if self
+            .hurt_at
+            .is_some_and(|t| now.saturating_sub(t) < Duration::from_millis(2500))
+            && !critical
+        {
+            Some("hurt_recently")
+        } else if self.recovery.climbing_recently(now) && !critical && !bare {
+            Some("climbing_recently")
+        } else if now < self.hide_retry_at && !bare {
+            Some("hide_retry_at")
+        } else {
+            None
+        };
+        self.dig_refusal = if threatened { dig_refusal } else { None };
         if threatened
             && self.hide.is_none()
             && !at_home_doorstep
@@ -818,6 +850,7 @@ impl Gear {
             self.hide_cuts.clear();
             self.hide_at_floor = false;
             self.reset_surface_hold();
+            self.surface_hold_limit_seconds = 240;
             self.surface_clear_since = None;
             self.hide_bend_steps = 0;
             self.hide_bend_from = None;

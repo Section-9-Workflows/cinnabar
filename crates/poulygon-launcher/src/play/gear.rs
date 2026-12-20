@@ -140,6 +140,12 @@ pub struct Gear {
     /// after a quiet interval so the bot climbs out instead of holding
     /// the shaft until something kills it there.
     hide_threat_at: Duration,
+    /// Why the last dig-in start was refused, for the night-cover journal.
+    dig_refusal: Option<&'static str>,
+    /// Counts from the night soft-ground search, for the refusal journal.
+    night_ground_fail: [u32; 6],
+    night_refusal_at: Option<Duration>,
+    night_refusal_key: Option<String>,
     /// When a surface hostile first started holding this hide closed, and
     /// whether that hold was announced. Resets for each new hide, so the
     /// daylight bound measures cumulative holding across the whole hide.
@@ -147,6 +153,8 @@ pub struct Gear {
     hide_surface_hold_sent: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
+    /// Seconds allowed for the current surface hold: 60 for a creeper, 240 otherwise.
+    surface_hold_limit_seconds: u64,
     /// When the surface last became clear of a tracked threat, so a quiet
     /// exit needs thirty continuous seconds after the last sighting.
     surface_clear_since: Option<Duration>,
