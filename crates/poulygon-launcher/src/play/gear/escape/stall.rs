@@ -403,9 +403,7 @@ impl Gear {
                 let x = (base[0] + dx * distance) as f32 + 0.5;
                 let z = (base[2] + dz * distance) as f32 + 0.5;
                 let Some(landing) =
-                    crate::play::observer::navigation::standing_with_drop(
-                        &world, x, z, feet[1], max_drop, Some(feet),
-                    )
+                    crate::play::observer::navigation::standing_with_drop(&world, x, z, feet[1], max_drop)
                 else {
                     record_refusal(refusal, 1, 0., LedgeRefusal::NoLanding);
                     continue;

@@ -170,8 +170,8 @@ fn retreat(
     let mut best = None;
     let mut seen = std::collections::HashSet::new();
     // Every landing reached, with the one before it.
-    let mut trail: Vec<([f32; 3], usize)> = vec![(feet, 0)];
-    let mut queue = std::collections::VecDeque::from([(0_usize, 0_u8, true)]);
+    let mut trail: Vec<([f32; 3], usize, u32)> = vec![(feet, 0, 0)];
+    let mut queue = std::collections::VecDeque::from([(0_usize, 0_u8, true, 0_u32)]);
     let nest_gap =
         |point: [f32; 3]| avoid.map_or(0., |nest| (point[0] - nest[0]).hypot(point[2] - nest[2]));
     let key = |p: [f32; 3]| {
@@ -182,7 +182,7 @@ fn retreat(
         ]
     };
     seen.insert(key(feet));
-    while let Some((index, steps, reversible)) = queue.pop_front() {
+    while let Some((index, steps, reversible, berry_cost)) = queue.pop_front() {
         let point = trail[index].0;
         let neighbors = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|(x, z)| {
             (
@@ -240,6 +240,7 @@ fn retreat(
                         }
                     });
                     let score = clearance - initial_safety
+                        - berry_cost as f32 * 0.6
                         + f32::from(steps) * 0.85
                         + (nest_gap(point) - nest_gap(feet)) * 0.6
                         + sky_bias
@@ -272,11 +273,13 @@ fn retreat(
                 continue;
             }
             if seen.insert(key(next)) {
-                trail.push((next, index));
+                let step_cost = super::navigation::berry_body_cost(world, next, point);
+                trail.push((next, index, berry_cost + step_cost));
                 queue.push_back((
                     trail.len() - 1,
                     steps + 1,
                     reversible && super::navigation::passage(world, next, point).is_some(),
+                    berry_cost + step_cost,
                 ));
             }
         }

@@ -73,8 +73,13 @@ impl Gear {
         stream: &WorldStream,
         feet: [f32; 3],
         dark: bool,
+        hp: f32,
     ) -> Option<(u64, String, f32)> {
         const SURFACE_REACH: f32 = 16.;
+        // Present limits: a surface threat is within 16 horizontally and
+        // from 2 below to 16 above the player; a close one within 8/8 needs
+        // no sky light. A wounded player also counts a ranged mob at 24.
+        let ranged_reach = if hp <= 0.35 { 24. } else { SURFACE_REACH };
         stream
             .authority()
             .remote_actors()
@@ -82,7 +87,15 @@ impl Gear {
             .filter(|a| a.position.iter().all(|v| v.is_finite()))
             .filter(|a| {
                 let horizontal = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
-                horizontal <= SURFACE_REACH
+                let ranged = hp <= 0.35
+                    && matches!(
+                        &a.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if matches!(identifier.as_ref(),
+                                "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
+                                    | "minecraft:pillager" | "minecraft:witch" | "minecraft:blaze")
+                    );
+                horizontal <= if ranged { ranged_reach } else { SURFACE_REACH }
                     && a.position[1] >= feet[1] - 2.
                     && a.position[1] - feet[1] < 16.
             })
@@ -102,6 +115,18 @@ impl Gear {
                 if horizontal <= 8.
                     && a.position[1] >= feet[1] - 2.
                     && a.position[1] - feet[1] <= 8.
+                {
+                    return true;
+                }
+                if hp <= 0.35
+                    && horizontal <= 24.
+                    && matches!(
+                        &a.kind,
+                        protocol::ActorKind::Entity { identifier }
+                            if matches!(identifier.as_ref(),
+                                "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
+                                    | "minecraft:pillager" | "minecraft:witch" | "minecraft:blaze")
+                    )
                 {
                     return true;
                 }
@@ -135,10 +160,21 @@ impl Gear {
             return false;
         }
         let Some((actor, identifier, distance)) =
-            self.surface_hold_threat(stream, feet, self.dark)
+            self.surface_hold_threat(
+                stream,
+                feet,
+                self.dark,
+                self.health_fraction.unwrap_or(1.),
+            )
         else {
+            // Surface clear: start the thirty-second quiet clock, but only
+            // after a threat has actually been seen for this hide.
+            if self.hide_surface_hold_sent {
+                self.surface_clear_since.get_or_insert(now);
+            }
             return false;
         };
+        self.surface_clear_since = None;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
         if now.saturating_sub(since) >= SURFACE_HOLD_LIMIT {
             self.hide_surface_bound_expired = true;
@@ -611,7 +647,10 @@ impl Gear {
             && !(self.hide_sealed && self.dusk_near)
             // Coming up at first light met the night's mobs at the top.
             && (!self.after_dawn || starving)
-            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
+            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
+            && self
+                .surface_clear_since
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30));
         if quiet_ready && !self.holds_for_surface(stream, feet, now, starving) {
             let held_seconds = self
                 .hide_surface_hold_at
@@ -744,6 +783,7 @@ impl Gear {
             self.hide_cuts.clear();
             self.hide_at_floor = false;
             self.reset_surface_hold();
+            self.surface_clear_since = None;
             self.hide_bend_steps = 0;
             self.hide_bend_from = None;
             self.hide_last_cell = None;

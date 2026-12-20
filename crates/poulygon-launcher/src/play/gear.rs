@@ -138,6 +138,9 @@ pub struct Gear {
     hide_surface_hold_sent: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
+    /// When the surface last became clear of a tracked threat, so a quiet
+    /// exit needs thirty continuous seconds after the last sighting.
+    surface_clear_since: Option<Duration>,
     /// Sideways floor cells tunnelled in this hide to bend the shaft
     /// out of a follower's line of sight; capped per hide.
     hide_bend_steps: u8,
@@ -1312,6 +1315,9 @@ impl Gear {
         // At night a holed home is not worth the walk; dig in instead and
         // patch it by day.
         let home_holed = self.home_holed(stream, collisions);
+        // A holed home gives neither cover nor healing: hurt and recovery
+        // must reach forage instead of pulling the player back to the hole.
+        let home_unfit = self.home_holed_or_last(stream, collisions);
         let go_home = remembered_home.is_some()
             && !(prefer_refuge && home_holed)
             && !(home_holed && now < self.shell_repair_after)
@@ -1322,14 +1328,16 @@ impl Gear {
             && unarmed_recall_ok
             // By day the weapon comes first. The leash below and the death
             // area otherwise passed an empty-handed player back and forth.
-            && (armed || prefer_refuge || self.health_fraction.is_some_and(|h| h <= 0.35))
+            && (armed
+                || prefer_refuge
+                || (!home_unfit && self.health_fraction.is_some_and(|h| h <= 0.35)))
             && ((prefer_refuge
                 && (!armed
                     || remembered_home.is_some_and(|c| {
                         (feet[0] - c[0]).hypot(feet[2] - c[2]) <= 32.
                     })))
-                || self.health_recovery
-                || self.health_fraction.is_some_and(|h| h <= 0.35)
+                || (!home_unfit && self.health_recovery)
+                || (!home_unfit && self.health_fraction.is_some_and(|h| h <= 0.35))
                 // While home is unfinished, a long daylight expedition
                 // with the whole tool kit is how the last two lives
                 // ended: recall past a leash instead of ranging on.

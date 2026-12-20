@@ -595,6 +595,21 @@ impl Gear {
         })
     }
 
+    /// A holed home, or one whose terrain is not loaded but was last known
+    /// to need patching. Neither offers cover nor healing while hurt.
+    pub(super) fn home_holed_or_last(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        self.home_holed(stream, collisions)
+            || self.shelter.as_ref().is_some_and(|s| {
+                s.dimension == stream.current_dimension()
+                    && !s.loaded(stream, collisions)
+                    && (self.shell_repairs > 0 || self.shell_repair_after > Duration::ZERO)
+            })
+    }
+
     pub(super) fn can_secure_refuge(
         &self,
         stream: &WorldStream,

@@ -68,7 +68,7 @@ pub(crate) fn standing(
     z: f32,
     from_y: f32,
 ) -> Option<[f32; 3]> {
-    standing_with_drop(world, x, z, from_y, MAX_DROP, None)
+    standing_with_drop(world, x, z, from_y, MAX_DROP)
 }
 
 /// Standing search with a caller-chosen drop limit. The route search
@@ -81,7 +81,6 @@ pub(crate) fn standing_with_drop(
     z: f32,
     from_y: f32,
     max_drop: f32,
-    from: Option<[f32; 3]>,
 ) -> Option<[f32; 3]> {
     let footprint = body([x, from_y, z], 1.8);
     let column = Aabb::new(
@@ -94,7 +93,6 @@ pub(crate) fn standing_with_drop(
     );
     let mut surfaces = world.collision_boxes(column).ok()?.value;
     surfaces.sort_unstable_by(|a, b| b.max.y.total_cmp(&a.max.y));
-    let mut hazardous_fallback = None;
     for shape in surfaces {
         if shape.max.y > f64::from(from_y) + 1.01
             || shape.max.y < f64::from(from_y - max_drop) - 0.01
@@ -123,7 +121,6 @@ pub(crate) fn standing_with_drop(
         if collisions.value.iter().any(|s| obstructs(bounds, *s)) {
             continue;
         }
-        let mut hazardous = false;
         let mut unsafe_material = false;
         for bx in (footprint.min.x.floor() as i32)..=(footprint.max.x.floor() as i32) {
             for bz in (footprint.min.z.floor() as i32)..=(footprint.max.z.floor() as i32) {
@@ -132,11 +129,6 @@ pub(crate) fn standing_with_drop(
                         unsafe_material = true;
                         break;
                     };
-                    hazardous |= world
-                        .hazard_at([bx, by, bz])
-                        .ok()
-                        .flatten()
-                        .is_some_and(|q| q.value);
                     unsafe_material |= sample.layers.iter().any(|f| {
                         (f.fluid_height_blocks > 0.
                             && f64::from(by) + f.fluid_height_blocks > f64::from(p[1]) + 0.02)
@@ -147,24 +139,47 @@ pub(crate) fn standing_with_drop(
                 }
             }
         }
-        if unsafe_material {
-            continue;
+        if !unsafe_material {
+            return Some(p);
         }
-        // A berry bush damages an actor standing in it. Keep it as a costly
-        // fallback: the player already in one must still have a way out, and
-        // a one-block passage with a mob behind must stay traversable.
-        let already_inside = from.is_some_and(|f| {
-            (f[0] - p[0]).abs() < 0.6 && (f[2] - p[2]).abs() < 0.6
-        });
-        if hazardous && !already_inside {
-            if hazardous_fallback.is_none() {
-                hazardous_fallback = Some(p);
-            }
-            continue;
-        }
-        return Some(p);
     }
-    hazardous_fallback
+    None
+}
+
+/// Cost of berry bushes touching an actor's body at `point`: every cell the
+/// body overlaps at feet and head height, excluding the cell it starts in.
+/// One shared query for the route search and the retreat search.
+pub(super) fn berry_body_cost(
+    world: &impl CollisionWorld,
+    point: [f32; 3],
+    start: [f32; 3],
+) -> u32 {
+    let start_cell = start.map(|v| v.floor() as i32);
+    let min_x = (point[0] - 0.3).floor() as i32;
+    let max_x = (point[0] + 0.3).floor() as i32;
+    let min_z = (point[2] - 0.3).floor() as i32;
+    let max_z = (point[2] + 0.3).floor() as i32;
+    let foot = point[1].floor() as i32;
+    let mut cost = 0;
+    for x in min_x..=max_x {
+        for z in min_z..=max_z {
+            for y in foot..=foot + 1 {
+                let cell = [x, y, z];
+                if cell == start_cell {
+                    continue;
+                }
+                if world
+                    .hazard_at(cell)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|q| q.value)
+                {
+                    cost += 60;
+                }
+            }
+        }
+    }
+    cost
 }
 
 /// Checks the swept body and jump headroom as well as the landing surface.
@@ -197,8 +212,7 @@ fn checked_passage_inner(
     max_drop: f32,
 ) -> Result<bool, &'static str> {
     let landing =
-        standing_with_drop(world, to[0], to[2], from[1], max_drop, Some(from))
-            .ok_or("no supported landing")?;
+        standing_with_drop(world, to[0], to[2], from[1], max_drop).ok_or("no supported landing")?;
     if (landing[1] - to[1]).abs() > 0.12 {
         return Err("landing height changed");
     }
@@ -907,7 +921,6 @@ impl Navigator {
                     z as f32 + 0.5,
                     point[1],
                     drop_limit,
-                    Some(point),
                 )
                 .filter(|next| !(self.descend_only && next[1] > point[1] + 0.01));
                 let mut candidate = match standing_next {
@@ -968,22 +981,9 @@ impl Navigator {
                     .filter(|(p, _)| (p[1] - next[1]).abs() < 8.)
                     .map(|(p, n)| ((12. - horizontal(*p, next)).max(0.) * 2.) as u32 * n)
                     .sum::<u32>();
-                // A sweet berry bush costs health each tick: prefer any other
-                // landing, but keep it as a last resort when it is the only way.
-                let berry = [0, 1].iter().any(|dy| {
-                    world
-                        .hazard_at([
-                            next[0].floor() as i32,
-                            (next[1] + *dy as f32).floor() as i32,
-                            next[2].floor() as i32,
-                        ])
-                        .ok()
-                        .flatten()
-                        .is_some_and(|q| q.value)
-                });
-                if berry {
-                    hazard += 60;
-                }
+                // A bush costs health each tick: prefer any other landing,
+                // but keep it as a last resort when it is the only way.
+                hazard += berry_body_cost(world, next, point);
                 let cur_sky = stream
                     .solved_light_at([point[0], point[1] + 1.0, point[2]])
                     .map_or(15, |(_, s)| s);
