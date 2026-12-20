@@ -43,7 +43,7 @@ pub(super) fn hand_plug(id: &str, pickaxe: bool) -> bool {
 /// How many of the player's own cuts to remember for plugging.
 const CUT_MEMORY: usize = 64;
 /// How many placed plugs to remember as the player's own.
-const PLUG_MEMORY: usize = 64;
+const PLUG_MEMORY: usize = 512;
 
 impl Gear {
     /// Record a plug this player placed in `dimension`, so the structure guard

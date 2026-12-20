@@ -114,8 +114,8 @@ pub(in super::super) fn constructed_near_exempt(
         (p[1] - 2..=p[1] + 4).any(|y| {
             (p[2] - radius..=p[2] + radius).any(|z| {
                 let cell = [x, y, z];
-                !exempt.contains(&cell)
-                    && identifier(stream, collisions, cell).is_some_and(is_constructed)
+                identifier(stream, collisions, cell).is_some_and(is_constructed)
+                    && !exempt.contains(&cell)
             })
         })
     })
@@ -150,8 +150,8 @@ pub(in super::super) fn threatens_structure(
         (-radius..=radius).any(|x| {
             (-radius..=radius).any(|z| {
                 let cell = [p[0] + x, p[1] + dy, p[2] + z];
-                !exempt.contains(&cell)
-                    && identifier(stream, collisions, cell).is_some_and(is_constructed)
+                identifier(stream, collisions, cell).is_some_and(is_constructed)
+                    && !exempt.contains(&cell)
             })
         })
     })

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 const STUCK_LEDGE: &str = "Dropping off a stuck ledge toward the goal";
 const CHECKED_LANDING: &str = "Descending onto the checked landing";
+const PIT_SWIM: &str = "Swimming out of a pit";
 
 impl Gear {
     /// Whether the player is meant to step off an edge right now.
