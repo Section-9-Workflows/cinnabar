@@ -27,6 +27,9 @@ pub(in super::super) struct WayOut {
     /// Cells still to walk, the next one last.
     steps: Vec<[i32; 3]>,
     since: Duration,
+    /// Lowest number of shut cells seen for the current step and its
+    /// headroom, used to credit a block that really opened.
+    lowest_shut: Option<(Vec<[i32; 3]>, usize)>,
 }
 
 impl Trail {
@@ -183,7 +186,11 @@ impl Gear {
             "kind": "way_out_planned", "from": base, "exit": self.trail.cells[exit],
             "steps": steps.len(), "climbable": climbable,
         }));
-        climbable.then_some(WayOut { steps, since: now })
+        climbable.then_some(WayOut {
+            steps,
+            since: now,
+            lowest_shut: None,
+        })
     }
 
     /// Open and take the next step. Returns why the way out has ended, if it has.
@@ -209,12 +216,6 @@ impl Gear {
         let Some(&next) = out.steps.last() else {
             return Some("outside");
         };
-        if now.saturating_sub(out.since) > STEP_LIMIT {
-            return Some("no_progress");
-        }
-        if (next[0] - base[0]).abs() > 1 || (next[2] - base[2]).abs() > 1 || next[1] > base[1] + 1 {
-            return Some("off_the_way");
-        }
         let steps = &out.steps;
         let mob = stream.authority().remote_actors().any(|a| {
             crate::play::observer::hostile(a)
@@ -249,7 +250,24 @@ impl Gear {
                 .rev()
                 .map(|y| [next[0], y, next[2]]),
         );
-        let shut = cells.into_iter().find(|&p| !open(p));
+        let shut_cells: Vec<[i32; 3]> = cells.iter().copied().filter(|&p| !open(p)).collect();
+        let shut_count = shut_cells.len();
+        match &out.lowest_shut {
+            Some((key, lowest)) if *key == cells => {
+                if shut_count < *lowest {
+                    out.since = now;
+                    out.lowest_shut = Some((cells.clone(), shut_count));
+                }
+            }
+            _ => out.lowest_shut = Some((cells.clone(), shut_count)),
+        }
+        if now.saturating_sub(out.since) > STEP_LIMIT {
+            return Some("no_progress");
+        }
+        if (next[0] - base[0]).abs() > 1 || (next[2] - base[2]).abs() > 1 || next[1] > base[1] + 1 {
+            return Some("off_the_way");
+        }
+        let shut = shut_cells.into_iter().next();
         if let Some(cell) = shut {
             // Cobblestone counts as someone's build, except where it fills a
             // hole this player cut: that is its own plug.
