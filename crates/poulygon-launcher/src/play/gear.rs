@@ -138,6 +138,9 @@ pub struct Gear {
     pocket_dir: Option<(i32, i32)>,
     pocket_tried: Vec<(i32, i32)>,
     pocket_attempt_at: Duration,
+    boxed_in_sent: bool,
+    pit_swim: Option<([i32; 3], Duration)>,
+    pit_swim_blocked: Vec<([i32; 3], Duration)>,
     /// Last tick a threat was present while hiding; the hide expires
     /// after a quiet interval so the bot climbs out instead of holding
     /// the shaft until something kills it there.

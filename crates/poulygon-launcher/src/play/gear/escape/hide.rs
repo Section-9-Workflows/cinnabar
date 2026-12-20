@@ -696,6 +696,125 @@ impl Gear {
         None
     }
 
+    /// Try to climb a one-block natural step out of a pit, or enter a
+    /// shallow water column that reaches open air. No structure guard is
+    /// loosened: every cut is refused when threatens_structure says so.
+    fn pit_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        base: [i32; 3],
+        dirs: &[(i32, i32)],
+        goal: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let own = self.own_structure_cells(stream.current_dimension());
+        let guarded = |cell: [i32; 3]| {
+            terrain::threatens_structure(stream, collisions, cell, &own)
+        };
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let open = |p: [i32; 3]| {
+            matches!(id(p), Some(
+                "minecraft:air" | "minecraft:short_grass" | "minecraft:tallgrass"
+                    | "minecraft:fern" | "minecraft:snow_layer"
+            ))
+        };
+        let step_up = |d: (i32, i32)| {
+            let front = [base[0] + d.0, base[1], base[2] + d.1];
+            id(front).is_some_and(terrain::natural_solid)
+                && !guarded(front)
+        };
+        for &(dx, dz) in dirs {
+            if !step_up((dx, dz)) || self.pocket_tried.contains(&(dx, dz)) {
+                continue;
+            }
+            let front = [base[0] + dx, base[1], base[2] + dz];
+            let needed = [
+                [front[0], base[1] + 1, front[2]],
+                [front[0], base[1] + 2, front[2]],
+                [base[0], base[1] + 2, base[2]],
+            ];
+            let mut cuts = Vec::new();
+            let mut ok = true;
+            for cell in needed {
+                if open(cell) {
+                    continue;
+                }
+                if !id(cell).is_some_and(|cid| {
+                    terrain::natural_solid(cid) || clearable(cid) || soft_clearable(cid)
+                }) || guarded(cell) || !self.may_open(stream, collisions, cell)
+                {
+                    ok = false;
+                    break;
+                }
+                cuts.push(cell);
+            }
+            if !ok {
+                continue;
+            }
+            cuts.sort_by_key(|c| (c[1] - (feet[1] + 1.62).floor() as i32).abs());
+            close(player);
+            if let Some(cell) = cuts.first() {
+                select_tool(player, "_pickaxe");
+                self.mine = Some(*cell);
+                self.mine_exact = true;
+            }
+            self.goal = Some([front[0] as f32 + 0.5, (base[1] + 1) as f32, front[2] as f32 + 0.5]);
+            self.pursue(super::super::strategy::Objective::Escape, "Climbing out of a pit");
+            self.note("Climbing out of a pit");
+            return true;
+        }
+        // Water exit: a side cell at feet level holding water with open space
+        // at head height and a column of water/open to sky within six blocks.
+        if self
+            .pit_swim
+            .is_none_or(|(_, until)| now >= until)
+        {
+            for &(dx, dz) in dirs {
+                let cell = [base[0] + dx, base[1], base[2] + dz];
+                if !matches!(id(cell), Some("minecraft:water" | "minecraft:flowing_water"))
+                    || !open([cell[0], cell[1] + 1, cell[2]])
+                    || self
+                        .pit_swim_blocked
+                        .iter()
+                        .any(|(c, until)| *c == cell && *until > now)
+                {
+                    continue;
+                }
+                for up in 1..=6 {
+                    let above = [cell[0], cell[1] + up, cell[2]];
+                    if matches!(id(above), Some("minecraft:lava" | "minecraft:flowing_lava")) {
+                        break;
+                    }
+                    if open(above)
+                        || matches!(id(above), Some("minecraft:water" | "minecraft:flowing_water"))
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                if stream
+                    .solved_light_at([cell[0] as f32 + 0.5, (cell[1] + 7) as f32, cell[2] as f32 + 0.5])
+                    .is_none_or(|(_, sky)| sky < 10)
+                {
+                    continue;
+                }
+                self.pit_swim = Some((cell, now + Duration::from_secs(30)));
+                self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+                self.pursue(super::super::strategy::Objective::Escape, "Swimming out of a pit");
+                self.note("Swimming out of a pit");
+                self.events.push(serde_json::json!({
+                    "kind": "pit_swim_out", "cell": cell, "surface_y": cell[1] + 6,
+                }));
+                return true;
+            }
+        }
+        let _ = (goal, player);
+        false
+    }
+
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
     /// in the spawn pit, or carrying supplies worth protecting digs down
     /// three blocks and holds in the shaft until the threat passes. A
@@ -1103,6 +1222,9 @@ impl Gear {
             self.plug_drop_until = None;
             self.hide_cap_shallow_sent = false;
             self.hide_deepen_to = None;
+            self.boxed_in_sent = false;
+            self.pit_swim = None;
+            self.pit_swim_blocked.clear();
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
             self.hide_heal_hold_at = None;
@@ -1278,6 +1400,11 @@ impl Gear {
                         return true;
                     }
                 }
+                // Before mining a drop, try a walkable natural step or a
+                // shallow water column out of this pit.
+                if self.pit_exit(stream, collisions, player, feet, base, &dirs, goal, now) {
+                    return true;
+                }
                 // Open air on every side with the ground far below: a
                 // high ledge. Drop diagonally, one mined front-below
                 // block at a time, toward the goal, as the dig-in does.
@@ -1290,6 +1417,7 @@ impl Gear {
                 } else {
                     (0, (goal[2] - feet[2]).signum() as i32)
                 };
+                let pit_own = self.own_structure_cells(stream.current_dimension());
                 for (dx, dz) in dirs {
                     if self.pocket_tried.contains(&(dx, dz)) {
                         continue;
@@ -1314,6 +1442,9 @@ impl Gear {
                                 || (super::super::log(id)
                                     && !terrain::constructed_near(stream, collisions, *p, 2))
                         })
+                    })
+                    .filter(|cell| {
+                        !terrain::threatens_structure(stream, collisions, *cell, &pit_own)
                     });
                     if let Some(cell) = front_blocked {
                         self.pocket_dir = Some((dx, dz));
@@ -1345,6 +1476,7 @@ impl Gear {
                     }
                     if terrain::identifier(stream, collisions, below_front)
                         .is_some_and(|id| clearable(id) || soft_clearable(id))
+                        && !terrain::threatens_structure(stream, collisions, below_front, &pit_own)
                     {
                         self.pocket_dir = Some((dx, dz));
                         if !home_inside {
@@ -1430,6 +1562,42 @@ impl Gear {
                     self.note("Dropping off a stuck ledge toward the goal");
                     return true;
                 }
+            }
+            if self.pocket_tried.len() >= 4
+                && self.mine.is_none()
+                && self.goal.is_none()
+                && !self.boxed_in_sent
+            {
+                self.boxed_in_sent = true;
+                let id = |p: [i32; 3]| {
+                    terrain::identifier(stream, collisions, p)
+                        .unwrap_or("unknown")
+                        .to_owned()
+                };
+                let around = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|(dx, dz)| {
+                    [
+                        [base[0] + dx, base[1], base[2] + dz],
+                        [base[0] + dx, base[1] + 1, base[2] + dz],
+                        [base[0] + dx, base[1] + 2, base[2] + dz],
+                    ]
+                });
+                let nearest = around
+                    .iter()
+                    .flatten()
+                    .find(|cell| {
+                        terrain::identifier(stream, collisions, **cell)
+                            .is_some_and(terrain::is_constructed)
+                    });
+                self.events.push(serde_json::json!({
+                    "kind": "boxed_in", "position": feet,
+                    "neighbours": around.iter().map(|cells| cells.map(id)).collect::<Vec<_>>(),
+                    "above_head": id([base[0], base[1] + 2, base[2]]),
+                    "nearest_constructed": nearest.map(|cell| serde_json::json!({
+                        "cell": cell, "identifier": id(*cell),
+                        "offset": [cell[0] - base[0], cell[1] - base[1], cell[2] - base[2]],
+                    })),
+                }));
+                return false;
             }
             if home_inside {
                 // The refuge mouth is the way out; open it rather than
