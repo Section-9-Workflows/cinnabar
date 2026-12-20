@@ -27,7 +27,7 @@ struct WayOutWait {
 #[derive(Default)]
 pub(in super::super) struct Trail {
     /// Cells walked through, oldest first, without loops.
-    cells: Vec<[i32; 3]>,
+    pub(in crate::play) cells: Vec<[i32; 3]>,
     was_hidden: bool,
     pub(in super::super) out: Option<WayOut>,
     wait: Option<WayOutWait>,
@@ -149,7 +149,7 @@ pub(in super::super) fn actor_sees_player(
     feet: [f32; 3],
 ) -> bool {
     let base = feet.map(|v| v.floor() as i32);
-    actor_sees_cells(stream, collisions, actor, &[[base, [base[0], base[1] + 1, base[2]]]])
+    actor_sees_cells(stream, collisions, actor, &[base, [base[0], base[1] + 1, base[2]]])
 }
 
 /// A hostile that can actually reach or shoot the way out. Creepers keep
