@@ -47,8 +47,6 @@ pub struct Gear {
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
     pub eating: bool,
-    /// Shallow puddle contact treated as walking, shared by the observer.
-    pub wading_shallow: bool,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
     sightings: prey::Sightings,
@@ -899,11 +897,7 @@ impl Gear {
         let in_death_nest = self.death_nest.is_some_and(|nest| {
             !self.death_nest_reached && (feet[0] - nest[0]).hypot(feet[2] - nest[2]) <= 48.
         });
-        if self.hide.is_none()
-            && !in_death_nest
-            && !self.wading_shallow
-            && (in_water || now < self.water_until)
-        {
+        if self.hide.is_none() && !in_death_nest && (in_water || now < self.water_until) {
             close(player);
             self.pursue(Objective::Escape, "Reach dry ground before work");
             self.note("Swimming to shore before gathering");

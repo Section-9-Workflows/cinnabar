@@ -754,14 +754,6 @@ impl Gear {
         self.ledge_wide_search_at = None;
     }
 
-    pub(crate) fn ledge_exit_while_escaping(&self) -> bool {
-        self.ledge_exit.as_ref().is_some_and(|e| e.while_escaping)
-    }
-
-    pub(crate) fn ledge_walk_while_escaping(&self) -> bool {
-        self.ledge_walk.as_ref().is_some_and(|w| w.while_escaping)
-    }
-
     /// Step the observer drives while walking to another platform cell.
     pub(crate) fn ledge_walk_step(&self) -> Option<[f32; 3]> {
         self.ledge_walk.as_ref().map(|walk| {
