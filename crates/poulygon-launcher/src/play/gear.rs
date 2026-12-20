@@ -1161,6 +1161,31 @@ impl Gear {
         if self.take_night_cover(stream, collisions, player, feet, now, escaping) {
             return;
         }
+        // A player sealed in a closed cell by day with no walkable route
+        // must dig out, not walk toward a tree or home it cannot reach.
+        let cell = feet.map(|v| v.floor() as i32);
+        let closed_cell = Self::sides_closed(stream, collisions, cell)
+            && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
+                .is_some_and(|id| id != "minecraft:air");
+        if !self.dark
+            && self.hide.is_none()
+            && closed_cell
+            && (route_blocked || self.retreat_has_route == Some(false))
+            && self.recover_ground(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                true,
+                false,
+                None,
+                None,
+                None,
+            )
+        {
+            return;
+        }
         // Manders drive choice: the brain picked one of the offered
         // candidates. Local skills still execute it; an active fight
         // above and a closed refuge still take precedence, because
@@ -2108,31 +2133,6 @@ impl Gear {
             if self.build_shelter(stream, collisions, player, feet, now) {
                 return;
             }
-        }
-        // A player sealed in a closed cell by day with no walkable route
-        // must dig out, not walk toward a tree or home it cannot reach.
-        let cell = feet.map(|v| v.floor() as i32);
-        let closed_cell = Self::sides_closed(stream, collisions, cell)
-            && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
-                .is_some_and(|id| id != "minecraft:air");
-        if !self.dark
-            && self.hide.is_none()
-            && closed_cell
-            && (route_blocked || self.retreat_has_route == Some(false))
-            && self.recover_ground(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                true,
-                false,
-                None,
-                None,
-                None,
-            )
-        {
-            return;
         }
         if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;

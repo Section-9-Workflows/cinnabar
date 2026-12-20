@@ -16,6 +16,7 @@ const OUTSIDE: u8 = 10;
 const STEP_LIMIT: Duration = Duration::from_secs(15);
 
 /// Waiting out a hostile at the way out before replanning the same trail.
+#[derive(Clone)]
 struct WayOutWait {
     cell: [i32; 3],
     steps: Vec<[i32; 3]>,
@@ -56,7 +57,7 @@ pub(in super::super) struct WayOut {
     seen_open: Vec<[i32; 3]>,
     refills: Vec<([i32; 3], Duration, u8)>,
     ignored_blocker_sent: bool,
-    last_blocker: Option<(u64, [f32; 3], f32, bool)>,
+    last_blocker: Option<(u64, String, [f32; 3], f32, bool)>,
     /// Lowest number of shut cells seen for the current step and its
     /// headroom, used to credit a block that really opened.
     lowest_shut: Option<(Vec<[i32; 3]>, usize)>,
@@ -99,8 +100,14 @@ fn way_out_blocker(
     world: &sim::PaletteWorld<'_>,
     steps: &[[i32; 3]],
     feet: [f32; 3],
-) -> Option<(u64, [f32; 3], f32, bool)> {
+) -> Option<(u64, String, [f32; 3], f32, bool)> {
     let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+    let base = feet.map(|v| v.floor() as i32);
+    let cells: Vec<[i32; 3]> = steps
+        .iter()
+        .copied()
+        .chain([base, [base[0], base[1] + 1, base[2]]])
+        .collect();
     let open = |p: [i32; 3]| {
         matches!(
             id(p),
@@ -113,12 +120,12 @@ fn way_out_blocker(
             )
         )
     };
-    stream
+    let candidates: Vec<(u64, String, [f32; 3], f32, bool)> = stream
         .authority()
         .remote_actors()
         .filter(|a| crate::play::observer::hostile(a) && !a.life().dead)
         .filter_map(|a| {
-            let near = steps.iter().any(|c| {
+            let near = cells.iter().any(|c| {
                 (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
                     < 4.
                     && (a.position[1] - c[1] as f32).abs() < 3.
@@ -140,7 +147,7 @@ fn way_out_blocker(
                     (a.position[1] + 1.62).into(),
                     a.position[2].into(),
                 );
-                steps
+                cells
                     .iter()
                     .filter(|c| open(**c))
                     .any(|c| {
@@ -180,12 +187,87 @@ fn way_out_blocker(
                         })
                     })
             };
-            Some((a.runtime_id, a.position, distance, clear))
+            Some((
+                a.runtime_id,
+                match &a.kind {
+                    protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+                    protocol::ActorKind::Player { .. } => "minecraft:player".to_owned(),
+                },
+                a.position,
+                distance,
+                clear,
+            ))
         })
-        .min_by(|(_, _, a, _), (_, _, b, _)| a.total_cmp(b))
+        .collect::<Vec<_>>();
+    let nearest = |list: &[(u64, String, [f32; 3], f32, bool)]| {
+        list.iter()
+            .min_by(|(_, _, _, a, _), (_, _, _, b, _)| a.total_cmp(b))
+            .cloned()
+    };
+    let clear = candidates
+        .iter()
+        .filter(|(_, _, _, _, ok)| *ok)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !clear.is_empty() {
+        nearest(&clear)
+    } else {
+        nearest(&candidates)
+    }
+}
+
+/// Unknown terrain is not an open side: while waiting, doubt keeps the seal.
+fn wait_cell_closed(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    base: [i32; 3],
+) -> bool {
+    let open = |p: [i32; 3]| {
+        matches!(
+            terrain::identifier(stream, collisions, p),
+            Some(
+                "minecraft:air"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+            )
+        )
+    };
+    !(1..=2).any(|dy| {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .any(|(dx, dz)| open([base[0] + dx, base[1] + dy, base[2] + dz]))
+    }) && !open([base[0], base[1] + 2, base[2]])
 }
 
 impl Gear {
+    /// Emit the single end event whenever an active wait is cleared.
+    pub(in super::super) fn end_wait(
+        &mut self,
+        condition: &str,
+        cell_id: Option<String>,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.trail.wait.take().is_none() {
+            return;
+        }
+        let seconds = self
+            .trail
+            .wait_started
+            .map_or(0, |at| now.saturating_sub(at).as_secs());
+        if condition != "hide_started" {
+            self.trail.clear_wait();
+        }
+        self.events.push(serde_json::json!({
+            "kind": "way_out_wait_ended", "condition": condition,
+            "seconds": seconds, "health": self.health_fraction,
+            "cell": feet.map(|v| v.floor() as i32), "position": feet,
+            "cell_id": cell_id,
+        }));
+    }
+
     /// An active way-out wait is deliberate stillness, not a stuck activity.
     pub(in crate::play) fn way_out_waiting(&self) -> bool {
         self.trail.wait.is_some()
@@ -275,18 +357,26 @@ impl Gear {
         let closed = Self::sides_closed(stream, collisions, base)
             && terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
                 .is_some_and(|id| id != "minecraft:air");
-        if !blocked && closed {
+        let wait_closed = self.trail.wait.is_some() && wait_cell_closed(stream, collisions, base);
+        if !blocked && (closed || wait_closed) {
             let attacked = self
                 .hurt_at
                 .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
-            if let Some(wait) = self.trail.wait.take() {
+            if let Some(wait) = self.trail.wait.clone() {
                 let moved = wait.cell != base;
                 let timed_out = self
                     .trail
                     .wait_started
                     .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(240));
                 if moved || attacked || timed_out {
-                    self.trail.clear_wait();
+                    let condition = if moved {
+                        "moved"
+                    } else if attacked {
+                        "attacked"
+                    } else {
+                        "timeout"
+                    };
+                    self.end_wait(condition, None, feet, now);
                     self.trail.out = None;
                 } else {
                     let world = sim::PaletteWorld::for_movement(
@@ -297,20 +387,21 @@ impl Gear {
                     let blocker = way_out_blocker(
                         stream, collisions, &world, &wait.steps, feet,
                     );
-                    if let Some((actor, position, distance, false)) = blocker {
+                    if let Some((actor, identifier, position, distance, false)) = blocker {
                         if !self.trail.ignored_wait_blocker_sent {
                             self.events.push(serde_json::json!({
                                 "kind": "way_out_hostile_ignored", "mob": actor,
-                                "position": position, "distance": distance,
+                                "identifier": identifier, "position": position, "distance": distance,
                                 "line_clear": false,
                             }));
                             self.trail.ignored_wait_blocker_sent = true;
                         }
                     }
-                    let hostile = blocker.is_some_and(|(_, _, _, clear)| clear);
+                    let hostile = blocker.is_some_and(|(_, _, _, _, clear)| clear);
                     if !hostile && now >= wait.next_plan {
                         let planned = self.way_out(stream, base, now);
                         if planned.is_some() {
+                            self.end_wait("replanned", None, feet, now);
                             self.trail.out = planned;
                         } else {
                             self.trail.wait = Some(WayOutWait {
@@ -336,8 +427,37 @@ impl Gear {
             self.trail.out = self.way_out(stream, base, now);
         }
         if self.trail.out.is_none() || hidden {
-            if !closed || base != self.trail.wait.as_ref().map_or(base, |w| w.cell) {
-                self.trail.clear_wait();
+            if self.trail.wait.is_some() {
+                let open_cell = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .flat_map(|(dx, dz)| [(dx, dz, 0), (dx, dz, 1)])
+                    .chain([(0, 0, 2)])
+                    .map(|(dx, dz, dy)| [base[0] + dx, base[1] + dy, base[2] + dz])
+                    .find(|p| {
+                        matches!(
+                            terrain::identifier(stream, collisions, *p),
+                            Some(
+                                "minecraft:air"
+                                    | "minecraft:short_grass"
+                                    | "minecraft:tallgrass"
+                                    | "minecraft:fern"
+                                    | "minecraft:snow_layer"
+                            )
+                        )
+                    });
+                let condition = if !closed && open_cell.is_some() {
+                    "cell_open"
+                } else if base != self.trail.wait.as_ref().map_or(base, |w| w.cell) {
+                    "moved"
+                } else {
+                    "replanned"
+                };
+                let detail = open_cell.map(|p| {
+                    terrain::identifier(stream, collisions, p)
+                        .unwrap_or("unknown")
+                        .to_owned()
+                });
+                self.end_wait(condition, detail, feet, now);
             }
             self.trail.out = None;
             self.trail.record(base);
@@ -377,8 +497,9 @@ impl Gear {
                 "kind": "way_out_ended", "reason": reason, "position": feet,
             });
             if reason == "mob_at_the_way_out" {
-                if let Some((actor, position, distance, clear)) = last_blocker {
+                if let Some((actor, identifier, position, distance, clear)) = last_blocker {
                     event["mob"] = serde_json::json!(actor);
+                    event["identifier"] = serde_json::json!(identifier);
                     event["mob_position"] = serde_json::json!(position);
                     event["distance"] = serde_json::json!(distance);
                     event["line_clear"] = serde_json::json!(clear);
@@ -453,8 +574,8 @@ impl Gear {
             feet,
         );
         self.trail.out.as_mut().expect("way out active").last_blocker = blocker;
-        let mob = blocker.filter(|(_, _, _, clear)| *clear);
-        if let Some((actor, position, distance, false)) = blocker {
+        let mob = blocker.filter(|(_, _, _, _, clear)| *clear);
+        if let Some((actor, identifier, position, distance, false)) = blocker {
             let out = self.trail.out.as_mut().expect("way out active");
             if !out.ignored_blocker_sent {
                 self.events.push(serde_json::json!({
@@ -470,7 +591,7 @@ impl Gear {
                 collisions,
                 player,
                 feet,
-                mob.map(|(_, position, _, _)| position).unwrap_or(feet),
+                mob.map(|(_, _, position, _, _)| position).unwrap_or(feet),
             )
         } else {
             None
@@ -495,8 +616,9 @@ impl Gear {
                     "kind": "way_out_detour", "reason": "mob_at_the_way_out",
                     "position": feet, "step": cell,
                 });
-                if let Some((actor, position, distance, clear)) = mob {
+                if let Some((actor, identifier, position, distance, clear)) = mob {
                     event["mob"] = serde_json::json!(actor);
+                    event["identifier"] = serde_json::json!(identifier);
                     event["mob_position"] = serde_json::json!(position);
                     event["distance"] = serde_json::json!(distance);
                     event["line_clear"] = serde_json::json!(clear);
