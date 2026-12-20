@@ -2039,6 +2039,7 @@ impl Gear {
                 return;
             }
         }
+        let patch_waiting = self.shelter.is_some() && self.home_patch_not_due(stream, collisions, now);
         let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
         if refuge && has_pickaxe && self.camp_work(stream, collisions, player, feet, now) {
             return;
@@ -2105,7 +2106,7 @@ impl Gear {
         {
             self.outfit_objective();
             self.next_outfit_craft(player).unwrap()
-        } else if refuge && count(player, |id| id.ends_with("_axe")) == 0 {
+        } else if (refuge || patch_waiting) && count(player, |id| id.ends_with("_axe")) == 0 {
             self.pursue(
                 Objective::ImproveTools,
                 "Food and shelter are available; reduce gathering time",
@@ -2115,7 +2116,7 @@ impl Gear {
             } else {
                 "minecraft:wooden_axe"
             }
-        } else if refuge && count(player, |id| id.ends_with("_shovel")) == 0 {
+        } else if (refuge || patch_waiting) && count(player, |id| id.ends_with("_shovel")) == 0 {
             self.pursue(Objective::ImproveTools, "Keep a tool for soil excavation");
             if cobble >= 1 {
                 "minecraft:stone_shovel"
@@ -2123,6 +2124,16 @@ impl Gear {
                 "minecraft:wooden_shovel"
             }
         } else {
+            if patch_waiting && count(player, log) < 16 {
+                self.pursue(Objective::StockFood, "Gather wood while the refuge patch waits");
+                close(player);
+                self.gather(stream, collisions, feet, now);
+                return;
+            }
+            if patch_waiting {
+                self.note("Waiting for the refuge patch to come due");
+                return;
+            }
             if refuge {
                 // Same trip as above: SecureShelter until inside, then Rest.
                 if self.in_closed_refuge {
