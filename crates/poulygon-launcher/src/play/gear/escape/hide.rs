@@ -64,8 +64,10 @@ pub(crate) struct BurrowAway {
     pub started: Duration,
     pub origin: [f32; 3],
     pub mob: u64,
+    pub distance_taken: f32,
     pub goal: [f32; 3],
     pub last_cell: [i32; 3],
+    pub came_from: Option<[i32; 3]>,
     pub cells: u8,
 }
 
@@ -263,9 +265,6 @@ impl Gear {
             }
             _ => goal,
         };
-        let soft = |cell: [i32; 3]| {
-            terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable)
-        };
         let has_heading = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
             let below = [base[0] + dx, base[1] - 1, base[2] + dz];
             let feet_cell = [base[0] + dx, base[1], base[2] + dz];
@@ -282,8 +281,12 @@ impl Gear {
             started: now,
             origin: feet,
             mob: actor,
+            distance_taken: stream.authority().actor(actor).map_or(0., |a| {
+                (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
+            }),
             goal,
             last_cell: base,
+            came_from: None,
             cells: 0,
         });
         self.burrow_away_used = true;
@@ -294,7 +297,6 @@ impl Gear {
                 (a.position[0] - feet[0]).hypot(a.position[2] - feet[2])
             })), "goal": goal,
         }));
-        let _ = soft;
         true
     }
 
@@ -336,16 +338,34 @@ impl Gear {
         } else {
             None
         };
-        if reason.is_some() {
-            let away = self.burrow_away.take().unwrap();
-            self.events.push(serde_json::json!({
-                "kind": "burrow_away_ended", "reason": reason.unwrap(),
-                "cells": away.cells, "seconds": now.saturating_sub(away.started).as_secs(),
-                "position": feet, "mob": away.mob,
-                "distance": (feet[0] - away.origin[0]).hypot(feet[2] - away.origin[2]),
-            }));
+        if let Some(reason) = reason {
+            self.end_burrow_away(stream, feet, now, reason);
         }
         reason
+    }
+
+    /// One end path for every tunnel reason: clears active state, keeps the
+    /// used flag, and emits the single end event with real values.
+    fn end_burrow_away(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+        reason: &str,
+    ) {
+        let Some(away) = self.burrow_away.take() else {
+            return;
+        };
+        let mob_pos = stream.authority().actor(away.mob).map(|a| a.position);
+        let distance = mob_pos.map_or(away.distance_taken, |m| {
+            (m[0] - feet[0]).hypot(m[2] - feet[2])
+        });
+        self.events.push(serde_json::json!({
+            "kind": "burrow_away_ended", "reason": reason,
+            "cells": away.cells, "seconds": now.saturating_sub(away.started).as_secs(),
+            "position": feet, "mob": away.mob, "distance": distance,
+        }));
+        self.burrow_clear_since = None;
     }
 
     fn clear_burrow_away(&mut self) {
@@ -365,6 +385,43 @@ impl Gear {
             })
             .or_else(|| self.shelter.as_ref().map(|s| s.center()))
             .unwrap_or([feet[0], feet[1], feet[2] - 8.])
+    }
+
+    /// Whether a heading can be cut with bare hands: every block this step
+    /// would actually open (feet and head, when not already open) is soil.
+    /// The block below is only stood on, so it does not count.
+    fn soft_cut_heading(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        ux: i32,
+        uz: i32,
+    ) -> bool {
+        let open = |id: Option<&str>| {
+            matches!(
+                id,
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                        | "minecraft:vine"
+                        | "minecraft:leaf_litter"
+                )
+            )
+        };
+        let cells = [
+            [base[0] + ux, base[1], base[2] + uz],
+            [base[0] + ux, base[1] + 1, base[2] + uz],
+        ];
+        cells.into_iter().all(|cell| {
+            let id = terrain::identifier(stream, collisions, cell);
+            open(id) || id.is_some_and(soft_clearable)
+        }) && cells
+            .into_iter()
+            .any(|cell| terrain::identifier(stream, collisions, cell).is_some_and(soft_clearable))
     }
 
     /// Clear the per-hide surface-hold memory when a new dig-in starts.
@@ -734,7 +791,8 @@ impl Gear {
             .burrow_away
             .as_ref()
             .map_or_else(|| self.burrow_goal(stream, feet), |b| b.goal);
-        let arrived = (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2]) <= 6.;
+        let arrived = (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2])
+            <= if self.burrow_away.is_some() { 3. } else { 6. };
         let burrow_digging = burrowing && !stay_under && !arrived;
         // A fight or a fall can carry the player far from the shaft. Once it
         // is off the built cover and none of this hide's cuts is near, the
@@ -1703,6 +1761,11 @@ impl Gear {
                 self.events.push(
                     serde_json::json!({"kind":"hide_ended", "reason":"no_step", "position":feet}),
                 );
+                if self.burrow_away_used {
+                    self.events.push(serde_json::json!({
+                        "kind":"hide_ended", "reason":"burrow_away", "position":feet,
+                    }));
+                }
                 self.dig_refusal = Some("no_step");
                 return false;
             }
@@ -1721,6 +1784,7 @@ impl Gear {
             }
             if let Some(away) = self.burrow_away.as_mut() {
                 if away.last_cell != base {
+                    away.came_from = Some(away.last_cell);
                     away.cells = away.cells.saturating_add(1);
                     away.last_cell = base;
                 }
@@ -1786,6 +1850,19 @@ impl Gear {
             // only pickaxe and could have opened onto a hillside.
             let dig_on = burrowing && !stay_under && !arrived;
             if self.burrow_away.is_some()
+                && arrived
+                && self.surface_hold_threat(
+                    stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+                ).is_some()
+                && self
+                    .burrow_away
+                    .as_ref()
+                    .is_some_and(|b| (feet[0] - b.goal[0]).hypot(feet[2] - b.goal[2]) <= 3.)
+            {
+                self.end_burrow_away(stream, feet, now, "goal");
+                return false;
+            }
+            if self.burrow_away.is_some()
                 && let Some(reason) = self.advance_burrow_away(stream, feet, now)
             {
                 // The hold has already expired, so the normal quiet exit runs
@@ -1798,23 +1875,23 @@ impl Gear {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
-                let soft = |cell: [i32; 3]| {
-                    terrain::identifier(stream, collisions, cell)
-                        .is_some_and(soft_clearable)
-                };
                 let back = self.burrow_away.as_ref().and_then(|b| {
-                    let dx = base[0] - b.last_cell[0];
-                    let dz = base[2] - b.last_cell[2];
+                    let old = b.came_from?;
+                    let dx = base[0] - old[0];
+                    let dz = base[2] - old[2];
                     ((dx.abs() + dz.abs()) == 1).then_some((-dx, -dz))
                 });
+                let tunnelling = self.burrow_away.is_some();
                 dirs.sort_by_key(|(x, z)| {
-                    let front = [base[0] + x, base[1], base[2] + z];
                     let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
-                    let soil = no_pickaxe && (soft([front[0], base[1] - 1, front[2]]) || soft(front));
-                    std::cmp::Reverse(
-                        (soil as i32) * 400 + (dot * 100.) as i32
-                            - if back == Some((*x, *z)) { 1000 } else { 0 },
-                    )
+                    if tunnelling && no_pickaxe {
+                        std::cmp::Reverse((
+                            self.soft_cut_heading(stream, collisions, base, *x, *z),
+                            (dot * 100.) as i32,
+                        ))
+                    } else {
+                        std::cmp::Reverse((false, (dot * 100.) as i32))
+                    }
                 });
                 for (ux, uz) in dirs {
                     if back == Some((ux, uz)) {
@@ -1899,17 +1976,12 @@ impl Gear {
             } else if self.burrow_away.is_some()
                 && no_pickaxe
                 && ![(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-                    let f = [base[0] + dx, base[1], base[2] + dz];
-                    terrain::identifier(stream, collisions, [f[0], base[1] - 1, f[2]])
-                        .is_some_and(soft_clearable)
-                        || terrain::identifier(stream, collisions, f).is_some_and(soft_clearable)
+                    self.soft_cut_heading(stream, collisions, base, dx, dz)
                 })
             {
-                self.clear_burrow_away();
+                self.end_burrow_away(stream, feet, now, "no_soft_heading");
                 self.events.push(serde_json::json!({
-                    "kind": "burrow_away_ended", "reason": "no_soft_heading",
-                    "cells": self.hide_bend_steps,
-                    "seconds": 0, "position": feet, "mob": 0, "distance": 0.,
+                    "kind":"hide_ended", "reason":"burrow_away", "position":feet,
                 }));
                 self.hide = None;
                 self.hide_retry_at = now + Duration::from_secs(3);
@@ -1929,6 +2001,11 @@ impl Gear {
                     self.events.push(
                         serde_json::json!({"kind":"hide_ended", "reason":"burrow_no_heading", "position":feet}),
                     );
+                    if self.burrow_away_used {
+                        self.events.push(serde_json::json!({
+                            "kind":"hide_ended", "reason":"burrow_away", "position":feet,
+                        }));
+                    }
                     return false;
                 }
                 self.goal = None;
