@@ -116,7 +116,7 @@ impl Gear {
                     )
                     .ok()
                     .flatten();
-                let hit = ray.filter(|hit| {
+                let hit = ray.as_ref().filter(|hit| {
                     hit.block_pos == p
                         || (hit.block_pos == [p[0], p[1] + 1, p[2]]
                             && collisions
