@@ -634,7 +634,7 @@ impl Survival {
         let nowhere_to_go = armed
             && ranged(actor)
             && !creeper
-            && !remembered_only
+            && (!remembered_only || engage_latched)
             && !outnumbered
             && close_count <= 1
             && (actor.position[1] - feet[1]).abs() <= 1.5
@@ -648,7 +648,7 @@ impl Survival {
                 < 3.0;
         let can_engage = (armed || unarmed_shove || nowhere_to_go)
             && (!outnumbered || is_player_attacker)
-            && !remembered_only
+            && (!remembered_only || nowhere_to_go)
             && !creeper
             && !creeper_close
             && close_count <= 2

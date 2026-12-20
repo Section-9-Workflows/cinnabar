@@ -2340,7 +2340,15 @@ impl Gear {
             } else if self.burrow_away.is_some()
                 && no_pickaxe
                 && ![(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-                    self.soft_cut_heading(stream, collisions, base, dx, dz)
+                    self.usable_burrow_heading(
+                        stream,
+                        collisions,
+                        base,
+                        dx,
+                        dz,
+                        back,
+                        no_pickaxe,
+                    )
                 })
             {
                 self.end_burrow_away(stream, feet, now, "no_soft_heading");
