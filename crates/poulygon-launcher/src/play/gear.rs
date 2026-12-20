@@ -745,6 +745,17 @@ impl Gear {
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);
+        if escaping
+            && self.ledge_exit.is_some_and(|exit| feet[1] > exit.from[1] - 0.5)
+        {
+            // A threat before the fall: the ordinary escaping branch below
+            // owns the tick, so the exit must not keep the deep-hole guard
+            // off while the flee route steers. Not an exhausted try.
+            self.ledge_exit = None;
+            self.events.push(serde_json::json!({
+                "kind": "ledge_exit_ended", "reason": "fleeing", "position": feet,
+            }));
+        }
         self.note_ledge_confinement(
             stream,
             collisions,
@@ -755,7 +766,7 @@ impl Gear {
             self.waiting_in_cover(),
             self.in_closed_refuge,
         );
-        if self.ledge_exit.is_none() && self.ledge_confinement(now) >= 30 {
+        if self.ledge_exit.is_none() && !escaping && self.ledge_confinement(now) >= 30 {
             // Thirty seconds confined to a built ledge gets one verified
             // daylight exit; pacing across the ledge does not reset it.
             self.try_ledge_exit(stream, collisions, feet, now);

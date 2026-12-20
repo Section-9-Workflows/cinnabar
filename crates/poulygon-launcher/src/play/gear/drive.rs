@@ -5,14 +5,13 @@ use std::time::Duration;
 
 const STUCK_LEDGE: &str = "Dropping off a stuck ledge toward the goal";
 const CHECKED_LANDING: &str = "Descending onto the checked landing";
-const LEDGE_EXIT: &str = "Stepping off a built ledge";
 
 impl Gear {
     /// Whether the player is meant to step off an edge right now.
     pub(in crate::play) fn stepping_off(&self) -> bool {
         self.status == STUCK_LEDGE
             || self.status == CHECKED_LANDING
-            || self.status == LEDGE_EXIT
+            || self.ledge_exit.is_some()
             || self.stepping_into_cover()
     }
 
