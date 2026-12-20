@@ -16,6 +16,7 @@ use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 pub(super) use cuts::own_plug_reopen;
+pub(in crate::play) use way_out::actor_sees_cells;
 use cuts::{
     clearable, cut_blocker, dry_cut, falling_above, CutBlock, natural_surroundings_exempt, soft_clearable,
     tree_support,
@@ -935,7 +936,7 @@ impl Gear {
                         stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(),
                     ) {
                         if let CutBlock::Structure(id, cell) = &reason {
-                            self.note_structure_refusal(id, *cell);
+                            super::record_structure_refusal(&self.dig_out_refusals, id, *cell);
                         }
                         blocked = Some(reason.label());
                         break;
@@ -1121,7 +1122,7 @@ impl Gear {
             )
             .map(|reason| {
                 if let CutBlock::Structure(id, cell) = &reason {
-                    self.note_structure_refusal(id, *cell);
+                    super::record_structure_refusal(&self.dig_out_refusals, id, *cell);
                 }
                 reason.label()
             })

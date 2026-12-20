@@ -453,6 +453,19 @@ fn sword(id: &str) -> bool {
     id.starts_with("minecraft:") && id.ends_with("_sword")
 }
 
+/// Record a distinct structure-refusal pair for the current dig-out.
+pub(in crate::play) fn record_structure_refusal(
+    pairs: &std::cell::RefCell<Vec<(String, [i32; 3])>>,
+    id: &str,
+    cell: [i32; 3],
+) {
+    let mut pairs = pairs.borrow_mut();
+    let pair = (id.to_owned(), cell);
+    if !pairs.contains(&pair) && pairs.len() < 8 {
+        pairs.push(pair);
+    }
+}
+
 impl Gear {
     /// Whether the bot is currently holding in or tunnelling from a dug
     /// shaft. The survival assessor uses this to permit a desperate
@@ -475,20 +488,8 @@ impl Gear {
         self.surface_hold_mob_id
             .and_then(|id| stream.authority().actor(id))
             .is_some_and(|a| {
-                escape::way_out::actor_sees_cells(stream, collisions, a, &[cell])
+                escape::actor_sees_cells(stream, collisions, a, &[cell])
             })
-    }
-
-    pub(in super::super) fn note_structure_refusal(
-        &self,
-        id: &str,
-        cell: [i32; 3],
-    ) {
-        let mut pairs = self.dig_out_refusals.borrow_mut();
-        let pair = (id.to_owned(), cell);
-        if !pairs.contains(&pair) && pairs.len() < 8 {
-            pairs.push(pair);
-        }
     }
 
     fn end_dig_out(&mut self, reason: &str, feet: [f32; 3], now: Duration) {

@@ -206,7 +206,7 @@ impl Gear {
             if let Some((id, cell)) = blocker {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);
-                    self.note_structure_refusal(&id, cell, [eye[0], eye[1] - 1.62, eye[2]]);
+                    super::record_structure_refusal(&self.dig_out_refusals, &id, cell);
                     self.events.push(serde_json::json!({
                         "kind": "structure_guard_veto",
                         "position": target, "identifier": id, "block_cell": cell,
