@@ -37,6 +37,10 @@ impl PlayerLog {
         events.push(event);
     }
 
+    fn uuid_hex(uuid: &[u8; 16]) -> String {
+        uuid.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     fn player(actor: &client_world::ActorSnapshot) -> Option<([u8; 16], String)> {
         match &actor.kind {
             ActorKind::Player { uuid, username } if !uuid.iter().all(|b| *b == 0) => {
@@ -65,55 +69,74 @@ impl PlayerLog {
             .remote_actors()
             .filter_map(|a| Self::player(a).map(|(uuid, name)| (uuid, name, a)))
             .collect();
-
-        if present.is_empty() {
-            self.empty_since.get_or_insert(now);
-            if self
-                .empty_since
-                .is_some_and(|at| now.saturating_sub(at) < LOGIN_DEBOUNCE)
-            {
-                return;
-            }
-        } else {
-            self.empty_since = None;
-        }
-
         for (uuid, name, _) in &present {
             self.known.insert(*uuid, name.clone());
         }
-        let roster: Vec<[u8; 16]> = present.iter().map(|(uuid, _, _)| *uuid).collect();
-        if !self.started {
-            self.started = true;
-            let login = self.roster.clone();
-            self.roster = roster.clone();
-            for uuid in login.iter().chain(roster.iter()) {
-                if let Some(name) = self.known.get(uuid) {
-                    Self::emit(events, json!({
-                        "kind": "player_online", "uuid": uuid, "username": name,
-                        "at_login": true,
-                    }));
-                }
+
+        // The server player list, not who happens to be in view, decides
+        // online/offline. The local player's own entry is never logged.
+        let local_name = authority.local_player_list_profile().map(|p| p.username.clone());
+        let listed: Vec<([u8; 16], String)> = authority
+            .player_list_roster()
+            .into_iter()
+            .filter(|(name, _, uuid)| {
+                !uuid.iter().all(|b| *b == 0) && local_name.as_ref() != Some(name)
+            })
+            .map(|(name, _, uuid)| (uuid, name.to_string()))
+            .collect();
+        for (uuid, name) in &listed {
+            self.known.insert(*uuid, name.clone());
+        }
+        let roster: Vec<[u8; 16]> = listed.iter().map(|(uuid, _)| *uuid).collect();
+        let roster = if roster.is_empty() && self.started {
+            // Debounce only the roster around login and restart; sightings,
+            // health and death reasons must still be sampled every tick.
+            self.empty_since.get_or_insert(now);
+            if now.saturating_sub(self.empty_since.unwrap()) < LOGIN_DEBOUNCE {
+                None
+            } else {
+                self.empty_since = None;
+                Some(roster)
             }
-        } else if roster != self.roster {
-            for uuid in &self.roster {
-                if !roster.contains(uuid) {
+        } else {
+            self.empty_since = None;
+            Some(roster)
+        };
+        if let Some(roster) = roster {
+            if !self.started {
+                self.started = true;
+                self.roster = roster.clone();
+                for uuid in &roster {
                     if let Some(name) = self.known.get(uuid) {
                         Self::emit(events, json!({
-                            "kind": "player_offline", "uuid": uuid, "username": name,
+                            "kind": "player_online", "uuid": Self::uuid_hex(uuid),
+                            "username": name, "at_login": true,
                         }));
                     }
                 }
-            }
-            for uuid in &roster {
-                if !self.roster.contains(uuid) {
-                    if let Some(name) = self.known.get(uuid) {
-                        Self::emit(events, json!({
-                            "kind": "player_online", "uuid": uuid, "username": name,
-                        }));
+            } else if roster != self.roster {
+                for uuid in &self.roster {
+                    if !roster.contains(uuid) {
+                        if let Some(name) = self.known.get(uuid) {
+                            Self::emit(events, json!({
+                                "kind": "player_offline", "uuid": Self::uuid_hex(uuid),
+                                "username": name,
+                            }));
+                        }
                     }
                 }
+                for uuid in &roster {
+                    if !self.roster.contains(uuid) {
+                        if let Some(name) = self.known.get(uuid) {
+                            Self::emit(events, json!({
+                                "kind": "player_online", "uuid": Self::uuid_hex(uuid),
+                                "username": name,
+                            }));
+                        }
+                    }
+                }
+                self.roster = roster;
             }
-            self.roster = roster;
         }
 
         let mut near_samples: Vec<([u8; 16], f32)> = Vec::new();
@@ -139,7 +162,7 @@ impl PlayerLog {
             tracked.closest = tracked.closest.min(horizontal);
             if is_new {
                 Self::emit(events, json!({
-                    "kind": "player_seen", "uuid": uuid, "username": name,
+                    "kind": "player_seen", "uuid": Self::uuid_hex(uuid), "username": name,
                     "position": position, "our_position": feet,
                     "horizontal_distance": horizontal, "vertical_distance": vertical,
                 }));
@@ -147,13 +170,13 @@ impl PlayerLog {
             if !was_near && horizontal <= NEAR {
                 tracked.near = true;
                 Self::emit(events, json!({
-                    "kind": "player_near", "uuid": uuid, "username": name,
+                    "kind": "player_near", "uuid": Self::uuid_hex(uuid), "username": name,
                     "position": position, "our_position": feet, "distance": horizontal,
                 }));
             } else if was_near && horizontal > FAR {
                 tracked.near = false;
                 Self::emit(events, json!({
-                    "kind": "player_far", "uuid": uuid, "username": name,
+                    "kind": "player_far", "uuid": Self::uuid_hex(uuid), "username": name,
                     "position": position, "our_position": feet, "distance": horizontal,
                 }));
             }
@@ -182,7 +205,7 @@ impl PlayerLog {
             let horizontal = (position[0] - feet[0]).hypot(position[2] - feet[2]);
             let vertical = (position[1] - feet[1]).abs();
             Self::emit(events, json!({
-                "kind": "player_gone", "uuid": uuid, "username": tracked.username,
+                "kind": "player_gone", "uuid": Self::uuid_hex(&uuid), "username": tracked.username,
                 "position": position, "our_position": feet,
                 "horizontal_distance": horizontal, "vertical_distance": vertical,
                 "seconds_tracked": now.saturating_sub(tracked.first).as_secs(),
@@ -203,7 +226,7 @@ impl PlayerLog {
             tracked.last_sample = Some(now);
             let position = tracked.position;
             Self::emit(events, json!({
-                "kind": "player_near_sample", "uuid": uuid, "username": tracked.username,
+                "kind": "player_near_sample", "uuid": Self::uuid_hex(uuid), "username": tracked.username,
                 "position": position, "our_position": feet, "distance": distance,
                 "health": health, "objective": objective,
                 "hide_active": hidden, "hide_sealed": sealed,
@@ -220,7 +243,7 @@ impl PlayerLog {
                     let position = actor.position;
                     let distance = (position[0] - feet[0]).hypot(position[2] - feet[2]);
                     Self::emit(events, json!({
-                        "kind": "player_attack", "uuid": uuid, "username": name,
+                        "kind": "player_attack", "uuid": Self::uuid_hex(uuid), "username": name,
                         "health_before": before, "health_after": after,
                         "distance": distance, "attribution": "approximate",
                     }));
@@ -238,7 +261,7 @@ impl PlayerLog {
                 {
                     let position = self.tracked.get(uuid).map(|t| t.position);
                     let mut event = json!({
-                        "kind": "player_killed_us", "uuid": uuid, "username": name,
+                        "kind": "player_killed_us", "uuid": Self::uuid_hex(uuid), "username": name,
                         "our_position": feet, "death_reason": death_reason,
                     });
                     if let Some(position) = position {
