@@ -90,6 +90,7 @@ impl Search {
         rejected: &[([f32; 3], Duration)],
         visited: &HashSet<[i32; 3]>,
         shell: &[[i32; 3]],
+        avoid: Option<[f32; 3]>,
         now: Duration,
     ) -> Option<[f32; 3]> {
         if now < self.retry {
@@ -130,6 +131,11 @@ impl Search {
                 && usable(stream, collisions, p)
                 && !stream.authority().remote_actors().any(|a| {
                     crate::play::observer::hostile(a) && distance(a.position, p) < hostile_margin
+                })
+                && avoid.is_none_or(|block| {
+                    (p[0] - feet[0]) * (block[0] - feet[0])
+                        + (p[2] - feet[2]) * (block[2] - feet[2])
+                        <= 0.
                 })
         };
         // Prefer a connected exit before choosing terrain that would require excavation.

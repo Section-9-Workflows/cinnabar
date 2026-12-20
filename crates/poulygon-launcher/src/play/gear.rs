@@ -205,6 +205,7 @@ pub struct Gear {
     surface_hold_mob_id: Option<u64>,
     daylight_budget_expired: std::cell::Cell<bool>,
     isolated_cut_event_cell: Option<[i32; 3]>,
+    dig_out_relocated_to: Option<[i32; 3]>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -495,6 +496,16 @@ impl Gear {
             })
     }
 
+    /// The open cells of the tunnel this player cut and walked itself.
+    pub(in crate::play) fn own_tunnel_cells(&self, dimension: i32) -> Vec<[i32; 3]> {
+        let mut cells = self.own_structure_cells(dimension);
+        cells.extend(self.hide_dug.iter().copied());
+        cells.extend(self.trail.cells.iter().copied());
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    }
+
     /// A cell this player cut, plugged or walked as part of its own tunnel.
     pub(in crate::play) fn is_own_excavation_cell(
         &self,
@@ -504,6 +515,102 @@ impl Gear {
         self.own_structure_cells(dimension).contains(&cell)
             || self.hide_dug.contains(&cell)
             || self.trail.cells.contains(&cell)
+    }
+
+    /// When every cut is refused by a placed structure, walk inside our own
+    /// open tunnel to the cell farthest from those blocks before searching
+    /// again, so the new cuts fall outside their protection window.
+    pub(in crate::play) fn try_relocate_dig_out(
+        &mut self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if !self.dig_out_active || self.dig_out_relocated_to.is_some() {
+            return false;
+        }
+        let blockers: Vec<[i32; 3]> = self
+            .dig_out_refusals
+            .borrow()
+            .iter()
+            .map(|(_, cell, _)| *cell)
+            .collect();
+        if blockers.is_empty() {
+            return false;
+        }
+        let current = feet.map(|v| v.floor() as i32);
+        let exit = self
+            .safe_exit
+            .filter(|(d, _)| *d == stream.current_dimension())
+            .map(|(_, p)| p);
+        let mut best: Option<([i32; 3], f32)> = None;
+        for cell in self.own_tunnel_cells(stream.current_dimension()) {
+            if cell == current
+                || terrain::identifier(stream, collisions, cell) != Some("minecraft:air")
+                || exit.is_some_and(|p| (p[0] - cell[0] as f32).hypot(p[2] - cell[2] as f32) < 3.)
+            {
+                continue;
+            }
+            let position = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+            if stream
+                .solved_light_at([position[0], position[1] + 1., position[2]])
+                .is_some_and(|(_, sky)| sky >= 12)
+            {
+                continue;
+            }
+            let gap = blockers
+                .iter()
+                .map(|b| {
+                    (cell[0] as f32 - b[0] as f32).hypot(cell[2] as f32 - b[2] as f32)
+                })
+                .fold(f32::INFINITY, f32::min);
+            if gap < 4.5 {
+                continue;
+            }
+            let unsafe = stream.authority().remote_actors().any(|a| {
+                crate::play::observer::hostile(a)
+                    && !a.life().dead
+                    && ((a.position[0] - position[0]).hypot(a.position[2] - position[2]) < 3.
+                        || escape::actor_sees_cells(stream, collisions, a, &[cell]))
+            });
+            if unsafe {
+                continue;
+            }
+            if best.is_none_or(|(_, score)| gap > score) {
+                best = Some((cell, gap));
+            }
+        }
+        let Some((to, _)) = best else {
+            return false;
+        };
+        self.dig_out_relocated_to = Some(to);
+        self.goal = Some([to[0] as f32 + 0.5, to[1] as f32, to[2] as f32 + 0.5]);
+        self.pursue(Objective::Escape, "Moving inside the tunnel clear of placed blocks");
+        self.note("Moving inside the tunnel clear of placed blocks");
+        self.last_progress = now;
+        self.events.push(serde_json::json!({
+            "kind": "dig_out_relocated", "from": feet,
+            "to": [to[0] as f32 + 0.5, to[1] as f32, to[2] as f32 + 0.5],
+            "blocking_cells": blockers,
+        }));
+        true
+    }
+
+    /// The centre of the constructed blocks that refused the dig-out cuts.
+    pub(in crate::play) fn dig_out_block_centroid(&self) -> Option<[f32; 3]> {
+        let pairs = self.dig_out_refusals.borrow();
+        if pairs.is_empty() {
+            return None;
+        }
+        let mut sum = [0f32; 3];
+        for (_, cell, _) in pairs.iter() {
+            for i in 0..3 {
+                sum[i] += cell[i] as f32 + 0.5;
+            }
+        }
+        let n = pairs.len() as f32;
+        Some(sum.map(|v| v / n))
     }
 
     /// One daylight budget per hide, shared by the surface hold and the
@@ -552,6 +659,7 @@ impl Gear {
         self.dig_out_started_at = None;
         self.dig_out_no_dest_since = None;
         self.isolated_cut_event_cell = None;
+        self.dig_out_relocated_to = None;
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1308,6 +1416,15 @@ impl Gear {
         {
             self.end_dig_out("cover_or_done", feet, now);
         }
+        if self.dig_out_active
+            && !escaping
+            && !in_water
+            && !self.dark
+            && !self.dusk_near
+            && self.try_relocate_dig_out(stream, collisions, feet, now)
+        {
+            return;
+        }
         let dig_conditions = !self.dark
             && !self.dusk_near
             && !escaping
@@ -1357,6 +1474,7 @@ impl Gear {
                     self.dig_out_no_dest_since = None;
                     self.dig_out_refusals.borrow_mut().clear();
                     self.isolated_cut_event_cell = None;
+                    self.dig_out_relocated_to = None;
                     self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,

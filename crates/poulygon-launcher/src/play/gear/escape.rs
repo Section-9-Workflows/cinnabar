@@ -537,14 +537,26 @@ impl Gear {
             } else {
                 Vec::new()
             };
+            let blocking = if self.dig_out_active {
+                self.dig_out_block_centroid()
+            } else {
+                None
+            };
+            let away_goal = blocking.map(|block| {
+                let dx = feet[0] - block[0];
+                let dz = feet[2] - block[2];
+                let len = dx.hypot(dz).max(0.01);
+                [feet[0] + dx / len * 40., feet[1], feet[2] + dz / len * 40.]
+            });
             escape.destination = recovery.search.poll(
                 stream,
                 collisions,
                 feet,
-                retreat_goal.or(learned_exit).or(work_goal),
+                away_goal.or(retreat_goal).or(learned_exit).or(work_goal),
                 &recovery.rejected_destinations,
                 &recovery.visited,
                 &shell,
+                blocking,
                 now,
             );
             let Some(goal) = escape.destination else {
@@ -554,7 +566,19 @@ impl Gear {
             };
             escape.best = destination::distance(feet, goal);
             escape.progress_at = now;
-            self.events.push(serde_json::json!({"kind":"recovery_destination_selected","origin":feet,"destination":goal}));
+            let mut selected = serde_json::json!({"kind":"recovery_destination_selected","origin":feet,"destination":goal});
+            if self.dig_out_active {
+                let cells: Vec<serde_json::Value> = self
+                    .dig_out_refusals
+                    .borrow()
+                    .iter()
+                    .map(|(id, cell, _)| serde_json::json!({"identifier": id, "cell": cell}))
+                    .collect();
+                if !cells.is_empty() {
+                    selected["blocking_cells"] = serde_json::json!(cells);
+                }
+            }
+            self.events.push(selected);
             tracing::info!(?feet, destination=?goal, "Recovery selected verified open ground");
         }
         let goal = escape.destination.unwrap();
