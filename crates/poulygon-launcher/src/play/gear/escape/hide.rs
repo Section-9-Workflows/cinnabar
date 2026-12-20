@@ -490,8 +490,8 @@ impl Gear {
                 _ => self.burrow_camped = false,
             }
         }
+        let cells = self.trail.cells.clone();
         let Some((actor, identifier, distance, all_creepers)) =
-            let cells = self.trail.cells.clone();
             self.surface_hold_threat(
                 stream,
                 collisions,
