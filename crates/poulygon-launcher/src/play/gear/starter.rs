@@ -73,7 +73,9 @@ impl Gear {
         let boards_needed = if weapon || pick {
             head_boards
                 + table_boards
-                + if count(player, |id| id == "minecraft:stick") < 1 {
+                + if count(player, |id| id == "minecraft:stick")
+                    < if pick { 2 } else { 1 }
+                {
                     2
                 } else {
                     0
