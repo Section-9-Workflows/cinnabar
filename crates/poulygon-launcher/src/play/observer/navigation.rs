@@ -16,7 +16,7 @@ const MEMORY_CELLS: usize = 8192;
 /// Search time per frame. The player stands still until the search
 /// ends, and a slow machine spends over a millisecond on one step, so
 /// this favors finishing the search over the frame rate while it runs.
-const SEARCH_SLICE: Duration = Duration::from_millis(8);
+const SEARCH_SLICE: Duration = Duration::from_millis(20);
 
 fn interaction_reachable(world: &sim::PaletteWorld<'_>, feet: [f32; 3], target: Cell) -> bool {
     let eye = Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
