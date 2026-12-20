@@ -404,6 +404,9 @@ pub fn run(
                         game.gear.covered(),
                     );
                 }
+                game.gear.seconds_until_dusk = game
+                    .environment
+                    .seconds_until_dusk(game.stream.current_dimension());
                 game.gear.dusk_near = game.environment.dusk_near(game.stream.current_dimension());
                 game.gear.after_dawn = game.environment.after_dawn(game.stream.current_dimension());
                 game.gear.undead_burn = game

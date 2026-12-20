@@ -44,6 +44,15 @@ impl Environment {
     }
     /// The first three minutes of daylight, when the night's mobs are still
     /// about.
+    pub fn seconds_until_dusk(&self, dimension: i32) -> Option<f32> {
+        if dimension != 0 {
+            return None;
+        }
+        let phase = self.phase();
+        let dusk = NIGHTFALL - 0.1;
+        (phase < dusk).then(|| ((dusk - phase) * 1200.) as f32)
+    }
+
     pub fn after_dawn(&self, dimension: i32) -> bool {
         dimension == 0 && (self.phase() - DAYBREAK).rem_euclid(1.) < 0.15
     }

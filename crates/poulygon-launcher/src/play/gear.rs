@@ -187,6 +187,11 @@ pub struct Gear {
     /// daylight bound measures cumulative holding across the whole hide.
     hide_surface_hold_at: Option<Duration>,
     hide_surface_hold_sent: bool,
+    surface_ignored_sent: bool,
+    /// One daylight anchor per hide, shared by the surface hold and way-out
+    /// wait so their 240 s budget cannot be spent twice.
+    hide_daylight_anchor: Option<Duration>,
+    seconds_until_dusk: Option<f32>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -1026,6 +1031,20 @@ impl Gear {
             return;
         }
         self.dark = prefer_refuge;
+        if (self.dusk_near || self.dark) && self.hide.is_none() {
+            let cell = feet.map(|v| v.floor() as i32);
+            let closed_cell = Self::sides_closed(stream, collisions, cell)
+                && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
+                    .is_some_and(|id| id != "minecraft:air");
+            if closed_cell
+                && self.resume_sealed_cover(stream, collisions, player, feet, now)
+            {
+                self.events.push(serde_json::json!({
+                    "kind": "hide_resumed", "reason": "dusk", "position": feet,
+                }));
+                return;
+            }
+        }
         if let Some((cell, until)) = self.pit_swim_exclude {
             if in_water {
                 self.pit_swim_wet = true;

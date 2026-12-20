@@ -214,6 +214,7 @@ impl Gear {
     fn surface_hold_threat(
         &self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
         dark: bool,
         hp: f32,
@@ -273,9 +274,31 @@ impl Gear {
                 {
                     return true;
                 }
-                stream
-                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
-                    .is_some_and(|(_, sky)| sky >= 12)
+                let light = stream
+                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]]);
+                let creeper = matches!(
+                    &a.kind,
+                    protocol::ActorKind::Entity { identifier }
+                        if identifier.as_ref() == "minecraft:creeper"
+                );
+                let enclosed = !creeper
+                    && light.is_some_and(|(_, sky)| sky < 12)
+                    && !super::way_out::actor_sees_player(
+                        stream,
+                        collisions,
+                        a,
+                        feet,
+                    );
+                if enclosed && !self.surface_ignored_sent {
+                    self.surface_ignored_sent = true;
+                    self.events.push(serde_json::json!({
+                        "kind": "way_out_hostile_ignored", "mob": a.runtime_id,
+                        "position": a.position,
+                        "distance": horizontal,
+                        "line_clear": false,
+                    }));
+                }
+                !enclosed && light.is_none_or(|(_, sky)| sky >= 12)
             })
             .map(|a| {
                 let distance = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
@@ -455,6 +478,7 @@ impl Gear {
         let Some((actor, identifier, distance, all_creepers)) =
             self.surface_hold_threat(
                 stream,
+                collisions,
                 feet,
                 self.dark,
                 self.health_fraction.unwrap_or(1.),
@@ -477,6 +501,7 @@ impl Gear {
             return now.saturating_sub(clear_since) < Duration::from_secs(30);
         };
         self.surface_clear_since = None;
+        self.hide_daylight_anchor.get_or_insert(now);
         // A short limit needs every current holder to be a creeper: a skeleton
         // that outlasted 60 s must not be cut short by a creeper arriving.
         let limit_seconds = if all_creepers { 60 } else { 240 };
@@ -646,7 +671,7 @@ impl Gear {
             return false;
         }
         let Some((actor, _, _, _)) = self.surface_hold_threat(
-            stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
         ) else {
             return false;
         };
@@ -717,7 +742,7 @@ impl Gear {
             return Some("dusk");
         }
         let threat = self.surface_hold_threat(
-            stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
         );
         let decoy_near = self.decoy_near(stream, feet);
         if threat.is_some() || decoy_near.is_some() {
@@ -867,6 +892,8 @@ impl Gear {
     fn reset_surface_hold(&mut self) {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
+        self.surface_ignored_sent = false;
+        self.hide_daylight_anchor = None;
         self.hide_surface_bound_expired = false;
         self.surface_hold_limit_seconds = 240;
         self.surface_clear_since = None;
@@ -2574,7 +2601,7 @@ impl Gear {
             if self.burrow_away.is_some()
                 && arrived
                 && self.surface_hold_threat(
-                    stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
+                    stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.),
                 ).is_some()
                 && self
                     .burrow_away

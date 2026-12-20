@@ -91,6 +91,53 @@ impl Trail {
     }
 }
 
+/// Whether a hostile has a clear line to the player's own body or head.
+/// An unknown block on the ray counts as clear, so doubt keeps cover on.
+pub(in super::super) fn actor_sees_player(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    actor: &client_world::ActorSnapshot,
+    feet: [f32; 3],
+) -> bool {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let base = feet.map(|v| v.floor() as i32);
+    let eye = sim::Vec3::new(
+        actor.position[0].into(),
+        (actor.position[1] + 1.62).into(),
+        actor.position[2].into(),
+    );
+    [[base[0], base[1], base[2]], [base[0], base[1] + 1, base[2]]]
+        .into_iter()
+        .any(|cell| {
+            let target = [cell[0] as f32 + 0.5, cell[1] as f32 + 0.5, cell[2] as f32 + 0.5];
+            let delta = [
+                target[0] - actor.position[0],
+                target[1] - actor.position[1] - 1.62,
+                target[2] - actor.position[2],
+            ];
+            let len = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if len < 0.01 {
+                return true;
+            }
+            match world.block_interaction_ray_current(
+                eye,
+                sim::Vec3::new(
+                    (delta[0] / len).into(),
+                    (delta[1] / len).into(),
+                    (delta[2] / len).into(),
+                ),
+                f64::from(len) + 0.01,
+            ) {
+                Err(_) | Ok(None) => true,
+                Ok(Some(hit)) => hit.block_pos == cell,
+            }
+        })
+}
+
 /// A hostile that can actually reach or shoot the way out. Creepers keep
 /// the plain distance rule; other mobs behind solid rock do not count. An
 /// unloaded cell on the ray counts as clear, so doubt keeps the player in.
@@ -463,12 +510,45 @@ impl Gear {
             self.trail.record(base);
             return false;
         }
-        let failure = if blocked {
+        if blocked || self.dusk_near || self.dark {
+            let condition = if self.dusk_near || self.dark {
+                "dusk"
+            } else {
+                "threat"
+            };
+            self.end_wait(condition, None, feet, now);
+        }
+        let failure = if blocked || self.dusk_near || self.dark {
             Some("threat".to_owned())
         } else {
             self.step_out(stream, collisions, player, base, now)
         };
         if let Some(reason) = failure {
+            let spent = self
+                .hide_daylight_anchor
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(240));
+            if reason == "mob_at_the_way_out"
+                && spent
+                && !self.dusk_near
+                && !self.dark
+                && self.seconds_until_dusk.is_some_and(|s| s >= 60.)
+            {
+                self.end_wait("budget_spent", None, feet, now);
+                let blocker = self.trail.out.as_ref().and_then(|out| out.last_blocker.clone());
+                if let Some((_, _, position, _, _)) = blocker {
+                    let away = [
+                        feet[0] - (position[0] - feet[0]) * 14.,
+                        feet[1],
+                        feet[2] - (position[2] - feet[2]) * 14.,
+                    ];
+                    self.goal = Some(away);
+                }
+                self.trail.out = None;
+                self.events.push(serde_json::json!({
+                    "kind": "way_out_ended", "reason": reason, "position": feet,
+                }));
+                return false;
+            }
             if !blocked
                 && closed
                 && reason == "mob_at_the_way_out"
@@ -483,7 +563,8 @@ impl Gear {
                     .as_ref()
                     .map(|out| out.steps.clone())
                     .unwrap_or_default();
-                let since = *self.trail.wait_started.get_or_insert(now);
+                let anchor = self.hide_daylight_anchor.unwrap_or(now);
+                let since = *self.trail.wait_started.get_or_insert(anchor);
                 self.trail.wait = Some(WayOutWait {
                     cell: base,
                     steps,
