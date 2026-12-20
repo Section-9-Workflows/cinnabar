@@ -265,7 +265,9 @@ impl Gear {
             plugs.extend(
                 self.own_plugs
                     .iter()
-                    .filter(|(d, p)| *d == dimension && *p == cell)
+                    .filter(|(d, p)| {
+                        *d == dimension && id(*p) == Some("minecraft:cobblestone")
+                    })
                     .map(|(_, p)| *p),
             );
             plugs.sort_unstable();

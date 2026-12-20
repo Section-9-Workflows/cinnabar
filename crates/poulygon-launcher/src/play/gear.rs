@@ -386,6 +386,7 @@ impl Gear {
         salvage.reset_movement();
         let jobs = std::mem::take(&mut self.jobs);
         let camp = std::mem::take(&mut self.camp);
+        let pending_trail = self.pending_trail.take();
         *self = Self {
             jobs,
             camp,
@@ -396,6 +397,7 @@ impl Gear {
             wood_site: self.wood_site,
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
+            pending_trail,
             salvage,
             events,
             ..Default::default()
@@ -416,6 +418,7 @@ impl Gear {
         salvage.reset_movement();
         let jobs = std::mem::take(&mut self.jobs);
         let camp = std::mem::take(&mut self.camp);
+        let pending_trail = self.pending_trail.take();
         *self = Self {
             jobs,
             camp,
@@ -426,6 +429,7 @@ impl Gear {
             wood_site: self.wood_site,
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
+            pending_trail,
             salvage,
             events,
             ..Default::default()
