@@ -787,10 +787,6 @@ impl Gear {
                 }
                 // Store the supporting block; the landing is always one block above it.
                 let step = [base[0] + x, base[1] + rise, base[2] + z];
-                if in_shell(step) {
-                    rejections.push((rise, x, z, "inside refuge shell"));
-                    continue;
-                }
                 // A fixed shelter destination must not be reached by mining
                 // through the refuge shell. Steps outside the mouth plane
                 // (negative depth) are the hillside approach, though: the
@@ -902,14 +898,12 @@ impl Gear {
                         [base[0], base[1] - 1, base[2]],
                         now + Duration::from_secs(20),
                     ));
-                    if !in_shell(step) {
-                        recovery.step = Some((step, now + Duration::from_secs(12), base));
-                        recovery.moved_at = now;
-                        tracing::info!(
-                            ?step,
-                            "Stepping into adjacent open cell to unblock wall-edge stance"
-                        );
-                    }
+                    recovery.step = Some((step, now + Duration::from_secs(12), base));
+                    recovery.moved_at = now;
+                    tracing::info!(
+                        ?step,
+                        "Stepping into adjacent open cell to unblock wall-edge stance"
+                    );
                 }
             }
             if recovery.step.is_none() {
