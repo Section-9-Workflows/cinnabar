@@ -416,5 +416,4 @@ impl Gear {
         self.pursue(Objective::Escape, "Holding on a cut-off platform");
         true
     }
-
-
+}
