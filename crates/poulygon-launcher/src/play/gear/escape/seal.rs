@@ -603,6 +603,9 @@ impl Gear {
     /// not restart it. At the bound the hide ends through the existing
     /// roof_no_support reason.
     fn deepen_for_roof(&mut self, base: [i32; 3], now: Duration) -> bool {
+        if self.hide_deepen_blocked == Some(base) {
+            return self.give_up_open_shaft(base, now, "roof_no_support");
+        }
         if !self.hide_cap_shallow_sent {
             self.hide_cap_shallow_sent = true;
             self.events.push(serde_json::json!({

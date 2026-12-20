@@ -235,6 +235,8 @@ pub struct Gear {
     /// waiting for. Until the player actually reaches it, the plug is not
     /// re-sealed and the dig-in keeps stepping down.
     hide_deepen_to: Option<f32>,
+    /// Cell where a deepening found no legal step; do not deepen from it again.
+    hide_deepen_blocked: Option<[i32; 3]>,
     /// The cell over the head of the player in its plugged shaft. The hide
     /// only holds still once this is closed.
     hide_roof: Option<[i32; 3]>,

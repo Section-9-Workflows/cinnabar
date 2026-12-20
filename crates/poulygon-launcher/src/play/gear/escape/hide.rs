@@ -393,6 +393,13 @@ impl Gear {
                     | "minecraft:flowing_lava"
             )
         });
+        // The bend rule already refuses to dig back into the sealed corner;
+        // the descent must not aim through a solid plug either.
+        if self.hide_seal_target == Some(head_cell)
+            && !Self::cell_open(terrain::identifier(stream, collisions, head_cell))
+        {
+            return None;
+        }
         let goal = |y: f32| {
             [
                 (base[0] + ux) as f32 + 0.5,
@@ -502,6 +509,9 @@ impl Gear {
         let base = feet.map(|v| v.floor() as i32);
         if self.hide.is_none() {
             self.hide_deepen_to = None;
+            self.hide_deepen_blocked = None;
+        } else if self.hide_deepen_blocked.is_some_and(|cell| cell != base) {
+            self.hide_deepen_blocked = None;
         }
         let vacated = if self.hide.is_some() {
             let vacated = self.hide_last_cell.filter(|c| *c != base);
@@ -1401,6 +1411,13 @@ impl Gear {
             {
                 // Water or hollow ground below a shaft that already hides the
                 // player: stop here instead of climbing back into the open.
+                // A deepening with no legal step from this cell ends here too:
+                // leave the floor at the current height and unblock the seal,
+                // but never deepen again from this cell.
+                if self.hide_deepen_to.is_some() {
+                    self.hide_deepen_to = None;
+                    self.hide_deepen_blocked = Some(base);
+                }
                 self.hide = Some((started, feet[1], start_floor));
                 return true;
             }
