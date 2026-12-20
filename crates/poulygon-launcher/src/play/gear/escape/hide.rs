@@ -1732,6 +1732,7 @@ impl Gear {
             self.hide_at_floor = false;
             self.reset_surface_hold();
             self.clear_burrow_away();
+            self.trail.clear_wait();
             self.burrow_away_used = false;
             self.burrow_camped = false;
             self.burrow_camped_sent = false;

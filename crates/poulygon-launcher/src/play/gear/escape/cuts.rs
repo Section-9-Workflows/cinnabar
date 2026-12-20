@@ -88,7 +88,6 @@ pub(super) fn natural_surroundings_exempt(
                 exempt.contains(&cell)
                     || terrain::identifier(stream, collisions, cell).is_some_and(|id| {
                         clearable(id)
-                            || soft_clearable(id)
                             || tree_support(id)
                             || matches!(
                                 id,
@@ -111,6 +110,7 @@ fn unrecognised_cell(
     collisions: &PhysicsCollisionRegistries,
     target: [i32; 3],
     exempt: &[[i32; 3]],
+    wide: bool,
 ) -> Option<(String, [i32; 3])> {
     (-1..=1).flat_map(|x| {
         (-1..=1).flat_map(move |z| {
@@ -121,9 +121,11 @@ fn unrecognised_cell(
         if exempt.contains(&cell) {
             return None;
         }
-        let id = terrain::identifier(stream, collisions, cell)?;
+        let Some(id) = terrain::identifier(stream, collisions, cell) else {
+            return Some(("unknown".to_owned(), cell));
+        };
         let ok = clearable(id)
-            || soft_clearable(id)
+            || (wide && soft_clearable(id))
             || tree_support(id)
             || matches!(
                 id,
@@ -146,6 +148,7 @@ pub(super) fn cut_blocker(
     target: [i32; 3],
     shell: &[[i32; 3]],
     exempt: &[[i32; 3]],
+    wide: bool,
 ) -> Option<CutBlock> {
     if shell.binary_search(&target).is_ok() {
         return Some(CutBlock::Shell);
@@ -156,7 +159,7 @@ pub(super) fn cut_blocker(
     if terrain::threatens_structure(stream, collisions, target, exempt) {
         return Some(CutBlock::Structure);
     }
-    unrecognised_cell(stream, collisions, target, exempt)
+    unrecognised_cell(stream, collisions, target, exempt, wide)
         .map(|(id, cell)| CutBlock::Unknown(id, cell))
 }
 
@@ -175,18 +178,6 @@ pub(super) fn falling_above(
             terrain::identifier(stream, collisions, [cut[0], cut[1] + 1, cut[2]]),
             Some("minecraft:gravel" | "minecraft:sand" | "minecraft:red_sand")
         )
-}
-
-/// Whether a block above this cell can fall into the opened space.
-pub(super) fn fall_above(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    cut: [i32; 3],
-) -> bool {
-    matches!(
-        terrain::identifier(stream, collisions, [cut[0], cut[1] + 1, cut[2]]),
-        Some("minecraft:gravel" | "minecraft:sand" | "minecraft:red_sand")
-    )
 }
 
 /// Why a proposed cut is not allowed, split so a stuck player can tell a

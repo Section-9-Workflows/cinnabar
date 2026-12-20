@@ -1,6 +1,6 @@
 //! Leaving a dig-in by the way the player came in.
 use super::super::{Gear, close, select_tool, strategy::Objective, terrain};
-use super::cuts::{clearable, cut_blocker, fall_above, falling_above, soft_clearable};
+use super::cuts::{clearable, cut_blocker, falling_above, soft_clearable};
 use super::hide::beside_fluid;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -30,6 +30,16 @@ pub(in super::super) struct Trail {
     was_hidden: bool,
     pub(in super::super) out: Option<WayOut>,
     wait: Option<WayOutWait>,
+    /// One clock for all waits in the current dig-in; reset only when a new
+    /// hide starts or the player leaves the cell.
+    wait_started: Option<Duration>,
+}
+
+impl Trail {
+    pub(in super::super) fn clear_wait(&mut self) {
+        self.wait = None;
+        self.wait_started = None;
+    }
 }
 
 pub(in super::super) struct WayOut {
@@ -39,9 +49,9 @@ pub(in super::super) struct WayOut {
     /// One committed step away from a mob found at the way out, instead of
     /// opening several sides of the same cell on successive attempts.
     detour: Option<[i32; 3]>,
-    /// Falling blocks that refilled a cut, with when and how often. Two
-    /// refills in a minute bound a sand or gravel loop without stalling a
-    /// genuine exit.
+    /// Cells seen open earlier in this way out, and the falling blocks that
+    /// refilled them. Two refills per cell per minute bound a sand loop.
+    seen_open: Vec<[i32; 3]>,
     refills: Vec<([i32; 3], Duration, u8)>,
     /// Lowest number of shut cells seen for the current step and its
     /// headroom, used to credit a block that really opened.
@@ -156,51 +166,69 @@ impl Gear {
         let hidden = self.hide.is_some();
         let left = self.trail.was_hidden && !hidden;
         self.trail.was_hidden = hidden;
-        let attacked = self
-            .hurt_at
-            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
-        if let Some(wait) = self.trail.wait.take() {
-            let moved = wait.cell != base;
-            let timed_out = now.saturating_sub(wait.since) >= Duration::from_secs(240);
-            if moved || attacked || timed_out {
-                self.trail.out = None;
-            } else {
-                let hostile = stream.authority().remote_actors().any(|a| {
-                    crate::play::observer::hostile(a)
-                        && wait.steps.iter().any(|c| {
-                            (a.position[0] - c[0] as f32 - 0.5)
-                                .hypot(a.position[2] - c[2] as f32 - 0.5)
-                                < 4.
-                                && (a.position[1] - c[1] as f32).abs() < 3.
-                        })
-                });
-                if !hostile && now >= wait.next_plan {
-                    let planned = self.way_out(stream, base, now);
-                    if planned.is_some() {
-                        self.trail.out = planned;
-                    } else {
-                        self.trail.wait = Some(WayOutWait {
-                            cell: wait.cell,
-                            steps: wait.steps,
-                            since: wait.since,
-                            next_plan: now + Duration::from_secs(20),
-                        });
-                    }
+        // A wait is only cover while the cell is still sealed on all sides
+        // and above. Once a plug is open, behave as before and keep moving.
+        let closed = super::seal::sides_closed(stream, collisions, base)
+            && terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
+                .is_some_and(|id| id != "minecraft:air");
+        if !blocked && closed {
+            let attacked = self
+                .hurt_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
+            if let Some(wait) = self.trail.wait.take() {
+                let moved = wait.cell != base;
+                let timed_out = self
+                    .trail
+                    .wait_started
+                    .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(240));
+                if moved || attacked || timed_out {
+                    self.trail.clear_wait();
+                    self.trail.out = None;
                 } else {
-                    self.trail.wait = Some(wait);
-                }
-                if self.trail.wait.is_some() {
-                    self.goal = None;
-                    self.pursue(Objective::Escape, LEAVING);
-                    self.note(LEAVING);
-                    return true;
+                    let hostile = stream.authority().remote_actors().any(|a| {
+                        crate::play::observer::hostile(a)
+                            && wait.steps.iter().any(|c| {
+                                (a.position[0] - c[0] as f32 - 0.5)
+                                    .hypot(a.position[2] - c[2] as f32 - 0.5)
+                                    < 4.
+                                    && (a.position[1] - c[1] as f32).abs() < 3.
+                            })
+                    });
+                    if !hostile && now >= wait.next_plan {
+                        let planned = self.way_out(stream, base, now);
+                        if planned.is_some() {
+                            self.trail.out = planned;
+                        } else {
+                            self.trail.wait = Some(WayOutWait {
+                                cell: wait.cell,
+                                steps: wait.steps,
+                                since: wait.since,
+                                next_plan: now + Duration::from_secs(20),
+                            });
+                        }
+                    } else {
+                        self.trail.wait = Some(wait);
+                    }
+                    if self.trail.wait.is_some() {
+                        self.goal = None;
+                        self.pursue(Objective::Escape, LEAVING);
+                        self.note(LEAVING);
+                        return true;
+                    }
                 }
             }
+        } else {
+            // An open cell or an urgent tick drops any claim to the tick, but
+            // keeps the wait clock so the total 240 s cannot be restarted.
+            self.trail.out = None;
         }
         if left && !self.burrow_away_used {
             self.trail.out = self.way_out(stream, base, now);
         }
         if self.trail.out.is_none() || hidden {
+            if !closed || base != self.trail.wait.as_ref().map_or(base, |w| w.cell) {
+                self.trail.clear_wait();
+            }
             self.trail.out = None;
             self.trail.record(base);
             return false;
@@ -211,17 +239,25 @@ impl Gear {
             self.step_out(stream, collisions, player, base, now)
         };
         if let Some(reason) = failure {
-            if reason == "mob_at_the_way_out" || reason == "threat" {
+            if !blocked
+                && closed
+                && reason == "mob_at_the_way_out"
+                && self
+                    .trail
+                    .wait_started
+                    .is_none_or(|at| now.saturating_sub(at) < Duration::from_secs(240))
+            {
                 let steps = self
                     .trail
                     .out
                     .as_ref()
                     .map(|out| out.steps.clone())
                     .unwrap_or_default();
+                let since = *self.trail.wait_started.get_or_insert(now);
                 self.trail.wait = Some(WayOutWait {
                     cell: base,
                     steps,
-                    since: now,
+                    since,
                     next_plan: now + Duration::from_secs(20),
                 });
             }
@@ -229,7 +265,7 @@ impl Gear {
             self.events.push(serde_json::json!({
                 "kind": "way_out_ended", "reason": reason, "position": feet,
             }));
-            return self.trail.wait.is_some();
+            return self.trail.wait.is_some() && !blocked;
         }
         self.pursue(Objective::Escape, LEAVING);
         self.note(LEAVING);
@@ -261,6 +297,7 @@ impl Gear {
             steps,
             since: now,
             detour: None,
+            seen_open: Vec::new(),
             refills: Vec::new(),
             lowest_shut: None,
         })
@@ -353,6 +390,11 @@ impl Gear {
                 .rev()
                 .map(|y| [next[0], y, next[2]]),
         );
+        for cell in cells.iter().copied().filter(|&p| open(p)) {
+            if !out.seen_open.contains(&cell) {
+                out.seen_open.push(cell);
+            }
+        }
         let shut_cells: Vec<[i32; 3]> = cells.iter().copied().filter(|&p| !open(p)).collect();
         let shut_count = shut_cells.len();
         match &out.lowest_shut {
@@ -365,7 +407,12 @@ impl Gear {
             _ => out.lowest_shut = Some((cells.clone(), shut_count)),
         }
         for cell in &shut_cells {
-            if !fall_above(stream, collisions, *cell) {
+            if !out.seen_open.contains(cell)
+                || !matches!(
+                    id(*cell),
+                    Some("minecraft:gravel" | "minecraft:sand" | "minecraft:red_sand")
+                )
+            {
                 continue;
             }
             let found = out.refills.iter().position(|(c, _, _)| c == cell);
@@ -429,7 +476,7 @@ impl Gear {
                 return Some(reason);
             }
             let blocker = cut_blocker(
-                stream, collisions, &world, cell, &shell, &plugs,
+                stream, collisions, &world, cell, &shell, &plugs, true,
             )
             .map(|reason| reason.label())
             .or_else(|| {

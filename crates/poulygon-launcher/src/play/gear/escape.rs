@@ -909,7 +909,7 @@ impl Gear {
                     terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                 }) {
                     if let Some(reason) = cut_blocker(
-                        stream, collisions, &world, p, &shell, &own_cells,
+                        stream, collisions, &world, p, &shell, &own_cells, true,
                     ) {
                         blocked = Some(reason.label());
                         break;
@@ -1091,7 +1091,7 @@ impl Gear {
                 stream.current_dimension(),
             );
             let blocker = cut_blocker(
-                stream, collisions, &world, target, &shell, &own_cells,
+                stream, collisions, &world, target, &shell, &own_cells, true,
             )
             .map(|reason| reason.label())
             .or_else(|| {
