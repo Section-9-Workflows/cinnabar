@@ -800,6 +800,9 @@ impl Gear {
         {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
+            if self.tree.is_some() {
+                self.tree_threatened = true;
+            }
             self.hide_start_pos = Some(feet);
             self.hide_cuts.clear();
             self.hide_at_floor = false;

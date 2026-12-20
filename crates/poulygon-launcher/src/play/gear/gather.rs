@@ -17,7 +17,7 @@ impl Gear {
 
     /// Reject a tree for a duration, remembering repeated failed approaches
     /// by column so a hopeless spot is not retried every three minutes.
-    fn reject_tree_column(
+    pub(super) fn reject_tree_column(
         &mut self,
         tree: [i32; 3],
         dimension: i32,
@@ -172,13 +172,20 @@ impl Gear {
                         swim_bounces = self.tree_swim_bounces,
                         "Gathering abandoned tree after no approach or harvest progress"
                     );
-                    self.reject_tree_column(
-                        tree,
-                        stream.current_dimension(),
-                        now,
-                        180,
-                        reason,
-                    );
+                    if self.tree_threatened {
+                        // A trip cut short by danger or cover is not a failed
+                        // approach: keep today's short rejection and event.
+                        self.rejected
+                            .push((tree, now + Duration::from_secs(180)));
+                    } else {
+                        self.reject_tree_column(
+                            tree,
+                            stream.current_dimension(),
+                            now,
+                            180,
+                            reason,
+                        );
+                    }
                     self.tree = None;
                     self.tree_swim_bounces = 0;
                     let p = feet.map(|v| v.floor() as i32);
@@ -226,6 +233,7 @@ impl Gear {
             let own = self.own_structure_cells(stream.current_dimension());
             self.tree = terrain::tree(stream, collisions, feet, &self.rejected, &own);
             self.tree_interruptions = 0;
+            self.tree_threatened = false;
             self.tree_near_since = None;
             self.tree_wide_checked_at = None;
             self.tree_wide_arrival = false;

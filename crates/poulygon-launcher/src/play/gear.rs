@@ -255,6 +255,9 @@ pub struct Gear {
     /// When the current tree first came within approach range; unlike the
     /// trip timer, drifting out and back does not reset it.
     tree_near_since: Option<Duration>,
+    /// The current tree trip was interrupted by a threat or cover, so its
+    /// eventual abandonment is not an approach failure.
+    tree_threatened: bool,
     /// Last wide structure recheck for the selected tree, and whether the
     /// on-arrival recheck has already run.
     tree_wide_checked_at: Option<Duration>,
@@ -1482,7 +1485,18 @@ impl Gear {
                             unreachable,
                             "Gathering left a blocked tree route for another reachable trunk"
                         );
-                        self.rejected.push((tree, now + Duration::from_secs(180)));
+                        if unreachable && !escaping && !self.tree_threatened {
+                            self.reject_tree_column(
+                                tree,
+                                stream.current_dimension(),
+                                now,
+                                180,
+                                "unreachable",
+                            );
+                        } else {
+                            self.rejected
+                                .push((tree, now + Duration::from_secs(180)));
+                        }
                     }
                     self.tree_interruptions = 0;
                     self.tree_swim_bounces = 0;
@@ -1557,6 +1571,9 @@ impl Gear {
             return;
         }
         if escaping {
+            if self.tree.is_some() {
+                self.tree_threatened = true;
+            }
             // A mob camped beside the chosen trunk turns the trip into a
             // flee-return loop that never harvests. After two interrupted
             // approaches, reject that trunk and let the scan pick another.

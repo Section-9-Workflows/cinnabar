@@ -248,6 +248,9 @@ impl Gear {
             .find(|cell| own_plug(*cell) && cell[1] <= base[1] + 1)
             .unwrap_or(roof);
         self.hide = Some((now, feet[1], feet[1]));
+        if self.tree.is_some() {
+            self.tree_threatened = true;
+        }
         self.hide_sealed = true;
         self.hide_seal_target = Some(target);
         self.hide_roof = Some(roof);
