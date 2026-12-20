@@ -168,7 +168,7 @@ impl Gear {
         self.trail.was_hidden = hidden;
         // A wait is only cover while the cell is still sealed on all sides
         // and above. Once a plug is open, behave as before and keep moving.
-        let closed = super::seal::sides_closed(stream, collisions, base)
+        let closed = Self::sides_closed(stream, collisions, base)
             && terrain::identifier(stream, collisions, [base[0], base[1] + 2, base[2]])
                 .is_some_and(|id| id != "minecraft:air");
         if !blocked && closed {
