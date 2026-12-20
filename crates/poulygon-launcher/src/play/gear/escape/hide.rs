@@ -60,6 +60,7 @@ const COVER_HOLD_LIMIT: Duration = Duration::from_secs(1200);
 const SURFACE_HOLD_LIMIT: Duration = Duration::from_secs(240);
 
 /// A covered tunnel away from a mob that outlasted a surface hold.
+#[derive(Clone)]
 pub(crate) struct BurrowAway {
     pub started: Duration,
     pub origin: [f32; 3],
@@ -212,7 +213,7 @@ impl Gear {
     /// open air rather than a cave. Spiders are neutral in daylight and are
     /// skipped there, matching the survival observer's exception.
     fn surface_hold_threat(
-        &self,
+        &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
@@ -737,7 +738,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<&'static str> {
-        let away = self.burrow_away.as_ref()?;
+        let away = self.burrow_away.clone()?;
         if !self.decoy_active && (self.dusk_near || self.dark) {
             return Some("dusk");
         }
