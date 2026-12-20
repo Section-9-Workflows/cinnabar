@@ -105,6 +105,12 @@ pub struct Gear {
     ledge_refusal: Option<(String, u8)>,
     /// Last full landing search, so the stay search runs at most once a second.
     ledge_search_at: Option<Duration>,
+    /// Walk to another platform cell whose landing was verified.
+    ledge_walk: Option<escape::LedgeWalk>,
+    /// Cells skipped for the rest of this stay, and walks already used.
+    ledge_walk_skipped: Vec<([i32; 3], Duration)>,
+    ledge_walks: u8,
+    ledge_wide_search_at: Option<Duration>,
     /// Bound on the sealed-cover food/healing hold: when progress stalled
     /// and the last observed health/hunger, so an unusable food cannot hold
     /// the player underground forever. Reset for each hide.
@@ -745,6 +751,20 @@ impl Gear {
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);
+        if !alive
+            || escaping
+            || self.dark
+            || self.dusk_near
+            || self.eating
+            || self.waiting_in_cover()
+            || self.in_closed_refuge
+        {
+            if self.ledge_walk.is_some() {
+                self.end_ledge_walk_for(feet, now);
+            }
+        } else {
+            self.advance_ledge_walk(stream, collisions, feet, now);
+        }
         self.note_ledge_confinement(
             stream,
             collisions,
@@ -763,6 +783,11 @@ impl Gear {
         if let Some(exit) = self.ledge_exit {
             self.goal = Some(exit.to);
             self.pursue(Objective::Escape, "Stepping off a built ledge");
+            return;
+        }
+        if self.ledge_walk.is_some() {
+            self.goal = self.ledge_walk_step();
+            self.pursue(Objective::Escape, "Walking to a platform cell with a safe drop");
             return;
         }
         self.securing_refuge = false;
