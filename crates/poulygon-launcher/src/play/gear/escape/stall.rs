@@ -19,6 +19,14 @@ pub(in super::super) struct TunnelOut {
     cell_at: Duration,
 }
 
+/// A walk to another reachable platform cell before committing an exit.
+pub(crate) struct LedgeWalk {
+    pub to: [f32; 3],
+    pub landing: [f32; 3],
+    pub path: Vec<[f32; 3]>,
+    pub since: Duration,
+}
+
 /// Why this ledge stay could not supply an exit. Reported once per reason.
 pub(in super::super) enum LedgeRefusal {
     Dark,
@@ -308,6 +316,7 @@ impl Gear {
             self.ledge_confined = None;
             self.ledge_refusal = None;
             self.ledge_search_at = None;
+            self.reset_ledge_walk();
             return;
         }
         let Some((anchor, since, bounds)) = self.ledge_confined else {
@@ -320,6 +329,7 @@ impl Gear {
                 ));
                 self.ledge_refusal = None;
                 self.ledge_search_at = None;
+            self.reset_ledge_walk();
             }
             return;
         };
@@ -331,6 +341,7 @@ impl Gear {
             ));
             self.ledge_refusal = None;
             self.ledge_search_at = None;
+            self.reset_ledge_walk();
             return;
         }
         // Pacing between opposite ends of a ledge must not reset the clock.
@@ -348,6 +359,7 @@ impl Gear {
             ));
             self.ledge_refusal = None;
             self.ledge_search_at = None;
+            self.reset_ledge_walk();
         } else {
             self.ledge_confined = Some((anchor, since, [min_x, max_x, min_z, max_z]));
         }
@@ -551,12 +563,192 @@ impl Gear {
             let mut event = serde_json::json!({
                 "kind": "ledge_exit_refused", "reason": label, "position": feet,
             });
-            if let LedgeRefusal::Hostile { identifier, distance } = reason {
+            if let LedgeRefusal::Hostile { ref identifier, distance } = reason {
                 event["identifier"] = serde_json::json!(identifier);
                 event["distance"] = serde_json::json!(distance);
             }
             self.events.push(event);
         }
+        self.try_ledge_walk(stream, collisions, feet, now, &reason);
+    }
+
+    /// Search the reachable platform cells when the local search can only
+    /// fail on terrain; walk to the first that works, then commit there.
+    pub(in super::super) fn try_ledge_walk(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        reason: &LedgeRefusal,
+    ) {
+        if !matches!(reason, LedgeRefusal::NoLanding | LedgeRefusal::Passage)
+            || self.ledge_walk.is_some()
+            || self.ledge_exit.is_some()
+            || self.ledge_walks >= 3
+            || self
+                .ledge_wide_search_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.ledge_wide_search_at = Some(now);
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        use sim::CollisionWorld;
+        let anchor = self
+            .ledge_confined
+            .map_or(feet, |(anchor, _, _)| anchor);
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(feet.map(|v| v.floor() as i32));
+        let mut queue = std::collections::VecDeque::from([(feet, Vec::<[f32; 3]>::new())]);
+        while let Some((point, path)) = queue.pop_front() {
+            if visited.len() > 24 {
+                break;
+            }
+            if (point[0] - anchor[0]).hypot(point[2] - anchor[2]) > 7. {
+                continue;
+            }
+            if !path.is_empty() {
+                let mut refusal = None;
+                if let Ok((landing, _)) = self.ledge_landing(
+                    stream,
+                    collisions,
+                    point,
+                    self.dark,
+                    self.dusk_near,
+                    &mut refusal,
+                ) {
+                    let cell = point.map(|v| v.floor() as i32);
+                    if !self
+                        .ledge_walk_skipped
+                        .iter()
+                        .any(|(c, until)| *c == cell && *until > now)
+                    {
+                        self.ledge_walk = Some(LedgeWalk {
+                            to: point,
+                            landing,
+                            path,
+                            since: now,
+                        });
+                        self.ledge_walks += 1;
+                        self.tunnel_out = None;
+                        self.mine = None;
+                        self.use_block = None;
+                        self.goal = Some(point);
+                        self.pursue(Objective::Escape, "Walking to a platform cell with a safe drop");
+                        self.events.push(serde_json::json!({
+                            "kind": "ledge_walk",
+                            "from": feet, "to": point, "landing": landing,
+                        }));
+                        return;
+                    }
+                }
+            }
+            for (dx, dz) in HEADINGS {
+                let x = point[0] + dx as f32;
+                let z = point[2] + dz as f32;
+                let Some(next) = crate::play::observer::navigation::standing(&world, x, z, point[1])
+                else {
+                    continue;
+                };
+                // Only level or one-block-down steps: the player walks,
+                // never jumps, so the deep-hole guard stays in force.
+                if next[1] > point[1] + 0.01 || point[1] - next[1] > 1.05 {
+                    continue;
+                }
+                if crate::play::observer::navigation::passage(&world, point, next).is_none()
+                    || crate::play::observer::navigation::passage(&world, next, point).is_none()
+                {
+                    continue;
+                }
+                let key = next.map(|v| v.floor() as i32);
+                if visited.insert(key) {
+                    let mut step = path.clone();
+                    step.push(next);
+                    queue.push_back((next, step));
+                }
+            }
+        }
+    }
+
+    /// Advance the walk one checked cell at a time; at the target, re-run the
+    /// local search and commit from the exact cell centre.
+    pub(in super::super) fn advance_ledge_walk(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let Some(mut walk) = self.ledge_walk.take() else {
+            return;
+        };
+        if let Some(next) = walk.path.first().copied() {
+            let gap = (feet[0] - next[0]).hypot(feet[2] - next[2]);
+            if gap <= 0.3 && (feet[1] - next[1]).abs() <= 0.6 {
+                walk.path.remove(0);
+            }
+        }
+        let cell = feet.map(|v| v.floor() as i32);
+        let at_target = cell == walk.to.map(|v| v.floor() as i32)
+            && (feet[0] - walk.to[0]).hypot(feet[2] - walk.to[2]) <= 0.3;
+        if at_target {
+            let mut refusal = None;
+            if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal) {
+                self.events.push(serde_json::json!({
+                    "kind": "ledge_walk_ended", "position": feet, "reason": "committed",
+                }));
+                self.reset_ledge_walk();
+                return;
+            }
+            self.end_ledge_walk(walk.to, "no_landing_at_cell", feet, now);
+            return;
+        }
+        if now.saturating_sub(walk.since) >= Duration::from_secs(10) {
+            self.end_ledge_walk(walk.to, "timeout", feet, now);
+            return;
+        }
+        self.goal = Some(walk.path.first().copied().unwrap_or(walk.to));
+        self.ledge_walk = Some(walk);
+    }
+
+    /// One helper for every interruption of a platform walk.
+    pub(in super::super) fn end_ledge_walk_for(&mut self, feet: [f32; 3], now: Duration) {
+        if let Some(walk) = self.ledge_walk.take() {
+            self.end_ledge_walk(walk.to, "interrupted", feet, now);
+        }
+    }
+
+    fn end_ledge_walk(&mut self, to: [f32; 3], reason: &str, feet: [f32; 3], now: Duration) {
+        self.ledge_walk_skipped
+            .push((to.map(|v| v.floor() as i32), now + Duration::from_secs(60)));
+        self.ledge_walk_skipped.retain(|(_, until)| *until > now);
+        if self.ledge_walk_skipped.len() > 24 {
+            self.ledge_walk_skipped.remove(0);
+        }
+        self.ledge_walk = None;
+        self.events.push(serde_json::json!({
+            "kind": "ledge_walk_ended", "position": feet, "reason": reason,
+        }));
+    }
+
+    /// Clear all walk state when the stay ends or after a landing.
+    pub(in super::super) fn reset_ledge_walk(&mut self) {
+        self.ledge_walk = None;
+        self.ledge_walk_skipped.clear();
+        self.ledge_walks = 0;
+        self.ledge_wide_search_at = None;
+    }
+
+    /// Step the observer drives while walking to another platform cell.
+    pub(crate) fn ledge_walk_step(&self) -> Option<[f32; 3]> {
+        self.ledge_walk.as_ref().map(|walk| {
+            walk.path.first().copied().unwrap_or(walk.to)
+        })
     }
 
     /// Keep a committed ledge exit alive across ticks. The goal is restored
