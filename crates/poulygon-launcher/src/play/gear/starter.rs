@@ -10,6 +10,29 @@ pub enum Stage {
     CloseRefuge,
 }
 
+/// The tool gear.rs will craft from carried materials, and the number
+/// of planks its head needs when it must be wooden. Shared so the starter
+/// wood budget and the recipe agree without repeating item ids or limits.
+pub(super) fn starter_tool(player: &player_state::PlayerState, pickaxe: bool) -> (&'static str, i32) {
+    let cobble = count(player, |id| id == "minecraft:cobblestone");
+    let iron = count(player, |id| id == "minecraft:iron_ingot");
+    if pickaxe {
+        if iron >= 3 {
+            ("minecraft:iron_pickaxe", 0)
+        } else if cobble >= 3 {
+            ("minecraft:stone_pickaxe", 0)
+        } else {
+            ("minecraft:wooden_pickaxe", 3)
+        }
+    } else if iron >= 2 {
+        ("minecraft:iron_sword", 0)
+    } else if cobble >= 2 {
+        ("minecraft:stone_sword", 0)
+    } else {
+        ("minecraft:wooden_sword", 2)
+    }
+}
+
 impl Gear {
     fn starter_stage(&mut self, stage: Stage) {
         if self.jobs.starter != stage {
@@ -46,18 +69,11 @@ impl Gear {
         // Arm first: two logs make a table, sticks and a wooden sword.
         // Waiting for pickaxe and door wood as one batch repeatedly
         // lost the whole harvest to a death before anything was craft.
-        let boards_needed = if weapon {
-            2 + table_boards
+        let head_boards = starter_tool(player, pick).1;
+        let boards_needed = if weapon || pick {
+            head_boards
+                + table_boards
                 + if count(player, |id| id == "minecraft:stick") < 1 {
-                    2
-                } else {
-                    0
-                }
-        } else if pick {
-            // Batching the door with it left a bot holding three logs, enough
-            // for a pickaxe and its table, still gathering at nightfall.
-            3 + table_boards
-                + if count(player, |id| id == "minecraft:stick") < 2 {
                     2
                 } else {
                     0

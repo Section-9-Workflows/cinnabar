@@ -2082,30 +2082,19 @@ impl Gear {
         }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
+        let tool = starter::starter_tool(player, count(player, sword) > 0);
         let wanted = if count(player, sword) == 0 {
             self.pursue(
                 Objective::EquipWeapon,
                 "Keep a weapon before extending the camp",
             );
-            if iron >= 2 {
-                "minecraft:iron_sword"
-            } else if cobble >= 2 {
-                "minecraft:stone_sword"
-            } else {
-                "minecraft:wooden_sword"
-            }
+            tool.0
         } else if count(player, |id| id.ends_with("_pickaxe")) == 0 {
             self.pursue(
                 Objective::ImproveTools,
                 "Prepare a pickaxe before stone excavation",
             );
-            if iron >= 3 {
-                "minecraft:iron_pickaxe"
-            } else if cobble >= 3 {
-                "minecraft:stone_pickaxe"
-            } else {
-                "minecraft:wooden_pickaxe"
-            }
+            tool.0
         } else if count(player, door) == 0
             && !self
                 .shelter
