@@ -275,6 +275,10 @@ impl PhysicsCollisionRegistries {
             };
             register(&mut sequential, record.sequential_id, boxes.clone())?;
             register(&mut hashed, record.network_hash, boxes)?;
+            if record.name.as_ref() == "minecraft:sweet_berry_bush" {
+                sequential.register_hazard(record.sequential_id);
+                hashed.register_hazard(record.network_hash);
+            }
             for (registry, id) in [
                 (&mut sequential, record.sequential_id),
                 (&mut hashed, record.network_hash),

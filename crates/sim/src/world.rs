@@ -271,6 +271,9 @@ pub struct CollisionRegistry {
     air_runtime_id: u32,
     collision_halo: [(i32, i32); 3],
     selection_halo: selection::halo::SelectionHalo,
+    /// Runtime ids of blocks that damage an actor standing in them. Kept
+    /// separate from physics flags so movement simulation is unchanged.
+    hazards: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +351,15 @@ impl CollisionRegistry {
             air_runtime_id: 0,
             collision_halo: [(0, 0); 3],
             selection_halo: selection::halo::SelectionHalo::default(),
+            hazards: Vec::new(),
+        }
+    }
+
+    /// Mark a runtime id as a hazard for travel planning. Physics and
+    /// movement simulation are untouched.
+    pub fn register_hazard(&mut self, runtime_id: u32) {
+        if !self.hazards.contains(&runtime_id) {
+            self.hazards.push(runtime_id);
         }
     }
 
@@ -821,6 +833,20 @@ impl CollisionWorld for PaletteWorld<'_> {
     ) -> Result<Option<CollisionQuery<bool>>, WorldQueryError> {
         Ok(Some(CollisionQuery {
             value: self.primary_runtime_id(block)? == self.registry.air_runtime_id,
+            identity: self.identity_for_block(block)?,
+        }))
+    }
+
+    fn hazard_at(
+        &self,
+        block: [i32; 3],
+    ) -> Result<Option<CollisionQuery<bool>>, WorldQueryError> {
+        if self.registry.hazards.is_empty() {
+            return Ok(None);
+        }
+        let id = self.primary_runtime_id(block)?;
+        Ok(Some(CollisionQuery {
+            value: self.registry.hazards.contains(&id),
             identity: self.identity_for_block(block)?,
         }))
     }

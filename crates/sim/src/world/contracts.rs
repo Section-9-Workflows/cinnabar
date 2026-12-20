@@ -33,6 +33,16 @@ pub trait CollisionWorld {
         Ok(None)
     }
 
+    /// Whether standing in this block would damage an actor. Travel planners
+    /// avoid such cells; movement simulation never consults this. Worlds
+    /// without registered hazards report false.
+    fn hazard_at(
+        &self,
+        _block: [i32; 3],
+    ) -> Result<Option<CollisionQuery<bool>>, WorldQueryError> {
+        Ok(None)
+    }
+
     /// Retains the world read by this tick when the adapter supports historical replay.
     fn snapshot(&self) -> Option<CollisionSnapshot> {
         None
