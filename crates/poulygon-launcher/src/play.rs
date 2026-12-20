@@ -10,6 +10,7 @@ mod mobs;
 mod movement;
 mod observer;
 mod overlay;
+mod player_log;
 mod players;
 mod progress;
 mod props;

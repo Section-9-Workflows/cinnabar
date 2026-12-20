@@ -190,6 +190,7 @@ pub fn run(
                         storage: Arc::clone(&storage),
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
+                        player_log: Default::default(),
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
@@ -300,6 +301,29 @@ pub fn run(
             }
             game.console_input(network, started.elapsed().as_millis() as u64)?;
             timings.mark("input_and_stream");
+            let player_alive = game.ui.local_player_alive().unwrap_or(!game.life.dead());
+            let player_health = game
+                .ui
+                .hud()
+                .health()
+                .map(|h| f32::from(h.current()) / f32::from(h.scale()));
+            let player_retaliation = if player_alive {
+                game.movement.retaliation.active_target(started.elapsed())
+            } else {
+                None
+            };
+            game.player_log.update(
+                &game.stream,
+                &mut game.gear.events,
+                game.movement.feet().unwrap_or(game.position),
+                started.elapsed(),
+                player_health,
+                game.gear.objective.id(),
+                game.gear.hidden(),
+                game.gear.sealed(),
+                player_retaliation,
+                game.ui.death_reason(),
+            );
             game.progress.update(
                 &game.stream,
                 &resources.collisions,
@@ -874,6 +898,7 @@ struct Game {
     scene: TerrainScene,
     environment: super::environment::Environment,
     players: super::players::Players,
+    player_log: super::player_log::PlayerLog,
     props: super::props::Props,
     hand_palette: super::held::HandPalette,
     position: [f32; 3],

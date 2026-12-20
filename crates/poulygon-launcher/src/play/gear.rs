@@ -437,6 +437,10 @@ impl Gear {
         self.hide.is_some()
     }
 
+    pub(in crate::play) fn sealed(&self) -> bool {
+        self.hide.is_some() && self.hide_sealed
+    }
+
     pub fn relocated(&mut self, player: &mut PlayerState) {
         let mut events = std::mem::take(&mut self.events);
         if self.waiting_craft.is_some() {
