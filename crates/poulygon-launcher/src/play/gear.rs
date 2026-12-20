@@ -143,7 +143,8 @@ pub struct Gear {
     pit_swim: Option<([i32; 3], Duration)>,
     /// Pit cell excluded from the swim bank search, and its expiry.
     pub pit_swim_exclude: Option<([i32; 3], Duration)>,
-    pub pit_swim_ended: Option<([f32; 3], f32, bool)>,
+    pit_swim_wet: bool,
+    pit_swim_dry_since: Option<Duration>,
     pit_swim_blocked: Vec<([i32; 3], Duration)>,
     /// Last tick a threat was present while hiding; the hide expires
     /// after a quiet interval so the bot climbs out instead of holding
@@ -872,15 +873,31 @@ impl Gear {
         }
         self.dark = prefer_refuge;
         if let Some((cell, until)) = self.pit_swim_exclude {
-            let back = (feet[0].floor() as i32, feet[2].floor() as i32) == (cell[0], cell[2]);
-            let hurt_now = self
-                .hurt_at
-                .is_some_and(|at| at > until.saturating_sub(Duration::from_secs(30)));
-            if !in_water || now >= until || hurt_now {
+            if in_water {
+                self.pit_swim_wet = true;
+                self.pit_swim_dry_since = None;
+            } else if self.pit_swim_wet {
+                let dry_since = *self.pit_swim_dry_since.get_or_insert(now);
+                if now.saturating_sub(dry_since) >= Duration::from_secs(1) {
+                    self.events.push(serde_json::json!({
+                        "kind": "pit_swim_ended", "position": feet,
+                        "seconds": now.saturating_sub(until.saturating_sub(Duration::from_secs(30))),
+                        "back_in_pit": (feet[0].floor() as i32, feet[2].floor() as i32)
+                            == (cell[0], cell[2]),
+                    }));
+                    self.pit_swim_exclude = None;
+                }
+            }
+            if self.pit_swim_exclude.is_some_and(|(_, until)| {
+                now >= until
+                    || self
+                        .hurt_at
+                        .is_some_and(|at| at > until.saturating_sub(Duration::from_secs(30)))
+            }) {
                 self.events.push(serde_json::json!({
                     "kind": "pit_swim_ended", "position": feet,
-                    "seconds": 30u64.saturating_sub(until.saturating_sub(now).as_secs()),
-                    "back_in_pit": back,
+                    "seconds": 30, "back_in_pit": (feet[0].floor() as i32, feet[2].floor() as i32)
+                        == (cell[0], cell[2]),
                 }));
                 self.pit_swim_exclude = None;
             }
