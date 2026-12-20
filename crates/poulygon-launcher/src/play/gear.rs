@@ -142,6 +142,7 @@ pub struct Gear {
     pub finished_search: Option<crate::play::observer::navigation::FinishedSearch>,
     pub night_hold_blocked: bool,
     pub(in super::super) holding_now: bool,
+    pub(in super::super) door_hands_off: bool,
     door_close_since: Option<([i32; 3], Duration)>,
     door_close_wait: Vec<([i32; 3], Duration)>,
     /// Unarmed by day, away from the refuge: wood for a weapon comes first.
@@ -871,6 +872,7 @@ impl Gear {
     ) {
         self.excavation_safe = excavation_safe;
         self.holding_now = false;
+        self.door_hands_off = false;
         let travelling_to_work = self.goal.is_some() && !self.digging;
         self.mine = None;
         self.mine_exact = false;
@@ -1116,6 +1118,7 @@ impl Gear {
         // closed in. The job waits, bounded by its own timeout, and
         // waits out the night too.
         if !escaping && !self.dark && self.repair_active(stream, collisions, player, feet, now) {
+            self.door_hands_off = true;
             return;
         }
         let blocked = escaping || self.dark || in_water;

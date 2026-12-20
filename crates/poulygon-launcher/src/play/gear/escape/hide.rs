@@ -1366,6 +1366,7 @@ impl Gear {
                         self.pocket_dir = Some((ux, uz));
                         self.goal = Some(p);
                         self.note("Breaking out of a stuck pocket");
+                        self.door_hands_off = true;
                         return true;
                     }
                     let lower = [ahead[0], base[1], ahead[1]];
@@ -1419,6 +1420,7 @@ impl Gear {
                             "Tunnelling out of a stuck pocket",
                         );
                         self.note("Tunnelling out of a stuck pocket");
+                        self.door_hands_off = true;
                         return true;
                     }
                 }

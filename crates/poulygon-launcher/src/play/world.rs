@@ -579,10 +579,8 @@ pub fn run(
                     game.gear.access_doors(
                         &game.stream,
                         &resources.collisions,
-                        &mut game.player,
                         game.movement.feet().unwrap_or(game.position),
                         game.position,
-                        game.rotation,
                         started.elapsed(),
                     );
                 }

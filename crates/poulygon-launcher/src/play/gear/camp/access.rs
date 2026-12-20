@@ -5,10 +5,8 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
-        player: &mut player_state::PlayerState,
         feet: [f32; 3],
         eye: [f32; 3],
-        rotation: [f32; 2],
         now: std::time::Duration,
     ) {
         if !self.enabled || self.eating {
@@ -17,7 +15,8 @@ impl Gear {
         let owned_job = self.mine.is_some()
             || self.use_block.is_some()
             || self.tunnel_out.is_some()
-            || self.repair_active(stream, collisions, player, feet, now);
+            || self.door_hands_off;
+        self.door_close_wait.retain(|(_, until)| *until > now);
         let Some(mut goal) = self.goal else {
             return;
         };
@@ -98,21 +97,27 @@ impl Gear {
                 if self.door_close_wait.iter().any(|(cell, until)| *cell == p && now < *until) {
                     continue;
                 }
+                let own_open = super::super::shelter::open_bit(stream, collisions, p);
+                if own_open == Some(false) {
+                    continue;
+                }
                 let world = sim::PaletteWorld::for_movement(
                     stream.collision_store(),
                     collisions.registry(stream.network_id_mode()),
                     stream.current_dimension(),
                 );
-                let reach = f64::from(gameplay::mining::survival_reach(
-                    protocol::PlayerInputMode::Mouse,
-                ));
-                let (sy, cy) = rotation[1].to_radians().sin_cos();
-                let (sp, cp) = rotation[0].to_radians().sin_cos();
+                let aim = super::super::terrain::block_center(&world, p);
+                let toward = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i]);
+                let distance = toward.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if distance > f64::from(super::INTERACTION_DISTANCE) as f32 {
+                    continue;
+                }
+                let direction = toward.map(|v| v / distance.max(0.01));
                 let ray = world
                     .block_interaction_ray_current(
                         sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
-                        sim::Vec3::new((-sy * cp).into(), (-sp).into(), (cy * cp).into()),
-                        reach,
+                        sim::Vec3::new(direction[0].into(), direction[1].into(), direction[2].into()),
+                        f64::from(super::INTERACTION_DISTANCE),
                     )
                     .ok()
                     .flatten();
@@ -124,26 +129,24 @@ impl Gear {
                                 .is_some_and(super::super::door))
                 });
                 if hit.is_none() {
-                    let began = self
-                        .door_close_since
-                        .filter(|(cell, _)| *cell == p)
-                        .map(|(_, at)| at)
-                        .unwrap_or(now);
-                    if now.saturating_sub(began) >= std::time::Duration::from_secs(3) {
-                        self.door_close_wait.retain(|(cell, _)| *cell != p);
-                        self.door_close_wait.push((p, now + std::time::Duration::from_secs(30)));
-                        self.door_close_since = None;
-                        self.events.push(serde_json::json!({
-                            "kind": "door_close_given_up", "door": p, "position": feet,
-                            "ray_hit": ray.is_some(),
-                            "hit": ray.map(|h| h.block_pos),
-                        }));
-                    } else {
-                        self.door_close_since = Some((p, began));
-                    }
                     continue;
                 }
-                self.door_close_since = None;
+                let began = self
+                    .door_close_since
+                    .filter(|(cell, _)| *cell == p)
+                    .map(|(_, at)| at)
+                    .unwrap_or(now);
+                if now.saturating_sub(began) >= std::time::Duration::from_secs(3) {
+                    self.door_close_wait.push((p, now + std::time::Duration::from_secs(30)));
+                    self.door_close_since = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "door_close_given_up", "door": p, "position": feet,
+                        "ray_hit": true,
+                        "hit": ray.map(|h| h.block_pos),
+                    }));
+                    continue;
+                }
+                self.door_close_since = Some((p, began));
                 self.mine = None;
                 self.use_block = Some((p, false));
                 // Hold position inside while closing the shelter door so we
@@ -154,8 +157,9 @@ impl Gear {
                 }
                 return;
             }
-            if open {
+            if !open {
                 self.door_close_since = None;
+                self.door_close_wait.retain(|(cell, _)| *cell != p);
             }
             // During a refuge return the mouth door is handled by
             // the shelter logic, but doors further up the neck were
