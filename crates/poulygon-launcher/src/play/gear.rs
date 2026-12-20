@@ -143,6 +143,7 @@ pub struct Gear {
     pub night_hold_blocked: bool,
     pub(in super::super) holding_now: bool,
     pub(in super::super) door_hands_off: bool,
+    fixed_goal_ignored_until: Option<Duration>,
     door_close_since: Option<([i32; 3], Duration)>,
     door_close_wait: Vec<([i32; 3], Duration)>,
     /// Unarmed by day, away from the refuge: wood for a weapon comes first.

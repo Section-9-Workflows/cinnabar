@@ -188,6 +188,22 @@ impl Gear {
         work_goal: Option<[f32; 3]>,
     ) -> bool {
         let evading = retreat_goal.is_some();
+        let fixed_ignored = self
+            .fixed_goal_ignored_until
+            .is_some_and(|until| now < until);
+        let reach_ground = self.shelter.as_ref().is_some_and(|site| {
+            !site.contains(feet) && !site.below_entrance(feet)
+        });
+        if fixed_ignored && reach_ground {
+            self.fixed_goal_ignored_until = None;
+        }
+        let mut fixed_destination = fixed_destination;
+        if self
+            .fixed_goal_ignored_until
+            .is_some_and(|until| now < until)
+        {
+            fixed_destination = None;
+        }
         // A fixed shelter destination is only meaningful while its refuge is
         // still ready; evaluate before borrowing `self.recovery` mutably.
         let fixed_refuge_ready = if fixed_destination.is_some()
@@ -406,6 +422,26 @@ impl Gear {
             evading || now.saturating_sub(self.hide_threat_at) < Duration::from_secs(45);
         if threat_holds {
             escape.progress_at = now;
+        }
+        let fixed_standstill = escape.fixed
+            && self.shelter.as_ref().is_some_and(|site| {
+                site.dimension == stream.current_dimension() && !site.contains(feet)
+            })
+            && recovery.step.is_none()
+            && !threat_holds
+            && now.saturating_sub(escape.progress_at) > Duration::from_secs(45);
+        if fixed_standstill {
+            let goal = escape.destination;
+            let seconds = (now - escape.progress_at).as_secs_f32();
+            self.events.push(serde_json::json!({
+                "kind": "recovery_fixed_goal_released",
+                "position": feet, "goal": goal, "seconds": seconds,
+            }));
+            self.fixed_goal_ignored_until = Some(now + Duration::from_secs(120));
+            recovery.reconsider(now);
+            recovery.active = None;
+            recovery.step = None;
+            return true;
         }
         // A barehanded stone staircase cuts one block every several
         // seconds and pauses while the bot evades, so the surface
