@@ -193,29 +193,6 @@ impl Gear {
         if self.mine == Some(target) {
             let dimension = stream.current_dimension();
             let own_cells = self.own_structure_cells(dimension);
-            let verdict = if self.dig_out_active {
-                Some(super::escape::isolation_verdict(stream, collisions, target, &own_cells))
-            } else {
-                None
-            };
-            if let Some(verdict) = verdict.as_ref().filter(|v| !v.allowed && v.reason.is_some()) {
-                if let Some((id, cell)) = &verdict.block {
-                    if self.structure_veto_cell != Some(target) {
-                        self.structure_veto_cell = Some(target);
-                        super::record_structure_refusal(
-                            &self.dig_out_refusals, id, *cell, verdict.reason.clone(),
-                        );
-                        self.events.push(serde_json::json!({
-                            "kind": "structure_guard_veto", "position": target,
-                            "identifier": id, "block_cell": cell,
-                            "reason": verdict.reason,
-                        }));
-                    }
-                    self.mine = None;
-                    self.mine_exact = false;
-                    return;
-                }
-            }
             let plug_allowed = super::escape::own_plug_reopen(
                 stream,
                 collisions,
@@ -242,11 +219,21 @@ impl Gear {
             if let Some((id, cell)) = blocker {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);
-                    super::record_structure_refusal(&self.dig_out_refusals, &id, cell, None);
-                    self.events.push(serde_json::json!({
+                    let verdict = if self.dig_out_active {
+                        Some(super::escape::isolation_verdict(stream, collisions, target, &own_cells))
+                    } else {
+                        None
+                    };
+                    let reason = verdict.as_ref().and_then(|v| v.reason.clone());
+                    super::record_structure_refusal(&self.dig_out_refusals, &id, cell, reason.clone());
+                    let mut event = serde_json::json!({
                         "kind": "structure_guard_veto",
                         "position": target, "identifier": id, "block_cell": cell,
-                    }));
+                    });
+                    if let Some(reason) = reason {
+                        event["reason"] = serde_json::json!(reason);
+                    }
+                    self.events.push(event);
                 }
                 self.mine = None;
                 self.mine_exact = false;
