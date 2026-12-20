@@ -13,7 +13,7 @@ pub enum Stage {
 /// The tool gear.rs will craft from carried materials, and the number
 /// of planks its head needs when it must be wooden. Shared so the starter
 /// wood budget and the recipe agree without repeating item ids or limits.
-pub(super) fn starter_tool(player: &player_state::PlayerState, pickaxe: bool) -> (&'static str, i32) {
+pub(super) fn starter_tool(player: &player_state::PlayerState, pickaxe: bool) -> (&'static str, u32) {
     let cobble = count(player, |id| id == "minecraft:cobblestone");
     let iron = count(player, |id| id == "minecraft:iron_ingot");
     if pickaxe {
