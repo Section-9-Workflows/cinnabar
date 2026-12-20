@@ -136,6 +136,34 @@ impl Gear {
             }
             return;
         }
+        // The walker calls a goal within 0.7 reached, but a way-out step only
+        // advances on a cell change; the bot stopped 0.02 from the edge. Drive
+        // straight to the planned step when it is that close and level.
+        if self.trail.out.is_some()
+            && self.mine.is_none()
+            && self.use_block.is_none()
+            && self.goal.is_some_and(|goal| {
+                let feet_y = eye[1] - 1.62;
+                (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.7
+                    && goal[1] >= feet_y - 0.1
+                    && goal[1] <= feet_y + 1.0
+            })
+        {
+            if let Some(goal) = self.goal {
+                let target = [goal[0], eye[1], goal[2]];
+                crate::play::observer::steer(input, rotation, eye, target, delta);
+                let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();
+                if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 35. {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    input.buttons.right = false;
+                    input.buttons.left = false;
+                    input.buttons.backward = false;
+                }
+                input.jump = Default::default();
+            }
+            return;
+        }
         let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
             return;
         };

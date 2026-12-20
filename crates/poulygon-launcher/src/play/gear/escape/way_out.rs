@@ -20,10 +20,10 @@ pub(in super::super) struct Trail {
     /// Cells walked through, oldest first, without loops.
     cells: Vec<[i32; 3]>,
     was_hidden: bool,
-    out: Option<WayOut>,
+    pub(in super::super) out: Option<WayOut>,
 }
 
-struct WayOut {
+pub(in super::super) struct WayOut {
     /// Cells still to walk, the next one last.
     steps: Vec<[i32; 3]>,
     since: Duration,
