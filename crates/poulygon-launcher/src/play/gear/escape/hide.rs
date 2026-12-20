@@ -229,6 +229,45 @@ impl Gear {
         true
     }
 
+    /// Whether cutting a heading leaves the new cell covered overhead and
+    /// around its sides. Cells this tunnel already opened do not count as
+    /// cover, and an unloaded cell is not covered.
+    fn covered_heading(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        dx: i32,
+        dz: i32,
+    ) -> bool {
+        let cell_id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let own: Vec<[i32; 3]> = self.hide_dug.iter().copied().collect();
+        let solid = |p: [i32; 3]| {
+            cell_id(p).is_some_and(|id| {
+                !matches!(
+                    id,
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:tall_grass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                        | "minecraft:vine"
+                        | "minecraft:leaf_litter"
+                )
+            }) || own.contains(&p)
+        };
+        let x = base[0] + dx;
+        let z = base[2] + dz;
+        if !solid([x, base[1] + 2, z]) {
+            return false;
+        }
+        let around = [(dx, dz), (-dz, dx), (dz, -dx)];
+        [base[1], base[1] + 1].into_iter().all(|y| {
+            around.iter().all(|(ax, az)| solid([x + ax, y, z + az]))
+        })
+    }
+
     /// Begin a covered tunnel away when the surface hold expired with a mob
     /// still in view. Called from the quiet branch before the hide ends; only
     /// one heading has to pass the same checks the bend loop uses.
@@ -273,6 +312,7 @@ impl Gear {
                     clearable(id) || soft_clearable(id)
                 })
                 && self.may_open(stream, collisions, feet_cell)
+                && self.covered_heading(stream, collisions, base, dx, dz)
         });
         if !has_heading {
             return false;
@@ -305,6 +345,7 @@ impl Gear {
     fn advance_burrow_away(
         &mut self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
         now: Duration,
     ) -> Option<&'static str> {
@@ -321,7 +362,13 @@ impl Gear {
             self.burrow_clear_since.get_or_insert(now);
         }
         let traveled = (feet[0] - away.origin[0]).hypot(feet[2] - away.origin[2]);
-        let reason = if now.saturating_sub(away.started) >= Duration::from_secs(100) {
+        let base = feet.map(|v| v.floor() as i32);
+        let covered = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+            self.covered_heading(stream, collisions, base, dx, dz)
+        });
+        let reason = if !covered {
+            Some("no_covered_heading")
+        } else if now.saturating_sub(away.started) >= Duration::from_secs(100) {
             Some("time")
         } else if away.cells >= 14 {
             Some("cells")
@@ -2068,7 +2115,7 @@ impl Gear {
                 return false;
             }
             if self.burrow_away.is_some()
-                && let Some(reason) = self.advance_burrow_away(stream, feet, now)
+                && let Some(reason) = self.advance_burrow_away(stream, collisions, feet, now)
             {
                 // The hold has already expired, so the normal quiet exit runs
                 // from this place on the next tick; do not end the hide here.
