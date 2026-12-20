@@ -400,7 +400,6 @@ impl Gear {
         } else {
             super::Objective::StockFood
         };
-        close(player);
         self.rejected.retain(|(_, until)| *until > now);
         // Always scan dropped food items immediately so hunted meat and oak apples are never left behind.
         let mut drops = Vec::new();
@@ -504,6 +503,7 @@ impl Gear {
                 // Collected (or despawned): stop walking to the point.
                 self.pickup = None;
             } else if now < until {
+                close(player);
                 self.goal = Some(point);
                 self.pursue(objective, "Collect an observed food drop");
                 self.note("Recovery: collecting nearby food");
@@ -612,6 +612,7 @@ impl Gear {
         // An animal across water or up a cliff must not hold the player.
         let animal = animal.filter(|a| self.sightings.gaining(a.runtime_id, distance(a), now));
         if let Some(animal) = animal {
+            close(player);
             self.hunt_target = Some(animal.runtime_id);
             self.food_target = None;
             self.goal = Some(animal.position);
@@ -626,6 +627,7 @@ impl Gear {
         }
         if let Some(target) = self.food_target {
             if let Some(use_right_click) = source(stream, collisions, target) {
+                close(player);
                 self.goal = Some(target.map(|v| v as f32 + 0.5));
                 if use_right_click {
                     self.use_block = Some((target, false));
