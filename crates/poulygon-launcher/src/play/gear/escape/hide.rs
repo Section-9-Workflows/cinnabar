@@ -491,12 +491,13 @@ impl Gear {
             }
         }
         let Some((actor, identifier, distance, all_creepers)) =
+            let cells = self.trail.cells.clone();
             self.surface_hold_threat(
                 stream,
                 collisions,
                 feet,
                 self.dark,
-                self.health_fraction.unwrap_or(1.), &self.trail.cells,
+                self.health_fraction.unwrap_or(1.), &cells,
             )
         else {
             // Only a hide that has actually seen a threat waits for the
@@ -685,8 +686,9 @@ impl Gear {
         {
             return false;
         }
+        let cells = self.trail.cells.clone();
         let Some((actor, _, _, _)) = self.surface_hold_threat(
-            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &cells,
         ) else {
             return false;
         };
@@ -756,8 +758,9 @@ impl Gear {
         if !self.decoy_active && (self.dusk_near || self.dark) {
             return Some("dusk");
         }
+        let cells = self.trail.cells.clone();
         let threat = self.surface_hold_threat(
-            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
+            stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &cells,
         );
         let decoy_near = self.decoy_near(stream, feet);
         if threat.is_some() || decoy_near.is_some() {
@@ -2617,9 +2620,12 @@ impl Gear {
             let dig_on = burrowing && (!stay_under || self.decoy_active) && !arrived;
             if self.burrow_away.is_some()
                 && arrived
-                && self.surface_hold_threat(
-                    stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &self.trail.cells,
-                ).is_some()
+                && {
+                    let cells = self.trail.cells.clone();
+                    self.surface_hold_threat(
+                        stream, collisions, feet, self.dark, self.health_fraction.unwrap_or(1.), &cells,
+                    ).is_some()
+                }
                 && self
                     .burrow_away
                     .as_ref()
