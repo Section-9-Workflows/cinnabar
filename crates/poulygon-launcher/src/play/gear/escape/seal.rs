@@ -18,6 +18,10 @@ const RETRY: Duration = Duration::from_secs(10);
 const MINE_ATTEMPT: Duration = Duration::from_secs(12);
 /// Half a player plus half a block: closer than this the plug cannot fit.
 const CLEARANCE: f32 = 0.82;
+pub(in super::super) fn is_own_plug_block(id: &str) -> bool {
+    PLUGS.contains(&id)
+}
+
 const PLUGS: [&str; 6] = [
     "minecraft:dirt",
     "minecraft:cobblestone",

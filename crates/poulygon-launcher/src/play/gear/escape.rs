@@ -15,8 +15,9 @@ pub(super) use way_out::Trail;
 use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
+pub(super) use cuts::own_plug_reopen;
 use cuts::{
-    clearable, cut_blocker, dry_cut, falling_above, natural_surroundings_exempt, soft_clearable,
+    clearable, cut_blocker, dry_cut, falling_above, CutBlock, natural_surroundings_exempt, soft_clearable,
     tree_support,
 };
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -917,9 +918,16 @@ impl Gear {
                 for p in cuts.filter(|p| {
                     terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                 }) {
+                    if self.dig_out_active && self.dig_mob_sees(stream, collisions, p) {
+                        blocked = Some("mob sees this cut".to_owned());
+                        break;
+                    }
                     if let Some(reason) = cut_blocker(
-                        stream, collisions, &world, p, &shell, &own_cells, true,
+                        stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(),
                     ) {
+                        if let CutBlock::Structure(id, cell) = &reason {
+                            self.note_structure_refusal(id, *cell, feet);
+                        }
                         blocked = Some(reason.label());
                         break;
                     }
@@ -1100,9 +1108,14 @@ impl Gear {
                 stream.current_dimension(),
             );
             let blocker = cut_blocker(
-                stream, collisions, &world, target, &shell, &own_cells, true,
+                stream, collisions, &world, target, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(),
             )
-            .map(|reason| reason.label())
+            .map(|reason| {
+                if let CutBlock::Structure(id, cell) = &reason {
+                    self.note_structure_refusal(id, *cell, feet);
+                }
+                reason.label()
+            })
             .or_else(|| {
                 falling_above(stream, collisions, target, feet)
                     .then(|| "falling block above the player".to_owned())

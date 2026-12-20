@@ -198,6 +198,11 @@ pub struct Gear {
     dig_out_active: bool,
     dig_out_started_at: Option<Duration>,
     dig_out_no_dest_since: Option<Duration>,
+    dig_out_refusals: Vec<(String, [i32; 3])>,
+    dig_out_refused_sent: bool,
+    surface_hold_identifier: Option<String>,
+    surface_hold_mob_position: Option<[f32; 3]>,
+    surface_hold_mob_id: Option<u64>,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -461,6 +466,42 @@ impl Gear {
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
+    pub(in super::super) fn dig_mob_sees(
+        &self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        cell: [i32; 3],
+    ) -> bool {
+        self.surface_hold_mob_id
+            .and_then(|id| stream.authority().actor(id))
+            .is_some_and(|a| {
+                super::escape::way_out::actor_sees_cells(stream, collisions, a, &[cell])
+            })
+    }
+
+    pub(in super::super) fn note_structure_refusal(
+        &mut self,
+        id: &str,
+        cell: [i32; 3],
+        feet: [f32; 3],
+    ) {
+        let pair = (id.to_owned(), cell);
+        if !self.dig_out_refusals.contains(&pair) && self.dig_out_refusals.len() < 8 {
+            self.dig_out_refusals.push(pair);
+            if !self.dig_out_refused_sent {
+                self.dig_out_refused_sent = true;
+                self.events.push(serde_json::json!({
+                    "kind": "dig_out_refused", "position": feet,
+                    "blocks": self.dig_out_refusals.clone(),
+                }));
+            } else if let Some(event) = self.events.iter_mut().rev().find(|e| {
+                e["kind"] == "dig_out_refused"
+            }) {
+                event["blocks"] = serde_json::json!(self.dig_out_refusals.clone());
+            }
+        }
+    }
+
     fn end_dig_out(&mut self, reason: &str, feet: [f32; 3], now: Duration) {
         if !self.dig_out_active {
             return;
@@ -1221,6 +1262,14 @@ impl Gear {
         {
             self.end_dig_out("cover_or_done", feet, now);
         }
+        let hold_60 = self
+            .hide_surface_hold_at
+            .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(60))
+            && self
+                .surface_hold_identifier
+                .as_deref()
+                .is_some_and(|id| id != "minecraft:creeper" && !id.is_empty())
+            && self.seconds_until_dusk.is_some_and(|s| s >= 120.);
         let dig_conditions = !self.dark
             && !self.dusk_near
             && !escaping
@@ -1229,8 +1278,9 @@ impl Gear {
             && !self.in_closed_refuge
             && !self.in_own_refuge(stream, collisions, feet)
             && closed_cell
-            && (route_blocked || self.retreat_has_route == Some(false))
-            && self.seconds_until_dusk.is_none_or(|s| s >= 60.);
+            && (hold_60
+                || ((route_blocked || self.retreat_has_route == Some(false))
+                    && self.seconds_until_dusk.is_none_or(|s| s >= 60.)));
         if !escaping && !in_water && (dig_conditions || self.dig_out_active) {
             if self.dig_out_no_dest_since.is_none() {
                 self.dig_out_no_dest_since.get_or_insert(now);
@@ -1238,13 +1288,18 @@ impl Gear {
             let no_dest = self
                 .dig_out_no_dest_since
                 .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(30));
+            let hold_away = self.surface_hold_mob_position.map(|mob| [
+                feet[0] - (mob[0] - feet[0]) * 14.,
+                feet[1],
+                feet[2] - (mob[2] - feet[2]) * 14.,
+            ]);
             let work_goal = if no_dest {
-                self.fallback_away.or_else(|| {
+                hold_away.or(self.fallback_away).or_else(|| {
                     self.tree
                         .map(|t| [t[0] as f32 + 0.5, t[1] as f32 + 0.5, t[2] as f32 + 0.5])
                 })
             } else {
-                self.fallback_away
+                hold_away.or(self.fallback_away)
             };
             let handled = self.recover_ground(
                 stream,
@@ -1263,6 +1318,8 @@ impl Gear {
                     self.dig_out_active = true;
                     self.dig_out_started_at = Some(now);
                     self.dig_out_no_dest_since = None;
+                    self.dig_out_refusals.clear();
+                    self.dig_out_refused_sent = false;
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,
                         "seconds_until_dusk": self.seconds_until_dusk,

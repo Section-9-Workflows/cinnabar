@@ -191,13 +191,25 @@ impl Gear {
         // never swings, whatever planned it. The bot's own
         // shelter cells are exempt, as in the planning checks.
         if self.mine == Some(target) {
-            let own_cells = self.own_structure_cells(stream.current_dimension());
-            if super::terrain::threatens_structure(stream, collisions, target, &own_cells) {
+            let dimension = stream.current_dimension();
+            let own_cells = self.own_structure_cells(dimension);
+            let allowed = super::escape::own_plug_reopen(
+                stream,
+                collisions,
+                target,
+                &self.own_plugs,
+                dimension,
+            );
+            let blocker = (!allowed).then(|| {
+                super::terrain::first_constructed(stream, collisions, target, &own_cells)
+            }).flatten();
+            if let Some((id, cell)) = blocker {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);
+                    self.note_structure_refusal(&id, cell, feet);
                     self.events.push(serde_json::json!({
                         "kind": "structure_guard_veto",
-                        "position": target,
+                        "position": target, "identifier": id, "block_cell": cell,
                     }));
                 }
                 self.mine = None;

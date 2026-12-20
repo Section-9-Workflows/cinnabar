@@ -141,6 +141,47 @@ fn unrecognised_cell(
 }
 
 /// The first reason a proposed cut is refused, in the order the checks run.
+/// Whether this cell is a plug this player both cut and placed itself, and
+/// may be reopened despite a constructed block in the wider structure range.
+/// A constructed block touching any of its six faces, or above it, still
+/// protects the other player's build. Unknown above also refuses.
+pub(super) fn own_plug_reopen(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    own_plugs: &[(i32, [i32; 3])],
+    dimension: i32,
+) -> bool {
+    if !own_plugs
+        .iter()
+        .any(|(d, cell)| *d == dimension && *cell == target)
+    {
+        return false;
+    }
+    let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+    if !id(target).is_some_and(super::seal::is_own_plug_block) {
+        return false;
+    }
+    let faces = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ];
+    if faces.iter().any(|d| {
+        let cell = [target[0] + d[0], target[1] + d[1], target[2] + d[2]];
+        id(cell).is_some_and(terrain::is_constructed)
+    }) {
+        return false;
+    }
+    matches!(
+        id([target[0], target[1] + 1, target[2]]),
+        Some(block) if !terrain::is_constructed(block)
+    )
+}
+
 pub(super) fn cut_blocker(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -149,6 +190,8 @@ pub(super) fn cut_blocker(
     shell: &[[i32; 3]],
     exempt: &[[i32; 3]],
     wide: bool,
+    own_plugs: &[(i32, [i32; 3])],
+    dimension: i32,
 ) -> Option<CutBlock> {
     if shell.binary_search(&target).is_ok() {
         return Some(CutBlock::Shell);
@@ -156,8 +199,10 @@ pub(super) fn cut_blocker(
     if !dry_cut(world, target) {
         return Some(CutBlock::Fluid);
     }
-    if terrain::threatens_structure(stream, collisions, target, exempt) {
-        return Some(CutBlock::Structure);
+    if !own_plug_reopen(stream, collisions, target, own_plugs, dimension) {
+        if let Some((id, cell)) = terrain::first_constructed(stream, collisions, target, exempt) {
+            return Some(CutBlock::Structure(id, cell));
+        }
     }
     unrecognised_cell(stream, collisions, target, exempt, wide)
         .map(|(id, cell)| CutBlock::Unknown(id, cell))
@@ -185,7 +230,7 @@ pub(super) fn falling_above(
 pub(super) enum CutBlock {
     Shell,
     Fluid,
-    Structure,
+    Structure(String, [i32; 3]),
     Unknown(String, [i32; 3]),
 }
 
@@ -194,7 +239,7 @@ impl CutBlock {
         match self {
             Self::Shell => "refuge shell".to_owned(),
             Self::Fluid => "fluid".to_owned(),
-            Self::Structure => "structure".to_owned(),
+            Self::Structure(id, cell) => format!("structure {id} at {cell:?}"),
             Self::Unknown(id, cell) => format!("unrecognised block {id} at {cell:?}"),
         }
     }

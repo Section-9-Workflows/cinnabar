@@ -139,22 +139,35 @@ pub(in super::super) fn constructed_near_exempt(
 ///
 /// The bot's own shelter cells pass through `exempt`, as with
 /// the surroundings check.
+pub(in super::super) fn first_constructed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Option<(String, [i32; 3])> {
+    (-6..=12).find_map(|dy| {
+        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
+        (-radius..=radius).find_map(|x| {
+            (-radius..=radius).find_map(|z| {
+                let cell = [p[0] + x, p[1] + dy, p[2] + z];
+                if exempt.contains(&cell) {
+                    return None;
+                }
+                identifier(stream, collisions, cell)
+                    .filter(|id| is_constructed(id))
+                    .map(|id| (id.to_owned(), cell))
+            })
+        })
+    })
+}
+
 pub(in super::super) fn threatens_structure(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     p: [i32; 3],
     exempt: &[[i32; 3]],
 ) -> bool {
-    (-6..=12).any(|dy| {
-        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
-        (-radius..=radius).any(|x| {
-            (-radius..=radius).any(|z| {
-                let cell = [p[0] + x, p[1] + dy, p[2] + z];
-                identifier(stream, collisions, cell).is_some_and(is_constructed)
-                    && !exempt.contains(&cell)
-            })
-        })
-    })
+    first_constructed(stream, collisions, p, exempt).is_some()
 }
 
 /// Choose a clear walkable standing spot adjacent to `target` (never overlapping `target`'s cell)

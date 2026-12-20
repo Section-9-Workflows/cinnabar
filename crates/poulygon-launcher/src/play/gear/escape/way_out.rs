@@ -1,6 +1,6 @@
 //! Leaving a dig-in by the way the player came in.
 use super::super::{Gear, close, select_tool, strategy::Objective, terrain};
-use super::cuts::{clearable, cut_blocker, falling_above, soft_clearable};
+use super::cuts::{clearable, cut_blocker, falling_above, soft_clearable, CutBlock};
 use super::hide::beside_fluid;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -93,7 +93,7 @@ impl Trail {
 
 /// Whether a hostile has a clear line to the player's own body or head.
 /// An unknown block on the ray counts as clear, so doubt keeps cover on.
-pub(in super::super) fn actor_sees_cells(
+pub(in crate::play) fn actor_sees_cells(
     stream: &WorldStream,
     collisions: &gameplay::movement::PhysicsCollisionRegistries,
     actor: &client_world::ActorSnapshot,
@@ -565,7 +565,7 @@ impl Gear {
             {
                 self.end_wait("budget_spent", None, feet, now);
                 let blocker = self.trail.out.as_ref().and_then(|out| out.last_blocker.clone());
-                if let Some((_, _, position, _, _)) = blocker {
+                if let Some((_, _, position, _, _)) = &blocker {
                     let away = [
                         feet[0] - (position[0] - feet[0]) * 14.,
                         feet[1],
@@ -575,9 +575,17 @@ impl Gear {
                     self.fallback_away = Some(away);
                 }
                 self.trail.out = None;
-                self.events.push(serde_json::json!({
+                let mut event = serde_json::json!({
                     "kind": "way_out_ended", "reason": reason, "position": feet,
-                }));
+                });
+                if let Some((actor, identifier, position, distance, clear)) = blocker {
+                    event["mob"] = serde_json::json!(actor);
+                    event["identifier"] = serde_json::json!(identifier);
+                    event["mob_position"] = serde_json::json!(position);
+                    event["distance"] = serde_json::json!(distance);
+                    event["line_clear"] = serde_json::json!(clear);
+                }
+                self.events.push(event);
                 return false;
             }
             if !blocked
@@ -855,10 +863,18 @@ impl Gear {
                 };
                 return Some(reason);
             }
+            if self.dig_out_active && self.dig_mob_sees(stream, collisions, cell) {
+                return Some("mob_sees_cut".to_owned());
+            }
             let blocker = cut_blocker(
-                stream, collisions, &world, cell, &shell, &plugs, true,
+                stream, collisions, &world, cell, &shell, &plugs, true, &self.own_plugs, stream.current_dimension(),
             )
-            .map(|reason| reason.label())
+            .map(|reason| {
+                if let CutBlock::Structure(id, cell) = &reason {
+                    self.note_structure_refusal(id, *cell, feet);
+                }
+                reason.label()
+            })
             .or_else(|| {
                 falling_above(stream, collisions, cell, feet)
                     .then(|| "falling block above the player".to_owned())

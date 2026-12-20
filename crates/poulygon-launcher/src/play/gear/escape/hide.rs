@@ -528,9 +528,24 @@ impl Gear {
             return false;
         }
         if !self.hide_surface_hold_sent {
+            let held = stream.authority().actor(actor);
+            let mob_position = held.map(|a| a.position);
+            self.surface_hold_identifier = Some(identifier.clone());
+            self.surface_hold_mob_position = mob_position;
+            self.surface_hold_mob_id = Some(actor);
+            let sky = held.and_then(|a| {
+                stream
+                    .solved_light_at([a.position[0], a.position[1] + 0.5, a.position[2]])
+                    .map(|(_, sky)| sky)
+            });
+            let sees = held.is_some_and(|a| {
+                let cells = self.trail.cells.clone();
+                super::way_out::actor_sees_cells(stream, collisions, a, &cells)
+            });
             self.events.push(serde_json::json!({
                 "kind":"hide_surface_hold", "actor":actor,
                 "identifier":identifier, "distance":distance, "position":feet,
+                "mob_position": mob_position, "mob_sky_light": sky, "mob_sees_trail": sees,
                 "limit_seconds":limit_seconds,
             }));
             self.hide_surface_hold_sent = true;
