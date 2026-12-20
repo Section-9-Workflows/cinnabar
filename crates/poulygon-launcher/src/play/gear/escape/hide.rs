@@ -1785,19 +1785,14 @@ impl Gear {
             // Waiting still costs no hunger. Tunnelling all night wore out the
             // only pickaxe and could have opened onto a hillside.
             let dig_on = burrowing && !stay_under && !arrived;
-            if self.burrow_away.is_some() {
-                if let Some(reason) = self.advance_burrow_away(stream, feet, now) {
-                    if reason != "dusk" {
-                        self.clear_burrow_away();
-                        if reason != "no_heading" {
-                            self.hide = None;
-                            self.hide_retry_at = now + Duration::from_secs(3);
-                        }
-                    } else {
-                        self.clear_burrow_away();
-                    }
-                    return reason == "dusk";
-                }
+            if self.burrow_away.is_some()
+                && let Some(reason) = self.advance_burrow_away(stream, feet, now)
+            {
+                // The hold has already expired, so the normal quiet exit runs
+                // from this place on the next tick; do not end the hide here.
+                // Dusk keeps the seal and owns this tick instead.
+                self.clear_burrow_away();
+                return reason == "dusk";
             }
             if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
                 let goal = bend_goal;
