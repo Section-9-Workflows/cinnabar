@@ -312,15 +312,18 @@ pub fn run(
             } else {
                 None
             };
+            let player_objective = game.gear.objective.id();
+            let player_hidden = game.gear.hidden();
+            let player_sealed = game.gear.sealed();
             game.player_log.update(
                 &game.stream,
                 &mut game.gear.events,
                 game.movement.feet().unwrap_or(game.position),
                 started.elapsed(),
                 player_health,
-                game.gear.objective.id(),
-                game.gear.hidden(),
-                game.gear.sealed(),
+                player_objective,
+                player_hidden,
+                player_sealed,
                 player_retaliation,
                 game.ui.death_reason(),
             );

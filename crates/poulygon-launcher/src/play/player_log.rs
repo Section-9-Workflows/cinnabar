@@ -244,7 +244,7 @@ impl PlayerLog {
                     if let Some(position) = position {
                         event["position"] = json!(position);
                     }
-                    Self::emit(events, &mut event);
+                    Self::emit(events, event);
                 }
             }
         }
