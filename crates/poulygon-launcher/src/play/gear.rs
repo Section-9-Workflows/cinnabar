@@ -24,6 +24,8 @@ use std::time::Duration;
 
 pub(super) const INTERACTION_DISTANCE: f32 = 3.4;
 
+pub(super) const PIT_SWIM: &str = "Swimming out of a pit";
+
 /// The action the client actually carried out for a brain decision, recorded
 /// where the gear executes it (not where the request was received) so the
 /// observation stream can report requested-versus-executed action generically.

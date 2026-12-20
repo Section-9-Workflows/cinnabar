@@ -12,7 +12,7 @@ pub(super) use hide::BurrowAway;
 pub(super) use stall::{LedgeExit, LedgeWalk, TunnelOut};
 pub(super) use way_out::Trail;
 
-use super::{Gear, select_tool, terrain};
+use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 use cuts::{clearable, dry_cut, natural_surroundings_exempt, soft_clearable, tree_support};
@@ -163,6 +163,8 @@ impl Gear {
             || self.status == SEALING
             || self.status == super::shelter::ENTERING
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
+            || (self.status == PIT_SWIM
+                && self.retreat_has_route.is_none_or(|has| !has))
             || ((self.excavation_safe || self.recovery.trapped_stalled)
                 && self.recovery.active.is_some()
                 && (self.mine.is_some() || self.recovery.step.is_some()))

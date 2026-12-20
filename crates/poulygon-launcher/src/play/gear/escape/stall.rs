@@ -707,7 +707,7 @@ impl Gear {
             && (feet[0] - walk.to[0]).hypot(feet[2] - walk.to[2]) <= 0.3;
         if at_target {
             let mut refusal = None;
-            let marked = self.ledge_walk.as_ref().is_some_and(|w| w.while_escaping);
+            let marked = walk.while_escaping;
             if self.commit_ledge_exit(stream, collisions, feet, now, 0, &mut refusal, marked) {
                 self.events.push(serde_json::json!({
                     "kind": "ledge_walk_ended", "position": feet, "reason": "committed",
