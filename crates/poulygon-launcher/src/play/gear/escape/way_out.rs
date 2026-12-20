@@ -217,10 +217,6 @@ impl Gear {
                     }
                 }
             }
-        } else {
-            // An open cell or an urgent tick drops any claim to the tick, but
-            // keeps the wait clock so the total 240 s cannot be restarted.
-            self.trail.out = None;
         }
         if left && !self.burrow_away_used {
             self.trail.out = self.way_out(stream, base, now);
@@ -420,14 +416,18 @@ impl Gear {
                 out.refills.push((*cell, now, 0));
                 out.refills.len() - 1
             });
-            let (_, at, count) = &mut out.refills[index];
-            if now.saturating_sub(*at) >= Duration::from_secs(60) {
-                *at = now;
-                *count = 0;
-            }
-            *count += 1;
+            let refill_count = {
+                let (_, at, count) = &mut out.refills[index];
+                if now.saturating_sub(*at) >= Duration::from_secs(60) {
+                    *at = now;
+                    *count = 0;
+                }
+                *count += 1;
+                *count
+            };
+            out.seen_open.retain(|c| c != cell);
             out.since = now;
-            if *count > 2 {
+            if refill_count > 2 {
                 return Some("falling refills".to_owned());
             }
         }
