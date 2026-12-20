@@ -309,7 +309,8 @@ pub(in crate::play) fn isolation_verdict(
             }
         }
     }
-    let owner_pair = found.len() == 2
+    let owner_pair = !found.is_empty()
+        && found.len() <= 2
         && found.iter().all(|(id, cell)| {
             id == "minecraft:cobblestone" && OWNER_BLOCKS.contains(cell)
         });
@@ -323,10 +324,22 @@ pub(in crate::play) fn isolation_verdict(
     if found.is_empty() {
         return Isolation { allowed: false, rule: "", blocks: Vec::new(), block: None, reason: None };
     }
-    // Each allowed block must be isolated in its own 9x9x9 cube. The two
-    // owner blocks do not count against each other.
-    let allowed_cells: Vec<[i32; 3]> = found.iter().map(|(_, cell)| *cell).collect();
-    for (_, block) in &found {
+    // The owner exception uses both exact cells even when only one is in this
+    // cut's window. A removed block is simply skipped.
+    let owner_cells: Vec<[i32; 3]> = OWNER_BLOCKS
+        .iter()
+        .copied()
+        .filter(|cell| {
+            terrain::identifier(stream, collisions, *cell) == Some("minecraft:cobblestone")
+        })
+        .collect();
+    let allowed_cells: Vec<[i32; 3]> = if owner_pair {
+        owner_cells.clone()
+    } else {
+        found.iter().map(|(_, cell)| *cell).collect()
+    };
+    let scan_cells: Vec<[i32; 3]> = if owner_pair { owner_cells.clone() } else { allowed_cells.clone() };
+    for block in &scan_cells {
         for x in -4..=4 {
             for y in -4..=4 {
                 for z in -4..=4 {
@@ -337,13 +350,13 @@ pub(in crate::play) fn isolation_verdict(
                     match terrain::identifier(stream, collisions, cell) {
                         None => {
                             return Isolation::refused(
-                                Some((found[0].0.clone(), *block)),
+                                Some(found[0].clone()),
                                 format!("unknown cell {cell:?}"),
                             );
                         }
                         Some(id) if terrain::is_constructed(id) => {
                             return Isolation::refused(
-                                Some((found[0].0.clone(), *block)),
+                                Some(found[0].clone()),
                                 format!("second constructed {id} at {cell:?}"),
                             );
                         }
@@ -359,17 +372,27 @@ pub(in crate::play) fn isolation_verdict(
     if !(terrain::natural_solid(ground) || matches!(ground, "minecraft:gravel" | "minecraft:sand")) {
         return Isolation::refused(Some(found[0].clone()), format!("not natural {ground}"));
     }
-    if found.iter().any(|(_, block)| {
+    if scan_cells.iter().any(|block| {
         target.iter().zip(block.iter()).all(|(a, b)| (a - b).abs() <= 1)
     }) {
         return Isolation::refused(Some(found[0].clone()), "neighbour of B".to_owned());
     }
-    if found.iter().any(|(_, block)| {
+    if scan_cells.iter().any(|block| {
         target[0] == block[0] && target[2] == block[2] && target[1] < block[1]
     }) {
         return Isolation::refused(Some(found[0].clone()), "below B".to_owned());
     }
-    Isolation::allowed(if owner_pair { "owner_two_cobblestones" } else { "single" }, found)
+    Isolation::allowed(
+        if owner_pair { "owner_two_cobblestones" } else { "single" },
+        if owner_pair {
+            owner_cells
+                .iter()
+                .map(|cell| ("minecraft:cobblestone".to_owned(), *cell))
+                .collect()
+        } else {
+            found
+        },
+    )
 }
 
 /// Whether this natural cut may be made beside one isolated placed block.
