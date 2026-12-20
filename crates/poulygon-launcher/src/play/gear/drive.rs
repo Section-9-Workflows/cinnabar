@@ -46,45 +46,6 @@ impl Gear {
         if !self.enabled || (in_water && self.mine.is_none()) {
             return;
         }
-        // A one-block pocket climb owns the aim and jump. The observer may
-        // have chosen a different look or movement this tick; override it so
-        // the body stays centred and the jump is held until the placement.
-        if let Some(climb) = self.pocket_climb.as_mut() {
-            use sim::CollisionWorld;
-            let aim = [
-                climb.floor[0] as f32 + 0.5,
-                climb.floor[1] as f32 + 0.95,
-                climb.floor[2] as f32 + 0.5,
-            ];
-            crate::play::observer::steer(input, rotation, eye, aim, delta);
-            input.movement = [0.; 2];
-            input.buttons = Default::default();
-            input.jump = semantic_input::ActionPhase {
-                pressed: false,
-                held: true,
-                released: false,
-            };
-            let world = sim::PaletteWorld::for_movement(
-                stream.collision_store(),
-                collisions.registry(stream.network_id_mode()),
-                stream.current_dimension(),
-            );
-            let eye_vec = sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into());
-            let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
-            let delta_v = target - eye_vec;
-            let length = delta_v.length_squared().sqrt();
-            climb.aim_ok = length > 0.01
-                && world
-                    .block_interaction_ray_current(
-                        eye_vec,
-                        delta_v * (1. / length),
-                        length + 0.01,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some_and(|hit| hit.block_pos == climb.floor && hit.face == 1);
-            return;
-        }
         let was_digging = self.digging;
         self.digging = false;
         // A player wave owns the arm and the look direction for its brief

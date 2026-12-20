@@ -93,15 +93,6 @@ pub struct Gear {
     /// Spots where an activity was given up, and until when to avoid them.
     given_up: Vec<([f32; 3], Duration)>,
     tunnel_out: Option<escape::TunnelOut>,
-    /// In-progress one-block climb out of an open pocket.
-    pocket_climb: Option<escape::PocketClimb>,
-    /// Sends in the current climb, and long-term retries for this pocket.
-    pocket_climb_sends: u8,
-    pocket_climb_tries: u8,
-    pocket_climb_wait_until: Duration,
-    pocket_climb_last_cell: Option<[i32; 3]>,
-    /// Whether the ordinary way-out is running, so the climb yields to it.
-    walk_out_active: bool,
     /// Committed walk off a floating built ledge to a verified landing.
     ledge_exit: Option<escape::LedgeExit>,
     /// Both ledge landings tried; stop offering this exit until we leave.
