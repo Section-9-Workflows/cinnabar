@@ -507,6 +507,9 @@ impl Gear {
         force: bool,
         followed: bool,
     ) -> bool {
+        // Every call starts with a fresh refusal reason; a value from an
+        // earlier tick must never be reported as this tick's outcome.
+        self.dig_refusal = None;
         // Remember the previous hide cell for the corner seal and clear
         // the trail whenever the hide ends, so a later shaft never seals
         // against stale coordinates.
@@ -552,6 +555,7 @@ impl Gear {
             self.events.push(
                 serde_json::json!({"kind":"hide_ended", "reason":"climbed_out", "position":feet}),
             );
+            self.dig_refusal = Some("returned_early");
         }
         if threatened && self.hide.is_some() {
             self.hide_threat_at = now;
@@ -610,6 +614,7 @@ impl Gear {
         // on by day cuts fresh sides; its seam is resealed behind the player
         // without treating the new cut as an opening to plug.
         if self.seal_shaft(stream, collisions, player, feet, vacated, now, burrow_digging) {
+            self.dig_refusal = Some("returned_early");
             return true;
         }
         // Hurt and still able to regenerate (hunger near full): stay
@@ -760,9 +765,54 @@ impl Gear {
             (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 9.
                 && (feet[1] - center[1]).abs() <= 6.
         });
-        // Diagnose from the same values the start condition below uses, so
-        // the journal cannot drift from the decision.
-        let dig_refusal = if self.hide.is_some() {
+        // Compute the start condition once as named bools; the decision and
+        // the refusal reason below read the same values.
+        let sprint_first = critical
+            || (bare && !hostile_close)
+            || self
+                .escape_since
+                .is_none_or(|s| now.saturating_sub(s) >= Duration::from_secs(4));
+        let mob_close_escape_first = !sprint_first;
+        let after_hit = critical
+            || self
+                .hurt_at
+                .is_none_or(|t| now.saturating_sub(t) >= Duration::from_millis(2500));
+        let climbing = !self.recovery.climbing_recently(now) || critical || bare;
+        let supplies = has_supplies_to_protect
+            || hurt_or_trapped
+            || force
+            || (count(player, sword) == 0
+                && self
+                    .escape_since
+                    .is_some_and(|s| now.saturating_sub(s) >= Duration::from_secs(6)));
+        let armed_gate = force
+            || count(player, sword) == 0
+            || self.health_fraction.is_some_and(|h| h <= 0.6);
+        let low = feet[1] >= 46.;
+        let high = force || feet[1] < 76.;
+        let action_ready = now >= self.next_action;
+        let retry_ready = now >= self.hide_retry_at || bare;
+        let spot_ok = self.may_dig_in_at(feet, now);
+        let day_ok = self.may_dig_in_by_day(feet, now, hostile_close);
+        let start_ok = threatened
+            && self.hide.is_none()
+            && !at_home_doorstep
+            && !slow_bare_handed
+            && (self.dark || !hostile_close || critical)
+            && hand_plug_heading
+            && sprint_first
+            && after_hit
+            && climbing
+            && supplies
+            && armed_gate
+            && low
+            && high
+            && action_ready
+            && retry_ready
+            && spot_ok
+            && day_ok;
+        // Pick the first failing clause, in the order the condition tests them.
+        let dig_refusal = if !threatened || self.hide.is_some() {
             None
         } else if at_home_doorstep {
             Some("at_home_doorstep")
@@ -772,74 +822,31 @@ impl Gear {
             Some("no_hand_plug_heading")
         } else if !self.dark && hostile_close && !critical {
             Some("hostile_close")
-        } else if self
-            .hurt_at
-            .is_some_and(|t| now.saturating_sub(t) < Duration::from_millis(2500))
-            && !critical
-        {
+        } else if mob_close_escape_first {
+            Some("mob_close_escape_first")
+        } else if !after_hit {
             Some("hurt_recently")
-        } else if self.recovery.climbing_recently(now) && !critical && !bare {
+        } else if !climbing {
             Some("climbing_recently")
-        } else if now < self.hide_retry_at && !bare {
+        } else if !supplies {
+            Some("other")
+        } else if !armed_gate {
+            Some("other")
+        } else if !low || !high {
+            Some("height")
+        } else if !action_ready {
+            Some("waiting_next_action")
+        } else if !retry_ready {
             Some("hide_retry_at")
+        } else if !spot_ok {
+            Some("spot_avoided")
+        } else if !day_ok {
+            Some("day_limit")
         } else {
             None
         };
-        self.dig_refusal = if threatened { dig_refusal } else { None };
-        if threatened
-            && self.hide.is_none()
-            && !at_home_doorstep
-            && !slow_bare_handed
-            && (self.dark || !hostile_close || critical)
-            && hand_plug_heading
-            // A fresh escape sprints first: starting a shaft while
-            // the mob is already closing means the first block is
-            // still being mined when it arrives. Four seconds of
-            // running buys the distance a dig-in needs, and a threat
-            // that persists past it gets the shaft as before.
-            && (critical
-                || (bare && !hostile_close)
-                || self
-                    .escape_since
-                    .is_none_or(|s| now.saturating_sub(s) >= Duration::from_secs(4)))
-            // No shaft within moments of a landed hit either: one
-            // zombie ground a fleeing bot down over six seconds
-            // while it kept stopping to dig. Distance first.
-            && (critical
-                || self
-                    .hurt_at
-                    .is_none_or(|t| now.saturating_sub(t) >= Duration::from_millis(2500)))
-            && (!self.recovery.climbing_recently(now) || critical || bare)
-            // Unarmed counts as reason enough once a six-second
-            // sprint has not shaken the threat: digging in at once on
-            // open ground trenched slowly at walking pace and the
-            // follower landed free hits, while waiting for the first
-            // hits (health <= 0.8) let the crater swarm converge on a
-            // fresh respawn before it could run.
-            && (has_supplies_to_protect
-                || hurt_or_trapped
-                || force
-                || (count(player, sword) == 0
-                    && self
-                        .escape_since
-                        .is_some_and(|s| now.saturating_sub(s) >= Duration::from_secs(6))))
-            // Armed bots fight at healthy HP; below six tenths the
-            // survival gates forbid engagement anyway, and an armed bot
-            // that cannot fight was left running through the night
-            // swarm. A hurt bot digs in and seals regardless of sword.
-            // Night far from a refuge (`force`) is not a fight to win: a
-            // healthy bot with a new sword was shot there within a minute.
-            // It takes cover on high ground too.
-            && (force
-                || count(player, sword) == 0
-                || self.health_fraction.is_some_and(|h| h <= 0.6))
-            && feet[1] >= 46.
-            && (force || feet[1] < 76.)
-            && now >= self.next_action
-            && (now >= self.hide_retry_at || bare)
-            && self.may_dig_in_at(feet, now)
-            && self.may_dig_in_by_day(feet, now, hostile_close)
-        {
+        self.dig_refusal = dig_refusal;
+        if start_ok        {
             let floor = (feet[1] - 3.).max(44.);
             self.hide = Some((now, floor, floor));
             self.pending_trail = None;
@@ -1527,6 +1534,7 @@ impl Gear {
                 self.events.push(
                     serde_json::json!({"kind":"hide_ended", "reason":"no_step", "position":feet}),
                 );
+                self.dig_refusal = Some("no_step");
                 return false;
             }
             self.pursue(super::super::strategy::Objective::Escape, DIGGING_IN);
