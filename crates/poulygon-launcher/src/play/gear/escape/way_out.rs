@@ -387,11 +387,11 @@ impl Gear {
                     let blocker = way_out_blocker(
                         stream, collisions, &world, &wait.steps, feet,
                     );
-                    if let Some((actor, identifier, position, distance, false)) = blocker {
+                    if let Some((actor, identifier, position, distance, false)) = &blocker {
                         if !self.trail.ignored_wait_blocker_sent {
                             self.events.push(serde_json::json!({
                                 "kind": "way_out_hostile_ignored", "mob": actor,
-                                "identifier": identifier, "position": position, "distance": distance,
+                                "identifier": identifier.clone(), "position": *position, "distance": *distance,
                                 "line_clear": false,
                             }));
                             self.trail.ignored_wait_blocker_sent = true;
@@ -491,7 +491,7 @@ impl Gear {
                     next_plan: now + Duration::from_secs(20),
                 });
             }
-            let last_blocker = self.trail.out.as_ref().and_then(|out| out.last_blocker);
+            let last_blocker = self.trail.out.as_ref().and_then(|out| out.last_blocker.clone());
             self.trail.out = None;
             let mut event = serde_json::json!({
                 "kind": "way_out_ended", "reason": reason, "position": feet,
@@ -573,14 +573,15 @@ impl Gear {
             &existing.steps,
             feet,
         );
-        self.trail.out.as_mut().expect("way out active").last_blocker = blocker;
-        let mob = blocker.filter(|(_, _, _, _, clear)| *clear);
-        if let Some((actor, identifier, position, distance, false)) = blocker {
+        self.trail.out.as_mut().expect("way out active").last_blocker = blocker.clone();
+        let mob = blocker.clone().filter(|(_, _, _, _, clear)| *clear);
+        if let Some((actor, identifier, position, distance, false)) = &blocker {
             let out = self.trail.out.as_mut().expect("way out active");
             if !out.ignored_blocker_sent {
                 self.events.push(serde_json::json!({
                     "kind": "way_out_hostile_ignored", "mob": actor,
-                    "position": position, "distance": distance, "line_clear": false,
+                    "identifier": identifier, "position": position,
+                    "distance": distance, "line_clear": false,
                 }));
                 out.ignored_blocker_sent = true;
             }
@@ -591,7 +592,7 @@ impl Gear {
                 collisions,
                 player,
                 feet,
-                mob.map(|(_, _, position, _, _)| position).unwrap_or(feet),
+                mob.as_ref().map(|(_, _, position, _, _)| *position).unwrap_or(feet),
             )
         } else {
             None
