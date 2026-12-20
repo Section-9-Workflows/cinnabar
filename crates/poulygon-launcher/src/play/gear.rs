@@ -192,6 +192,9 @@ pub struct Gear {
     /// attempt number for the journal when a hole keeps being skipped.
     shell_skip_streak: u8,
     shell_attempt_seq: u32,
+    /// Last loaded check of the current home's shell, used when its terrain
+    /// is not streamed in. Cleared for an intact or replaced shelter.
+    home_last_holed: bool,
     shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
@@ -897,7 +900,14 @@ impl Gear {
                     .as_ref()
                     .map(|site| site.contains(feet))
                     .unwrap_or(true);
-                if !inside
+                // A hurt player with no intact home must reach forage instead:
+                // the brain's recall must follow the same rule as go_home.
+                let hurt_no_home = !self.dark
+                    && self.home_holed_or_last(stream, collisions)
+                    && (self.health_recovery
+                        || self.health_fraction.is_some_and(|h| h <= 0.35));
+                if !hurt_no_home
+                    && !inside
                     && !self.home_patch_not_due(stream, collisions, now)
                     && self.build_shelter(stream, collisions, player, feet, now)
                 {

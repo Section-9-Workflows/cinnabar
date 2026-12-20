@@ -167,12 +167,21 @@ impl Gear {
                 self.health_fraction.unwrap_or(1.),
             )
         else {
-            // Surface clear: start the thirty-second quiet clock, but only
-            // after a threat has actually been seen for this hide.
-            if self.hide_surface_hold_sent {
-                self.surface_clear_since.get_or_insert(now);
+            // Only a hide that has actually seen a threat waits for the
+            // surface to stay clear for thirty seconds. The wait also ends
+            // at the overall surface-hold limit.
+            if !self.hide_surface_hold_sent {
+                return false;
             }
-            return false;
+            if self
+                .hide_surface_hold_at
+                .is_some_and(|at| now.saturating_sub(at) >= SURFACE_HOLD_LIMIT)
+            {
+                self.hide_surface_bound_expired = true;
+                return false;
+            }
+            let clear_since = *self.surface_clear_since.get_or_insert(now);
+            return now.saturating_sub(clear_since) < Duration::from_secs(30);
         };
         self.surface_clear_since = None;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
@@ -209,6 +218,7 @@ impl Gear {
         self.hide_surface_hold_at = None;
         self.hide_surface_hold_sent = false;
         self.hide_surface_bound_expired = false;
+        self.surface_clear_since = None;
     }
 
     /// Whether the bot should sit still behind its own shaft plug this tick.
@@ -630,6 +640,20 @@ impl Gear {
                 u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
             });
         healing_hold |= cover_food_hold;
+        // SURFACE_HOLD_LIMIT counts only daylight the surface hold is really
+        // keeping the player in. Darkness, dusk, dawn and healing holds are
+        // separate cover: do not burn the daylight budget while they apply,
+        // and allow a fresh surface-hold event once full daylight returns.
+        if self.dark
+            || self.dusk_near
+            || self.after_dawn
+            || healing_hold
+        {
+            self.hide_surface_hold_at = None;
+            self.surface_clear_since = None;
+            self.hide_surface_hold_sent = false;
+            self.hide_surface_bound_expired = false;
+        }
         // Quiet for half a minute: the swarm has moved on, so leave the
         // shaft and let terrain recovery climb back to the surface. A
         // hostile camped at the mouth is invisible to the survival observer
@@ -647,10 +671,7 @@ impl Gear {
             && !(self.hide_sealed && self.dusk_near)
             // Coming up at first light met the night's mobs at the top.
             && (!self.after_dawn || starving)
-            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
-            && self
-                .surface_clear_since
-                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30));
+            && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
         if quiet_ready && !self.holds_for_surface(stream, feet, now, starving) {
             let held_seconds = self
                 .hide_surface_hold_at

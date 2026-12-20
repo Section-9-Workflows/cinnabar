@@ -584,30 +584,36 @@ impl Gear {
 
     /// The remembered home is loaded here and its shell has a hole.
     pub(super) fn home_holed(
-        &self,
+        &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
     ) -> bool {
-        self.shelter.as_ref().is_some_and(|s| {
-            s.dimension == stream.current_dimension()
-                && s.loaded(stream, collisions)
-                && !s.intact_shell(stream, collisions)
-        })
+        let loaded = self.shelter.as_ref().is_some_and(|s| {
+            s.dimension == stream.current_dimension() && s.loaded(stream, collisions)
+        });
+        if !loaded {
+            return false;
+        }
+        let holed = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| !s.intact_shell(stream, collisions));
+        self.home_last_holed = holed;
+        holed
     }
 
-    /// A holed home, or one whose terrain is not loaded but was last known
-    /// to need patching. Neither offers cover nor healing while hurt.
+    /// A holed home, or one whose terrain is not loaded but whose last
+    /// loaded check found a hole. A patched home is not remembered as holed.
     pub(super) fn home_holed_or_last(
-        &self,
+        &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
     ) -> bool {
         self.home_holed(stream, collisions)
-            || self.shelter.as_ref().is_some_and(|s| {
-                s.dimension == stream.current_dimension()
-                    && !s.loaded(stream, collisions)
-                    && (self.shell_repairs > 0 || self.shell_repair_after > Duration::ZERO)
-            })
+            || (self.home_last_holed
+                && self.shelter.as_ref().is_some_and(|s| {
+                    s.dimension == stream.current_dimension() && !s.loaded(stream, collisions)
+                }))
     }
 
     pub(super) fn can_secure_refuge(
@@ -723,6 +729,7 @@ impl Gear {
         {
             return;
         }
+        self.home_last_holed = false;
         self.shelter = Some(Shelter {
             cavity: serde_json::from_value(value["cavity"].clone()).unwrap_or_default(),
             exit: serde_json::from_value(value["exit"].clone()).unwrap_or_default(),
@@ -831,6 +838,7 @@ impl Gear {
         if site.intact_shell(stream, collisions) {
             self.shell_repairs = 0;
             self.shell_skip_streak = 0;
+            self.home_last_holed = false;
         } else {
             // A remembered home with a hole is patched, not given up: the
             // player re-fills only open air cells of its own shell, and gives
@@ -905,6 +913,7 @@ impl Gear {
             self.rejected
                 .push((site.mouth, now + Duration::from_secs(300)));
             self.shelter = None;
+            self.home_last_holed = false;
             self.shelter_search = now + Duration::from_secs(5);
             self.note("Exploring for another shelter; the previous shell changed");
             return;
