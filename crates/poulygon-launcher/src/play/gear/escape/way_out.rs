@@ -27,6 +27,9 @@ pub(in super::super) struct WayOut {
     /// Cells still to walk, the next one last.
     steps: Vec<[i32; 3]>,
     since: Duration,
+    /// One committed step away from a mob found at the way out, instead of
+    /// opening several sides of the same cell on successive attempts.
+    detour: Option<[i32; 3]>,
     /// Lowest number of shut cells seen for the current step and its
     /// headroom, used to credit a block that really opened.
     lowest_shut: Option<(Vec<[i32; 3]>, usize)>,
@@ -189,6 +192,7 @@ impl Gear {
         climbable.then_some(WayOut {
             steps,
             since: now,
+            detour: None,
             lowest_shut: None,
         })
     }
@@ -213,11 +217,12 @@ impl Gear {
             out.steps.truncate(reached);
             out.since = now;
         }
-        let Some(&next) = out.steps.last() else {
-            return Some("outside");
-        };
+        if out.detour == Some(base) {
+            out.detour = None;
+            out.since = now;
+        }
         let steps = &out.steps;
-        let mob = stream.authority().remote_actors().any(|a| {
+        let mob = stream.authority().remote_actors().find(|a| {
             crate::play::observer::hostile(a)
                 && steps.iter().any(|c| {
                     (a.position[0] - c[0] as f32 - 0.5).hypot(a.position[2] - c[2] as f32 - 0.5)
@@ -225,9 +230,28 @@ impl Gear {
                         && (a.position[1] - c[1] as f32).abs() < 3.
                 })
         });
-        if mob {
-            return Some("mob_at_the_way_out");
+        if let Some(mob) = mob {
+            if out.detour.is_none() {
+                out.detour = self.detour_heading(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    mob.position,
+                );
+                self.events.push(serde_json::json!({
+                    "kind": "way_out_detour", "reason": "mob_at_the_way_out",
+                    "position": feet, "step": out.detour,
+                }));
+            }
+            if out.detour.is_none() {
+                return Some("mob_at_the_way_out");
+            }
         }
+        let detour = out.detour;
+        let Some(&next) = detour.or_else(|| out.steps.last().copied()) else {
+            return Some("outside");
+        };
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let open = |p: [i32; 3]| {
             matches!(
@@ -264,7 +288,11 @@ impl Gear {
         if now.saturating_sub(out.since) > STEP_LIMIT {
             return Some("no_progress");
         }
-        if (next[0] - base[0]).abs() > 1 || (next[2] - base[2]).abs() > 1 || next[1] > base[1] + 1 {
+        if detour.is_none()
+            && ((next[0] - base[0]).abs() > 1
+                || (next[2] - base[2]).abs() > 1
+                || next[1] > base[1] + 1)
+        {
             return Some("off_the_way");
         }
         let shut = shut_cells.into_iter().next();

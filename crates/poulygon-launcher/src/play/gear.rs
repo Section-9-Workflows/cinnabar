@@ -189,6 +189,8 @@ pub struct Gear {
     /// player back to it at low health; keep the cover sealed instead.
     burrow_camped: bool,
     burrow_camped_sent: bool,
+    /// The camped hold ends for good at the next dark, once per hide.
+    burrow_camped_expired: bool,
     burrow_clear_since: Option<Duration>,
     /// One event per changed daylight hold-reason set, at most every 10 s.
     hide_hold_reason_last: Option<(String, Duration)>,
@@ -196,6 +198,9 @@ pub struct Gear {
     hostile_players: Vec<[u8; 16]>,
     decoy_last_at: Option<Duration>,
     decoy_active: bool,
+    /// A decoy tunnel stopped with its attacker still close keeps the cover
+    /// sealed until that player leaves or dark falls, whatever our health.
+    decoy_camped: bool,
     /// Seconds allowed for the current surface hold: 60 for a creeper, 240 otherwise.
     surface_hold_limit_seconds: u64,
     /// When the surface last became clear of a tracked threat, so a quiet

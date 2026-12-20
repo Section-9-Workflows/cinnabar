@@ -341,14 +341,17 @@ pub fn run(
                         started.elapsed(),
                     );
                 }
+                let retaliation_target = if alive {
+                    game.movement.retaliation.active_target(started.elapsed())
+                } else {
+                    None
+                };
+                game.gear.remember_attackers(
+                    &game.stream,
+                    retaliation_target,
+                    game.ui.death_reason(),
+                );
                 if game.observer.enabled && alive {
-                    let retaliation_target =
-                        game.movement.retaliation.active_target(started.elapsed());
-                    game.gear.remember_attackers(
-                        &game.stream,
-                        retaliation_target,
-                        game.ui.death_reason(),
-                    );
                     game.observer.assess_survival(
                         &game.stream,
                         &resources.collisions,

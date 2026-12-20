@@ -658,12 +658,13 @@ impl Survival {
             )
             && !outnumbered
             && !creeper_close
+            && (!remembered_only || engage_latched)
             && close_count <= 1
             && (actor.position[1] - feet[1]).abs() <= 1.5
             && distance <= if engage_latched { 5. } else { 4. };
         let can_engage = (armed || unarmed_shove || nowhere_to_go || witch_close)
             && (!outnumbered || is_player_attacker)
-            && (!remembered_only || nowhere_to_go || witch_close)
+            && (!remembered_only || nowhere_to_go || engage_latched)
             && !creeper
             && !creeper_close
             && close_count <= 2
