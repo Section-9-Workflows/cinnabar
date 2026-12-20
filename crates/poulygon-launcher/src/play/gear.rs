@@ -2082,7 +2082,10 @@ impl Gear {
         }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
-        let tool = starter::starter_tool(player, count(player, sword) > 0);
+        let tool = starter::starter_tool(
+            player,
+            count(player, sword) > 0 && count(player, |id| id.ends_with("_pickaxe")) == 0,
+        );
         let wanted = if count(player, sword) == 0 {
             self.pursue(
                 Objective::EquipWeapon,
