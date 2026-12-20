@@ -49,6 +49,14 @@ pub struct Gear {
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
     pub eating: bool,
+    /// Spider-eye last resort: the pending request, the poison window after
+    /// it was really consumed, and the one-off measurement schedule.
+    last_resort_request: Option<(u8, u32, Duration)>,
+    last_resort_poison_until: Option<Duration>,
+    last_resort_ate_at: Option<Duration>,
+    last_resort_followup_sent: bool,
+    last_resort_hp: Option<f32>,
+    last_resort_hunger: Option<u32>,
     pub wading_shallow: bool,
     wade_wet_since: Option<Duration>,
     wade_dry_since: Option<Duration>,
@@ -439,6 +447,11 @@ impl Gear {
 
     pub(in crate::play) fn sealed(&self) -> bool {
         self.hide.is_some() && self.hide_sealed
+    }
+
+    /// Whether a small health drop is the spider eye's ordinary poison.
+    pub(in crate::play) fn last_resort_poison(&self, now: Duration) -> bool {
+        self.last_resort_poison_until.is_some_and(|until| now < until)
     }
 
     pub fn relocated(&mut self, player: &mut PlayerState) {
@@ -1406,7 +1419,7 @@ impl Gear {
                     && self.use_block.is_none()
                     && self.goal.is_none()
                 {
-                    self.nourish(stream, player, now, escaping);
+                    self.nourish(stream, player, feet, now, escaping);
                 }
                 return;
             }
@@ -1414,7 +1427,7 @@ impl Gear {
             // already being sheltered starved a wounded bot at its
             // own doorstep, beef in hand, while the entry sequence
             // looped. Nourish itself declines when fed and full.
-            if self.nourish(stream, player, now, false) {
+            if self.nourish(stream, player, feet, now, false) {
                 return;
             }
             self.pursue(
@@ -1457,7 +1470,7 @@ impl Gear {
             }
         }
         // Allow eating carried food even while escaping threats so health regeneration & sprint stay online.
-        if self.nourish(stream, player, now, escaping) {
+        if self.nourish(stream, player, feet, now, escaping) {
             return;
         }
         // A nearby refuge is useful progress even when open ground is unreachable.

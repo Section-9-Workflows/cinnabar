@@ -85,10 +85,19 @@ impl Retaliation {
         health: Option<f32>,
         now: Duration,
         active: bool,
+        poison_exempt: bool,
     ) {
         let authority = stream.authority();
         let initialized = self.sequence.is_some();
         let mut hurt = initialized && self.health.zip(health).is_some_and(|(a, b)| b < a);
+        if poison_exempt
+            && self
+                .health
+                .zip(health)
+                .is_some_and(|(a, b)| b < a && b >= 0.05 && b >= a - 0.0501)
+        {
+            hurt = false;
+        }
         self.health = health;
         for event in authority.combat_evidence() {
             if event.revision > self.hurt_revision && initialized {

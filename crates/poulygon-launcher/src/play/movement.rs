@@ -306,6 +306,7 @@ impl Movement {
             health,
             elapsed,
             playing,
+            gear.last_resort_poison(elapsed),
         );
         self.hunt_target = (automatic && playing && !fleeing && gear.enabled)
             .then_some(gear.hunt_target)

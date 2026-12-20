@@ -49,9 +49,15 @@ pub(crate) fn emergency_food(id: &str) -> bool {
     matches!(id, "minecraft:rotten_flesh" | "minecraft:chicken")
 }
 
+/// A sealed, critically hurt player's last resort. Poisonous, so it is never
+/// a safe or emergency food and never part of the campaign food count.
+pub(crate) fn last_resort_food(id: &str) -> bool {
+    id == "minecraft:spider_eye"
+}
+
 /// Any food item that the eating controller is permitted to consume when requested.
 pub(crate) fn edible_food(id: &str) -> bool {
-    safe_food(id) || emergency_food(id)
+    safe_food(id) || emergency_food(id) || last_resort_food(id)
 }
 
 /// Reserve targets exclude raw meat even when it is safe to eat in an emergency.
@@ -175,9 +181,16 @@ impl Gear {
         let Some(health) = health.filter(|v| v.is_finite()) else {
             return;
         };
+        let poison_drop = self.last_resort_poison(now)
+            && self
+                .health_fraction
+                .is_some_and(|previous| {
+                    health >= 0.05 && health >= previous - 0.0501
+                });
         if self
             .health_fraction
             .is_some_and(|previous| health < previous - 0.001)
+            && !poison_drop
         {
             self.hurt_at = Some(now);
         }
@@ -206,9 +219,47 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         player: &mut PlayerState,
+        feet: [f32; 3],
         now: Duration,
         escaping: bool,
     ) -> bool {
+        // A last-resort bite is only confirmed when the server removes the
+        // item. Then measure its real poison and healing over the next minute.
+        if let Some((_, expected, requested)) = self.last_resort_request {
+            let count = super::count(player, last_resort_food);
+            if count < expected || now.saturating_sub(requested) >= Duration::from_secs(30) {
+                if count < expected {
+                    self.events.push(serde_json::json!({
+                        "kind": "ate_last_resort", "item": "minecraft:spider_eye",
+                        "health": self.health_fraction, "hunger": player.facts.hunger()
+                            .map(|h| u32::from(h.current())),
+                    }));
+                    self.last_resort_poison_until = Some(now + Duration::from_secs(10));
+                    self.last_resort_ate_at = Some(now);
+                    self.last_resort_followup_sent = false;
+                    self.last_resort_hp = self.health_fraction;
+                    self.last_resort_hunger = player
+                        .facts
+                        .hunger()
+                        .map(|h| u32::from(h.current()));
+                }
+                self.last_resort_request = None;
+            }
+        }
+        if let Some(at) = self.last_resort_ate_at {
+            if !self.last_resort_followup_sent
+                && now.saturating_sub(at) >= Duration::from_secs(60)
+            {
+                self.events.push(serde_json::json!({
+                    "kind": "ate_last_resort_followup", "item": "minecraft:spider_eye",
+                    "health": self.health_fraction, "hunger": player.facts.hunger()
+                        .map(|h| u32::from(h.current())),
+                    "health_at_eating": self.last_resort_hp,
+                    "hunger_at_eating": self.last_resort_hunger,
+                }));
+                self.last_resort_followup_sent = true;
+            }
+        }
         let Some(hunger) = player.facts.hunger() else {
             return false;
         };
@@ -271,8 +322,37 @@ impl Gear {
                     })
                     .map(|(slot, id, _)| (slot, id.to_owned()))
             };
-            let food = pick(safe_food).or_else(|| starving.then(|| pick(emergency_food)).flatten());
+            let food = pick(safe_food)
+                .or_else(|| starving.then(|| pick(emergency_food)).flatten())
+                .or_else(|| {
+                    let scaled = cur.saturating_mul(20) / max;
+                    let quiet = self
+                        .hurt_at
+                        .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10));
+                    let hostile_close = stream.authority().remote_actors().any(|a| {
+                        crate::play::observer::hostile(a)
+                            && !a.life().dead
+                            && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 4.
+                    });
+                    let last_resort_ok = self.covered()
+                        && !escaping
+                        && self.health_recovery
+                        && super::count(player, safe_food) == 0
+                        && super::count(player, emergency_food) == 0
+                        && hp > 0.
+                        && hp <= 0.15
+                        && (16..18).contains(&scaled)
+                        && quiet
+                        && !hostile_close;
+                    last_resort_ok
+                        .then(|| pick(last_resort_food))
+                        .flatten()
+                });
             if let Some((slot, id)) = food {
+                if last_resort_food(&id) && slot < protocol::HOTBAR_SLOT_COUNT {
+                    self.last_resort_request =
+                        Some((slot, super::count(player, last_resort_food), now));
+                }
                 if !escaping {
                     self.pursue(
                         super::Objective::RecoverHealth,
