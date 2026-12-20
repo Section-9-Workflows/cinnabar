@@ -221,6 +221,72 @@ pub(super) fn stand_beside(
     best.map(|(p, _)| p)
 }
 
+/// A stance from which `face` of `support` can actually be clicked, for a
+/// block placed into the adjacent hole. Searches the roof beside the hole and
+/// the passage below it, and uses the same interaction ray as `stand_beside`.
+pub(super) fn stand_for_fill_face(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    hole: [i32; 3],
+    support: [i32; 3],
+    face: u8,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let aim = face_center(support, face);
+    let mut best: Option<([f32; 3], f32)> = None;
+    for height in [hole[1] + 1, hole[1], hole[1] - 1, hole[1] - 2] {
+        for dx in -2_i32..=2 {
+            for dz in -2_i32..=2 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let cx = hole[0] as f32 + dx as f32 + 0.5;
+                let cz = hole[2] as f32 + dz as f32 + 0.5;
+                let Some(stand) =
+                    super::super::observer::navigation::standing(&world, cx, cz, height as f32)
+                else {
+                    continue;
+                };
+                // Never place into the player's own body.
+                let stand_cell = stand.map(|v| v.floor() as i32);
+                if stand_cell == hole || stand_cell == [hole[0], hole[1] + 1, hole[2]] {
+                    continue;
+                }
+                let eye = sim::Vec3::new(
+                    stand[0].into(),
+                    f64::from(stand[1]) + 1.62,
+                    stand[2].into(),
+                );
+                let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = target - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist > f64::from(super::INTERACTION_DISTANCE) || dist < 0.01 {
+                    continue;
+                }
+                let ok = world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == support && hit.face == face);
+                if !ok {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + (stand[1] - feet[1]).abs();
+                if best.is_none_or(|(_, b)| cost < b) {
+                    best = Some((stand, cost));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
 pub fn identifier<'a>(
     stream: &WorldStream,
     collisions: &'a PhysicsCollisionRegistries,

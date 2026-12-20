@@ -795,6 +795,7 @@ impl Gear {
                 return;
             }
             let holes = site.shell_holes(stream, collisions);
+            let door = site.has_door(stream, collisions);
             if !holes.is_empty() && self.shell_repairs < SHELL_REPAIR_TRIES {
                 if now < self.shell_repair_after {
                     self.note("Waiting to patch the refuge shell again");
@@ -815,13 +816,25 @@ impl Gear {
                     return;
                 }
                 let (dimension, mouth) = (site.dimension, site.mouth);
-                self.shell_repairs += 1;
+                // Only a patch that actually sent a placement counts as a
+                // try; a skipped cell keeps the site and lets other work on.
+                if self.shell_repair_sent {
+                    self.shell_repairs += 1;
+                }
+                self.shell_repair_sent = false;
                 self.shell_repair_after = now + SHELL_REPAIR_SPACING;
                 self.events
                     .push(serde_json::json!({"kind":"shelter_repair_started",
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
                     "attempt":self.shell_repairs}));
                 self.begin_shell_repair(holes, mouth, now);
+                return;
+            }
+            // A roof hole is not a lost home while the door still stands:
+            // keep the site and retry after the usual spacing instead.
+            if door {
+                self.shell_repairs = 0;
+                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
                 return;
             }
             self.shell_repairs = 0;

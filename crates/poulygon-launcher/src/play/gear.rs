@@ -183,6 +183,8 @@ pub struct Gear {
     /// Repairs tried on the current refuge's shell since it was last
     /// intact, and the earliest time for the next one.
     shell_repairs: u8,
+    /// Whether the latest shell repair actually sent a placement.
+    shell_repair_sent: bool,
     shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
@@ -699,6 +701,16 @@ impl Gear {
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)
+        {
+            return;
+        }
+        // An active hide owns the tick before any travel or building branch:
+        // going home, returning to a refuge, a night sprint or a shelter build
+        // must not pull the player out of its own shaft. Its own exits (quiet,
+        // dawn, surface, healing, limits, flooding, left_shaft, burrowing) end
+        // it with a hide_ended event before those branches run again.
+        if self.hide.is_some()
+            && self.dig_in(stream, collisions, player, feet, now, escaping, false, false)
         {
             return;
         }

@@ -25,6 +25,12 @@ pub(super) struct Repair {
     pub total: usize,
     /// Cells given up because no placement landed while in reach.
     pub skipped: usize,
+    /// Whether this job ever actually sent a placement.
+    pub placement_sent: bool,
+    /// Short reason for the last skipped cell, for the outcome event.
+    pub skip_reason: Option<String>,
+    /// A fill of the player's own refuge shell, rather than a structure breach.
+    pub shell: bool,
 }
 
 /// Solid blocks a fill may use, most expendable first.
@@ -83,6 +89,9 @@ impl Gear {
             target: None,
             total,
             skipped: 0,
+            placement_sent: false,
+            skip_reason: None,
+            shell: false,
         });
     }
 
@@ -106,6 +115,9 @@ impl Gear {
             target: None,
             total,
             skipped: 0,
+            placement_sent: false,
+            skip_reason: None,
+            shell: true,
         });
     }
 
@@ -119,6 +131,8 @@ impl Gear {
             "kind": "structure_repaired",
             "position": job.anchor,
             "reason": reason,
+            "placement_sent": job.placement_sent,
+            "skip_reason": job.skip_reason,
             "filled": job.total.saturating_sub(job.cells.len() + job.skipped),
             "skipped": job.skipped,
             "remaining": job.cells.len(),
@@ -181,7 +195,48 @@ impl Gear {
             self.note("Preparing fill material");
             return true;
         }
-        let stand = terrain::stand_beside(stream, collisions, target, feet).unwrap_or_else(|| {
+        let below = [target[0], target[1] - 1, target[2]];
+        let below_solid = terrain::identifier(stream, collisions, below)
+            .is_some_and(|id| id != "minecraft:air");
+        // A roof hole opens into the passage below: the top of that block
+        // cannot be clicked. Find a real solid neighbour and the face that
+        // looks into the hole, as cap_shaft does.
+        let mut support_face = None;
+        if below_solid {
+            support_face = Some((below, 1));
+        } else {
+            let solid = |p: [i32; 3]| {
+                terrain::identifier(stream, collisions, p)
+                    .is_some_and(|id| id != "minecraft:air")
+            };
+            let options = [
+                ([target[0] + 1, target[1], target[2]], 4),
+                ([target[0] - 1, target[1], target[2]], 5),
+                ([target[0], target[1], target[2] + 1], 2),
+                ([target[0], target[1], target[2] - 1], 3),
+                ([target[0], target[1] + 1, target[2]], 0),
+                ([target[0], target[1] - 1, target[2]], 1),
+            ];
+            support_face = options.into_iter().find(|(cell, face)| {
+                solid(*cell)
+                    && terrain::stand_for_fill_face(
+                        stream,
+                        collisions,
+                        target,
+                        *cell,
+                        *face,
+                        feet,
+                    )
+                    .is_some()
+            });
+        }
+        let (support, face) = support_face.unwrap_or((below, 1));
+        let stand = if below_solid {
+            terrain::stand_beside(stream, collisions, target, feet)
+        } else {
+            terrain::stand_for_fill_face(stream, collisions, target, support, face, feet)
+        }
+        .unwrap_or_else(|| {
             [
                 target[0] as f32 + 1.5,
                 target[1] as f32,
@@ -199,20 +254,33 @@ impl Gear {
             job.target_since = now;
         }
         if now.saturating_sub(job.target_since) > Duration::from_secs(10) {
-            // Near the cell but no placement lands (no stance reached, no
-            // face below); skip the cell rather than stall the whole repair.
+            // Near the cell but no placement lands (no reachable face);
+            // skip this cell once, with a short reason, and move on.
             job.cells.retain(|c| *c != target);
             job.skipped += 1;
+            job.skip_reason = Some(if below_solid {
+                "no_visible_face".into()
+            } else {
+                "no_solid_face".into()
+            });
             job.target = None;
             self.repair = Some(job);
             return true;
         }
-        if horizontal < 0.95 || horizontal > 3.5 || (stand_dy > 0.6 && stand_gap > 0.5) {
+        if horizontal < 0.95
+            || horizontal > 3.5
+            || (below_solid && stand_dy > 0.6 && stand_gap > 0.5)
+        {
             self.note("Stepping into position to repair the excavation");
             self.repair = Some(job);
             return true;
         }
-        self.use_block = Some(([target[0], target[1] - 1, target[2]], true));
+        job.placement_sent = true;
+        if job.shell {
+            self.shell_repair_sent = true;
+        }
+        self.use_block = Some((support, true));
+        self.use_face = Some(face);
         self.pursue(Objective::Escape, "Repairing an accidental excavation");
         self.note(&format!(
             "Sealing the excavation with {}",
