@@ -132,6 +132,55 @@ pub(in crate::play) fn actor_sees_cell(
     }
 }
 
+/// A clear line from a hostile to any of several cells, body and head.
+pub(in crate::play) fn actor_sees_cells(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    actor: &client_world::ActorSnapshot,
+    cells: &[[i32; 3]],
+) -> bool {
+    cells.iter().any(|cell| {
+        [0, 1].into_iter().any(|dy| {
+            let target = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32 + 0.5 + dy as f32,
+                cell[2] as f32 + 0.5,
+            ];
+            let delta = [
+                target[0] - actor.position[0],
+                target[1] - actor.position[1] - 1.62,
+                target[2] - actor.position[2],
+            ];
+            let len = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if len < 0.01 {
+                return true;
+            }
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let eye = sim::Vec3::new(
+                actor.position[0].into(),
+                (actor.position[1] + 1.62).into(),
+                actor.position[2].into(),
+            );
+            match world.block_interaction_ray_current(
+                eye,
+                sim::Vec3::new(
+                    (delta[0] / len).into(),
+                    (delta[1] / len).into(),
+                    (delta[2] / len).into(),
+                ),
+                f64::from(len) + 0.01,
+            ) {
+                Err(_) | Ok(None) => true,
+                Ok(Some(hit)) => hit.block_pos == *cell,
+            }
+        })
+    })
+}
+
 /// Whether a hostile has a clear line to the player's own body or head.
 pub(in super::super) fn actor_sees_player(
     stream: &WorldStream,
