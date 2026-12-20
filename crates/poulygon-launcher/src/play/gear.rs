@@ -2042,7 +2042,9 @@ impl Gear {
                 return;
             }
         }
-        let patch_waiting = self.shelter.is_some() && self.home_patch_not_due(stream, collisions, now);
+        let patch_waiting = self.shelter.is_some()
+            && !prefer_refuge
+            && self.home_patch_not_due(stream, collisions, now);
         let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
         if refuge && has_pickaxe && self.camp_work(stream, collisions, player, feet, now) {
             return;
@@ -2128,7 +2130,7 @@ impl Gear {
             }
         } else {
             if patch_waiting && count(player, log) < 16 {
-                self.pursue(Objective::StockFood, "Gather wood while the refuge patch waits");
+                self.pursue(Objective::ImproveTools, "Gather wood while the refuge patch waits");
                 close(player);
                 self.gather(stream, collisions, feet, now);
                 return;
