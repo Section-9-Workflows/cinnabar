@@ -13,7 +13,7 @@ pub(super) const MAX_DROP: f32 = 2.;
 pub(super) const PLANNED_DROP: f32 = 3.;
 const MAX_NODES: usize = 2048;
 const WIDE_RADIUS: i32 = 48;
-const WIDE_NODES: usize = 8192;
+const WIDE_NODES: usize = 16384;
 const STALL_GOAL_DISTANCE: f32 = 32.;
 const STALL_IMPROVEMENT: f32 = 4.;
 const STALL_TIME: Duration = Duration::from_secs(45);
@@ -638,8 +638,9 @@ pub struct Navigator {
     progress_goal: Option<[f32; 3]>,
     progress_best: f32,
     progress_at: Duration,
-    progress_cell: Option<[i32; 3]>,
     progress_last_seen: Duration,
+    progress_candidate: Option<([f32; 3], Duration)>,
+    wide_retry_at: Duration,
     stalled: bool,
     last_route_len: usize,
     last_reached: bool,
@@ -686,6 +687,7 @@ impl Navigator {
                 self.distance += f64::from(moved);
             } else {
                 self.clear_route();
+                self.reset_progress();
             }
         }
         self.previous = Some(feet);
@@ -787,32 +789,54 @@ impl Navigator {
         }
         let same = self.progress_goal.is_some_and(|g| horizontal(g, goal) <= 8.);
         let recent = now.saturating_sub(self.progress_last_seen) <= Duration::from_secs(300);
-        let jumped = self.progress_cell.is_some_and(|c| {
-            (c[0] as f32 - feet[0]).hypot(c[2] as f32 - feet[2]) >= 8.
-        });
-        if !same || !recent || jumped {
+        if !same || !recent {
             self.progress_goal = Some(goal);
             self.progress_best = horizontal_goal;
             self.progress_at = now;
-            self.stalled = false;
-        } else {
             self.progress_last_seen = now;
-            if horizontal_goal + STALL_IMPROVEMENT < self.progress_best {
+            self.progress_candidate = None;
+            self.stalled = false;
+            return;
+        }
+        self.progress_last_seen = now;
+        if !same {
+            let candidate = self
+                .progress_candidate
+                .filter(|(candidate, since)| horizontal(*candidate, goal) <= 8. && now - *since >= Duration::from_secs(10));
+            if candidate.is_some() {
+                self.progress_goal = Some(goal);
                 self.progress_best = horizontal_goal;
                 self.progress_at = now;
+                self.progress_candidate = None;
                 self.stalled = false;
-            } else if self.stalled {
-                self.stalled = horizontal_goal > self.progress_best - STALL_IMPROVEMENT;
-            } else if now.saturating_sub(self.progress_at) >= STALL_TIME {
-                self.stalled = true;
+                return;
             }
+            self.progress_candidate = Some((goal, now));
+            return;
         }
-        self.progress_cell = Some(feet.map(|v| v.floor() as i32));
+        self.progress_candidate = None;
+        if horizontal_goal + STALL_IMPROVEMENT < self.progress_best {
+            self.progress_best = horizontal_goal;
+            self.progress_at = now;
+            self.stalled = false;
+        } else if self.stalled {
+            self.stalled = horizontal_goal > self.progress_best - STALL_IMPROVEMENT;
+        } else if now.saturating_sub(self.progress_at) >= STALL_TIME {
+            self.stalled = true;
+        }
+    }
+
+    /// Forget a far-goal progress record after a respawn or teleport.
+    fn reset_progress(&mut self) {
+        self.progress_goal = None;
+        self.progress_candidate = None;
+        self.stalled = false;
     }
 
     /// Whether the current goal has stalled and the terrain safe to search wide.
-    fn wide_search(&self) -> bool {
+    fn wide_search(&self, now: Duration) -> bool {
         self.stalled
+            && now >= self.wide_retry_at
             && !self.descend_only
             && !self.require_return
             && self.allow_dig
@@ -833,11 +857,11 @@ impl Navigator {
         yaw: f32,
         now: Duration,
     ) {
+        self.note_progress(goal, feet, now);
+        self.blocked.retain(|_, expiry| *expiry > now);
         if !self.route.is_empty() || now < self.retry_at {
             return;
         }
-        self.blocked.retain(|_, expiry| *expiry > now);
-        self.note_progress(goal, feet, now);
         if self.search.is_none() {
             // The server rests the bot on thin passable cover
             // (snow and similar) that the collision registry does
@@ -941,7 +965,7 @@ impl Navigator {
             self.last_wait = None;
             self.destination = goal;
             // Keep the requested destination stable while following a remembered intermediate step.
-            let wide = self.wide_search();
+            let wide = self.wide_search(now);
             let local_goal = if wide {
                 goal
             } else {
