@@ -73,6 +73,129 @@ pub(crate) struct BurrowAway {
 }
 
 impl Gear {
+    /// Remember, for this client session only, the uuid of a player that
+    /// retaliation armed against or that the death reason names. Ordinary
+    /// players are never treated as hostile; these are just attackers to
+    /// avoid by leaving the sealed shaft as a decoy.
+    pub(in crate::play) fn remember_attackers(
+        &mut self,
+        stream: &WorldStream,
+        retaliation_target: Option<u64>,
+        death_reason: &str,
+    ) {
+        if let Some(id) = retaliation_target {
+            if let Some(uuid) = stream.authority().actor(id).and_then(|a| match &a.kind {
+                protocol::ActorKind::Player { uuid, .. } => Some(*uuid),
+                _ => None,
+            }) {
+                if !self.hostile_players.contains(&uuid) {
+                    self.hostile_players.push(uuid);
+                }
+            }
+        }
+        if !death_reason.is_empty() {
+            for actor in stream.authority().remote_actors() {
+                let (uuid, username) = match &actor.kind {
+                    protocol::ActorKind::Player { uuid, username } => (*uuid, username.as_ref()),
+                    _ => continue,
+                };
+                if death_reason.contains(username) && !self.hostile_players.contains(&uuid) {
+                    self.hostile_players.push(uuid);
+                }
+            }
+        }
+    }
+
+    /// A remembered attacker currently close enough to the covered shaft
+    /// that leaving it would hand them a defenceless player.
+    fn decoy_near(&self, stream: &WorldStream, feet: [f32; 3]) -> Option<(u64, f32)> {
+        if self.hostile_players.is_empty() {
+            return None;
+        }
+        stream
+            .authority()
+            .remote_actors()
+            .filter(|a| !a.life().dead && !a.is_owned_or_tamed())
+            .filter_map(|a| {
+                let uuid = match &a.kind {
+                    protocol::ActorKind::Player { uuid, .. } => *uuid,
+                    _ => return None,
+                };
+                if !self.hostile_players.contains(&uuid) {
+                    return None;
+                }
+                let d = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                (d <= 24. && a.position.iter().all(|v| v.is_finite())).then_some((a.runtime_id, d))
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+    }
+
+    /// Leave the sealed shaft as a decoy when a remembered attacker comes
+    /// close. Reuses the burrow's cut checks and the seam plug behind each
+    /// step; the one use per approach is spaced by a minute.
+    fn start_decoy_burrow(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.hide.is_none()
+            || !self.hide_sealed
+            || self.burrow_away.is_some()
+            || self.decoy_active
+        {
+            return false;
+        }
+        if self
+            .decoy_last_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(60))
+        {
+            return false;
+        }
+        let Some((actor, distance)) = self.decoy_near(stream, feet) else {
+            return false;
+        };
+        let mob = stream.authority().actor(actor).map(|a| a.position);
+        let base = feet.map(|v| v.floor() as i32);
+        let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
+        let has_heading = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+            self.usable_burrow_heading(stream, collisions, base, dx, dz, None, no_pickaxe)
+        });
+        if !has_heading {
+            return false;
+        }
+        let goal = match mob {
+            Some(m) => [
+                feet[0] - (m[0] - feet[0]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01),
+                feet[1],
+                feet[2] - (m[2] - feet[2]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01),
+            ],
+            None => self.burrow_goal(stream, feet),
+        };
+        self.burrow_away = Some(BurrowAway {
+            started: now,
+            origin: feet,
+            mob: actor,
+            distance_taken: distance,
+            goal,
+            last_cell: base,
+            came_from: None,
+            heading: None,
+            cells: 0,
+        });
+        self.burrow_camped = false;
+        self.decoy_active = true;
+        self.decoy_last_at = Some(now);
+        self.burrow_clear_since = None;
+        self.events.push(serde_json::json!({
+            "kind": "decoy_left", "position": feet, "distance": distance,
+            "seconds": now.as_secs(),
+        }));
+        true
+    }
+
     /// Nearest live hostile waiting near the shaft mouth on the surface.
     ///
     /// Tracked actors are checked without any line of sight, because the
@@ -493,7 +616,8 @@ impl Gear {
         let threat = self.surface_hold_threat(
             stream, feet, self.dark, self.health_fraction.unwrap_or(1.),
         );
-        if threat.is_some() {
+        let decoy_near = self.decoy_near(stream, feet);
+        if threat.is_some() || decoy_near.is_some() {
             self.burrow_clear_since = None;
         } else {
             self.burrow_clear_since.get_or_insert(now);
@@ -523,7 +647,8 @@ impl Gear {
             Some("time")
         } else if away.cells >= 14 {
             Some("cells")
-        } else if traveled >= 8.
+        } else if decoy_near.is_none()
+            && traveled >= 8.
             && self
                 .burrow_clear_since
                 .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(3))
@@ -531,6 +656,7 @@ impl Gear {
             Some("clear")
         } else if (feet[0] - away.goal[0]).hypot(feet[2] - away.goal[2]) <= 3.
             && threat.is_none()
+            && decoy_near.is_none()
         {
             Some("goal")
         } else {
@@ -564,6 +690,7 @@ impl Gear {
             "position": feet, "mob": away.mob, "distance": distance,
         }));
         self.burrow_clear_since = None;
+        self.decoy_active = false;
         // A tunnel stopped by its cell/time budget with a mob still close
         // must not open the cover into a potion or a sword at low health.
         // Dusk and a confirmed clear are ordinary endings, not a camp.
@@ -576,6 +703,7 @@ impl Gear {
     fn clear_burrow_away(&mut self) {
         self.burrow_away = None;
         self.burrow_clear_since = None;
+        self.decoy_active = false;
     }
 
     /// The cell a covered burrow tunnels toward. Shared so the seal step and
@@ -1179,6 +1307,17 @@ impl Gear {
             );
             return true;
         }
+        // Deception, not a fight: a remembered attacker near the sealed
+        // shaft makes it a decoy. Tunnel away now, day or night, without
+        // waiting for a surface hold.
+        if self.start_decoy_burrow(stream, collisions, player, feet, now) {
+            self.pursue(
+                super::super::strategy::Objective::Escape,
+                "Leaving the shelter as a decoy",
+            );
+            self.note("Leaving the shelter as a decoy");
+            return true;
+        }
         // Hurt and still able to regenerate (hunger near full): stay
         // under cover until healed instead of climbing out at a third
         // health into whatever waited at the shaft mouth. The quiet
@@ -1246,6 +1385,7 @@ impl Gear {
         let quiet_ready = self.hide.is_some()
             && !threatened
             && !burrowing
+            && self.decoy_near(stream, feet).is_none()
             && !healing_hold
             // Night is the hide's cover even for an armed player near an
             // intact home, where night_exposed is false: wait for morning.
@@ -2266,7 +2406,8 @@ impl Gear {
             // timer cannot tell a mob camped above from one that left.
             let safe_to_surface = !threatened
                 && !stay_under
-                    && !healing_hold
+                && self.decoy_near(stream, feet).is_none()
+                && !healing_hold
                 && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30)
                 && !self.holds_for_surface(stream, feet, now, starving, player);
             // Surfacing beside the burrow target ends the dig: normal
@@ -2323,7 +2464,9 @@ impl Gear {
                 self.clear_burrow_away();
                 return reason == "dusk";
             }
-            if ((followed && !self.hide_sealed) || dig_on) && self.hide_bend_steps < bend_budget {
+            if ((followed && !self.hide_sealed) || dig_on || self.burrow_away.is_some())
+                && self.hide_bend_steps < bend_budget
+            {
                 let goal = bend_goal;
                 let mut dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                 let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
