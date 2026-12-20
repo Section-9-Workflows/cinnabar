@@ -17,6 +17,7 @@ use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 pub(super) use cuts::own_plug_reopen;
 pub(super) use cuts::isolated_cut_ok;
+pub(super) use cuts::OWNER_BLOCKS;
 pub(super) use cuts::isolation_verdict;
 pub(in crate::play) use way_out::{actor_sees_cells, actor_sees_cell};
 use cuts::{
@@ -1077,6 +1078,9 @@ impl Gear {
                 if recovery.rejection.as_ref() != Some(&reason) {
                     tracing::info!(%reason, "Escape excavation has no safe step");
                     recovery.rejection = Some(reason);
+                    if self.dig_out_active && reason.contains("structure") {
+                        self.dig_out_no_safe_step = true;
+                    }
                 }
             }
         }

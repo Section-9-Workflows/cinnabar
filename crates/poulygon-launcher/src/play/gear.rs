@@ -206,6 +206,8 @@ pub struct Gear {
     daylight_budget_expired: std::cell::Cell<bool>,
     isolated_cut_event_cell: Option<[i32; 3]>,
     dig_out_relocated_to: Option<[i32; 3]>,
+    dig_out_relocated_at: Option<Duration>,
+    dig_out_no_safe_step: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -527,18 +529,21 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        if !self.dig_out_active || self.dig_out_relocated_to.is_some() {
+        if !self.dig_out_active
+            || !self.dig_out_no_safe_step
+            || self.dig_out_relocated_to.is_some()
+        {
             return false;
         }
-        let blockers: Vec<[i32; 3]> = self
+        let mut blockers: Vec<[i32; 3]> = self
             .dig_out_refusals
             .borrow()
             .iter()
             .map(|(_, cell, _)| *cell)
             .collect();
-        if blockers.is_empty() {
-            return false;
-        }
+        blockers.extend(escape::OWNER_BLOCKS);
+        blockers.sort_unstable();
+        blockers.dedup();
         let current = feet.map(|v| v.floor() as i32);
         let exit = self
             .safe_exit
@@ -585,6 +590,7 @@ impl Gear {
             return false;
         };
         self.dig_out_relocated_to = Some(to);
+        self.dig_out_relocated_at = Some(now);
         self.goal = Some([to[0] as f32 + 0.5, to[1] as f32, to[2] as f32 + 0.5]);
         self.pursue(Objective::Escape, "Moving inside the tunnel clear of placed blocks");
         self.note("Moving inside the tunnel clear of placed blocks");
@@ -594,6 +600,45 @@ impl Gear {
             "to": [to[0] as f32 + 0.5, to[1] as f32, to[2] as f32 + 0.5],
             "blocking_cells": blockers,
         }));
+        true
+    }
+
+    /// Keep steering to the relocation cell until the player arrives or the
+    /// 45 s budget expires, so recover_ground cannot overwrite the goal.
+    pub(in crate::play) fn steer_dig_out_relocation(
+        &mut self,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some(to) = self.dig_out_relocated_to else {
+            return false;
+        };
+        let position = [to[0] as f32 + 0.5, to[1] as f32, to[2] as f32 + 0.5];
+        let arrived = (feet[0] - position[0]).hypot(feet[2] - position[2]) < 0.8
+            && (feet[1] - position[1]).abs() < 1.;
+        if arrived {
+            self.dig_out_relocated_to = None;
+            self.dig_out_relocated_at = None;
+            self.dig_out_no_safe_step = false;
+            self.events.push(serde_json::json!({
+                "kind": "dig_out_relocated_arrived", "position": feet,
+            }));
+            return false;
+        }
+        if self
+            .dig_out_relocated_at
+            .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(45))
+        {
+            self.dig_out_relocated_to = None;
+            self.dig_out_relocated_at = None;
+            self.events.push(serde_json::json!({
+                "kind": "dig_out_relocated_timeout", "position": feet,
+            }));
+            return false;
+        }
+        self.goal = Some(position);
+        self.pursue(Objective::Escape, "Walking inside the tunnel clear of placed blocks");
+        self.note("Walking inside the tunnel clear of placed blocks");
         true
     }
 
@@ -660,6 +705,8 @@ impl Gear {
         self.dig_out_no_dest_since = None;
         self.isolated_cut_event_cell = None;
         self.dig_out_relocated_to = None;
+        self.dig_out_relocated_at = None;
+        self.dig_out_no_safe_step = false;
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1416,6 +1463,9 @@ impl Gear {
         {
             self.end_dig_out("cover_or_done", feet, now);
         }
+        if self.dig_out_active && self.steer_dig_out_relocation(feet, now) {
+            return;
+        }
         if self.dig_out_active
             && !escaping
             && !in_water
@@ -1475,6 +1525,8 @@ impl Gear {
                     self.dig_out_refusals.borrow_mut().clear();
                     self.isolated_cut_event_cell = None;
                     self.dig_out_relocated_to = None;
+                    self.dig_out_relocated_at = None;
+                    self.dig_out_no_safe_step = false;
                     self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,
