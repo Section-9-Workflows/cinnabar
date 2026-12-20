@@ -99,6 +99,9 @@ pub struct Gear {
     pocket_climb_sends: u8,
     pocket_climb_tries: u8,
     pocket_climb_wait_until: Duration,
+    pocket_climb_last_cell: Option<[i32; 3]>,
+    /// Whether the ordinary way-out is running, so the climb yields to it.
+    walk_out_active: bool,
     /// Committed walk off a floating built ledge to a verified landing.
     ledge_exit: Option<escape::LedgeExit>,
     /// Both ledge landings tried; stop offering this exit until we leave.
