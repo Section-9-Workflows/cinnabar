@@ -163,7 +163,7 @@ pub struct Gear {
     hide_dig_tried: Vec<(i32, i32)>,
     /// Cell where a plug placement was sent, and when, so a late server
     /// confirmation is remembered even after the target changed.
-    plug_pending: Option<([i32; 3], i32, Duration)>,
+    plug_pending: Vec<([i32; 3], i32, Duration)>,
     /// Corner cell chosen for the hide seal, retried until placed or
     /// abandoned so a blocked aim cannot stall the dig forever.
     hide_seal_target: Option<[i32; 3]>,
@@ -390,6 +390,7 @@ impl Gear {
         let jobs = std::mem::take(&mut self.jobs);
         let camp = std::mem::take(&mut self.camp);
         let pending_trail = self.pending_trail.take();
+        let plug_pending = std::mem::take(&mut self.plug_pending);
         *self = Self {
             jobs,
             camp,
@@ -401,6 +402,7 @@ impl Gear {
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
             pending_trail,
+            plug_pending,
             salvage,
             events,
             ..Default::default()
@@ -422,6 +424,7 @@ impl Gear {
         let jobs = std::mem::take(&mut self.jobs);
         let camp = std::mem::take(&mut self.camp);
         let pending_trail = self.pending_trail.take();
+        let plug_pending = std::mem::take(&mut self.plug_pending);
         *self = Self {
             jobs,
             camp,
@@ -433,6 +436,7 @@ impl Gear {
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
             pending_trail,
+            plug_pending,
             salvage,
             events,
             ..Default::default()
@@ -731,6 +735,7 @@ impl Gear {
         // One session check before any recovery, breakout, gathering or
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
+        self.check_pending_plug(stream, collisions, now);
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)

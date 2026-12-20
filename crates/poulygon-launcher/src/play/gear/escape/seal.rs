@@ -301,27 +301,73 @@ impl Gear {
         true
     }
 
-    /// Remember a plug whose placement was sent once the server shows it,
-    /// even if the seal target has changed or the hide ended meanwhile.
-    fn check_pending_plug(
+    /// Record a plug placement that was really sent into an empty cell.
+    /// Only the landing cell is recorded: a support block that already holds
+    /// a plug belongs to whoever put it there, not to this player.
+    fn add_pending_plug(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        cell: [i32; 3],
+        now: Duration,
+    ) {
+        let id = terrain::identifier(stream, collisions, cell);
+        let empty = matches!(
+            id,
+            Some(
+                "minecraft:air"
+                    | "minecraft:short_grass"
+                    | "minecraft:tallgrass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+                    | "minecraft:vine"
+                    | "minecraft:leaf_litter"
+            )
+        );
+        if !empty {
+            return;
+        }
+        let dimension = stream.current_dimension();
+        if let Some(entry) = self
+            .plug_pending
+            .iter_mut()
+            .find(|(c, d, _)| *c == cell && *d == dimension)
+        {
+            entry.2 = now;
+            return;
+        }
+        if self.plug_pending.len() >= 4 {
+            self.plug_pending.remove(0);
+        }
+        self.plug_pending.push((cell, dimension, now));
+    }
+
+    /// Remember sent plugs once the server shows them, even if the target
+    /// changed or the hide ended. Called once per tick from gear update and
+    /// kept as an early check in both seal paths.
+    pub(in super::super) fn check_pending_plug(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         now: Duration,
     ) {
-        let Some((cell, dimension, sent_at)) = self.plug_pending else {
-            return;
-        };
-        if stream.current_dimension() != dimension
-            || now.saturating_sub(sent_at) > Duration::from_secs(5)
-        {
-            self.plug_pending = None;
-            return;
-        }
-        if terrain::identifier(stream, collisions, cell).is_some_and(|id| PLUGS.contains(&id))
-        {
+        let mut confirmed = Vec::new();
+        self.plug_pending.retain(|(cell, dimension, sent_at)| {
+            if stream.current_dimension() != *dimension
+                || now.saturating_sub(*sent_at) > Duration::from_secs(5)
+            {
+                return false;
+            }
+            if terrain::identifier(stream, collisions, *cell)
+                .is_some_and(|id| PLUGS.contains(&id))
+            {
+                confirmed.push((*dimension, *cell));
+                return false;
+            }
+            true
+        });
+        for (dimension, cell) in confirmed {
             self.remember_plug(dimension, cell);
-            self.plug_pending = None;
         }
     }
 
@@ -477,7 +523,6 @@ impl Gear {
         base: [i32; 3],
         now: Duration,
     ) -> bool {
-        self.check_pending_plug(stream, collisions, now);
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let roof = [base[0], base[1] + 2, base[2]];
         self.hide_roof = Some(roof);
@@ -547,7 +592,7 @@ impl Gear {
             close(player);
             self.use_block = Some((wall, true));
             self.use_face = Some(face);
-            self.plug_pending = Some((wall, stream.current_dimension(), now));
+            self.add_pending_plug(stream, collisions, roof, now);
         }
         true
     }
@@ -880,7 +925,7 @@ impl Gear {
         } else if plug.is_some_and(|slot| equip(player, slot, stream.local_player_runtime_id())) {
             close(player);
             self.use_block = Some((support, true));
-            self.plug_pending = Some((support, stream.current_dimension(), now));
+            self.add_pending_plug(stream, collisions, cell, now);
         }
         true
     }
