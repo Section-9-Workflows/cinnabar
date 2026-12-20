@@ -56,6 +56,7 @@ pub struct Gear {
     wade_airborne: Duration,
     last_on_ground: Option<Duration>,
     wade_last_tick: Option<Duration>,
+    wade_used: Duration,
     pub retreat_has_route: Option<bool>,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
@@ -533,8 +534,8 @@ impl Gear {
     }
     /// Decide once per tick whether shallow contact counts as walking. Both
     /// gear and the observer read `wading_shallow`, so neither can act a tick
-    /// early. A spent wade stays off until two fully dry seconds. Up to 0.4 s
-    /// airborne is allowed per wade, and only at the start after recent ground.
+    /// early. Wet ticks draw from a single 1 s budget; leaving the water keeps
+    /// the budget and airborne allowance until two fully dry seconds pass.
     pub fn decide_wade(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
@@ -575,11 +576,13 @@ impl Gear {
         if in_water && airborne_ok && conditions_ok {
             self.wade_dry_since = None;
             let since = *self.wade_wet_since.get_or_insert(now);
+            let elapsed = now.saturating_sub(self.wade_last_tick.unwrap_or(since));
             if !on_ground {
-                self.wade_airborne += now.saturating_sub(self.wade_last_tick.unwrap_or(now));
+                self.wade_airborne += elapsed;
             }
             self.wade_last_tick = Some(now);
-            self.wading_shallow = now.saturating_sub(since) < Duration::from_secs(1);
+            self.wade_used += elapsed;
+            self.wading_shallow = self.wade_used < Duration::from_secs(1);
             if !self.wading_shallow {
                 self.wade_spent = true;
                 self.events.push(serde_json::json!({
@@ -598,10 +601,10 @@ impl Gear {
                 "airborne"
             };
             let wet = self.wade_wet_since.take();
-            if wet.is_some() && self.wading_shallow {
+            if let Some(at) = wet {
                 self.events.push(serde_json::json!({
                     "kind": "shallow_wade", "position": feet,
-                    "seconds": wet.map(|at| (now - at).as_secs_f32()).unwrap_or(0.0),
+                    "seconds": (now - at).as_secs_f32(),
                     "ended": if in_water { "swim" } else { "dry" },
                     "cause": cause,
                 }));
@@ -615,11 +618,11 @@ impl Gear {
                 let dry = *self.wade_dry_since.get_or_insert(now);
                 if now.saturating_sub(dry) >= Duration::from_secs(2) {
                     self.wade_spent = false;
-                    self.wade_wet_since = None;
+                    self.wade_used = Duration::ZERO;
+                    self.wade_airborne = Duration::ZERO;
                 }
             }
             self.wading_shallow = false;
-            self.wade_airborne = Duration::ZERO;
             self.wade_last_tick = None;
         }
     }
