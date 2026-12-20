@@ -1419,7 +1419,7 @@ impl Gear {
                     && self.use_block.is_none()
                     && self.goal.is_none()
                 {
-                    self.nourish(stream, player, feet, now, escaping);
+                    self.nourish(stream, collisions, player, feet, now, escaping);
                 }
                 return;
             }
@@ -1427,7 +1427,7 @@ impl Gear {
             // already being sheltered starved a wounded bot at its
             // own doorstep, beef in hand, while the entry sequence
             // looped. Nourish itself declines when fed and full.
-            if self.nourish(stream, player, feet, now, false) {
+            if self.nourish(stream, collisions, player, feet, now, false) {
                 return;
             }
             self.pursue(
@@ -1470,7 +1470,7 @@ impl Gear {
             }
         }
         // Allow eating carried food even while escaping threats so health regeneration & sprint stay online.
-        if self.nourish(stream, player, feet, now, escaping) {
+        if self.nourish(stream, collisions, player, feet, now, escaping) {
             return;
         }
         // A nearby refuge is useful progress even when open ground is unreachable.

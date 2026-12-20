@@ -123,7 +123,7 @@ impl Gear {
     /// Whether all four sides are closed at both feet and head height.
     /// Used before every seal and while holding cover: a plug in one corner
     /// is not cover if another side stayed open.
-    pub(super) fn sides_closed(
+    pub(in crate::play) fn sides_closed(
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         base: [i32; 3],

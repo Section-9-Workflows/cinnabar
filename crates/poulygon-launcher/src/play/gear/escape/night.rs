@@ -59,7 +59,7 @@ impl Gear {
             self.night_spot = None;
             return false;
         }
-        if self.hide.is_some() && self.nourish(stream, player, feet, now, escaping) {
+        if self.hide.is_some() && self.nourish(stream, collisions, player, feet, now, escaping) {
             return true;
         }
         if self.dig_in(stream, collisions, player, feet, now, true, true, escaping) {

@@ -2,6 +2,7 @@
 use super::{Gear, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
+use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
@@ -218,6 +219,7 @@ impl Gear {
     pub(super) fn nourish(
         &mut self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
@@ -329,11 +331,25 @@ impl Gear {
                     let quiet = self
                         .hurt_at
                         .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10));
-                    let hostile_close = stream.authority().remote_actors().any(|a| {
-                        crate::play::observer::hostile(a)
-                            && !a.life().dead
-                            && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 4.
+                    // Only a creeper's blast can reach through a sealed plug.
+                    let creeper_close = stream.authority().remote_actors().any(|a| {
+                        !a.life().dead
+                            && matches!(
+                                &a.kind,
+                                protocol::ActorKind::Entity { identifier }
+                                    if identifier.as_ref() == "minecraft:creeper"
+                            )
+                            && (a.position[0] - feet[0])
+                                .hypot(a.position[1] - feet[1])
+                                .hypot(a.position[2] - feet[2])
+                                < 5.
                     });
+                    let cell = feet.map(|v| v.floor() as i32);
+                    let sealed_cell = Gear::sides_closed(stream, collisions, cell)
+                        && terrain::identifier(
+                        stream, collisions, [cell[0], cell[1] + 2, cell[2]],
+                    )
+                    .is_some_and(|id| id != "minecraft:air");
                     let last_resort_ok = self.covered()
                         && !escaping
                         && self.health_recovery
@@ -343,7 +359,8 @@ impl Gear {
                         && hp <= 0.15
                         && (16..18).contains(&scaled)
                         && quiet
-                        && !hostile_close;
+                        && !creeper_close
+                        && sealed_cell;
                     last_resort_ok
                         .then(|| pick(last_resort_food))
                         .flatten()
