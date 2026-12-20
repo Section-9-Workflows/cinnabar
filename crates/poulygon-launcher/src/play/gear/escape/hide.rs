@@ -603,6 +603,9 @@ impl Gear {
             && !threatened
             && !burrowing
             && !healing_hold
+            // Night is the hide's cover even for an armed player near an
+            // intact home, where night_exposed is false: wait for morning.
+            && !self.dark
             // Leaving a plugged shaft just before dark meant digging the next
             // one by hand with the night's mobs already out.
             && !(self.hide_sealed && self.dusk_near)

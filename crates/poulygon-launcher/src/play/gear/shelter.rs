@@ -761,6 +761,30 @@ impl Gear {
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
+    ) -> bool {
+        // Between patch tries, and when a doored home keeps its hole while
+        // tries are spent, the shelter branch must not claim the tick: other
+        // work, food, craft and night cover continue until the next try.
+        let patch_waiting = self.shelter.as_ref().is_some_and(|site| {
+            !site.intact_shell(stream, collisions)
+                && (now < self.shell_repair_after
+                    || (site.has_door(stream, collisions)
+                        && self.shell_repairs >= SHELL_REPAIR_TRIES))
+        });
+        if patch_waiting {
+            return false;
+        }
+        self.build_shelter_inner(stream, collisions, player, feet, now);
+        true
+    }
+
+    fn build_shelter_inner(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
     ) {
         if self.shelter.is_none() && now >= self.shelter_search {
             self.shelter_search = now + Duration::from_secs(5);
@@ -833,8 +857,14 @@ impl Gear {
             // A roof hole is not a lost home while the door still stands:
             // keep the site and retry after the usual spacing instead.
             if door {
+                let skipped_all = self.shell_repairs >= SHELL_REPAIR_TRIES;
                 self.shell_repairs = 0;
-                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+                self.shell_repair_after = now
+                    + if skipped_all {
+                        Duration::from_secs(300)
+                    } else {
+                        SHELL_REPAIR_SPACING
+                    };
                 return;
             }
             self.shell_repairs = 0;

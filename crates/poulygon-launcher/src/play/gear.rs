@@ -179,12 +179,12 @@ pub struct Gear {
     structure_veto_cell: Option<[i32; 3]>,
     /// Active repair of an excavation that broke beside
     /// another player's structure.
-    repair: Option<repair::Repair>,
+    pub(super) repair: Option<repair::Repair>,
     /// Repairs tried on the current refuge's shell since it was last
     /// intact, and the earliest time for the next one.
     shell_repairs: u8,
     /// Whether the latest shell repair actually sent a placement.
-    shell_repair_sent: bool,
+    pub(super) shell_repair_sent: bool,
     shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
@@ -704,16 +704,6 @@ impl Gear {
         {
             return;
         }
-        // An active hide owns the tick before any travel or building branch:
-        // going home, returning to a refuge, a night sprint or a shelter build
-        // must not pull the player out of its own shaft. Its own exits (quiet,
-        // dawn, surface, healing, limits, flooding, left_shaft, burrowing) end
-        // it with a hide_ended event before those branches run again.
-        if self.hide.is_some()
-            && self.dig_in(stream, collisions, player, feet, now, escaping, false, false)
-        {
-            return;
-        }
         // A committed ledge exit owns the goal until the player lands;
         // ordinary recovery and gathering must not replace it mid-fall.
         self.advance_ledge_exit(stream, collisions, feet, now);
@@ -1077,6 +1067,7 @@ impl Gear {
             && prefer_refuge
             && unarmed_refuge_reachable;
         if (escaping || rest_to_heal || night_shelter_sprint)
+            && self.hide.is_none()
             && (self.sheltered() || (!route_blocked && !self.recovery.leaving_site()))
             && (if night_shelter_sprint {
                 true
@@ -1145,8 +1136,9 @@ impl Gear {
                     return;
                 }
             }
-            self.build_shelter(stream, collisions, player, feet, now);
-            return;
+            if self.build_shelter(stream, collisions, player, feet, now) {
+                return;
+            }
         }
         // Allow eating carried food even while escaping threats so health regeneration & sprint stay online.
         if self.nourish(stream, player, now, escaping) {
@@ -1206,8 +1198,9 @@ impl Gear {
             // emitted shelter and food objectives on alternating
             // lines of the same tick (hundreds of flips a minute)
             // while the bot stood at a berry bush in the open.
-            self.build_shelter(stream, collisions, player, feet, now);
-            if self.shelter.is_some() {
+            if self.build_shelter(stream, collisions, player, feet, now)
+                && self.shelter.is_some()
+            {
                 self.pursue(
                     Objective::SecureShelter,
                     "Build a local refuge with the available supplies",
@@ -1225,6 +1218,7 @@ impl Gear {
         if !escaping
             && !finishing_starter_wood
             && !self.recovery.leaving_site()
+            && self.hide.is_none()
             && self.refuge_ready(stream, collisions)
             && (prefer_refuge || rest_to_heal || returning_refuge)
             && (if returning_refuge {
@@ -1266,8 +1260,9 @@ impl Gear {
             {
                 return;
             }
-            self.build_shelter(stream, collisions, player, feet, now);
-            return;
+            if self.build_shelter(stream, collisions, player, feet, now) {
+                return;
+            }
         }
         // Remembered-home return: a restored shelter may be too far
         // away for its terrain to be loaded, so the verified-refuge
@@ -1311,8 +1306,10 @@ impl Gear {
         let home_holed = self.home_holed(stream, collisions);
         let go_home = remembered_home.is_some()
             && !(prefer_refuge && home_holed)
+            && !(home_holed && now < self.shell_repair_after)
             && !escaping
             && !finishing_starter_wood
+            && self.hide.is_none()
             && !self.in_closed_refuge
             && unarmed_recall_ok
             // By day the weapon comes first. The leash below and the death
@@ -1362,8 +1359,9 @@ impl Gear {
             {
                 return;
             }
-            self.build_shelter(stream, collisions, player, feet, now);
-            return;
+            if self.build_shelter(stream, collisions, player, feet, now) {
+                return;
+            }
         }
         let travelling = travelling_to_work
             || self.tree.is_some()
@@ -1385,6 +1383,7 @@ impl Gear {
         // refuge in range, recovery kept digging escape passages in bow
         // range for minutes because this check sat behind it.
         if escaping
+            && !self.covered()
             && self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked)
         {
             return;
@@ -1542,7 +1541,9 @@ impl Gear {
             if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
                 return;
             }
-            if self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked) {
+            if !self.covered()
+                && self.run_home_under_fire(stream, collisions, player, feet, now, route_blocked)
+            {
                 return;
             }
             self.pursue(
@@ -1728,8 +1729,9 @@ impl Gear {
             {
                 return;
             }
-            self.build_shelter(stream, collisions, player, feet, now);
-            return;
+            if self.build_shelter(stream, collisions, player, feet, now) {
+                return;
+            }
         }
         let has_pickaxe = count(player, |id| id.ends_with("_pickaxe")) > 0;
         if refuge && has_pickaxe && self.camp_work(stream, collisions, player, feet, now) {
@@ -1749,8 +1751,9 @@ impl Gear {
                 "Close the prepared refuge with the available door",
             );
             close(player);
-            self.build_shelter(stream, collisions, player, feet, now);
-            return;
+            if self.build_shelter(stream, collisions, player, feet, now) {
+                return;
+            }
         }
         if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;

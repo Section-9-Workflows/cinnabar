@@ -487,6 +487,15 @@ impl Movement {
                 gear.use_face.unwrap_or(1),
             )? {
                 gear.used(target, placement, stream.current_dimension(), elapsed);
+                if placement {
+                    let shell = gear.repair.as_ref().is_some_and(|job| job.shell);
+                    if let Some(job) = gear.repair.as_mut() {
+                        job.placement_sent = true;
+                    }
+                    if shell {
+                        gear.shell_repair_sent = true;
+                    }
+                }
             }
         }
         if playing && manual && assist.is_none() && input.is_some_and(|i| i.interact) {
