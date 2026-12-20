@@ -1018,6 +1018,7 @@ impl Navigator {
         let clock = Instant::now();
         let mut finished = false;
         let mut reached_goal = false;
+        let mut limit_hit = false;
         // A slice bounds CPU work, not travel distance; later frames continue the same search.
         let slice = if search.wide { 96 } else { 24 };
         for _ in 0..slice {
@@ -1033,6 +1034,15 @@ impl Navigator {
             let start = search.nodes[0].point;
             search.expanded += 1;
             let range = horizontal(point, start);
+            if search.wide
+                && search.interaction.is_none()
+                && ((point[0] - start[0]).abs() >= 47.
+                    || (point[2] - start[2]).abs() >= 47.)
+            {
+                search.best = index;
+                finished = true;
+                break;
+            }
             let reached = if let Some(target) = search.interaction {
                 interaction_reachable(world, point, target)
             } else {
@@ -1085,6 +1095,7 @@ impl Navigator {
                 }
             }
             if search.nodes.len() >= search.max_nodes {
+                limit_hit = true;
                 finished = true;
                 break;
             }
@@ -1310,7 +1321,7 @@ impl Navigator {
             if detour {
                 search.best = search.detour;
             }
-            if search.wide && !reached_goal {
+            if search.wide && !reached_goal && limit_hit {
                 let start = search.nodes[0].point;
                 let edges: Vec<usize> = (0..search.nodes.len())
                     .filter(|&i| {
@@ -1332,12 +1343,25 @@ impl Navigator {
                 });
                 if let Some(index) = chosen {
                     search.best = index;
+                } else {
+                    self.wide_retry_at = now + Duration::from_secs(30);
                 }
                 tracing::info!(
                     start = ?start,
                     goal = ?search.goal,
                     expanded = search.expanded,
                     edge_cells = edges.len(),
+                    chosen = ?search.nodes[search.best].point,
+                    elapsed_ms = search.started_at.elapsed().as_millis(),
+                    "Observer wide stalled search finished"
+                );
+            } else if search.wide && !reached_goal {
+                self.wide_retry_at = now + Duration::from_secs(30);
+                tracing::info!(
+                    start = ?search.nodes[0].point,
+                    goal = ?search.goal,
+                    expanded = search.expanded,
+                    edge_cells = 0usize,
                     chosen = ?search.nodes[search.best].point,
                     elapsed_ms = search.started_at.elapsed().as_millis(),
                     "Observer wide stalled search finished"
