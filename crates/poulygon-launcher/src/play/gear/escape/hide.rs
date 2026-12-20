@@ -317,24 +317,11 @@ impl Gear {
         let head_cell = [front[0], base[1] + 1, front[1]];
         let feet_id = id(feet_cell);
         let head_id = id(head_cell);
-        let cut = if clearable_now(feet_id) {
-            if head_id.is_some_and(thin_cover) == false && clearable_now(head_id) {
-                Some(head_cell)
-            } else {
-                Some(feet_cell)
-            }
-        } else if passable(feet_id) && clearable_now(head_id) {
-            Some(head_cell)
-        } else {
-            None
+        let cell_ok = |p: [i32; 3], i: Option<&str>| {
+            passable(i) || (clearable_now(i) && self.may_open(stream, collisions, p))
         };
-        if !passable(feet_id) && cut != Some(feet_cell) {
-            return false;
-        }
-        if !passable(head_id) && cut != Some(head_cell) {
-            return false;
-        }
-        cut.is_none_or(|cell| self.may_open(stream, collisions, cell))
+        cell_ok(feet_cell, feet_id)
+            && cell_ok(head_cell, head_id)
             && self.covered_heading(stream, collisions, base, ux, uz)
     }
 
@@ -2234,9 +2221,9 @@ impl Gear {
                         } else {
                             true
                         };
-                        std::cmp::Reverse((preferred || soft, (dot * 100.) as i32))
+                        std::cmp::Reverse((preferred, soft, (dot * 100.) as i32))
                     } else {
-                        std::cmp::Reverse((false, (dot * 100.) as i32))
+                        std::cmp::Reverse((false, false, (dot * 100.) as i32))
                     }
                 });
                 for (ux, uz) in dirs {
