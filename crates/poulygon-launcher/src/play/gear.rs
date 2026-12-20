@@ -1228,7 +1228,9 @@ impl Gear {
                 // notably `continue`) leaves local rules in charge. Record it
                 // as executed here, at the gear's decision point, so the
                 // observation stream reports what the client actually did.
-                if let Some(id) = brain.as_deref() {
+                if let Some(id) = brain.as_deref()
+                    && !matches!(id, "return_home" | "hide" | "relocate")
+                {
                     self.record_brain_execution(id, now);
                 }
             }
