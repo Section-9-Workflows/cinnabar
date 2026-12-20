@@ -68,6 +68,7 @@ pub(crate) struct BurrowAway {
     pub goal: [f32; 3],
     pub last_cell: [i32; 3],
     pub came_from: Option<[i32; 3]>,
+    pub heading: Option<([i32; 3], i32, i32)>,
     pub cells: u8,
 }
 
@@ -268,6 +269,75 @@ impl Gear {
         })
     }
 
+    /// One test for every place that chooses a burrow heading: floor,
+    /// seal, material, legality of the cell to cut, and remaining cover.
+    fn usable_burrow_heading(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+        ux: i32,
+        uz: i32,
+        back: Option<(i32, i32)>,
+        no_pickaxe: bool,
+    ) -> bool {
+        if back == Some((ux, uz)) {
+            return false;
+        }
+        let front = [base[0] + ux, base[2] + uz];
+        let below = [front[0], base[1] - 1, front[1]];
+        if self.hide_seal_target == Some([front[0], base[1] + 1, front[1]])
+            || self.hide_seal_target == Some([front[0], base[1], front[1]])
+            || self.hide_seal_target == Some(below)
+            || !terrain::identifier(stream, collisions, below).is_some_and(terrain::natural_solid)
+        {
+            return false;
+        }
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let passable = |id: Option<&str>| {
+            matches!(
+                id,
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                )
+            )
+        };
+        let clearable_now = |id: Option<&str>| {
+            if no_pickaxe {
+                id.is_some_and(soft_clearable)
+            } else {
+                id.is_some_and(|id| clearable(id) || soft_clearable(id))
+            }
+        };
+        let feet_cell = [front[0], base[1], front[1]];
+        let head_cell = [front[0], base[1] + 1, front[1]];
+        let feet_id = id(feet_cell);
+        let head_id = id(head_cell);
+        let cut = if clearable_now(feet_id) {
+            if head_id.is_some_and(thin_cover) == false && clearable_now(head_id) {
+                Some(head_cell)
+            } else {
+                Some(feet_cell)
+            }
+        } else if passable(feet_id) && clearable_now(head_id) {
+            Some(head_cell)
+        } else {
+            None
+        };
+        if !passable(feet_id) && cut != Some(feet_cell) {
+            return false;
+        }
+        if !passable(head_id) && cut != Some(head_cell) {
+            return false;
+        }
+        cut.is_none_or(|cell| self.may_open(stream, collisions, cell))
+            && self.covered_heading(stream, collisions, base, ux, uz)
+    }
+
     /// Begin a covered tunnel away when the surface hold expired with a mob
     /// still in view. Called from the quiet branch before the hide ends; only
     /// one heading has to pass the same checks the bend loop uses.
@@ -275,6 +345,7 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        player: &player_state::PlayerState,
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
@@ -305,14 +376,15 @@ impl Gear {
             _ => goal,
         };
         let has_heading = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-            let below = [base[0] + dx, base[1] - 1, base[2] + dz];
-            let feet_cell = [base[0] + dx, base[1], base[2] + dz];
-            terrain::identifier(stream, collisions, below).is_some_and(terrain::natural_solid)
-                && terrain::identifier(stream, collisions, feet_cell).is_some_and(|id| {
-                    clearable(id) || soft_clearable(id)
-                })
-                && self.may_open(stream, collisions, feet_cell)
-                && self.covered_heading(stream, collisions, base, dx, dz)
+            self.usable_burrow_heading(
+                stream,
+                collisions,
+                base,
+                dx,
+                dz,
+                None,
+                count(player, |id| id.ends_with("_pickaxe")) == 0,
+            )
         });
         if !has_heading {
             return false;
@@ -327,6 +399,7 @@ impl Gear {
             goal,
             last_cell: base,
             came_from: None,
+            heading: None,
             cells: 0,
         });
         self.burrow_away_used = true;
@@ -346,6 +419,7 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        player: &player_state::PlayerState,
         feet: [f32; 3],
         now: Duration,
     ) -> Option<&'static str> {
@@ -363,8 +437,22 @@ impl Gear {
         }
         let traveled = (feet[0] - away.origin[0]).hypot(feet[2] - away.origin[2]);
         let base = feet.map(|v| v.floor() as i32);
+        let back = away.came_from.map(|old| {
+            let dx = base[0] - old[0];
+            let dz = base[2] - old[2];
+            (-dx, -dz)
+        });
+        let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
         let covered = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-            self.covered_heading(stream, collisions, base, dx, dz)
+            self.usable_burrow_heading(
+                stream,
+                collisions,
+                base,
+                dx,
+                dz,
+                back,
+                no_pickaxe,
+            )
         });
         let reason = if !covered {
             Some("no_covered_heading")
@@ -1093,7 +1181,7 @@ impl Gear {
             let holds = self.holds_for_surface(stream, feet, now, starving);
             if !holds
                 && self.hide_surface_bound_expired
-                && self.start_burrow_away(stream, collisions, feet, now)
+                && self.start_burrow_away(stream, collisions, player, feet, now)
             {
                 self.pursue(super::super::strategy::Objective::Escape, "Tunnelling away from the surface mob");
                 self.note("Tunnelling away from the surface mob");
@@ -2115,7 +2203,7 @@ impl Gear {
                 return false;
             }
             if self.burrow_away.is_some()
-                && let Some(reason) = self.advance_burrow_away(stream, collisions, feet, now)
+                && let Some(reason) = self.advance_burrow_away(stream, collisions, player, feet, now)
             {
                 // The hold has already expired, so the normal quiet exit runs
                 // from this place on the next tick; do not end the hide here.
