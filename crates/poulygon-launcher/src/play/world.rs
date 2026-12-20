@@ -375,6 +375,7 @@ pub fn run(
                     .environment
                     .undead_burn(game.stream.current_dimension());
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
+                game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,

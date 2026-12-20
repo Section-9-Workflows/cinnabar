@@ -17,6 +17,7 @@ pub struct Observer {
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
+    pub pit_swim_exclude: Option<([i32; 3], Duration)>,
     pub(super) ledge_exit_marked: bool,
     pub(super) ledge_walk_marked: bool,
     pub(super) ledge_walk_step: Option<[f32; 3]>,
@@ -81,6 +82,7 @@ impl Observer {
             enabled,
             work_goal: None,
             ledge_step: None,
+            pit_swim_exclude: None,
             ledge_exit_marked: false,
             ledge_walk_marked: false,
             ledge_walk_step: None,
@@ -564,6 +566,7 @@ impl Observer {
                     elapsed,
                     delta,
                     self.crossing.as_ref(),
+                    self.pit_swim_exclude.map(|(cell, _)| cell),
                 )
                 .into();
             // A cut just over the waterline: the gear is mining a way out.

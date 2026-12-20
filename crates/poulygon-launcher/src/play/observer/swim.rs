@@ -376,6 +376,7 @@ impl Swim {
         now: Duration,
         delta: Duration,
         crossing: Option<&WaterCrossing>,
+        pit_cell: Option<[i32; 3]>,
     ) -> &'static str {
         input.jump = semantic_input::ActionPhase {
             held: true,
@@ -414,6 +415,19 @@ impl Swim {
                     // Require a bank low enough to climb directly from floating water height.
                     if bank[1] > feet[1] + 1.25 {
                         continue;
+                    }
+                    // Never swim straight back into the pit just left, or
+                    // onto a bank directly beside it at pit-floor height.
+                    if let Some(pit) = pit_cell {
+                        let bx = bank[0].floor() as i32;
+                        let bz = bank[2].floor() as i32;
+                        let by = bank[1].floor() as i32;
+                        if (bx == pit[0] && bz == pit[2])
+                            || ((bx - pit[0]).abs() + (bz - pit[2]).abs() == 1
+                                && by <= pit[1])
+                        {
+                            continue;
+                        }
                     }
                     if self
                         .avoid

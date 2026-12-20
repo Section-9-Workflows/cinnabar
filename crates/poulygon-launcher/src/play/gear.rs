@@ -141,6 +141,9 @@ pub struct Gear {
     pocket_attempt_at: Duration,
     boxed_in_sent: bool,
     pit_swim: Option<([i32; 3], Duration)>,
+    /// Pit cell excluded from the swim bank search, and its expiry.
+    pub pit_swim_exclude: Option<([i32; 3], Duration)>,
+    pub pit_swim_ended: Option<([f32; 3], f32, bool)>,
     pit_swim_blocked: Vec<([i32; 3], Duration)>,
     /// Last tick a threat was present while hiding; the hide expires
     /// after a quiet interval so the bot climbs out instead of holding
@@ -868,6 +871,20 @@ impl Gear {
             return;
         }
         self.dark = prefer_refuge;
+        if let Some((cell, until)) = self.pit_swim_exclude {
+            let back = (feet[0].floor() as i32, feet[2].floor() as i32) == (cell[0], cell[2]);
+            let hurt_now = self
+                .hurt_at
+                .is_some_and(|at| at > until.saturating_sub(Duration::from_secs(30)));
+            if !in_water || now >= until || hurt_now {
+                self.events.push(serde_json::json!({
+                    "kind": "pit_swim_ended", "position": feet,
+                    "seconds": 30u64.saturating_sub(until.saturating_sub(now).as_secs()),
+                    "back_in_pit": back,
+                }));
+                self.pit_swim_exclude = None;
+            }
+        }
         self.watch_prey(stream, feet, now);
         self.leave_flooded_shaft(in_water, feet, now);
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {

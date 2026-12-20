@@ -816,6 +816,7 @@ impl Gear {
                     .map(|p| id(p).unwrap_or("unknown").to_owned())
                 });
                 self.pit_swim = Some((cell, now + Duration::from_secs(10)));
+                self.pit_swim_exclude = Some((cell, now + Duration::from_secs(30)));
                 self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
                 self.pursue(super::super::strategy::Objective::Escape, "Swimming out of a pit");
                 self.note("Swimming out of a pit");
@@ -1239,6 +1240,8 @@ impl Gear {
             self.hide_deepen_to = None;
             self.boxed_in_sent = false;
             self.pit_swim = None;
+            self.pit_swim_exclude = None;
+            self.pit_swim_ended = None;
             self.pit_swim_blocked.clear();
             self.hide_shuffles = 0;
             self.hide_threat_at = now;
