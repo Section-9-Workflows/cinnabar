@@ -290,9 +290,8 @@ impl Gear {
                 && (feet[1] - cell[1] as f32).abs() <= 3.
         });
         if near_hold.is_none() && self.night_hold.is_some() {
-            if let Some((cell, _, _)) = self.night_hold {
+            if self.night_hold.is_some() {
                 self.end_night_platform_hold(now, "left_area");
-                let _ = cell;
             }
         }
         let interrupted = escaping
