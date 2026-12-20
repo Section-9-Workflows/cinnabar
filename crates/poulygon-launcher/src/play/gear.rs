@@ -209,6 +209,7 @@ pub struct Gear {
     dig_out_relocated_at: Option<Duration>,
     dig_out_no_safe_step: bool,
     dig_out_timed_out_cells: Vec<[i32; 3]>,
+    dig_out_found_logged: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -550,11 +551,37 @@ impl Gear {
             .safe_exit
             .filter(|(d, _)| *d == stream.current_dimension())
             .map(|(_, p)| p);
+        // Only open cells this player dug and actually walked can be reached
+        // inside the tunnel. A flood fill keeps the home shell and old remote
+        // trail cells out of the candidate set.
+        let open: std::collections::HashSet<[i32; 3]> = self
+            .hide_dug
+            .iter()
+            .copied()
+            .chain(self.trail.cells.iter().copied())
+            .filter(|cell| terrain::identifier(stream, collisions, *cell) == Some("minecraft:air"))
+            .collect();
+        let mut reachable: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(current);
+        reachable.insert(current);
+        while let Some(cell) = queue.pop_front() {
+            for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]] {
+                let next = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
+                if !open.contains(&next)
+                    || !reachable.insert(next)
+                    || (next[0] - current[0]).abs() > 12
+                    || (next[2] - current[2]).abs() > 12
+                {
+                    continue;
+                }
+                queue.push_back(next);
+            }
+        }
         let mut best: Option<([i32; 3], f32)> = None;
-        for cell in self.own_tunnel_cells(stream.current_dimension()) {
+        for cell in reachable {
             if cell == current
                 || self.dig_out_timed_out_cells.contains(&cell)
-                || terrain::identifier(stream, collisions, cell) != Some("minecraft:air")
                 || exit.is_some_and(|p| (p[0] - cell[0] as f32).hypot(p[2] - cell[2] as f32) < 3.)
             {
                 continue;
@@ -589,6 +616,10 @@ impl Gear {
             }
         }
         let Some((to, _)) = best else {
+            self.events.push(serde_json::json!({
+                "kind": "dig_out_relocated_none", "position": feet,
+                "reason": "no reachable own tunnel cell clear of the blocking blocks and mob",
+            }));
             return false;
         };
         self.dig_out_relocated_to = Some(to);
@@ -712,6 +743,7 @@ impl Gear {
         self.dig_out_relocated_at = None;
         self.dig_out_no_safe_step = false;
         self.dig_out_timed_out_cells.clear();
+        self.dig_out_found_logged = false;
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1533,6 +1565,7 @@ impl Gear {
                     self.dig_out_relocated_at = None;
                     self.dig_out_no_safe_step = false;
                     self.dig_out_timed_out_cells.clear();
+                    self.dig_out_found_logged = false;
                     self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,

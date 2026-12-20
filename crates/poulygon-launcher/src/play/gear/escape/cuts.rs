@@ -267,11 +267,12 @@ pub struct Isolation {
     pub blocks: Vec<(String, [i32; 3])>,
     pub block: Option<(String, [i32; 3])>,
     pub reason: Option<String>,
+    pub found: Vec<(String, [i32; 3])>,
 }
 
 impl Isolation {
     fn refused(block: Option<(String, [i32; 3])>, reason: String) -> Self {
-        Self { allowed: false, rule: "", blocks: Vec::new(), block, reason: Some(reason) }
+        Self { allowed: false, rule: "", blocks: Vec::new(), block, reason: Some(reason), found: Vec::new() }
     }
 
     fn allowed(rule: &'static str, blocks: Vec<(String, [i32; 3])>) -> Self {
@@ -281,6 +282,7 @@ impl Isolation {
             block: blocks.first().cloned(),
             blocks,
             reason: None,
+            found: Vec::new(),
         }
     }
 }
@@ -315,14 +317,21 @@ pub(in crate::play) fn isolation_verdict(
             id == "minecraft:cobblestone" && OWNER_BLOCKS.contains(cell)
         });
     if found.len() > 1 && !owner_pair {
-        let (id, cell) = found[1].clone();
-        return Isolation::refused(
-            Some(found[0].clone()),
-            format!("second constructed {id} at {cell:?}"),
-        );
+        let third = found.iter().find(|(id, cell)| {
+            !(id == "minecraft:cobblestone" && OWNER_BLOCKS.contains(cell))
+        });
+        let (id, cell) = third.cloned().unwrap_or_else(|| found[1].clone());
+        let detail = if third.is_some() {
+            format!("third constructed {id} at {cell:?}")
+        } else {
+            format!("identifier check failed: {id} at {cell:?}")
+        };
+        let mut verdict = Isolation::refused(Some(found[0].clone()), detail);
+        verdict.found = found.clone();
+        return verdict;
     }
     if found.is_empty() {
-        return Isolation { allowed: false, rule: "", blocks: Vec::new(), block: None, reason: None };
+        return Isolation { allowed: false, rule: "", blocks: Vec::new(), block: None, reason: None, found: Vec::new() };
     }
     // The owner exception uses both exact cells even when only one is in this
     // cut's window. A removed block is simply skipped.

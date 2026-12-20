@@ -968,6 +968,19 @@ impl Gear {
                             .as_ref()
                             .and_then(|v| v.reason.clone())
                             .filter(|_| matches!(reason, CutBlock::Structure(_, _)));
+                        if !self.dig_out_found_logged {
+                            if let Some(found) = verdict
+                                .as_ref()
+                                .map(|v| v.found.clone())
+                                .filter(|v| !v.is_empty())
+                            {
+                                self.dig_out_found_logged = true;
+                                self.events.push(serde_json::json!({
+                                    "kind": "dig_out_structure_window", "position": p,
+                                    "constructed_cells": found,
+                                }));
+                            }
+                        }
                         if let CutBlock::Structure(id, cell) = &reason {
                             super::record_structure_refusal(
                                 &self.dig_out_refusals,
