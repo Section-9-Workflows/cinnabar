@@ -1077,10 +1077,10 @@ impl Gear {
                 let reason = format!("{base:?} {states:?} {rejections:?}");
                 if recovery.rejection.as_ref() != Some(&reason) {
                     tracing::info!(%reason, "Escape excavation has no safe step");
-                    recovery.rejection = Some(reason);
                     if self.dig_out_active && reason.contains("structure") {
                         self.dig_out_no_safe_step = true;
                     }
+                    recovery.rejection = Some(reason);
                 }
             }
         }
