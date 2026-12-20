@@ -37,10 +37,6 @@ pub(in super::super) struct Trail {
 }
 
 impl Trail {
-    pub(in crate::play) fn way_out_waiting(&self) -> bool {
-        self.trail.wait.is_some()
-    }
-
     pub(in super::super) fn clear_wait(&mut self) {
         self.wait = None;
         self.wait_started = None;
@@ -190,6 +186,11 @@ fn way_out_blocker(
 }
 
 impl Gear {
+    /// An active way-out wait is deliberate stillness, not a stuck activity.
+    pub(in crate::play) fn way_out_waiting(&self) -> bool {
+        self.trail.wait.is_some()
+    }
+
     /// Trail cells saved next to `own_plugs`, with their dimension.
     pub(crate) fn trail_snapshot(&self, dimension: i32) -> serde_json::Value {
         serde_json::json!({
