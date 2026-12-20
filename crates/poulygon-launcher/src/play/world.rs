@@ -387,6 +387,7 @@ pub fn run(
                     game.observer.engaging,
                     game.observer.crossing.is_some(),
                     game.gear.pit_swim_exclude.is_some(),
+                    !game.observer.navigation_route_empty(),
                     started.elapsed(),
                 );
                 game.observer.wading_shallow = game.gear.wading_shallow;

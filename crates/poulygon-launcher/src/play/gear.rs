@@ -53,6 +53,9 @@ pub struct Gear {
     wade_wet_since: Option<Duration>,
     wade_dry_since: Option<Duration>,
     wade_spent: bool,
+    wade_airborne: Duration,
+    last_on_ground: Option<Duration>,
+    wade_last_tick: Option<Duration>,
     pub retreat_has_route: Option<bool>,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
@@ -530,7 +533,8 @@ impl Gear {
     }
     /// Decide once per tick whether shallow contact counts as walking. Both
     /// gear and the observer read `wading_shallow`, so neither can act a tick
-    /// early. A spent wade stays off until two fully dry seconds.
+    /// early. A spent wade stays off until two fully dry seconds. Up to 0.4 s
+    /// airborne is allowed per wade, and only at the start after recent ground.
     pub fn decide_wade(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
@@ -543,34 +547,68 @@ impl Gear {
         engaging: bool,
         crossing_active: bool,
         pit_swim_active: bool,
+        has_route: bool,
         now: Duration,
     ) {
+        if on_ground {
+            self.last_on_ground = Some(now);
+        }
         let eye_cell = eye.map(|v| v.floor() as i32);
         let eye_water = terrain::identifier(stream, collisions, eye_cell)
             .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"));
-        let eligible = in_water
-            && on_ground
-            && !eye_water
+        let first_wet = self.wade_wet_since.is_none();
+        let recent_ground = self
+            .last_on_ground
+            .is_some_and(|at| now.saturating_sub(at) <= Duration::from_millis(600));
+        let airborne_ok = on_ground
+            || (self.wade_airborne < Duration::from_millis(400)
+                && (!first_wet || recent_ground));
+        let conditions_ok = !eye_water
             && !escaping
             && !engaging
             && !crossing_active
             && !pit_swim_active
             && self.tree.is_some()
             && self.goal.is_some()
+            && has_route
             && !self.wade_spent;
-        if eligible {
+        if in_water && airborne_ok && conditions_ok {
             self.wade_dry_since = None;
             let since = *self.wade_wet_since.get_or_insert(now);
+            if !on_ground {
+                self.wade_airborne += now.saturating_sub(self.wade_last_tick.unwrap_or(now));
+            }
+            self.wade_last_tick = Some(now);
             self.wading_shallow = now.saturating_sub(since) < Duration::from_secs(1);
             if !self.wading_shallow {
                 self.wade_spent = true;
-                self.wade_wet_since = None;
                 self.events.push(serde_json::json!({
                     "kind": "shallow_wade", "position": feet,
-                    "seconds": 1.0_f32, "ended": "swim",
+                    "seconds": (now - since).as_secs_f32(), "ended": "swim",
+                    "cause": "one_second",
                 }));
+                self.wade_wet_since = None;
             }
         } else {
+            let cause = if !in_water {
+                "dry"
+            } else if !conditions_ok {
+                "condition"
+            } else {
+                "airborne"
+            };
+            let wet = self.wade_wet_since.take();
+            if wet.is_some() && self.wading_shallow {
+                self.events.push(serde_json::json!({
+                    "kind": "shallow_wade", "position": feet,
+                    "seconds": wet.map(|at| (now - at).as_secs_f32()).unwrap_or(0.0),
+                    "ended": if in_water { "swim" } else { "dry" },
+                    "cause": cause,
+                }));
+                if in_water {
+                    self.wade_spent = true;
+                }
+            }
             if in_water {
                 self.wade_dry_since = None;
             } else {
@@ -580,13 +618,9 @@ impl Gear {
                     self.wade_wet_since = None;
                 }
             }
-            if !in_water && self.wade_wet_since.take().is_some() {
-                self.events.push(serde_json::json!({
-                    "kind": "shallow_wade", "position": feet,
-                    "seconds": 0.0_f32, "ended": "dry",
-                }));
-            }
             self.wading_shallow = false;
+            self.wade_airborne = Duration::ZERO;
+            self.wade_last_tick = None;
         }
     }
 
@@ -1009,7 +1043,11 @@ impl Gear {
         let in_death_nest = self.death_nest.is_some_and(|nest| {
             !self.death_nest_reached && (feet[0] - nest[0]).hypot(feet[2] - nest[2]) <= 48.
         });
-        if self.hide.is_none() && !in_death_nest && (in_water || now < self.water_until) {
+        if self.hide.is_none()
+            && !in_death_nest
+            && !self.wading_shallow
+            && (in_water || now < self.water_until)
+        {
             close(player);
             self.pursue(Objective::Escape, "Reach dry ground before work");
             self.note("Swimming to shore before gathering");
