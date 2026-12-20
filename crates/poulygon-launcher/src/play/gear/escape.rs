@@ -886,7 +886,7 @@ impl Gear {
                     .filter(|p| {
                         terrain::identifier(stream, collisions, *p) != Some("minecraft:air")
                     })
-                    .all(|p| !in_shell(*p) && dry_cut(&world, p) && surroundings_ok(p))
+                    .all(|p| !in_shell(p) && dry_cut(&world, p) && surroundings_ok(p))
                 {
                     rejections.push((rise, x, z, "cut borders fluid or protected terrain"));
                     continue;
