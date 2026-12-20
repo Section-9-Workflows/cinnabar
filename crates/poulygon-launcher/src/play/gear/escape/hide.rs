@@ -2137,8 +2137,15 @@ impl Gear {
                 dirs.sort_by_key(|(x, z)| {
                     let dot = *x as f32 * (goal[0] - feet[0]) + *z as f32 * (goal[2] - feet[2]);
                     if tunnelling && no_pickaxe {
+                        let forward = self.burrow_away.as_ref().and_then(|b| b.came_from).map(|old| {
+                            (base[0] - old[0], base[2] - old[2])
+                        });
+                        let cutting = self.mine.is_some_and(|m| {
+                            m[0] == base[0] + x && m[2] == base[2] + z
+                        });
+                        let keep = forward == Some((*x, *z)) && cutting;
                         std::cmp::Reverse((
-                            self.soft_cut_heading(stream, collisions, base, *x, *z),
+                            self.soft_cut_heading(stream, collisions, base, *x, *z) || keep,
                             (dot * 100.) as i32,
                         ))
                     } else {
