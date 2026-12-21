@@ -707,6 +707,9 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         reserve: bool,
+        escaping: bool,
+        immediate_threat: bool,
+        route_blocked: bool,
     ) -> bool {
         let hungry = player.facts.hunger().is_some_and(|h| {
             let cur = u32::from(h.current());
@@ -1016,6 +1019,25 @@ impl Gear {
         // trip to natural open ground, past the local scan, where food can
         // exist; the next scan there decides what to harvest or hunt.
         if starving && carried_food == 0 {
+            // A snapped leg can sit across water or a wall the 16 m planner
+            // cannot route around: a standing cell with no contiguous route.
+            // The work-goal handoff clears the route on every target change,
+            // so a fresh block while a leg is committed is that leg's failed
+            // plan, not a stale one. Fleeing and suspension keep their ticks.
+            if route_blocked
+                && !escaping
+                && !immediate_threat
+                && !self.food_relocation_suspended
+            {
+                if let (Some(target), Some(leg)) = (self.food_relocation, self.food_relocation_leg) {
+                    let until = now + Duration::from_secs(300);
+                    self.rejected
+                        .push((target.map(|v| v.floor() as i32), until));
+                    self.rejected.push((leg.map(|v| v.floor() as i32), until));
+                    self.abandon_food_relocation("no_route");
+                    return false;
+                }
+            }
             // A stalled, rejected or expired point is replaced instead of
             // being re-committed every tick after the stall watchdog fires.
             if let (Some(goal), Some(at)) = (self.food_relocation, self.food_relocation_at) {

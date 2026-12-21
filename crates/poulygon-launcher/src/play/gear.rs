@@ -1860,7 +1860,17 @@ impl Gear {
         }
         if critical_food
             && !immediate_threat
-            && self.forage(stream, collisions, player, feet, now, false)
+            && self.forage(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                false,
+                escaping,
+                immediate_threat,
+                route_blocked,
+            )
         {
             return;
         }
@@ -2788,7 +2798,17 @@ impl Gear {
             && (!self.in_closed_refuge
                 || self.must_eat_today(player)
                 || health::critically_hungry(player))
-            && self.forage(stream, collisions, player, feet, now, false)
+            && self.forage(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                false,
+                escaping,
+                immediate_threat,
+                route_blocked,
+            )
         {
             return;
         }
@@ -2946,7 +2966,17 @@ impl Gear {
             && !self.in_closed_refuge
             && ((armed && has_pickaxe)
                 || (count(player, health::safe_food) == 0 && self.health_recovery))
-            && self.forage(stream, collisions, player, feet, now, true)
+            && self.forage(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                true,
+                escaping,
+                immediate_threat,
+                route_blocked,
+            )
         {
             return;
         }

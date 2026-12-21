@@ -480,7 +480,7 @@ impl Gear {
             if self.tend_garden(stream, collisions, player, feet, now) {
                 return true;
             }
-            self.forage(stream, collisions, player, feet, now, true);
+            self.forage(stream, collisions, player, feet, now, true, false, false, false);
             return true;
         }
         if self.tend_garden(stream, collisions, player, feet, now) {
