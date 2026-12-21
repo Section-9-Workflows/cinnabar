@@ -16,9 +16,7 @@ use super::{Gear, PIT_SWIM, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 pub(super) use cuts::safe_resource_cut;
 pub(super) use cuts::own_plug_reopen;
-pub(super) use cuts::isolated_cut_ok;
-pub(super) use cuts::OWNER_BLOCKS;
-pub(super) use cuts::isolation_verdict;
+pub(super) use cuts::trapped_cut_verdict;
 pub(in crate::play) use way_out::{actor_sees_cells, actor_sees_cell};
 use cuts::{
     clearable, cut_blocker, dry_cut, falling_above, CutBlock, natural_surroundings_exempt, soft_clearable,
@@ -960,7 +958,7 @@ impl Gear {
                         stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), self.dig_out_active,
                     ) {
                         let verdict = if self.dig_out_active {
-                            Some(isolation_verdict(stream, collisions, p, &own_cells))
+                            Some(trapped_cut_verdict(stream, collisions, p, &own_cells, true))
                         } else {
                             None
                         };
@@ -1183,7 +1181,7 @@ impl Gear {
             )
             .map(|reason| {
                 let verdict = if self.dig_out_active {
-                    Some(isolation_verdict(stream, collisions, target, &own_cells))
+                    Some(trapped_cut_verdict(stream, collisions, target, &own_cells, true))
                 } else {
                     None
                 };

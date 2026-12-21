@@ -547,7 +547,6 @@ impl Gear {
             .iter()
             .map(|(_, cell, _)| *cell)
             .collect();
-        blockers.extend(escape::OWNER_BLOCKS);
         blockers.sort_unstable();
         blockers.dedup();
         let current = feet.map(|v| v.floor() as i32);

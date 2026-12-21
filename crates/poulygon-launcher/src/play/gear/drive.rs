@@ -201,23 +201,22 @@ impl Gear {
                 dimension,
             );
             let isolated = self.dig_out_active.then(|| {
-                super::escape::isolated_cut_ok(stream, collisions, target, &own_cells)
+                super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true)
             }).flatten();
-            let allowed = plug_allowed || isolated.is_some();
-            if let Some(cut) = isolated.as_ref() {
+            let allowed = plug_allowed || isolated.as_ref().is_some_and(|v| v.allowed);
+            if let Some(cut) = isolated.as_ref().filter(|v| v.allowed) {
                 if self.isolated_cut_event_cell != Some(target) {
                     self.isolated_cut_event_cell = Some(target);
-                    let blocks: Vec<serde_json::Value> = cut
-                        .blocks
-                        .iter()
-                        .map(|(id, cell)| {
-                            serde_json::json!({"identifier": id, "cell": cell})
-                        })
-                        .collect();
-                    self.events.push(serde_json::json!({
-                        "kind": "dig_out_isolated_cut", "position": target,
-                        "rule": cut.rule, "blocks": blocks,
-                    }));
+                    let mut event = serde_json::json!({
+                        "kind": "trapped_dig_cut", "position": target,
+                        "block_id": cut.ground,
+                    });
+                    if let Some((id, cell, distance)) = &cut.nearest {
+                        event["nearest_placed"] = serde_json::json!({
+                            "identifier": id, "cell": cell, "distance": distance,
+                        });
+                    }
+                    self.events.push(event);
                 }
             }
             let blocker = (!allowed).then(|| {
@@ -227,7 +226,7 @@ impl Gear {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);
                     let verdict = if self.dig_out_active {
-                        Some(super::escape::isolation_verdict(stream, collisions, target, &own_cells))
+                        Some(super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true))
                     } else {
                         None
                     };

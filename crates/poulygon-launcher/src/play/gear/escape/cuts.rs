@@ -104,6 +104,22 @@ pub(super) fn natural_surroundings_exempt(
     })
 }
 
+/// Blocks the natural-surroundings rule recognises as natural ground or air.
+pub(in crate::play) fn natural_or_air(id: &str, wide: bool) -> bool {
+    clearable(id)
+        || (wide && soft_clearable(id))
+        || tree_support(id)
+        || matches!(
+            id,
+            "minecraft:air"
+                | "minecraft:water"
+                | "minecraft:flowing_water"
+                | "minecraft:short_grass"
+                | "minecraft:tallgrass"
+                | "minecraft:fern"
+        )
+}
+
 /// A cell whose block the natural-surroundings rule does not recognise.
 fn unrecognised_cell(
     stream: &WorldStream,
@@ -112,7 +128,6 @@ fn unrecognised_cell(
     exempt: &[[i32; 3]],
     wide: bool,
     plug_ok: bool,
-    allowed_blocks: &[[i32; 3]],
 ) -> Option<(String, [i32; 3])> {
     (-1..=1).flat_map(|x| {
         (-1..=1).flat_map(move |z| {
@@ -120,7 +135,7 @@ fn unrecognised_cell(
         })
     })
     .find_map(|cell| {
-        if exempt.contains(&cell) || allowed_blocks.contains(&cell) {
+        if exempt.contains(&cell) {
             return None;
         }
         let Some(id) = terrain::identifier(stream, collisions, cell) else {
@@ -141,19 +156,7 @@ fn unrecognised_cell(
                 return None;
             }
         }
-        let ok = clearable(id)
-            || (wide && soft_clearable(id))
-            || tree_support(id)
-            || matches!(
-                id,
-                "minecraft:air"
-                    | "minecraft:water"
-                    | "minecraft:flowing_water"
-                    | "minecraft:short_grass"
-                    | "minecraft:tallgrass"
-                    | "minecraft:fern"
-            );
-        (!ok).then(|| (id.to_owned(), cell))
+        (!natural_or_air(id, wide)).then(|| (id.to_owned(), cell))
     })
 }
 
@@ -249,173 +252,114 @@ pub(in crate::play) fn isolated_constructed(
     Some((id, block))
 }
 
-/// The two exact placed blocks the owner allows a dig-out to cut beside.
-pub const OWNER_BLOCKS: [[i32; 3]; 2] = [[-164, 61, 23], [-163, 61, 22]];
-
-/// A cut allowed by one of the dig-out exceptions.
-pub struct IsolatedCut {
-    pub rule: &'static str,
-    pub blocks: Vec<(String, [i32; 3])>,
-}
-
-/// The isolation verdict for a cut's placed blocks. `allowed` records the
-/// rule and blocks that pass; `block` is the first block examined for logs;
-/// `reason` explains a refusal under the isolated-block exception.
-pub struct Isolation {
+/// The verdict for a cut a trapped player wants to make through natural
+/// ground while a dig-out is active.
+pub struct TrappedVerdict {
     pub allowed: bool,
-    pub rule: &'static str,
-    pub blocks: Vec<(String, [i32; 3])>,
-    pub block: Option<(String, [i32; 3])>,
+    pub ground: Option<String>,
+    pub nearest: Option<(String, [i32; 3], f32)>,
     pub reason: Option<String>,
     pub found: Vec<(String, [i32; 3])>,
 }
 
-impl Isolation {
-    fn refused(block: Option<(String, [i32; 3])>, reason: String) -> Self {
-        Self { allowed: false, rule: "", blocks: Vec::new(), block, reason: Some(reason), found: Vec::new() }
-    }
-
-    fn allowed(rule: &'static str, blocks: Vec<(String, [i32; 3])>) -> Self {
-        Self {
-            allowed: true,
-            rule,
-            block: blocks.first().cloned(),
-            blocks,
-            reason: None,
-            found: Vec::new(),
-        }
+impl TrappedVerdict {
+    fn refused(
+        ground: Option<String>,
+        nearest: Option<(String, [i32; 3], f32)>,
+        found: Vec<(String, [i32; 3])>,
+        reason: String,
+    ) -> Self {
+        Self { allowed: false, ground, nearest, found, reason: Some(reason) }
     }
 }
 
-/// The verdict for a proposed cut, used in refusal logs during a dig-out.
-pub(in crate::play) fn isolation_verdict(
+/// A trapped player may cut natural ground only when no placed block touches
+/// it and none sits above it. Own structure cells and own plugs are exempt.
+pub(in crate::play) fn trapped_cut_verdict(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     target: [i32; 3],
     exempt: &[[i32; 3]],
-) -> Isolation {
+    wide: bool,
+) -> TrappedVerdict {
+    let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+    let ground = id(target).map(str::to_owned);
+    let Some(ground_id) = ground.clone() else {
+        return TrappedVerdict::refused(None, None, Vec::new(), format!("unknown cell {target:?}"));
+    };
+    if !(terrain::natural_solid(&ground_id)
+        || matches!(ground_id.as_str(), "minecraft:gravel" | "minecraft:sand"))
+    {
+        return TrappedVerdict::refused(
+            ground,
+            None,
+            Vec::new(),
+            format!("not natural {ground_id}"),
+        );
+    }
     let mut found: Vec<(String, [i32; 3])> = Vec::new();
-    for dy in -6..=12 {
-        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
-        for x in -radius..=radius {
-            for z in -radius..=radius {
-                let cell = [target[0] + x, target[1] + dy, target[2] + z];
-                if exempt.contains(&cell) {
+    let mut nearest: Option<(String, [i32; 3], f32)> = None;
+    let mut check = |cell: [i32; 3], above: bool, found: &mut Vec<(String, [i32; 3])>| {
+        if exempt.contains(&cell) {
+            return None;
+        }
+        let Some(block) = id(cell) else {
+            return Some(TrappedVerdict::refused(
+                ground.clone(),
+                nearest.clone(),
+                found.clone(),
+                format!("unknown cell {cell:?}"),
+            ));
+        };
+        if terrain::is_constructed(block) || !natural_or_air(block, wide) {
+            let pair = (block.to_owned(), cell);
+            found.push(pair.clone());
+            let distance = (cell[0] as f32 - target[0] as f32)
+                .hypot(cell[1] as f32 - target[1] as f32)
+                .hypot(cell[2] as f32 - target[2] as f32);
+            if nearest.as_ref().is_none_or(|(_, _, d)| distance < *d) {
+                nearest = Some((pair.0, pair.1, distance));
+            }
+            let reason = if above {
+                format!("under {block} at {cell:?}")
+            } else {
+                format!("touches placed {block} at {cell:?}")
+            };
+            return Some(TrappedVerdict::refused(
+                ground.clone(),
+                nearest.clone(),
+                found.clone(),
+                reason,
+            ));
+        }
+        None
+    };
+    for x in -1..=1 {
+        for y in -1..=1 {
+            for z in -1..=1 {
+                if x == 0 && y == 0 && z == 0 {
                     continue;
                 }
-                if let Some(id) = terrain::identifier(stream, collisions, cell) {
-                    if terrain::is_constructed(id) {
-                        found.push((id.to_owned(), cell));
-                    }
+                let cell = [target[0] + x, target[1] + y, target[2] + z];
+                if let Some(verdict) = check(cell, false, &mut found) {
+                    return verdict;
                 }
             }
         }
     }
-    let owner_pair = !found.is_empty()
-        && found.len() <= 2
-        && found.iter().all(|(id, cell)| {
-            id == "minecraft:cobblestone" && OWNER_BLOCKS.contains(cell)
-        });
-    if found.len() > 1 && !owner_pair {
-        let third = found.iter().find(|(id, cell)| {
-            !(id == "minecraft:cobblestone" && OWNER_BLOCKS.contains(cell))
-        });
-        let (id, cell) = third.cloned().unwrap_or_else(|| found[1].clone());
-        let detail = if third.is_some() {
-            format!("third constructed {id} at {cell:?}")
-        } else {
-            format!("identifier check failed: {id} at {cell:?}")
-        };
-        let mut verdict = Isolation::refused(Some(found[0].clone()), detail);
-        verdict.found = found.clone();
-        return verdict;
-    }
-    if found.is_empty() {
-        return Isolation { allowed: false, rule: "", blocks: Vec::new(), block: None, reason: None, found: Vec::new() };
-    }
-    // The owner exception uses both exact cells even when only one is in this
-    // cut's window. A removed block is simply skipped.
-    let owner_cells: Vec<[i32; 3]> = OWNER_BLOCKS
-        .iter()
-        .copied()
-        .filter(|cell| {
-            terrain::identifier(stream, collisions, *cell) == Some("minecraft:cobblestone")
-        })
-        .collect();
-    let allowed_cells: Vec<[i32; 3]> = if owner_pair {
-        owner_cells.clone()
-    } else {
-        found.iter().map(|(_, cell)| *cell).collect()
-    };
-    let scan_cells: Vec<[i32; 3]> = if owner_pair { owner_cells.clone() } else { allowed_cells.clone() };
-    for block in &scan_cells {
-        for x in -4..=4 {
-            for y in -4..=4 {
-                for z in -4..=4 {
-                    let cell = [block[0] + x, block[1] + y, block[2] + z];
-                    if exempt.contains(&cell) || allowed_cells.contains(&cell) {
-                        continue;
-                    }
-                    match terrain::identifier(stream, collisions, cell) {
-                        None => {
-                            return Isolation::refused(
-                                Some(found[0].clone()),
-                                format!("unknown cell {cell:?}"),
-                            );
-                        }
-                        Some(id) if terrain::is_constructed(id) => {
-                            return Isolation::refused(
-                                Some(found[0].clone()),
-                                format!("second constructed {id} at {cell:?}"),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
+    for dy in 1..=12 {
+        let cell = [target[0], target[1] + dy, target[2]];
+        if let Some(verdict) = check(cell, true, &mut found) {
+            return verdict;
         }
     }
-    let Some(ground) = terrain::identifier(stream, collisions, target) else {
-        return Isolation::refused(Some(found[0].clone()), format!("unknown cell {target:?}"));
-    };
-    if !(terrain::natural_solid(ground) || matches!(ground, "minecraft:gravel" | "minecraft:sand")) {
-        return Isolation::refused(Some(found[0].clone()), format!("not natural {ground}"));
+    TrappedVerdict {
+        allowed: true,
+        ground,
+        nearest,
+        reason: None,
+        found,
     }
-    if scan_cells.iter().any(|block| {
-        target.iter().zip(block.iter()).all(|(a, b)| (a - b).abs() <= 1)
-    }) {
-        return Isolation::refused(Some(found[0].clone()), "neighbour of B".to_owned());
-    }
-    if scan_cells.iter().any(|block| {
-        target[0] == block[0] && target[2] == block[2] && target[1] < block[1]
-    }) {
-        return Isolation::refused(Some(found[0].clone()), "below B".to_owned());
-    }
-    Isolation::allowed(
-        if owner_pair { "owner_two_cobblestones" } else { "single" },
-        if owner_pair {
-            owner_cells
-                .iter()
-                .map(|cell| ("minecraft:cobblestone".to_owned(), *cell))
-                .collect()
-        } else {
-            found
-        },
-    )
-}
-
-/// Whether this natural cut may be made beside one isolated placed block.
-pub(in crate::play) fn isolated_cut_ok(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    target: [i32; 3],
-    exempt: &[[i32; 3]],
-) -> Option<IsolatedCut> {
-    let verdict = isolation_verdict(stream, collisions, target, exempt);
-    verdict.allowed.then(|| IsolatedCut {
-        rule: verdict.rule,
-        blocks: verdict.blocks,
-    })
 }
 
 /// The first reason a proposed cut is refused, in the order the checks run.
@@ -438,13 +382,17 @@ pub(super) fn cut_blocker(
         return Some(CutBlock::Fluid);
     }
     let plug_ok = own_plug_reopen(stream, collisions, target, own_plugs, dimension);
-    let isolated = allow_isolated.then(|| isolated_cut_ok(stream, collisions, target, exempt)).flatten();
-    if !plug_ok && isolated.is_none() {
+    let trapped = if allow_isolated {
+        Some(trapped_cut_verdict(stream, collisions, target, exempt, wide))
+    } else {
+        None
+    };
+    if !plug_ok && trapped.as_ref().is_none_or(|v| !v.allowed) {
         if let Some((id, cell)) = terrain::first_constructed(stream, collisions, target, exempt) {
             return Some(CutBlock::Structure(id, cell));
         }
     }
-    unrecognised_cell(stream, collisions, target, exempt, wide, plug_ok, &isolated.as_ref().map(|cut| cut.blocks.iter().map(|(_, cell)| *cell).collect::<Vec<_>>()).unwrap_or_default())
+    unrecognised_cell(stream, collisions, target, exempt, wide, plug_ok)
         .map(|(id, cell)| CutBlock::Unknown(id, cell))
 }
 
