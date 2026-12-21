@@ -152,6 +152,62 @@ struct Escape {
     climbed_at: Duration,
 }
 
+/// Whether the bot can walk off its stance onto ground that offers a real
+/// exit, rather than the sealed top of its own stairway. A lit ledge at the
+/// surface satisfies `standing`, but is still inside the pit when the exit
+/// cut was never cleared. Follow level or one-block-down reversible steps for
+/// a short distance and accept only a stance `destination::usable` confirms
+/// has its own walking exits; never step back down into the stairway.
+fn walks_to_open_ground(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    world: &sim::PaletteWorld<'_>,
+    feet: [f32; 3],
+) -> bool {
+    let Some(start) = crate::play::observer::navigation::standing(world, feet[0], feet[2], feet[1])
+        .filter(|s| (s[1] - feet[1]).abs() < 0.15)
+    else {
+        return false;
+    };
+    let floor = feet[1] - 1.05;
+    let mut visited = HashSet::new();
+    visited.insert(start.map(|v| v.floor() as i32));
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(point) = queue.pop_front() {
+        if visited.len() > 24 {
+            return false;
+        }
+        if (point[0] - feet[0]).hypot(point[2] - feet[2]) > 7. {
+            continue;
+        }
+        if destination::usable(stream, collisions, point) {
+            return true;
+        }
+        for (dx, dz) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+            let Some(next) = crate::play::observer::navigation::standing(
+                world,
+                point[0] + dx,
+                point[2] + dz,
+                point[1],
+            ) else {
+                continue;
+            };
+            if next[1] > point[1] + 0.01 || point[1] - next[1] > 1.05 || next[1] < floor {
+                continue;
+            }
+            if crate::play::observer::navigation::passage(world, point, next).is_none()
+                || crate::play::observer::navigation::passage(world, next, point).is_none()
+            {
+                continue;
+            }
+            if visited.insert(next.map(|v| v.floor() as i32)) {
+                queue.push_back(next);
+            }
+        }
+    }
+    false
+}
+
 impl Gear {
     /// Forget an escape in progress or requested: the bot is where it
     /// should be, and the next trip starts its own.
@@ -598,8 +654,11 @@ impl Gear {
         // A vertical staircase exit surfaces on a narrow ledge that often
         // fails the full `usable` check (two reversible walking exits), so
         // recovery kept escalating toward ever-higher peaks instead of
-        // finishing. Verified standing ground at surface elevation is
-        // enough to end a pit or roof climb.
+        // finishing. Standing at surface elevation alone is not enough to
+        // finish a pit climb: the sealed top of the bot's own stairway also
+        // satisfies it. Require a real connected walk to ground that does
+        // offer its own walking exits before ending the climb. Roof emergence
+        // keeps its own standing-ground rule.
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),
@@ -608,8 +667,11 @@ impl Gear {
         let standing_here =
             crate::play::observer::navigation::standing(&world, feet[0], feet[2], feet[1])
                 .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
-        let popped_to_surface =
-            !escape.fixed && !on_tree && (emerged_from_roof || climbed_out_of_pit) && standing_here;
+        let popped_to_surface = !escape.fixed
+            && !on_tree
+            && standing_here
+            && (emerged_from_roof
+                || (climbed_out_of_pit && walks_to_open_ground(stream, collisions, &world, feet)));
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
