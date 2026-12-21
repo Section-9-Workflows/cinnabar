@@ -968,6 +968,9 @@ impl Gear {
                 if self.camp.bed_search_defer_until.is_some() {
                     return false;
                 }
+                if self.health_fraction.is_some_and(|h| h < 0.5) {
+                    return false;
+                }
                 let sheep_near = stream.authority().remote_actors().any(|actor| {
                     super::health::prey(actor)
                         && matches!(&actor.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")
