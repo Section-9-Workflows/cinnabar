@@ -1710,15 +1710,15 @@ impl Gear {
         // heading, sprinting for the rim is the better cover.
         let base = feet.map(|v| v.floor() as i32);
         let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
+        // Stone broken by hand drops nothing, so soil is needed only when
+        // the pack has no plug to close the shaft with. A player already
+        // carrying dirt can dig in on hard ground as one on soft ground can.
+        let plug_in_pack = super::seal::carries_plug(player);
         let slow_bare_handed = no_pickaxe
+            && !plug_in_pack
             && ![(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
                 Self::heading_soft(stream, collisions, base, *x, *z)
             });
-        // Stone broken by hand drops nothing: a plugless bare-handed shaft
-        // in stone can never be sealed. Start one only if some heading can
-        // cut a block that drops dirt (and has a valid step). The pack may
-        // already hold a plug, in which case soil is not required.
-        let plug_in_pack = super::seal::carries_plug(player);
         let hand_plug_heading = if no_pickaxe && !plug_in_pack {
             let early_world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),

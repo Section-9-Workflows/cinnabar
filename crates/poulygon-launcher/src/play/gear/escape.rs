@@ -288,6 +288,11 @@ impl Gear {
                         | super::strategy::Objective::StockFood
                 ))
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
+            // A committed starter wood trip must keep driving while a
+            // remembered-only threat keeps the observer in escape mode:
+            // otherwise the tree goal is set but the observer route wins.
+            || (self.tree.is_some()
+                && matches!(self.objective, super::strategy::Objective::EquipWeapon))
             || (self.status == PIT_SWIM
                 && self.retreat_has_route.is_none_or(|has| !has))
             || ((self.excavation_safe || self.recovery.trapped_stalled)

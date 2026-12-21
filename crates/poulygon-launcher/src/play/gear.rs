@@ -2466,6 +2466,16 @@ impl Gear {
             {
                 return;
             }
+            // A remembered-only threat is not a reason to starve the starter
+            // weapon. With no hostile holding a clear line right now, let the
+            // wood trip own this quiet window; a currently exposed hostile
+            // still flees or digs in above.
+            if !self.exposed_threat(stream, collisions, feet)
+                && !(self.refuge_near(feet) && self.refuge_ready(stream, collisions))
+                && self.gather_starter(stream, collisions, player, feet, now)
+            {
+                return;
+            }
             self.pursue(
                 Objective::Escape,
                 "Threat avoidance takes priority over supplies",
