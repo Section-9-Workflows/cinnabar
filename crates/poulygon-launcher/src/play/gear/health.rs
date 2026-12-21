@@ -167,6 +167,22 @@ pub(super) fn open_ground(
     })
 }
 
+/// Ground a trip may stand on: natural earth underfoot and clear air at
+/// standing height, with no player build in the surrounding cells. Shared by
+/// the compass scan and the short exterior fallback so neither commits to a
+/// placed or structure cell.
+fn natural_standing(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+) -> bool {
+    let [x, y, z] = cell;
+    open_ground(stream, collisions, [x as f32, y as f32, z as f32])
+        && terrain::identifier(stream, collisions, [x, y - 1, z])
+            .is_some_and(terrain::natural_solid)
+        && terrain::identifier(stream, collisions, cell).is_some_and(|id| id == "minecraft:air")
+}
+
 /// Natural wild food blocks: returns `Some(use_right_click)` (true = right-click berries, false = mine melon).
 fn source(
     stream: &WorldStream,
@@ -200,14 +216,7 @@ fn food_relocation_goal(
     rejected: &[([i32; 3], Duration)],
 ) -> Option<[f32; 3]> {
     let far = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]) > 24.;
-    let standing = |x: i32, y: i32, z: i32| {
-        let p = [x as f32, y as f32, z as f32];
-        open_ground(stream, collisions, p)
-            && terrain::identifier(stream, collisions, [x, y - 1, z])
-                .is_some_and(terrain::natural_solid)
-            && terrain::identifier(stream, collisions, [x, y, z])
-                .is_some_and(|id| id == "minecraft:air")
-    };
+    let standing = |x: i32, y: i32, z: i32| natural_standing(stream, collisions, [x, y, z]);
     let standing_at = |x: i32, z: i32, center_y: i32| {
         (center_y - 4..=center_y + 4).rev().find_map(|y| {
             (!rejected.iter().any(|(cell, _)| *cell == [x, y, z]) && standing(x, y, z))
@@ -238,6 +247,38 @@ fn food_relocation_goal(
                 standing_at(base[0] + dx * distance, base[2] + dz * distance, base[1])
             {
                 return Some(goal);
+            }
+        }
+    }
+    None
+}
+
+/// Short exterior target for the bed search when the compass scan finds no
+/// qualifying hillside ground. Walks out along the refuge's exit axis to the
+/// farthest verified natural cell: past the search's eight-block arrival
+/// radius, so the committed leg actually carries the player outside its own
+/// door instead of being cleared as already reached.
+fn exterior_bed_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    site: &super::shelter::Shelter,
+    feet: [f32; 3],
+    rejected: &[([i32; 3], Duration)],
+) -> Option<[f32; 3]> {
+    for depth in (-13..=-2).rev() {
+        for across in [0, -1, 1] {
+            let mouth = site.cell(depth, 0, across);
+            for y in (mouth[1] - 4..=mouth[1] + 4).rev() {
+                let cell = [mouth[0], y, mouth[2]];
+                if rejected.iter().any(|(p, _)| *p == cell)
+                    || !natural_standing(stream, collisions, cell)
+                {
+                    continue;
+                }
+                let goal = [cell[0] as f32 + 0.5, y as f32, cell[2] as f32 + 0.5];
+                if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) >= 9. {
+                    return Some(goal);
+                }
             }
         }
     }
@@ -571,13 +612,14 @@ impl Gear {
             return false;
         }
         if self.camp.bed_search_goal.is_none() {
-            self.camp.bed_search_goal = food_relocation_goal(
-                stream,
-                collisions,
-                feet,
-                [None, None],
-                &self.rejected,
-            );
+            let mut goal =
+                food_relocation_goal(stream, collisions, feet, [None, None], &self.rejected);
+            if goal.is_none() {
+                if let Some(site) = self.shelter.as_ref() {
+                    goal = exterior_bed_goal(stream, collisions, site, feet, &self.rejected);
+                }
+            }
+            self.camp.bed_search_goal = goal;
             if let Some(goal) = self.camp.bed_search_goal {
                 self.camp.bed_search_leg = None;
                 self.events.push(serde_json::json!({
