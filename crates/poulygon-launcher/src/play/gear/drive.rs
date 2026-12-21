@@ -287,7 +287,7 @@ impl Gear {
             .ok()
             .flatten()
             .is_some_and(|hit| {
-                hit.block_pos == target
+                (hit.block_pos == target && (!placing || hit.face == self.use_face.unwrap_or(1)))
                     || (self.use_block.is_some_and(|(_, p)| !p)
                         && hit.block_pos == [target[0], target[1] + 1, target[2]]
                         && super::terrain::identifier(stream, collisions, hit.block_pos)

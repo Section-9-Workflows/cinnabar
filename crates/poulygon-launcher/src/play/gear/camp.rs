@@ -885,10 +885,7 @@ impl Gear {
             return;
         }
         // The click only goes out when the aim meets the support's top face.
-        if interior
-            && !Self::sees_top(stream, collisions, ground, feet).0
-            && self.restore_view(stream, collisions, player, p, feet, id)
-        {
+        if interior && self.restore_view(stream, collisions, player, p, feet, id) {
             return;
         }
         self.use_block = Some((ground, true));
