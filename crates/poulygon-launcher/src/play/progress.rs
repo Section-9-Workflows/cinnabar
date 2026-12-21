@@ -439,7 +439,7 @@ impl Progress {
                     let mut recent: Vec<u64> =
                         serde_json::from_value(self.data["recent_deaths"].clone())
                             .unwrap_or_default();
-                    recent.retain(|t| now.saturating_sub(*t) <= 600);
+                    recent.retain(|t| now.saturating_sub(*t) <= 1800);
                     recent.push(now);
                     if recent.len() >= 2 {
                         gear.jobs.loss_recovery_until = now + 600;

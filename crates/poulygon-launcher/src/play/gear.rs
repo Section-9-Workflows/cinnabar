@@ -71,6 +71,10 @@ pub struct Gear {
     sightings: prey::Sightings,
     food_target: Option<[i32; 3]>,
     food_search: Duration,
+    /// Fixed heading for a critically hungry, foodless player whose local
+    /// scans found no source: leave the built pocket for natural ground.
+    /// Held until reached so a fresh goal each tick cannot clear the route.
+    food_relocation: Option<[f32; 3]>,
     pub status: String,
     shelter: Option<shelter::Shelter>,
     shelter_search: Duration,
@@ -747,6 +751,30 @@ impl Gear {
             super::observer::hostile(a)
                 && a.position.iter().all(|v| v.is_finite())
                 && escape::actor_sees_cells(stream, collisions, a, &cells)
+        })
+    }
+
+    /// A hostile with an unobstructed line to the player right now. Unlike
+    /// the observer's `escaping` latch this never fires for a remembered mob
+    /// or a clear-window hold, so a committed critical-hunger food goal can
+    /// outlive a threat flip while real, exposed danger still owns the tick.
+    pub(in crate::play) fn exposed_threat(
+        &self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        stream.authority().remote_actors().any(|a| {
+            super::observer::hostile(a)
+                && a.position.iter().all(|v| v.is_finite())
+                && (a.position[1] - feet[1]).abs() < 16.
+                && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 20.
+                && super::observer::exposed(&world, feet, a)
         })
     }
 
@@ -1452,6 +1480,19 @@ impl Gear {
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
             return;
         }
+        // A critically hungry, foodless player must reach the forage attempt
+        // before the water and walk-out branches can return: the pond shore
+        // used to flip the objective every two seconds and starve food work.
+        // A hostile with a clear line still owns the tick, so real danger is
+        // unchanged; only remembered-only threat flips lose their veto.
+        let critical_food =
+            health::critically_hungry(player) && count(player, health::edible_food) == 0;
+        let immediate_threat = critical_food && self.exposed_threat(stream, collisions, feet);
+        if immediate_threat {
+            // Real danger replans the food trip; a remembered-only threat
+            // does not, so the committed destination survives the flip.
+            self.food_relocation = None;
+        }
         // While hidden in a dug shaft or burrow, brief water contacts in
         // the tunnel must not hijack the tick: the old swim branch flipped
         // the objective every two seconds, cleared the route each time,
@@ -1489,6 +1530,7 @@ impl Gear {
         if self.hide.is_none()
             && !in_death_nest
             && !self.wading_shallow
+            && !critical_food
             && (in_water || now < self.water_until)
         {
             close(player);
@@ -1544,12 +1586,13 @@ impl Gear {
             return;
         }
         let blocked = escaping || self.dark || in_water;
-        if self.walk_out(stream, collisions, player, feet, now, blocked) {
+        if !(critical_food && !immediate_threat)
+            && self.walk_out(stream, collisions, player, feet, now, blocked)
+        {
             return;
         }
-        if !escaping
-            && health::critically_hungry(player)
-            && count(player, health::edible_food) == 0
+        if critical_food
+            && !immediate_threat
             && self.forage(stream, collisions, player, feet, now, false)
         {
             return;

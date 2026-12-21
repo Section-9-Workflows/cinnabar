@@ -176,6 +176,60 @@ fn source(
     }
 }
 
+/// Natural, unbuilt dry ground beyond the local food scan, reusing the sites
+/// this player already learned. `open_ground` applies the same
+/// non-constructed neighbour test as harvesting, so a food trip never cuts
+/// into or forages beside another player's build.
+fn food_relocation_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    learned: [Option<[f32; 3]>; 2],
+) -> Option<[f32; 3]> {
+    let far = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]) > 24.;
+    let standing = |x: i32, y: i32, z: i32| {
+        let p = [x as f32, y as f32, z as f32];
+        open_ground(stream, collisions, p)
+            && terrain::identifier(stream, collisions, [x, y - 1, z])
+                .is_some_and(terrain::natural_solid)
+            && terrain::identifier(stream, collisions, [x, y, z])
+                .is_some_and(|id| id == "minecraft:air")
+    };
+    let standing_at = |x: i32, z: i32, center_y: i32| {
+        (center_y - 4..=center_y + 4).rev().find_map(|y| {
+            standing(x, y, z).then_some([x as f32 + 0.5, y as f32, z as f32 + 0.5])
+        })
+    };
+    for site in learned.into_iter().flatten() {
+        if far(site) {
+            let cell = site.map(|v| v.floor() as i32);
+            if let Some(goal) = standing_at(cell[0], cell[2], cell[1]) {
+                return Some(goal);
+            }
+        }
+    }
+    let base = feet.map(|v| v.floor() as i32);
+    for distance in [24, 32, 40, 48] {
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ] {
+            if let Some(goal) =
+                standing_at(base[0] + dx * distance, base[2] + dz * distance, base[1])
+            {
+                return Some(goal);
+            }
+        }
+    }
+    None
+}
+
 /// Hunger low enough that waiting for daybreak or a finished door is not viable.
 pub(crate) fn critically_hungry(player: &PlayerState) -> bool {
     player
@@ -466,6 +520,9 @@ impl Gear {
             .facts
             .hunger()
             .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
+        if !starving || carried_food > 0 {
+            self.food_relocation = None;
+        }
         let shelter_center = self.shelter.as_ref().map(|s| s.center());
         let armed = super::count(player, super::sword) > 0;
         // Finish pickaxe + door / shelter kit at the crafting table before wandering off
@@ -748,6 +805,40 @@ impl Gear {
         }
         if seek_food && self.visit_prey(stream, player, feet, now) {
             return true;
+        }
+        // No source in range: a starving, foodless player cannot wait in the
+        // built pocket for berries that never grow there. Commit one fixed
+        // trip to natural open ground, past the local scan, where food can
+        // exist; the next scan there decides what to harvest or hunt.
+        if starving && carried_food == 0 {
+            let goal = match self.food_relocation {
+                Some(goal) => Some(goal),
+                None => food_relocation_goal(
+                    stream,
+                    collisions,
+                    feet,
+                    [
+                        self.safe_exit
+                            .filter(|(d, _)| *d == stream.current_dimension())
+                            .map(|(_, p)| p),
+                        self.wood_site
+                            .filter(|(d, _)| *d == stream.current_dimension())
+                            .map(|(_, p)| p),
+                    ],
+                ),
+            };
+            if let Some(goal) = goal {
+                if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 8. {
+                    self.food_relocation = None;
+                } else {
+                    self.food_relocation = Some(goal);
+                    close(player);
+                    self.goal = Some(goal);
+                    self.pursue(objective, "Leave the built pocket to find natural food");
+                    self.note("Recovery: leaving built ground to find food");
+                    return true;
+                }
+            }
         }
         // No observed food source: continue useful work instead of stalling.
         false

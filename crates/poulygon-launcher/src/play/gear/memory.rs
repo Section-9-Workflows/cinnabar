@@ -112,11 +112,11 @@ impl Gear {
                 self.note("Leaving a gathering site near a recent death");
             }
         }
-        // Four or more recent deaths in one small area is a nest, not
-        // bad luck: mark its centre so the update loop relocates out
-        // of it instead of feeding it another respawn.
+        // Two recent deaths in one small area are already a nest, not
+        // bad luck: respawns land back inside the same swarm, so mark its
+        // centre on the second death and let the update loop relocate out.
         let mut nest: Option<[f32; 3]> = None;
-        let mut nest_deaths = 3_u32;
+        let mut nest_deaths = 1_u32;
         for (center, _) in danger {
             let mut deaths = 0_u32;
             let mut weighted = [0_f32; 3];

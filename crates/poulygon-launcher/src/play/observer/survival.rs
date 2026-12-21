@@ -104,7 +104,7 @@ fn ranged(actor: &client_world::ActorSnapshot) -> bool {
             | "minecraft:bogged" | "minecraft:pillager" | "minecraft:witch" | "minecraft:blaze"))
 }
 
-fn exposed(
+pub(crate) fn exposed(
     world: &sim::PaletteWorld<'_>,
     feet: [f32; 3],
     actor: &client_world::ActorSnapshot,

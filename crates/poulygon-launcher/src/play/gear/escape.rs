@@ -281,6 +281,12 @@ impl Gear {
             || self.stepping_into_cover()
             || self.status == SEALING
             || self.status == super::shelter::ENTERING
+            || (self.food_relocation.is_some()
+                && matches!(
+                    self.objective,
+                    super::strategy::Objective::RecoverHealth
+                        | super::strategy::Objective::StockFood
+                ))
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             || (self.status == PIT_SWIM
                 && self.retreat_has_route.is_none_or(|has| !has))
