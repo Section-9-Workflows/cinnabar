@@ -200,7 +200,9 @@ impl Gear {
                 &self.own_plugs,
                 dimension,
             );
-            let trapped = self.dig_out_active.then(|| {
+            let feet = [eye[0], eye[1] - 1.62, eye[2]];
+            let allow_trapped = self.dig_out_active || self.trapped_climb(stream, collisions, feet);
+            let trapped = allow_trapped.then(|| {
                 super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true)
             });
             let allowed = plug_allowed || trapped.as_ref().is_some_and(|v| v.allowed);
@@ -226,7 +228,7 @@ impl Gear {
             if let Some((id, cell)) = blocker {
                 if self.structure_veto_cell != Some(target) {
                     self.structure_veto_cell = Some(target);
-                    let verdict = if self.dig_out_active {
+                    let verdict = if allow_trapped {
                         Some(super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true))
                     } else {
                         None

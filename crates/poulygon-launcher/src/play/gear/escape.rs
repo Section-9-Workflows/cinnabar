@@ -237,6 +237,39 @@ impl Gear {
         self.recovery.active.is_some()
     }
 
+    /// Whether the active escape is a genuinely trapped pit or roofed
+    /// staircase whose bot still has no real walk to usable open ground.
+    /// Cut planning and the final swing guard call this same predicate, so a
+    /// cut the trapped verdict allows is never vetoed at the point of digging.
+    pub(in crate::play) fn trapped_climb(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let Some(escape) = self.recovery.active.as_ref() else {
+            return false;
+        };
+        if escape.fixed
+            || !(escape.origin[1] < 60.0
+                || (escape.origin_sky < 10 && escape.staircasing))
+        {
+            return false;
+        }
+        let sky = stream
+            .solved_light_at([feet[0], feet[1] + 1.0, feet[2]])
+            .map_or(15, |(_, s)| s);
+        if feet[1] < 60.0 || sky < 12 {
+            return true;
+        }
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        !walks_to_open_ground(stream, collisions, &world, feet)
+    }
+
     pub fn emergency_work(&self) -> bool {
         // Any escape digging counts, including the dig-in and stuck-pocket
         // breakout: the world gate otherwise skipped the whole drive
@@ -376,6 +409,7 @@ impl Gear {
         } else {
             None
         };
+        let trapped_climb = self.trapped_climb(stream, collisions, feet);
         let recovery = &mut self.recovery;
         if !travelling && recovery.active.is_none() {
             recovery.visited.clear();
@@ -687,13 +721,6 @@ impl Gear {
                 || climbed_out_of_pit
                 || (escape.origin[1] < 60.0 && !underground))
             && walks_to_open_ground(stream, collisions, &world, feet);
-        // A pit or roofed staircase still enclosed in its own pocket may cut
-        // natural ground even though the broad structure scan sees a placed
-        // block nearby. Let the trapped verdict, not that scan, decide there.
-        let trapped_climb = !escape.fixed
-            && !can_walk_out
-            && (escape.origin[1] < 60.0
-                || (escape.origin_sky < 10 && escape.staircasing));
         let standing_here =
             crate::play::observer::navigation::standing(&world, feet[0], feet[2], feet[1])
                 .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
