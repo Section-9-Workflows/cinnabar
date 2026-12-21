@@ -18,6 +18,9 @@ const STALL_GOAL_DISTANCE: f32 = 32.;
 const STALL_IMPROVEMENT: f32 = 4.;
 const STALL_TIME: Duration = Duration::from_secs(45);
 const MEMORY_CELLS: usize = 8192;
+/// Dig cells remembered after a structure-guard refusal. Enough to
+/// cover a long wood trip without forgetting the cell that stalled it.
+const REFUSED_DIGS: usize = 64;
 /// Search time per frame. The player stands still until the search
 /// ends, and a slow machine spends over a millisecond on one step, so
 /// this favors finishing the search over the frame rate while it runs.
@@ -350,6 +353,26 @@ fn solid_ground(id: Option<&str>) -> bool {
     })
 }
 
+/// Structure-guard verdict for `cell`, cached for the life of one search.
+/// The exemption is always empty for route cuts: an ordinary route never
+/// mines through a placed block, even one belonging to our own shelter.
+fn cached_threat(
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    cell: Cell,
+    cache: &mut Search,
+) -> bool {
+    if let Some(hit) = cache.threat_cache.get(&cell) {
+        cache.cache_hits += 1;
+        *hit
+    } else {
+        cache.cache_misses += 1;
+        let hit = super::super::gear::terrain::threatens_structure(stream, collisions, cell, &[]);
+        cache.threat_cache.insert(cell, hit);
+        hit
+    }
+}
+
 /// Port of the dig-move idea from mature Minecraft pathfinders (a priced
 /// move that removes blocking blocks), written against our own collision
 /// world: step into the neighbouring column at the same height, one up,
@@ -365,6 +388,7 @@ fn dig_candidate(
     dx: i32,
     dz: i32,
     cache: &mut Search,
+    refused: &VecDeque<Cell>,
 ) -> Option<([f32; 3], Vec<Cell>)> {
     use sim::CollisionWorld;
     let nx = point[0].floor() as i32 + dx;
@@ -465,21 +489,18 @@ fn dig_candidate(
         }
         // Nor may the planned cut undermine a build standing
         // above the column it opens.
-        let threat = if let Some(hit) = cache.threat_cache.get(&guard_cell) {
-            cache.cache_hits += 1;
-            *hit
-        } else {
-            cache.cache_misses += 1;
-            let hit = super::super::gear::terrain::threatens_structure(
-                stream,
-                collisions,
-                guard_cell,
-                &[],
-            );
-            cache.threat_cache.insert(guard_cell, hit);
-            hit
-        };
-        if threat {
+        if cached_threat(stream, collisions, guard_cell, cache) {
+            cache.dig_fail[1] += 1;
+            continue;
+        }
+        // The feet-cell check above is only one cell of the column: the
+        // guard refuses the block actually mined, which can sit higher.
+        // Skip a cut whose mined cell is guarded, or that a guard already
+        // refused on an earlier plan. Another direction stays open.
+        if breaks.iter().any(|b| {
+            refused.contains(b)
+                || (*b != guard_cell && cached_threat(stream, collisions, *b, cache))
+        }) {
             cache.dig_fail[1] += 1;
             continue;
         }
@@ -604,6 +625,11 @@ pub struct Navigator {
     pub route: VecDeque<[f32; 3]>,
     /// Mine-before-walking blocks, aligned step-for-step with `route`.
     pub route_breaks: VecDeque<Vec<Cell>>,
+    /// Structure-guard refusals keyed by dimension and cell. A later
+    /// route in that dimension must not mine the cell; the same
+    /// coordinates in another dimension are a different place. Neither
+    /// `clear_route` nor a dimension change forgets this set.
+    refused_digs: VecDeque<(i32, Cell)>,
     /// Terrain may be mined through when the caller has judged digging
     /// safe (no nearby threat, no refuge emergency in progress).
     pub allow_dig: bool,
@@ -669,6 +695,44 @@ impl Navigator {
         self.destination = None;
         self.retry_at = Duration::ZERO;
         self.no_route = false;
+    }
+    /// Drop the live search after a dimension change. Remembered routes
+    /// and refused digs stay, each refusal tied to its own dimension.
+    pub fn reset_keeping_memory(&mut self) {
+        let routes = std::mem::take(&mut self.routes_memory);
+        let refused_digs = std::mem::take(&mut self.refused_digs);
+        *self = Self::default();
+        self.routes_memory = routes;
+        self.refused_digs = refused_digs;
+    }
+    /// Whether the structure guard refused `cell` in `dimension`.
+    pub fn dig_refused(&self, dimension: i32, cell: Cell) -> bool {
+        self.refused_digs
+            .iter()
+            .any(|(recorded, recorded_cell)| *recorded == dimension && *recorded_cell == cell)
+    }
+    /// Remember a dig the structure guard refused in `dimension`. If the
+    /// current route would mine that cell, drop it so the next plan walks
+    /// around the refusal instead of retrying it. A refusal in one
+    /// dimension does not apply to the same coordinates in another.
+    pub fn refuse_dig(&mut self, dimension: i32, cell: Cell) {
+        if !self.dig_refused(dimension, cell) {
+            if self.refused_digs.len() >= REFUSED_DIGS {
+                self.refused_digs.pop_front();
+            }
+            self.refused_digs.push_back((dimension, cell));
+        }
+        if self
+            .route_breaks
+            .iter()
+            .any(|breaks| breaks.contains(&cell))
+        {
+            tracing::info!(
+                ?cell,
+                "Route skipped a structure-guard refusal and will choose another path"
+            );
+            self.clear_route();
+        }
     }
     /// Walk steps that were already checked one by one, without planning.
     pub fn follow(&mut self, steps: Vec<[f32; 3]>, goal: [f32; 3]) {
@@ -1016,6 +1080,13 @@ impl Navigator {
             self.search = Some(search);
         }
         let drop_limit = self.drop_limit();
+        let dimension = stream.current_dimension();
+        let refused_digs: VecDeque<Cell> = self
+            .refused_digs
+            .iter()
+            .filter(|(recorded, _)| *recorded == dimension)
+            .map(|(_, cell)| *cell)
+            .collect();
         let search = self.search.as_mut().unwrap();
         let goal_in_daylight = search.goal.is_none_or(|g| {
             stream
@@ -1166,6 +1237,7 @@ impl Navigator {
                         dx,
                         dz,
                         search,
+                        &refused_digs,
                     )
                     .filter(|(_, breaks)| {
                         !breaks

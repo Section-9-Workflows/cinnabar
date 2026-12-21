@@ -53,6 +53,10 @@ pub struct Observer {
     pub(super) retreat_goal: Option<[f32; 3]>,
     next_target: Duration,
     dimension: Option<i32>,
+    /// Last veto cell handed to route selection, with the dimension it
+    /// was recorded in. A later tick in another dimension must not copy
+    /// that refusal across to the same coordinates.
+    noted_veto: Option<(i32, [i32; 3])>,
     jumping: bool,
     jump_until: Duration,
     jump_again: Duration,
@@ -113,6 +117,7 @@ impl Observer {
             retreat_goal: None,
             next_target: Duration::ZERO,
             dimension: None,
+            noted_veto: None,
             jumping: false,
             jump_until: Duration::ZERO,
             jump_again: Duration::ZERO,
@@ -184,6 +189,26 @@ impl Observer {
             self.navigation.own_refuge = cells;
             self.navigation.clear_route();
             self.waypoint = None;
+        }
+    }
+
+    /// The structure guard refused `cell` in `dimension` on an earlier
+    /// tick. Remember it and drop any route that would mine it, so the
+    /// next plan walks around the refusal instead of retrying it. The
+    /// guard itself is unchanged, and the same coordinates in another
+    /// dimension stay open. Callers report the same cell on later
+    /// ticks; record it once, in the dimension where it was refused.
+    pub fn note_refused_dig(&mut self, dimension: i32, cell: Option<[i32; 3]>) {
+        let Some(cell) = cell else {
+            return;
+        };
+        if self.noted_veto.is_some_and(|(_, noted)| noted == cell) {
+            return;
+        }
+        self.noted_veto = Some((dimension, cell));
+        self.navigation.refuse_dig(dimension, cell);
+        if self.dig_target == Some(cell) {
+            self.dig_target = None;
         }
     }
 
@@ -267,9 +292,7 @@ impl Observer {
             self.dimension = Some(stream.current_dimension());
             self.target = None;
             self.crossing = None;
-            let routes = std::mem::take(&mut self.navigation.routes_memory);
-            self.navigation = Default::default();
-            self.navigation.routes_memory = routes;
+            self.navigation.reset_keeping_memory();
             self.survival = Default::default();
         }
         self.in_melee = false;
@@ -601,7 +624,10 @@ impl Observer {
                         collisions,
                         cell,
                         &[],
-                    );
+                    )
+                    && !self
+                        .navigation
+                        .dig_refused(stream.current_dimension(), cell);
                 if diggable {
                     self.dig_request = Some(cell);
                     self.status =
@@ -875,6 +901,33 @@ impl Observer {
                             })
                             .collect()
                     });
+            // A cell the structure guard refused, or one it would refuse,
+            // is not a dig step. Remember it, drop the route and let the
+            // next plan walk around it rather than holding the player
+            // still while every swing is refused.
+            let dimension = stream.current_dimension();
+            if let Some(cell) = remaining.iter().copied().find(|cell| {
+                self.navigation.dig_refused(dimension, *cell)
+                    || super::gear::terrain::threatens_structure(
+                        stream,
+                        collisions,
+                        *cell,
+                        &[],
+                    )
+            }) {
+                self.navigation.refuse_dig(dimension, cell);
+                self.noted_veto = Some((dimension, cell));
+                self.dig_target = None;
+                self.waypoint = None;
+                self.status = if self.recovering {
+                    "Recovery: protected cell refused; choosing another route | O manual".into()
+                } else if escape.is_some() {
+                    "Survival: protected cell refused; choosing another route | O manual".into()
+                } else {
+                    "Explorer: protected cell refused; choosing another route | O manual".into()
+                };
+                return;
+            }
             if let Some(target) = remaining.first() {
                 // A block the miner cannot actually hit (occluded,
                 // out of reach, wrong angle) must not hold the route
@@ -887,10 +940,26 @@ impl Observer {
                 }
                 if elapsed.saturating_sub(self.dig_since) > Duration::from_secs(20) {
                     self.dig_target = None;
-                    self.navigation.blocked(elapsed);
+                    // A cut the guard would refuse is a refusal, not a
+                    // slow block: remember the cell so replanning picks
+                    // another path instead of returning to the same cut.
+                    if super::gear::terrain::threatens_structure(
+                        stream,
+                        collisions,
+                        *target,
+                        &[],
+                    ) {
+                        self.navigation.refuse_dig(dimension, *target);
+                        self.noted_veto = Some((dimension, *target));
+                        self.status =
+                            "Explorer: protected dig step refused; choosing another route | O manual"
+                                .into();
+                    } else {
+                        self.navigation.blocked(elapsed);
+                        self.status =
+                            "Explorer: dig step timed out; replanning around it | O manual".into();
+                    }
                     self.waypoint = None;
-                    self.status =
-                        "Explorer: dig step timed out; replanning around it | O manual".into();
                     return;
                 }
                 self.dig_request = Some(*target);
