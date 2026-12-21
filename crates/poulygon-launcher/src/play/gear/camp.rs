@@ -975,7 +975,7 @@ impl Gear {
                         && super::health::open_ground(stream, collisions, actor.position)
                 });
                 if !sheep_near {
-                    return false;
+                    return self.bed_search_leg(stream, collisions, player, feet, now);
                 }
             }
             // A bed takes two horizontal cells; place only where a clear

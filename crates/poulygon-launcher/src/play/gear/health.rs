@@ -528,7 +528,7 @@ impl Gear {
     /// may be. Short committed legs keep the goal inside the navigator's
     /// search radius; exhaustion defers bed work so chest and hearth work
     /// proceeds instead of parking the player in the field.
-    fn bed_search_leg(
+    pub(super) fn bed_search_leg(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
