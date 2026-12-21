@@ -210,6 +210,10 @@ pub struct Gear {
     dig_out_no_safe_step: bool,
     dig_out_timed_out_cells: Vec<[i32; 3]>,
     dig_out_found_logged: bool,
+    dig_out_relocation_given_up: bool,
+    dig_out_relocation_cell: Option<[i32; 3]>,
+    dig_out_blocked_mobs: Vec<u64>,
+    dig_out_relocated_none_sent: bool,
     /// Whether the daylight surface-hold bound released the current hide.
     hide_surface_bound_expired: bool,
     /// Active covered tunnel away from a mob at the exit, and whether one was
@@ -547,6 +551,27 @@ impl Gear {
         blockers.sort_unstable();
         blockers.dedup();
         let current = feet.map(|v| v.floor() as i32);
+        let nearby_mobs: Vec<u64> = stream
+            .authority()
+            .remote_actors()
+            .filter(|a| {
+                crate::play::observer::hostile(a)
+                    && !a.life().dead
+                    && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 16.
+            })
+            .map(|a| a.runtime_id)
+            .collect();
+        if self.dig_out_relocation_given_up {
+            if self.dig_out_relocation_cell != Some(current)
+                || self.dig_out_blocked_mobs != nearby_mobs
+            {
+                self.dig_out_relocation_given_up = false;
+                self.dig_out_relocation_cell = None;
+                self.dig_out_blocked_mobs.clear();
+            } else {
+                return false;
+            }
+        }
         let exit = self
             .safe_exit
             .filter(|(d, _)| *d == stream.current_dimension())
@@ -566,7 +591,14 @@ impl Gear {
         queue.push_back(current);
         reachable.insert(current);
         while let Some(cell) = queue.pop_front() {
-            for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]] {
+            for d in [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ] {
                 let next = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
                 if !open.contains(&next)
                     || !reachable.insert(next)
@@ -616,10 +648,16 @@ impl Gear {
             }
         }
         let Some((to, _)) = best else {
-            self.events.push(serde_json::json!({
-                "kind": "dig_out_relocated_none", "position": feet,
-                "reason": "no reachable own tunnel cell clear of the blocking blocks and mob",
-            }));
+            self.dig_out_relocation_given_up = true;
+            self.dig_out_relocation_cell = Some(current);
+            self.dig_out_blocked_mobs = nearby_mobs;
+            if !self.dig_out_relocated_none_sent {
+                self.dig_out_relocated_none_sent = true;
+                self.events.push(serde_json::json!({
+                    "kind": "dig_out_relocated_none", "position": feet,
+                    "reason": "no reachable own tunnel cell clear of the blocking blocks and mob",
+                }));
+            }
             return false;
         };
         self.dig_out_relocated_to = Some(to);
@@ -744,6 +782,10 @@ impl Gear {
         self.dig_out_no_safe_step = false;
         self.dig_out_timed_out_cells.clear();
         self.dig_out_found_logged = false;
+        self.dig_out_relocation_given_up = false;
+        self.dig_out_relocation_cell = None;
+        self.dig_out_blocked_mobs.clear();
+        self.dig_out_relocated_none_sent = false;
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1566,6 +1608,10 @@ impl Gear {
                     self.dig_out_no_safe_step = false;
                     self.dig_out_timed_out_cells.clear();
                     self.dig_out_found_logged = false;
+                    self.dig_out_relocation_given_up = false;
+                    self.dig_out_relocation_cell = None;
+                    self.dig_out_blocked_mobs.clear();
+                    self.dig_out_relocated_none_sent = false;
                     self.dig_out_refused_sent.set(false);
                     self.events.push(serde_json::json!({
                         "kind": "dig_out_started", "position": feet,
