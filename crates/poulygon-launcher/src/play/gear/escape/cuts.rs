@@ -203,16 +203,15 @@ pub(in crate::play) fn own_plug_reopen(
     )
 }
 
-/// The single constructed block in the structure window that is isolated from
-/// every other constructed block and unknown cell in its 9x9x9 neighbourhood.
-/// Own structure cells and own plugs never count.
-pub(in crate::play) fn isolated_constructed(
+/// The nearest constructed block in the same window as first_constructed.
+/// Logging only: this scan never refuses a cut.
+pub(in crate::play) fn nearest_constructed_in_window(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     target: [i32; 3],
     exempt: &[[i32; 3]],
-) -> Option<(String, [i32; 3])> {
-    let mut found: Vec<(String, [i32; 3])> = Vec::new();
+) -> Option<(String, [i32; 3], f32)> {
+    let mut nearest: Option<(String, [i32; 3], f32)> = None;
     for dy in -6..=12 {
         let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
         for x in -radius..=radius {
@@ -223,33 +222,18 @@ pub(in crate::play) fn isolated_constructed(
                 }
                 if let Some(id) = terrain::identifier(stream, collisions, cell) {
                     if terrain::is_constructed(id) {
-                        found.push((id.to_owned(), cell));
+                        let distance = (cell[0] as f32 - target[0] as f32)
+                            .hypot(cell[1] as f32 - target[1] as f32)
+                            .hypot(cell[2] as f32 - target[2] as f32);
+                        if nearest.as_ref().is_none_or(|(_, _, d)| distance < *d) {
+                            nearest = Some((id.to_owned(), cell, distance));
+                        }
                     }
                 }
             }
         }
     }
-    let (id, block) = found.pop()?;
-    if !found.is_empty() {
-        return None;
-    }
-    for x in -4..=4 {
-        for y in -4..=4 {
-            for z in -4..=4 {
-                let cell = [block[0] + x, block[1] + y, block[2] + z];
-                if exempt.contains(&cell) || cell == block {
-                    continue;
-                }
-                let Some(other) = terrain::identifier(stream, collisions, cell) else {
-                    return None;
-                };
-                if terrain::is_constructed(other) {
-                    return None;
-                }
-            }
-        }
-    }
-    Some((id, block))
+    nearest
 }
 
 /// The verdict for a cut a trapped player wants to make through natural
@@ -353,6 +337,7 @@ pub(in crate::play) fn trapped_cut_verdict(
             return verdict;
         }
     }
+    let nearest = nearest_constructed_in_window(stream, collisions, target, exempt);
     TrappedVerdict {
         allowed: true,
         ground,
@@ -373,7 +358,7 @@ pub(super) fn cut_blocker(
     wide: bool,
     own_plugs: &[(i32, [i32; 3])],
     dimension: i32,
-    allow_isolated: bool,
+    allow_trapped: bool,
 ) -> Option<CutBlock> {
     if shell.binary_search(&target).is_ok() {
         return Some(CutBlock::Shell);
@@ -382,7 +367,7 @@ pub(super) fn cut_blocker(
         return Some(CutBlock::Fluid);
     }
     let plug_ok = own_plug_reopen(stream, collisions, target, own_plugs, dimension);
-    let trapped = if allow_isolated {
+    let trapped = if allow_trapped {
         Some(trapped_cut_verdict(stream, collisions, target, exempt, wide))
     } else {
         None

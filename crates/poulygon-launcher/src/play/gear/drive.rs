@@ -200,23 +200,24 @@ impl Gear {
                 &self.own_plugs,
                 dimension,
             );
-            let isolated = self.dig_out_active.then(|| {
+            let trapped = self.dig_out_active.then(|| {
                 super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true)
             });
-            let allowed = plug_allowed || isolated.as_ref().is_some_and(|v| v.allowed);
-            if let Some(cut) = isolated.as_ref().filter(|v| v.allowed) {
-                if self.isolated_cut_event_cell != Some(target) {
-                    self.isolated_cut_event_cell = Some(target);
-                    let mut event = serde_json::json!({
+            let allowed = plug_allowed || trapped.as_ref().is_some_and(|v| v.allowed);
+            if let Some(cut) = trapped
+                .as_ref()
+                .filter(|v| v.allowed && v.nearest.is_some())
+            {
+                if self.trapped_cut_event_cell != Some(target) {
+                    self.trapped_cut_event_cell = Some(target);
+                    let (id, cell, distance) = cut.nearest.as_ref().expect("nearest placed block");
+                    self.events.push(serde_json::json!({
                         "kind": "trapped_dig_cut", "position": target,
                         "block_id": cut.ground,
-                    });
-                    if let Some((id, cell, distance)) = &cut.nearest {
-                        event["nearest_placed"] = serde_json::json!({
+                        "nearest_placed": {
                             "identifier": id, "cell": cell, "distance": distance,
-                        });
-                    }
-                    self.events.push(event);
+                        },
+                    }));
                 }
             }
             let blocker = (!allowed).then(|| {

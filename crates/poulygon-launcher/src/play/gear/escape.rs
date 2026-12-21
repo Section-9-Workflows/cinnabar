@@ -990,7 +990,7 @@ impl Gear {
                         let label = if verdict_reason.is_some() {
                             format!("{}: {}", reason.label(), verdict_reason.as_deref().unwrap_or(""))
                         } else if verdict.as_ref().is_some_and(|v| v.allowed) {
-                            format!("isolated ok but {}", reason.label())
+                            format!("trapped ok but {}", reason.label())
                         } else {
                             reason.label()
                         };
@@ -1200,7 +1200,7 @@ impl Gear {
                 if let Some(detail) = verdict_reason {
                     format!("{}: {}", reason.label(), detail)
                 } else if verdict.as_ref().is_some_and(|v| v.allowed) {
-                    format!("isolated ok but {}", reason.label())
+                    format!("trapped ok but {}", reason.label())
                 } else {
                     reason.label()
                 }

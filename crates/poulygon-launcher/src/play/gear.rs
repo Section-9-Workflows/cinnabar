@@ -204,7 +204,7 @@ pub struct Gear {
     surface_hold_mob_position: Option<[f32; 3]>,
     surface_hold_mob_id: Option<u64>,
     daylight_budget_expired: std::cell::Cell<bool>,
-    isolated_cut_event_cell: Option<[i32; 3]>,
+    trapped_cut_event_cell: Option<[i32; 3]>,
     dig_out_relocated_to: Option<[i32; 3]>,
     dig_out_relocated_at: Option<Duration>,
     dig_out_no_safe_step: bool,
@@ -775,7 +775,7 @@ impl Gear {
         }));
         self.dig_out_started_at = None;
         self.dig_out_no_dest_since = None;
-        self.isolated_cut_event_cell = None;
+        self.trapped_cut_event_cell = None;
         self.dig_out_relocated_to = None;
         self.dig_out_relocated_at = None;
         self.dig_out_no_safe_step = false;
@@ -1601,7 +1601,7 @@ impl Gear {
                     self.dig_out_started_at = Some(now);
                     self.dig_out_no_dest_since = None;
                     self.dig_out_refusals.borrow_mut().clear();
-                    self.isolated_cut_event_cell = None;
+                    self.trapped_cut_event_cell = None;
                     self.dig_out_relocated_to = None;
                     self.dig_out_relocated_at = None;
                     self.dig_out_no_safe_step = false;
