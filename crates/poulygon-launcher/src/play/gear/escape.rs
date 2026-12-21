@@ -687,6 +687,13 @@ impl Gear {
                 || climbed_out_of_pit
                 || (escape.origin[1] < 60.0 && !underground))
             && walks_to_open_ground(stream, collisions, &world, feet);
+        // A pit or roofed staircase still enclosed in its own pocket may cut
+        // natural ground even though the broad structure scan sees a placed
+        // block nearby. Let the trapped verdict, not that scan, decide there.
+        let trapped_climb = !escape.fixed
+            && !can_walk_out
+            && (escape.origin[1] < 60.0
+                || (escape.origin_sky < 10 && escape.staircasing));
         let standing_here =
             crate::play::observer::navigation::standing(&world, feet[0], feet[2], feet[1])
                 .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
@@ -1046,10 +1053,11 @@ impl Gear {
                         blocked = Some("mob sees this cut".to_owned());
                         break;
                     }
+                    let allow_trapped = self.dig_out_active || trapped_climb;
                     if let Some(reason) = cut_blocker(
-                        stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), self.dig_out_active,
+                        stream, collisions, &world, p, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), allow_trapped,
                     ) {
-                        let verdict = if self.dig_out_active {
+                        let verdict = if allow_trapped {
                             Some(trapped_cut_verdict(stream, collisions, p, &own_cells, true))
                         } else {
                             None
@@ -1268,11 +1276,12 @@ impl Gear {
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
+            let allow_trapped = self.dig_out_active || trapped_climb;
             let blocker = cut_blocker(
-                stream, collisions, &world, target, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), self.dig_out_active,
+                stream, collisions, &world, target, &shell, &own_cells, true, &self.own_plugs, stream.current_dimension(), allow_trapped,
             )
             .map(|reason| {
-                let verdict = if self.dig_out_active {
+                let verdict = if allow_trapped {
                     Some(trapped_cut_verdict(stream, collisions, target, &own_cells, true))
                 } else {
                     None
