@@ -128,11 +128,23 @@ impl Recovery {
     /// Drop the current escape even if it looks active, and ask for another.
     fn abandon(&mut self, now: Duration) {
         let destination = self.active.take().filter(|e| !e.fixed);
-        if let Some(goal) = destination.and_then(|e| e.destination) {
+        if let Some(goal) = destination.as_ref().and_then(|e| e.destination) {
             self.rejected_destinations
                 .push((goal, now + Duration::from_secs(600)));
         }
         self.reconsider(now);
+        // A slow natural staircase shows no inventory or block gain for
+        // minutes, so the stall checker drops it. Keep the climb's origin and
+        // heading: resetting the origin to the sealed ledge loses the
+        // below-surface guards and starts the same climb over every time.
+        // Only the plan and the in-flight step are discarded.
+        if let Some(mut escape) = destination.filter(|e| e.staircasing || e.origin[1] < 60.0) {
+            escape.destination = None;
+            escape.progress_at = now;
+            escape.climbed_at = now;
+            self.requested = false;
+            self.active = Some(escape);
+        }
     }
 }
 
