@@ -1,5 +1,5 @@
 //! Food and recovery priorities use authoritative health, hunger and inventory.
-use super::{Gear, close, equip, items, select_tool, terrain};
+use super::{Gear, RELOCATION_LEG, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -171,7 +171,7 @@ pub(super) fn open_ground(
 /// standing height, with no player build in the surrounding cells. Shared by
 /// the compass scan and the short exterior fallback so neither commits to a
 /// placed or structure cell.
-fn natural_standing(
+pub(super) fn natural_standing(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     cell: [i32; 3],
@@ -1024,7 +1024,7 @@ impl Gear {
                         let to_leg = (feet[0] - leg[0]).hypot(feet[2] - leg[2]);
                         let to_target = (feet[0] - target[0]).hypot(feet[2] - target[2]);
                         let leg_to_target = (leg[0] - target[0]).hypot(leg[2] - target[2]);
-                        to_leg > 6. && leg_to_target + 8. >= to_target
+                        to_leg > 6. && leg_to_target + 8. <= to_target
                     });
                     let leg = match held {
                         Some(leg) => leg,
@@ -1032,7 +1032,7 @@ impl Gear {
                             let dx = target[0] - feet[0];
                             let dz = target[2] - feet[2];
                             let distance = dx.hypot(dz).max(0.1);
-                            let step = (24.0_f32).min(distance) / distance;
+                            let step = RELOCATION_LEG.min(distance) / distance;
                             let next = [feet[0] + dx * step, target[1], feet[2] + dz * step];
                             self.food_relocation_leg = Some(next);
                             next

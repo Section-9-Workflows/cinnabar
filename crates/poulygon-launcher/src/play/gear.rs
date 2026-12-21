@@ -24,6 +24,10 @@ use std::time::Duration;
 
 pub(super) const INTERACTION_DISTANCE: f32 = 3.4;
 
+/// One relocation hop, inside the walking navigator's local search radius.
+/// A longer commitment plans forever and never advances out of a pocket.
+const RELOCATION_LEG: f32 = 14.;
+
 pub(super) const PIT_SWIM: &str = "Swimming out of a pit";
 
 /// How long a bed click waits for the server's sleeping flag before refusing.
@@ -1280,10 +1284,42 @@ impl Gear {
         self.death_nest_reached = false;
     }
 
+    /// Snap a nest waypoint onto natural standing ground. The radial points
+    /// used to copy the player's y and could commit to a cell in the pond.
+    fn nest_standing_cell(
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        point: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let base = point.map(|v| v.floor() as i32);
+        for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (x, z) = (base[0] + dx, base[2] + dz);
+            for y in (base[1] - 4..=base[1] + 4).rev() {
+                let cell = [x, y, z];
+                if health::natural_standing(stream, collisions, cell) {
+                    return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                }
+            }
+        }
+        None
+    }
+
     /// Final relocation goal for a marked nest: safer ground,
     /// left radially first, travelled in fixed reachable legs.
-    fn nest_goal(&mut self, nest: [f32; 3], feet: [f32; 3], nest_distance: f32) -> [f32; 3] {
+    fn nest_goal(
+        &mut self,
+        terrain: Option<(&WorldStream, &gameplay::movement::PhysicsCollisionRegistries)>,
+        nest: [f32; 3],
+        feet: [f32; 3],
+        nest_distance: f32,
+    ) -> [f32; 3] {
         let clear_of_nest = |p: [f32; 3]| (p[0] - nest[0]).hypot(p[2] - nest[2]) > 40.;
+        let snap = |point: [f32; 3]| match terrain {
+            Some((stream, collisions)) => {
+                Self::nest_standing_cell(stream, collisions, point).unwrap_or(point)
+            }
+            None => point,
+        };
         let goal = self
             .shelter
             .as_ref()
@@ -1315,11 +1351,12 @@ impl Gear {
                 } else {
                     [-0.7, 0.7]
                 };
-                [
+                let heading = [
                     nest[0] + direction[0] * 80.,
                     feet[1],
                     nest[2] + direction[1] * 80.,
-                ]
+                ];
+                snap(heading)
             });
         // Leave radially first: from inside the nest, the
         // direct line to the shelter crosses the whole death
@@ -1330,11 +1367,12 @@ impl Gear {
             let away = [feet[0] - nest[0], feet[2] - nest[2]];
             let toward = [goal[0] - nest[0], goal[2] - nest[2]];
             let direction = nest_exit(away, toward);
-            [
+            let heading = [
                 nest[0] + direction[0] * 42.,
                 goal[1],
                 nest[2] + direction[1] * 42.,
-            ]
+            ];
+            snap(heading)
         } else {
             goal
         };
@@ -1346,23 +1384,31 @@ impl Gear {
         // Hold it while it still leads outward: the outward heading flips
         // when the player crosses the centre, and turning back there ran
         // it through the same mobs again.
-        let leg = self.death_nest_goal.filter(|waypoint| {
-            let outward = (waypoint[0] - nest[0]).hypot(waypoint[2] - nest[2]) > nest_distance;
-            (feet[0] - waypoint[0]).hypot(feet[2] - waypoint[2]) > 6.
-                && (outward
-                    || (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
-                        < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.)
-        });
+        let leg = self
+            .death_nest_goal
+            .filter(|waypoint| {
+                let outward =
+                    (waypoint[0] - nest[0]).hypot(waypoint[2] - nest[2]) > nest_distance;
+                (feet[0] - waypoint[0]).hypot(feet[2] - waypoint[2]) > 6.
+                    && (outward
+                        || (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
+                            < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.)
+            })
+            .map(|waypoint| snap(waypoint));
         let goal = match leg {
-            Some(waypoint) => waypoint,
-            None if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 24. => {
+            Some(waypoint) => {
+                self.death_nest_goal = Some(waypoint);
+                waypoint
+            }
+            None if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > RELOCATION_LEG => {
                 let toward = [goal[0] - feet[0], goal[2] - feet[2]];
                 let length = toward[0].hypot(toward[1]).max(0.1);
-                let waypoint = [
-                    feet[0] + toward[0] / length * 24.,
+                let heading = [
+                    feet[0] + toward[0] / length * RELOCATION_LEG,
                     goal[1],
-                    feet[2] + toward[1] / length * 24.,
+                    feet[2] + toward[1] / length * RELOCATION_LEG,
                 ];
+                let waypoint = snap(heading);
                 self.death_nest_goal = Some(waypoint);
                 waypoint
             }
@@ -1442,7 +1488,7 @@ impl Gear {
         if let Some(nest) = self.death_nest.filter(|_| !self.bare_night) {
             let nest_distance = (feet[0] - nest[0]).hypot(feet[2] - nest[2]);
             if !self.death_nest_reached && nest_distance <= 64. {
-                let goal = self.nest_goal(nest, feet, nest_distance);
+                let goal = self.nest_goal(None, nest, feet, nest_distance);
                 out.push(serde_json::json!({
                     "id": "relocate",
                     "reason": "Leave the death nest for safer ground",
@@ -2055,16 +2101,18 @@ impl Gear {
             let relocation_stalled = self
                 .still
                 .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(20));
-            if relocation_stalled || escaping {
-                // Blocked, or a mob is choosing the way: start the next leg
-                // from wherever that ends.
+            // Only a hostile actually in sight (or a genuinely stalled walk)
+            // starts the next leg from wherever that ends. The observer's
+            // `escaping` latch also fires for remembered mobs, and a flip on
+            // every tick wiped the leg before the walker could commit.
+            let sighted_hostile = self.sighted_surface_threat(stream, collisions, feet);
+            if relocation_stalled || sighted_hostile {
                 self.death_nest_goal = None;
             }
             // Arming inside a marked nest fed the same ranged watcher another
             // unarmed life: daylight burning does not stop a skeleton that
             // can shoot across the open crater. Relocate or dig in first.
             let inside_marked_nest = nest_distance <= 48.;
-            let sighted_hostile = self.sighted_surface_threat(stream, collisions, feet);
             let enough = if count(player, sword) == 0 { 0.35 } else { 0.8 };
             let arm_first = self.undead_burn
                 && !prefer_refuge
@@ -2082,7 +2130,7 @@ impl Gear {
                 && self.hide.is_none()
                 && self.health_fraction.is_none_or(|h| h > 0.25)
             {
-                let goal = self.nest_goal(nest, feet, nest_distance);
+                let goal = self.nest_goal(Some((stream, collisions)), nest, feet, nest_distance);
                 if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 10. {
                     // A mob within reach may bend the way out, but not turn
                     // it back: in a swarmed spawn some mob is always near,

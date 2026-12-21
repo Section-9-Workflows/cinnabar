@@ -180,7 +180,20 @@ impl Gear {
         self.hunt_target = None;
         self.wood_site = None;
         self.next_search = now;
-        self.clear_food_relocation();
+        // Wall time without an inventory change is not the same as no
+        // progress: a food leg that still shortens the trip is being walked,
+        // so keep it instead of reselecting a new one from the paced feet.
+        let food_leg_advances = self
+            .food_relocation
+            .zip(self.food_relocation_leg)
+            .is_some_and(|(target, leg)| {
+                let to_target = (feet[0] - target[0]).hypot(feet[2] - target[2]);
+                let leg_to_target = (leg[0] - target[0]).hypot(leg[2] - target[2]);
+                leg_to_target + 4. < to_target
+            });
+        if !food_leg_advances {
+            self.clear_food_relocation();
+        }
         self.recovery.abandon(now);
         if self.in_closed_refuge {
             self.cancel_recovery(now);
