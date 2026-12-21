@@ -202,7 +202,7 @@ impl Gear {
             );
             let isolated = self.dig_out_active.then(|| {
                 super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true)
-            }).flatten();
+            });
             let allowed = plug_allowed || isolated.as_ref().is_some_and(|v| v.allowed);
             if let Some(cut) = isolated.as_ref().filter(|v| v.allowed) {
                 if self.isolated_cut_event_cell != Some(target) {
