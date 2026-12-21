@@ -109,6 +109,11 @@ pub struct Gear {
     /// Current short leg toward `food_relocation`, so the goal stays inside
     /// the navigator's search radius instead of an unreachable far point.
     food_relocation_leg: Option<[f32; 3]>,
+    /// Horizontal distance to the leg when it was committed, so the stall
+    /// watchdog can tell a walked leg from one the player never approached.
+    food_leg_start: Option<f32>,
+    /// True while a sighted hostile has put the committed leg on hold.
+    food_relocation_suspended: bool,
     /// When that trip was committed, for its maximum hold deadline.
     food_relocation_at: Option<Duration>,
     /// Start of continuous exposed-hostile line of sight to the food trip.
@@ -1284,26 +1289,6 @@ impl Gear {
         self.death_nest_reached = false;
     }
 
-    /// Snap a nest waypoint onto natural standing ground. The radial points
-    /// used to copy the player's y and could commit to a cell in the pond.
-    fn nest_standing_cell(
-        stream: &WorldStream,
-        collisions: &gameplay::movement::PhysicsCollisionRegistries,
-        point: [f32; 3],
-    ) -> Option<[f32; 3]> {
-        let base = point.map(|v| v.floor() as i32);
-        for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let (x, z) = (base[0] + dx, base[2] + dz);
-            for y in (base[1] - 4..=base[1] + 4).rev() {
-                let cell = [x, y, z];
-                if health::natural_standing(stream, collisions, cell) {
-                    return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
-                }
-            }
-        }
-        None
-    }
-
     /// Final relocation goal for a marked nest: safer ground,
     /// left radially first, travelled in fixed reachable legs.
     fn nest_goal(
@@ -1314,11 +1299,13 @@ impl Gear {
         nest_distance: f32,
     ) -> [f32; 3] {
         let clear_of_nest = |p: [f32; 3]| (p[0] - nest[0]).hypot(p[2] - nest[2]) > 40.;
+        // A leg must stand on real ground; keep the unvalidated point only when
+        // there is no terrain to check against.
         let snap = |point: [f32; 3]| match terrain {
             Some((stream, collisions)) => {
-                Self::nest_standing_cell(stream, collisions, point).unwrap_or(point)
+                health::relocation_standing_cell(stream, collisions, point)
             }
-            None => point,
+            None => Some(point),
         };
         let goal = self
             .shelter
@@ -1356,7 +1343,7 @@ impl Gear {
                     feet[1],
                     nest[2] + direction[1] * 80.,
                 ];
-                snap(heading)
+                snap(heading).unwrap_or(feet)
             });
         // Leave radially first: from inside the nest, the
         // direct line to the shelter crosses the whole death
@@ -1372,7 +1359,7 @@ impl Gear {
                 goal[1],
                 nest[2] + direction[1] * 42.,
             ];
-            snap(heading)
+            snap(heading).unwrap_or(goal)
         } else {
             goal
         };
@@ -1394,7 +1381,7 @@ impl Gear {
                         || (waypoint[0] - goal[0]).hypot(waypoint[2] - goal[2])
                             < (feet[0] - goal[0]).hypot(feet[2] - goal[2]) + 8.)
             })
-            .map(|waypoint| snap(waypoint));
+            .and_then(|waypoint| snap(waypoint));
         let goal = match leg {
             Some(waypoint) => {
                 self.death_nest_goal = Some(waypoint);
@@ -1403,14 +1390,26 @@ impl Gear {
             None if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > RELOCATION_LEG => {
                 let toward = [goal[0] - feet[0], goal[2] - feet[2]];
                 let length = toward[0].hypot(toward[1]).max(0.1);
-                let heading = [
-                    feet[0] + toward[0] / length * RELOCATION_LEG,
-                    goal[1],
-                    feet[2] + toward[1] / length * RELOCATION_LEG,
-                ];
-                let waypoint = snap(heading);
-                self.death_nest_goal = Some(waypoint);
-                waypoint
+                let step = |distance: f32| {
+                    [
+                        feet[0] + toward[0] / length * distance,
+                        goal[1],
+                        feet[2] + toward[1] / length * distance,
+                    ]
+                };
+                match snap(step(RELOCATION_LEG))
+                    .or_else(|| snap(step(RELOCATION_LEG / 2.)))
+                    .or_else(|| snap(feet))
+                {
+                    Some(waypoint) => {
+                        self.death_nest_goal = Some(waypoint);
+                        waypoint
+                    }
+                    None => {
+                        self.death_nest_goal = None;
+                        goal
+                    }
+                }
             }
             None => {
                 self.death_nest_goal = None;
@@ -1733,17 +1732,32 @@ impl Gear {
             health::critically_hungry(player) && count(player, health::edible_food) == 0;
         let immediate_threat = critical_food && self.exposed_threat(stream, collisions, feet);
         if immediate_threat {
-            // One tick of line-of-sight flicker must not hand the objective
-            // to the nest or terrain owners. Only sustained exposure or a
-            // fresh hit drops the committed food leg.
+            // Line-of-sight flicker must not hand the objective to the nest or
+            // terrain owners. Sustained exposure only suspends the committed
+            // leg: the first clear tick re-commits the same leg from health.rs.
+            // A fresh hit is a real reason to abandon outright.
             let since = *self.food_threat_since.get_or_insert(now);
             let hurt_now = self
                 .hurt_at
                 .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
-            if hurt_now || now.saturating_sub(since) >= Duration::from_secs(4) {
-                self.clear_food_relocation();
+            if hurt_now {
+                self.abandon_food_relocation("hit");
+            } else if self.food_relocation.is_some()
+                && now.saturating_sub(since) >= Duration::from_secs(4)
+                && !self.food_relocation_suspended
+            {
+                self.food_relocation_suspended = true;
+                self.events.push(serde_json::json!({
+                    "kind": "food_relocation_suspended",
+                }));
             }
         } else {
+            if self.food_relocation_suspended {
+                self.food_relocation_suspended = false;
+                self.events.push(serde_json::json!({
+                    "kind": "food_relocation_resumed",
+                }));
+            }
             self.food_threat_since = None;
         }
         // While hidden in a dug shaft or burrow, brief water contacts in
@@ -2726,25 +2740,30 @@ impl Gear {
             {
                 return;
             }
-            self.pursue(
-                Objective::Escape,
-                "Threat avoidance takes priority over supplies",
-            );
-            if let Some(site) = &mut self.shelter {
-                site.resume();
+            // A remembered-only threat must not flip a committed critical-food
+            // leg off RecoverHealth. A hostile actually holding a clear line
+            // already fled or dug in above, so this only guards quiet windows.
+            if !(critical_food && !immediate_threat) {
+                self.pursue(
+                    Objective::Escape,
+                    "Threat avoidance takes priority over supplies",
+                );
+                if let Some(site) = &mut self.shelter {
+                    site.resume();
+                }
+                self.last_progress = now;
+                // Fleeing is a pause in the tree trip, not a failure of it:
+                // refresh the trip timers so the approach window restarts
+                // when the threat passes instead of expiring mid-flee.
+                if self.tree.is_some() {
+                    self.tree_anchor = feet;
+                    self.tree_since = now;
+                    self.tree_near_since = None;
+                }
+                close(player);
+                self.note("Evading hostiles before gathering");
+                return;
             }
-            self.last_progress = now;
-            // Fleeing is a pause in the tree trip, not a failure of it:
-            // refresh the trip timers so the approach window restarts
-            // when the threat passes instead of expiring mid-flee.
-            if self.tree.is_some() {
-                self.tree_anchor = feet;
-                self.tree_since = now;
-                self.tree_near_since = None;
-            }
-            close(player);
-            self.note("Evading hostiles before gathering");
-            return;
         }
         if player.inventory.ledger().pending_request_count() != 0 {
             self.note("Waiting for server inventory confirmation");

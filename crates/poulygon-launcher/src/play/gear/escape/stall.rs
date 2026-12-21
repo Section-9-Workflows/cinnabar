@@ -181,18 +181,26 @@ impl Gear {
         self.wood_site = None;
         self.next_search = now;
         // Wall time without an inventory change is not the same as no
-        // progress: a food leg that still shortens the trip is being walked,
-        // so keep it instead of reselecting a new one from the paced feet.
+        // progress: a food leg the player actually walked toward is still
+        // in use. Compare the current gap with the gap at commitment, so an
+        // unreachable leg (the old xz test was tautologically true) is given
+        // up once instead of pinning the trip forever.
         let food_leg_advances = self
-            .food_relocation
-            .zip(self.food_relocation_leg)
-            .is_some_and(|(target, leg)| {
-                let to_target = (feet[0] - target[0]).hypot(feet[2] - target[2]);
-                let leg_to_target = (leg[0] - target[0]).hypot(leg[2] - target[2]);
-                leg_to_target + 4. < to_target
+            .food_relocation_leg
+            .zip(self.food_leg_start)
+            .is_some_and(|(leg, start)| {
+                let to_leg = (feet[0] - leg[0]).hypot(feet[2] - leg[2]);
+                if to_leg + 2. < start {
+                    // Move the baseline forward so the same old approach
+                    // cannot keep an unreachable leg alive at every stall.
+                    self.food_leg_start = Some(to_leg);
+                    true
+                } else {
+                    false
+                }
             });
         if !food_leg_advances {
-            self.clear_food_relocation();
+            self.abandon_food_relocation("stall");
         }
         self.recovery.abandon(now);
         if self.in_closed_refuge {

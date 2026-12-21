@@ -183,6 +183,27 @@ pub(super) fn natural_standing(
         && terrain::identifier(stream, collisions, cell).is_some_and(|id| id == "minecraft:air")
 }
 
+/// Snap a relocation waypoint onto natural standing ground. Straight-line
+/// legs copy the far target's y and can land in water or inside a build,
+/// where the navigator can never arrive; validate the cell before committing.
+pub(super) fn relocation_standing_cell(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    point: [f32; 3],
+) -> Option<[f32; 3]> {
+    let base = point.map(|v| v.floor() as i32);
+    for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let (x, z) = (base[0] + dx, base[2] + dz);
+        for y in (base[1] - 4..=base[1] + 4).rev() {
+            let cell = [x, y, z];
+            if natural_standing(stream, collisions, cell) {
+                return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+            }
+        }
+    }
+    None
+}
+
 /// Natural wild food blocks: returns `Some(use_right_click)` (true = right-click berries, false = mine melon).
 fn source(
     stream: &WorldStream,
@@ -301,6 +322,20 @@ impl Gear {
         self.food_relocation_leg = None;
         self.food_relocation_at = None;
         self.food_threat_since = None;
+        self.food_leg_start = None;
+        self.food_relocation_suspended = false;
+    }
+
+    /// Clear a food trip that ended in failure and report why once. Clearing
+    /// first makes the reason one-shot: a later tick cannot repeat it.
+    pub(super) fn abandon_food_relocation(&mut self, reason: &str) {
+        let had_trip = self.food_relocation.is_some();
+        self.clear_food_relocation();
+        if had_trip {
+            self.events.push(serde_json::json!({
+                "kind": "food_relocation_abandoned", "reason": reason,
+            }));
+        }
     }
 
     pub fn observe_health(&mut self, health: Option<f32>, now: Duration) {
@@ -988,7 +1023,12 @@ impl Gear {
                 if now.saturating_sub(at) >= Duration::from_secs(300)
                     || self.rejected.iter().any(|(point, _)| *point == cell)
                 {
-                    self.clear_food_relocation();
+                    let reason = if now.saturating_sub(at) >= Duration::from_secs(300) {
+                        "expired"
+                    } else {
+                        "rejected"
+                    };
+                    self.abandon_food_relocation(reason);
                 }
             }
             if self.food_relocation.is_none() {
@@ -1008,6 +1048,7 @@ impl Gear {
                 );
                 if let Some(goal) = self.food_relocation {
                     self.food_relocation_leg = None;
+                    self.food_leg_start = None;
                     self.food_relocation_at = Some(now);
                     self.events.push(serde_json::json!({
                         "kind": "food_relocation_selected", "goal": goal,
@@ -1033,9 +1074,23 @@ impl Gear {
                             let dz = target[2] - feet[2];
                             let distance = dx.hypot(dz).max(0.1);
                             let step = RELOCATION_LEG.min(distance) / distance;
-                            let next = [feet[0] + dx * step, target[1], feet[2] + dz * step];
-                            self.food_relocation_leg = Some(next);
-                            next
+                            let raw = [feet[0] + dx * step, target[1], feet[2] + dz * step];
+                            let Some(leg) = relocation_standing_cell(stream, collisions, raw)
+                            else {
+                                // No walkable leg to this far point: reject it
+                                // once so the next window picks another heading
+                                // instead of retrying the same unreachable cell.
+                                self.rejected.push((
+                                    target.map(|v| v.floor() as i32),
+                                    now + Duration::from_secs(300),
+                                ));
+                                self.abandon_food_relocation("no_valid_leg");
+                                return false;
+                            };
+                            self.food_relocation_leg = Some(leg);
+                            self.food_leg_start =
+                                Some((feet[0] - leg[0]).hypot(feet[2] - leg[2]));
+                            leg
                         }
                     };
                     close(player);
