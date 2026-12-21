@@ -155,9 +155,10 @@ struct Escape {
 /// Whether the bot can walk off its stance onto ground that offers a real
 /// exit, rather than the sealed top of its own stairway. A lit ledge at the
 /// surface satisfies `standing`, but is still inside the pit when the exit
-/// cut was never cleared. Follow level or one-block-down reversible steps for
-/// a short distance and accept only a stance `destination::usable` confirms
-/// has its own walking exits; never step back down into the stairway.
+/// cut was never cleared. Follow reversible level, one-block-up and
+/// one-block-down steps for a short distance and accept only a stance
+/// `destination::usable` confirms has its own walking exits; never drop back
+/// into the stairway below the stance.
 fn walks_to_open_ground(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -192,7 +193,7 @@ fn walks_to_open_ground(
             ) else {
                 continue;
             };
-            if next[1] > point[1] + 0.01 || point[1] - next[1] > 1.05 || next[1] < floor {
+            if next[1] > point[1] + 1.05 || point[1] - next[1] > 1.05 || next[1] < floor {
                 continue;
             }
             if crate::play::observer::navigation::passage(world, point, next).is_none()
@@ -665,6 +666,15 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        // The same walk decides arrival and keeps a pit climb out of its old
+        // shaft below. Evaluate it only at surface elevation or on a lit
+        // ledge of a below-surface climb, never every tick underground.
+        let can_walk_out = !escape.fixed
+            && !on_tree
+            && (emerged_from_roof
+                || climbed_out_of_pit
+                || (escape.origin[1] < 60.0 && !underground))
+            && walks_to_open_ground(stream, collisions, &world, feet);
         let standing_here =
             crate::play::observer::navigation::standing(&world, feet[0], feet[2], feet[1])
                 .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
@@ -672,7 +682,7 @@ impl Gear {
             && !on_tree
             && (emerged_from_roof || climbed_out_of_pit)
             && standing_here
-            && walks_to_open_ground(stream, collisions, &world, feet);
+            && can_walk_out;
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
@@ -747,8 +757,13 @@ impl Gear {
         {
             escape.staircasing = true;
         }
-        let below_surface =
-            (sky < 12 && feet[1] < 72.0) || (escape.origin[1] < 60.0 && feet[1] < 62.0);
+        // A pit climb is not finished at the first lit ledge: this pocket
+        // sits at y 62 with its destination still upslope, and stepping back
+        // into the old shaft is what loops forever. Keep staircase mode and
+        // the no-deeper-dig guard until the bot can actually walk onto usable
+        // open ground.
+        let below_surface = (sky < 12 && feet[1] < 72.0)
+            || (escape.origin[1] < 60.0 && !can_walk_out);
         let continue_staircase = escape.staircasing && !escape.fixed && below_surface && !evading;
         self.goal = if continue_staircase {
             Some(feet)
@@ -937,7 +952,9 @@ impl Gear {
                 ];
                 // Never excavate deeper into a cave while underground or climbing out of a pit,
                 // and keep straight uphill staircases climbing toward daylight.
-                let climbing_out = underground || (escape.staircasing && below_surface);
+                let climbing_out = underground
+                    || (escape.staircasing && below_surface)
+                    || (escape.origin[1] < 60.0 && !can_walk_out);
                 let digs_deeper = (climbing_out || goal[1] > feet[1] + 0.5) && landing[1] < feet[1];
                 let not_closer = !(continue_staircase && rise >= -1)
                     && destination::distance(landing, goal) > gap + 3.5;
