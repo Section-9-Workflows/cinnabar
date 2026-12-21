@@ -180,6 +180,7 @@ impl Gear {
         self.hunt_target = None;
         self.wood_site = None;
         self.next_search = now;
+        self.clear_food_relocation();
         self.recovery.abandon(now);
         if self.in_closed_refuge {
             self.cancel_recovery(now);

@@ -71,10 +71,16 @@ pub struct Gear {
     sightings: prey::Sightings,
     food_target: Option<[i32; 3]>,
     food_search: Duration,
-    /// Fixed heading for a critically hungry, foodless player whose local
-    /// scans found no source: leave the built pocket for natural ground.
-    /// Held until reached so a fresh goal each tick cannot clear the route.
+    /// Natural ground a critically hungry, foodless player is travelling to.
+    /// One owner holds the objective until reached, abandoned or exposed.
     food_relocation: Option<[f32; 3]>,
+    /// Current short leg toward `food_relocation`, so the goal stays inside
+    /// the navigator's search radius instead of an unreachable far point.
+    food_relocation_leg: Option<[f32; 3]>,
+    /// When that trip was committed, for its maximum hold deadline.
+    food_relocation_at: Option<Duration>,
+    /// Start of continuous exposed-hostile line of sight to the food trip.
+    food_threat_since: Option<Duration>,
     pub status: String,
     shelter: Option<shelter::Shelter>,
     shelter_search: Duration,
@@ -1489,9 +1495,18 @@ impl Gear {
             health::critically_hungry(player) && count(player, health::edible_food) == 0;
         let immediate_threat = critical_food && self.exposed_threat(stream, collisions, feet);
         if immediate_threat {
-            // Real danger replans the food trip; a remembered-only threat
-            // does not, so the committed destination survives the flip.
-            self.food_relocation = None;
+            // One tick of line-of-sight flicker must not hand the objective
+            // to the nest or terrain owners. Only sustained exposure or a
+            // fresh hit drops the committed food leg.
+            let since = *self.food_threat_since.get_or_insert(now);
+            let hurt_now = self
+                .hurt_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(2));
+            if hurt_now || now.saturating_sub(since) >= Duration::from_secs(4) {
+                self.clear_food_relocation();
+            }
+        } else {
+            self.food_threat_since = None;
         }
         // While hidden in a dug shaft or burrow, brief water contacts in
         // the tunnel must not hijack the tick: the old swim branch flipped
@@ -1858,6 +1873,7 @@ impl Gear {
                 && self.health_fraction.is_none_or(|h| h > enough);
             if nest_distance <= 48.
                 && (!arm_first || brain_relocate)
+                && self.food_relocation.is_none()
                 && !relocation_stalled
                 && !self.death_nest_reached
                 && !self.in_closed_refuge
@@ -2401,6 +2417,7 @@ impl Gear {
         }
         if !in_own_refuge
             && !surface_tree_trip
+            && self.food_relocation.is_none()
             && self.waiting_craft.is_none()
             && player.inventory.ledger().pending_request_count() == 0
             && player.inventory.ledger().window_kind().is_none()

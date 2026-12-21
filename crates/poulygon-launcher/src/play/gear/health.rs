@@ -185,6 +185,7 @@ fn food_relocation_goal(
     collisions: &PhysicsCollisionRegistries,
     feet: [f32; 3],
     learned: [Option<[f32; 3]>; 2],
+    rejected: &[([i32; 3], Duration)],
 ) -> Option<[f32; 3]> {
     let far = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]) > 24.;
     let standing = |x: i32, y: i32, z: i32| {
@@ -197,7 +198,8 @@ fn food_relocation_goal(
     };
     let standing_at = |x: i32, z: i32, center_y: i32| {
         (center_y - 4..=center_y + 4).rev().find_map(|y| {
-            standing(x, y, z).then_some([x as f32 + 0.5, y as f32, z as f32 + 0.5])
+            (!rejected.iter().any(|(cell, _)| *cell == [x, y, z]) && standing(x, y, z))
+                .then_some([x as f32 + 0.5, y as f32, z as f32 + 0.5])
         })
     };
     for site in learned.into_iter().flatten() {
@@ -239,6 +241,15 @@ pub(crate) fn critically_hungry(player: &PlayerState) -> bool {
 }
 
 impl Gear {
+    /// Drop the food trip and every piece of its arbitration state together,
+    /// so a later tick cannot reconstruct a stale goal or threat timer.
+    pub(super) fn clear_food_relocation(&mut self) {
+        self.food_relocation = None;
+        self.food_relocation_leg = None;
+        self.food_relocation_at = None;
+        self.food_threat_since = None;
+    }
+
     pub fn observe_health(&mut self, health: Option<f32>, now: Duration) {
         let Some(health) = health.filter(|v| v.is_finite()) else {
             return;
@@ -521,7 +532,7 @@ impl Gear {
             .hunger()
             .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
         if !starving || carried_food > 0 {
-            self.food_relocation = None;
+            self.clear_food_relocation();
         }
         let shelter_center = self.shelter.as_ref().map(|s| s.center());
         let armed = super::count(player, super::sword) > 0;
@@ -811,9 +822,18 @@ impl Gear {
         // trip to natural open ground, past the local scan, where food can
         // exist; the next scan there decides what to harvest or hunt.
         if starving && carried_food == 0 {
-            let goal = match self.food_relocation {
-                Some(goal) => Some(goal),
-                None => food_relocation_goal(
+            // A stalled, rejected or expired point is replaced instead of
+            // being re-committed every tick after the stall watchdog fires.
+            if let (Some(goal), Some(at)) = (self.food_relocation, self.food_relocation_at) {
+                let cell = goal.map(|v| v.floor() as i32);
+                if now.saturating_sub(at) >= Duration::from_secs(300)
+                    || self.rejected.iter().any(|(point, _)| *point == cell)
+                {
+                    self.clear_food_relocation();
+                }
+            }
+            if self.food_relocation.is_none() {
+                self.food_relocation = food_relocation_goal(
                     stream,
                     collisions,
                     feet,
@@ -825,15 +845,42 @@ impl Gear {
                             .filter(|(d, _)| *d == stream.current_dimension())
                             .map(|(_, p)| p),
                     ],
-                ),
-            };
-            if let Some(goal) = goal {
-                if (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 8. {
-                    self.food_relocation = None;
+                    &self.rejected,
+                );
+                if let Some(goal) = self.food_relocation {
+                    self.food_relocation_leg = None;
+                    self.food_relocation_at = Some(now);
+                    self.events.push(serde_json::json!({
+                        "kind": "food_relocation_selected", "goal": goal,
+                    }));
+                }
+            }
+            if let Some(target) = self.food_relocation {
+                if (feet[0] - target[0]).hypot(feet[2] - target[2]) < 8. {
+                    self.clear_food_relocation();
                 } else {
-                    self.food_relocation = Some(goal);
+                    // Commit one short leg, as the death-nest breakout does:
+                    // a far point the navigator cannot search never completes.
+                    let held = self.food_relocation_leg.filter(|leg| {
+                        let to_leg = (feet[0] - leg[0]).hypot(feet[2] - leg[2]);
+                        let to_target = (feet[0] - target[0]).hypot(feet[2] - target[2]);
+                        let leg_to_target = (leg[0] - target[0]).hypot(leg[2] - target[2]);
+                        to_leg > 6. && leg_to_target + 8. >= to_target
+                    });
+                    let leg = match held {
+                        Some(leg) => leg,
+                        None => {
+                            let dx = target[0] - feet[0];
+                            let dz = target[2] - feet[2];
+                            let distance = dx.hypot(dz).max(0.1);
+                            let step = (24.0_f32).min(distance) / distance;
+                            let next = [feet[0] + dx * step, target[1], feet[2] + dz * step];
+                            self.food_relocation_leg = Some(next);
+                            next
+                        }
+                    };
                     close(player);
-                    self.goal = Some(goal);
+                    self.goal = Some(leg);
                     self.pursue(objective, "Leave the built pocket to find natural food");
                     self.note("Recovery: leaving built ground to find food");
                     return true;
