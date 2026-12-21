@@ -312,7 +312,7 @@ impl Movement {
             .then_some(gear.hunt_target)
             .flatten();
         let weapon = Self::weapon_slot(stream, player);
-        let assist = (self.retaliation.enabled && playing && input.is_some())
+        let assist = (self.retaliation.enabled && playing && input.is_some() && !gear.sleeping())
             .then(|| self.nearby_threat(stream, &world, player, elapsed))
             .flatten()
             .filter(|(id, _)| {
@@ -473,9 +473,19 @@ impl Movement {
                 && assist.is_none()
                 && !fleeing
                 && gear.enabled
+                && !gear.sleeping()
                 && gear.eating,
             elapsed,
         );
+        if gear.wake_intent {
+            match network.send_inventory_packets(vec![protocol::stop_sleeping_packet(
+                stream.local_player_runtime_id(),
+            )]) {
+                Ok(()) => gear.wake_intent = false,
+                Err(protocol::BatchSendError::Full) => {}
+                Err(error) => anyhow::bail!("Stop-sleeping request: {error:?}"),
+            }
+        }
         if playing
             && assist.is_none()
             && !self.item_use.is_using()

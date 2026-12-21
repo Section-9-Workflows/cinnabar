@@ -29,6 +29,8 @@ pub struct Camp {
     #[serde(skip)]
     pub blocked_at: Option<Duration>,
     pub bed_registered: bool,
+    /// The bed cell we registered as our spawn, kept for nightly sleep entry.
+    pub bed_cell: Option<[i32; 3]>,
     #[serde(skip)]
     pub bed_search_defer_until: Option<Duration>,
     #[serde(skip)]
@@ -48,6 +50,19 @@ pub struct Camp {
 
 /// Farthest a camp placement lies from its refuge, in blocks.
 const CAMP_REACH: f32 = 64.;
+
+impl Camp {
+    /// The registered bed cell to click for sleep. Older saves that only
+    /// recorded the registration derive it from the owned placement.
+    pub(super) fn bed_cell(&self) -> Option<[i32; 3]> {
+        self.bed_cell.or_else(|| {
+            self.owned
+                .iter()
+                .find(|(_, id)| id == "minecraft:bed")
+                .map(|(cell, _)| *cell)
+        })
+    }
+}
 
 impl Gear {
     pub(super) fn excavate_interior_while_sheltered(
@@ -993,6 +1008,7 @@ impl Gear {
                 && (q[1] - p[1]).abs() <= 1
                 && (q[2] - p[2]).abs() <= 1
         }) {
+            self.camp.bed_cell = Some(p);
             self.camp.bed_registered = true;
             return false;
         }

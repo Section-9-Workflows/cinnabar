@@ -26,6 +26,34 @@ pub(super) const INTERACTION_DISTANCE: f32 = 3.4;
 
 pub(super) const PIT_SWIM: &str = "Swimming out of a pit";
 
+/// How long a bed click waits for the server's sleeping flag before refusing.
+const SLEEP_CONFIRM_WINDOW: Duration = Duration::from_secs(10);
+/// Spacing between bounded bed-entry attempts in one night.
+const SLEEP_RETRY_CADENCE: Duration = Duration::from_secs(15);
+/// One click plus at most three retries per night before the closed-door
+/// shelter takes over.
+const SLEEP_MAX_ATTEMPTS: u8 = 4;
+
+/// Transient bed-sleep lifecycle. The server's local sleeping flag is the
+/// authority; a click is only a request and never proves entry by itself.
+#[derive(Default)]
+struct SleepState {
+    /// The flag as last seen from the local actor, so entry and wake are edges.
+    confirmed: bool,
+    /// Bed cell whose click awaits confirmation, from our own registered bed.
+    pending_bed: Option<[i32; 3]>,
+    /// When that click was sent.
+    requested_at: Option<Duration>,
+    /// Entry attempts already spent this night.
+    attempts: u8,
+    /// Earliest time for another attempt after a refusal.
+    retry_at: Option<Duration>,
+    /// Give the rest of this night to the closed-door shelter.
+    fallback: bool,
+    /// When entry was confirmed, so damage during sleep can be told from dawn.
+    started_at: Option<Duration>,
+}
+
 /// The action the client actually carried out for a brain decision, recorded
 /// where the gear executes it (not where the request was received) so the
 /// observation stream can report requested-versus-executed action generically.
@@ -117,6 +145,10 @@ pub struct Gear {
     pub dusk_near: bool,
     /// Night ended minutes ago; set like `dusk_near`.
     pub after_dawn: bool,
+    /// Bed-sleep lifecycle, confirmed only from the local actor's flag.
+    sleep: SleepState,
+    /// Wake request consumed by the movement layer's network path.
+    pub(in crate::play) wake_intent: bool,
     /// Undead burn in the open (daylight, no rain); set like `dusk_near`.
     pub undead_burn: bool,
     /// Spots where an activity was given up, and until when to avoid them.
@@ -498,6 +530,161 @@ impl Gear {
 
     pub(in crate::play) fn sealed(&self) -> bool {
         self.hide.is_some() && self.hide_sealed
+    }
+
+    /// Whether the server currently reports this player asleep. The movement
+    /// layer gates its melee and eating assists on this accessor.
+    pub(in crate::play) fn sleeping(&self) -> bool {
+        self.sleep.confirmed
+    }
+
+    /// Owns the tick while the local actor flag says we are in bed. Entry is
+    /// confirmed from that flag, never from the click that requested it.
+    /// Returns whether the player is asleep (or the local actor is missing
+    /// mid-sleep), so no cover, recovery, defence or work can act.
+    fn update_sleep(&mut self, stream: &WorldStream, feet: [f32; 3], now: Duration) -> bool {
+        let authority = stream.authority();
+        let Some(actor) = authority.local_actor() else {
+            return self.sleep.confirmed;
+        };
+        if actor.is_sleeping() {
+            if !self.sleep.confirmed {
+                let bed = authority.local_sleeping_bed().map(|(cell, _)| cell);
+                let expected = self.sleep.pending_bed.or_else(|| self.camp.bed_cell());
+                self.sleep.confirmed = true;
+                self.sleep.started_at = Some(now);
+                self.sleep.pending_bed = None;
+                self.sleep.requested_at = None;
+                self.sleep.retry_at = None;
+                self.sleep.attempts = 0;
+                self.sleep.fallback = false;
+                self.wake_intent = false;
+                self.events.push(serde_json::json!({
+                    "kind": "sleeping", "position": feet, "bed": bed, "expected": expected,
+                }));
+                self.note("Sleeping in the registered home bed");
+            }
+            self.mine = None;
+            self.mine_exact = false;
+            self.use_block = None;
+            self.use_face = None;
+            self.eating = false;
+            self.hunt_target = None;
+            self.goal = None;
+            self.pursue(Objective::Rest, "Sleeping in the registered home bed");
+            return true;
+        }
+        if !self.sleep.confirmed {
+            return false;
+        }
+        // A hit after entry is damage waking us; otherwise dawn ends the
+        // night. Anything else is a server-side interruption we acknowledge
+        // with our own stop-sleeping request for a clean exit.
+        let reason = if self
+            .sleep
+            .started_at
+            .is_some_and(|start| self.hurt_at.is_some_and(|hurt| hurt > start))
+        {
+            "damage"
+        } else if self.after_dawn {
+            "dawn"
+        } else {
+            "interrupted"
+        };
+        let seconds = self.sleep.started_at.map(|start| now.saturating_sub(start).as_secs_f32());
+        self.events.push(serde_json::json!({
+            "kind": "woke", "reason": reason, "position": feet, "seconds": seconds,
+        }));
+        self.sleep.confirmed = false;
+        self.sleep.started_at = None;
+        self.sleep.pending_bed = None;
+        self.sleep.requested_at = None;
+        self.sleep.attempts = 0;
+        self.sleep.fallback = false;
+        self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+        self.wake_intent = true;
+        tracing::info!(reason, "Local player woke from the home bed");
+        false
+    }
+
+    /// Spend one bounded bed-entry attempt. Called after fighting and
+    /// critical-food forage but before night cover, so the door is already
+    /// closed and the ordinary shelter still owns every refused night.
+    fn attempt_bed_entry(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        critically_hungry: bool,
+        escaping: bool,
+        now: Duration,
+    ) -> bool {
+        if !self.dark && !self.after_dawn {
+            self.sleep.fallback = false;
+            self.sleep.attempts = 0;
+            self.sleep.pending_bed = None;
+            self.sleep.requested_at = None;
+            self.sleep.retry_at = None;
+        }
+        if !self.dark
+            || self.after_dawn
+            || escaping
+            || critically_hungry
+            || self.sleep.fallback
+            || !self.in_closed_refuge
+            || !self.camp.bed_registered
+        {
+            return false;
+        }
+        let Some(cell) = self.camp.bed_cell() else {
+            return false;
+        };
+        let our_bed = self.shelter.as_ref().is_some_and(|site| site.cavity.contains(&cell))
+            && terrain::identifier(stream, collisions, cell) == Some("minecraft:bed");
+        if !our_bed {
+            return false;
+        }
+        if let (Some(requested), Some(_)) = (self.sleep.requested_at, self.sleep.pending_bed)
+            && now.saturating_sub(requested) >= SLEEP_CONFIRM_WINDOW
+        {
+            self.events.push(serde_json::json!({
+                "kind": "sleep_refused", "reason": "no_sleep_flag",
+                "attempts": self.sleep.attempts, "position": feet,
+            }));
+            self.sleep.pending_bed = None;
+            self.sleep.requested_at = None;
+            if self.sleep.attempts >= SLEEP_MAX_ATTEMPTS {
+                self.sleep.fallback = true;
+                self.events.push(serde_json::json!({
+                    "kind": "sleep_fallback", "reason": "attempts_exhausted",
+                    "attempts": self.sleep.attempts, "position": feet,
+                }));
+                return false;
+            }
+            self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+            return false;
+        }
+        if self.sleep.requested_at.is_some() {
+            return false;
+        }
+        if self.sleep.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.sleep.retry_at = None;
+        self.sleep.attempts = self.sleep.attempts.saturating_add(1);
+        self.sleep.pending_bed = Some(cell);
+        self.sleep.requested_at = Some(now);
+        self.use_block = Some((cell, false));
+        // Walk to a spot with a clear ray and aim there, as the registration
+        // click did, so the vanilla non-placement click actually reaches the bed.
+        self.goal = Some(cell.map(|v| v as f32 + 0.5));
+        self.events.push(serde_json::json!({
+            "kind": "bed_entered", "bed": cell,
+            "attempts": self.sleep.attempts, "position": feet,
+        }));
+        self.pursue(Objective::Rest, "Entering the registered home bed for the night");
+        self.note("Entering the registered home bed");
+        true
     }
 
     /// Whether a small health drop is the spider eye's ordinary poison.
@@ -1323,6 +1510,11 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        // Sleep owns the tick before any plug, cover, recovery, defence,
+        // brain or camp work can act on the player.
+        if self.update_sleep(stream, feet, now) {
+            return;
+        }
         // One session check before any recovery, breakout, gathering or
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
@@ -1610,6 +1802,16 @@ impl Gear {
             && !immediate_threat
             && self.forage(stream, collisions, player, feet, now, false)
         {
+            return;
+        }
+        if self.attempt_bed_entry(
+            stream,
+            collisions,
+            feet,
+            health::critically_hungry(player),
+            escaping,
+            now,
+        ) {
             return;
         }
         if self.take_night_cover(stream, collisions, player, feet, now, escaping) {
