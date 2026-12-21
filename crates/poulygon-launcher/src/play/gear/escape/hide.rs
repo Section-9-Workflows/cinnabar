@@ -1433,10 +1433,7 @@ impl Gear {
         // into the waiting swarm every thirty seconds of quiet: the
         // hide becomes a covered burrow toward wood (then food) and
         // only ends when it nears the goal, eats, or heals.
-        let starving = player
-            .facts
-            .hunger()
-            .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
+        let starving = super::super::health::critically_hungry(player);
         let carried_food = count(player, super::super::health::safe_food) > 0;
         let hurt = self.health_fraction.is_some_and(|h| h <= 0.6);
         // Night, and the minutes after it while its mobs are still about.
@@ -1518,8 +1515,10 @@ impl Gear {
         // cannot regenerate (hunger too low) holds only three quiet
         // minutes for the swarm to wander off, then must break for
         // food or wood rather than wait in the shaft forever.
+        let foodless_starving = starving && count(player, super::super::health::edible_food) == 0;
         let mut healing_hold =
             self.health_recovery
+                && !foodless_starving
                 && (player.facts.hunger().is_some_and(|h| {
                     u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
                 }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
@@ -1547,6 +1546,7 @@ impl Gear {
         let cover_food_hold = self.covered()
             && self.health_recovery
             && !heal_progress_stalled
+            && !foodless_starving
             && count(player, super::super::health::edible_food) > 0
             && player.facts.hunger().is_some_and(|h| {
                 u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
@@ -1579,8 +1579,9 @@ impl Gear {
             && self.decoy_near(stream, feet).is_none()
             && !healing_hold
             // Night is the hide's cover even for an armed player near an
-            // intact home, where night_exposed is false: wait for morning.
-            && !self.dark
+            // intact home, where night_exposed is false: wait for morning,
+            // unless a starving player with no food has to leave to find it.
+            && (!self.dark || starving)
             // Leaving a plugged shaft just before dark meant digging the next
             // one by hand with the night's mobs already out.
             && !(self.hide_sealed && self.dusk_near)

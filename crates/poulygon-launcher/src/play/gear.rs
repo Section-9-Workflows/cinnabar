@@ -2402,7 +2402,9 @@ impl Gear {
         // bot stood in its own doorway. Camp and bed work own any
         // deliberate exit through the door.
         if (!hold_for_craft || crafting::acutely_starving(player))
-            && (!self.in_closed_refuge || self.must_eat_today(player))
+            && (!self.in_closed_refuge
+                || self.must_eat_today(player)
+                || health::critically_hungry(player))
             && self.forage(stream, collisions, player, feet, now, false)
         {
             return;

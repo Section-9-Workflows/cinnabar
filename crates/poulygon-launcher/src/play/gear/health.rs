@@ -176,6 +176,14 @@ fn source(
     }
 }
 
+/// Hunger low enough that waiting for daybreak or a finished door is not viable.
+pub(crate) fn critically_hungry(player: &PlayerState) -> bool {
+    player
+        .facts
+        .hunger()
+        .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3)
+}
+
 impl Gear {
     pub fn observe_health(&mut self, health: Option<f32>, now: Duration) {
         let Some(health) = health.filter(|v| v.is_finite()) else {
@@ -428,11 +436,10 @@ impl Gear {
         false
     }
 
-    /// Hungry by day with nothing to eat: reason enough to leave the refuge.
+    /// Hungry with nothing to eat: reason enough to leave the refuge. Critical
+    /// hunger is reason enough whatever the sky is doing.
     pub(super) fn must_eat_today(&self, player: &PlayerState) -> bool {
-        !self.dark
-            && !self.dusk_near
-            && !self.after_dawn
+        (critically_hungry(player) || (!self.dark && !self.dusk_near && !self.after_dawn))
             && super::count(player, safe_food) == 0
             && player
                 .facts

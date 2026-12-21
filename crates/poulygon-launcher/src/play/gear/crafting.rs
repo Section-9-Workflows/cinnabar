@@ -23,10 +23,7 @@ impl Craft {
 }
 
 pub(super) fn acutely_starving(player: &PlayerState) -> bool {
-    player
-        .facts
-        .hunger()
-        .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3)
+    super::health::critically_hungry(player)
 }
 
 impl Gear {
