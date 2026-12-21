@@ -26,6 +26,15 @@ fn front_order(head_id: Option<&str>, head: [i32; 3], feet: [i32; 3]) -> [[i32; 
     }
 }
 
+/// Hunger below the 90% regeneration band with no edible food carried: the
+/// band where cover cannot heal the player but critical-hunger release is
+/// still out of reach, so an otherwise quiet hold would never end.
+fn sub_regen_foodless(player: &PlayerState) -> bool {
+    player.facts.hunger().is_some_and(|h| {
+        u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
+    }) && count(player, super::super::health::edible_food) == 0
+}
+
 /// Whether opening this cell would let in lava, or water too with `water`.
 pub(super) fn beside_fluid(
     stream: &WorldStream,
@@ -451,7 +460,13 @@ impl Gear {
         starving: bool,
         player: &PlayerState,
     ) -> bool {
-        if starving {
+        // A foodless player short of regeneration cannot gain anything by
+        // waiting: release unless a hostile actually sees the dug trail, in
+        // which case the sealed dawn hold still applies.
+        if starving
+            || (sub_regen_foodless(player)
+                && !self.sighted_surface_threat(stream, collisions, feet))
+        {
             return false;
         }
         // A burrow that ended with the mob still close must not trade a
@@ -1552,6 +1567,7 @@ impl Gear {
         let mut healing_hold =
             self.health_recovery
                 && !foodless_starving
+                && !sub_regen_foodless(player)
                 && (player.facts.hunger().is_some_and(|h| {
                     u32::from(h.current()) * 10 >= u32::from(h.maximum()).max(1) * 9
                 }) || (self.health_fraction.is_some_and(|h| h <= 0.35)
@@ -1613,13 +1629,13 @@ impl Gear {
             && !healing_hold
             // Night is the hide's cover even for an armed player near an
             // intact home, where night_exposed is false: wait for morning,
-            // unless a starving player with no food has to leave to find it.
-            && (!self.dark || starving)
+            // unless a foodless player short of regeneration has to leave.
+            && (!self.dark || starving || sub_regen_foodless(player))
             // Leaving a plugged shaft just before dark meant digging the next
             // one by hand with the night's mobs already out.
             && !(self.hide_sealed && self.dusk_near)
             // Coming up at first light met the night's mobs at the top.
-            && (!self.after_dawn || starving)
+            && (!self.after_dawn || starving || sub_regen_foodless(player))
             && now.saturating_sub(self.hide_threat_at) >= Duration::from_secs(30);
         let mut hold_reasons: Vec<String> = Vec::new();
         if threatened {
