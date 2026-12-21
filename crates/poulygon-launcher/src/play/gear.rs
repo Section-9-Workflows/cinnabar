@@ -730,9 +730,31 @@ impl Gear {
         Some(sum.map(|v| v / n))
     }
 
+    /// A hostile with a clear line to the dug trail or the player's own cells.
+    /// The surface hold and the way-out wait use the same test as the
+    /// `hide_surface_hold` event's `mob_sees_trail`; an unloaded cell counts
+    /// as clear, so doubt keeps the cover closed.
+    pub(in crate::play) fn sighted_surface_threat(
+        &self,
+        stream: &chunk_pipeline::WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let mut cells = self.trail.cells.clone();
+        cells.extend([base, [base[0], base[1] + 1, base[2]]]);
+        stream.authority().remote_actors().any(|a| {
+            super::observer::hostile(a)
+                && a.position.iter().all(|v| v.is_finite())
+                && escape::actor_sees_cells(stream, collisions, a, &cells)
+        })
+    }
+
     /// One daylight budget per hide, shared by the surface hold and the
     /// way-out wait. Once spent it stays spent, so a later drop below the
-    /// dusk threshold cannot restart a fresh 240 s hold.
+    /// dusk threshold cannot restart a fresh 240 s hold. A hostile still
+    /// seeing the trail keeps the full budget and never latches expiry: a
+    /// timed release there opens the cover into the mob watching the way out.
     pub(in crate::play) fn daylight_budget_seconds(
         &self,
         stream: &chunk_pipeline::WorldStream,
@@ -740,6 +762,13 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> u64 {
+        if !self.dark
+            && !self.dusk_near
+            && !self.after_dawn
+            && self.sighted_surface_threat(stream, collisions, feet)
+        {
+            return 240;
+        }
         if self.daylight_budget_expired.get() {
             return 60;
         }
@@ -1021,6 +1050,13 @@ impl Gear {
     /// Centre of an area of repeated deaths the player has not yet left.
     pub fn unsafe_area(&self) -> Option<[f32; 3]> {
         self.death_nest.filter(|_| !self.death_nest_reached)
+    }
+
+    /// Re-arm a marked nest's breakout after repeated deaths: a relocation
+    /// marked reached must not keep suppressing it once the player dies back
+    /// inside the cluster.
+    pub(in crate::play) fn rearm_death_nest(&mut self) {
+        self.death_nest_reached = false;
     }
 
     /// Final relocation goal for a marked nest: safer ground,
@@ -1764,17 +1800,18 @@ impl Gear {
                 // from wherever that ends.
                 self.death_nest_goal = None;
             }
-            // In dry daylight at full health the nest is survivable long
-            // enough to arm: undead burn, and a sword makes every
-            // later trip safer. Relocation then waits for an actual
-            // threat, real damage, or darkness and storms. In rain the
-            // night's zombies and skeletons live on, and arming inside
-            // the nest died to them one respawn after another.
+            // Arming inside a marked nest fed the same ranged watcher another
+            // unarmed life: daylight burning does not stop a skeleton that
+            // can shoot across the open crater. Relocate or dig in first.
+            let inside_marked_nest = nest_distance <= 48.;
+            let sighted_hostile = self.sighted_surface_threat(stream, collisions, feet);
             let enough = if count(player, sword) == 0 { 0.35 } else { 0.8 };
             let arm_first = self.undead_burn
                 && !prefer_refuge
                 && !escaping
                 && !self.death_nest_leaving
+                && !inside_marked_nest
+                && !sighted_hostile
                 && self.health_fraction.is_none_or(|h| h > enough);
             if nest_distance <= 48.
                 && (!arm_first || brain_relocate)

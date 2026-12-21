@@ -443,6 +443,7 @@ impl Progress {
                     recent.push(now);
                     if recent.len() >= 2 {
                         gear.jobs.loss_recovery_until = now + 600;
+                        gear.rearm_death_nest();
                         observer.replan();
                         self.event(json!({"kind":"strategy_changed","reason":"Repeated deaths; avoid recovery trips and prioritize refuge and safer supplies"}))?;
                     }

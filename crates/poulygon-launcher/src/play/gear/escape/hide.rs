@@ -411,10 +411,37 @@ impl Gear {
             .map(|(dx, dz)| [base[0] as f32 + dx as f32 + 0.5, base[1] as f32, base[2] as f32 + dz as f32 + 0.5])
     }
 
+    /// At the surface-hold limit with a hostile still seeing the dug trail,
+    /// switch to a covered burrow away from it. With no usable covered
+    /// heading the hide stays sealed: opening here walks into the mob that
+    /// was watching the way out. Starving, dusk, night and healing exits are
+    /// all decided before this helper is reached.
+    fn keep_sealed_or_burrow(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if !self.sighted_surface_threat(stream, collisions, feet) {
+            return false;
+        }
+        if self.start_burrow_away(stream, collisions, player, feet, now) {
+            self.pursue(
+                super::super::strategy::Objective::Escape,
+                "Tunnelling away from the surface mob",
+            );
+            self.note("Tunnelling away from the surface mob");
+        }
+        true
+    }
+
     /// Whether the current hide must stay sealed because a hostile waits at
     /// the surface. A starving player keeps today's exit. Holding is bounded
     /// to `SURFACE_HOLD_LIMIT` of daylight per hide; once it expires the
-    /// normal quiet exit applies. One event is emitted when a hold begins.
+    /// normal quiet exit applies, unless a hostile still sees the trail.
+    /// One event is emitted when a hold begins.
     fn holds_for_surface(
         &mut self,
         stream: &WorldStream,
@@ -510,6 +537,9 @@ impl Gear {
                 now.saturating_sub(at)
                     >= Duration::from_secs(self.surface_hold_limit_seconds.max(60))
             }) {
+                if self.keep_sealed_or_burrow(stream, collisions, player, feet, now) {
+                    return true;
+                }
                 self.hide_surface_bound_expired = true;
                 return false;
             }
@@ -527,6 +557,9 @@ impl Gear {
         self.surface_hold_limit_seconds = limit_seconds;
         let since = *self.hide_surface_hold_at.get_or_insert(now);
         if now.saturating_sub(since) >= Duration::from_secs(limit_seconds) {
+            if self.keep_sealed_or_burrow(stream, collisions, player, feet, now) {
+                return true;
+            }
             self.hide_surface_bound_expired = true;
             return false;
         }
