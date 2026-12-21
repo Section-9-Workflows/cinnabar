@@ -29,6 +29,14 @@ pub struct Camp {
     #[serde(skip)]
     pub blocked_at: Option<Duration>,
     pub bed_registered: bool,
+    #[serde(skip)]
+    pub bed_search_defer_until: Option<Duration>,
+    #[serde(skip)]
+    pub bed_search_started_at: Option<Duration>,
+    #[serde(skip)]
+    pub bed_search_goal: Option<[f32; 3]>,
+    #[serde(skip)]
+    pub bed_search_leg: Option<[f32; 3]>,
     pub second_exit_ready: bool,
     #[serde(skip)]
     pub next_action: Duration,
@@ -261,6 +269,9 @@ impl Gear {
             );
             return true;
         }
+        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
+            return true;
+        }
         if self.ensure_fixture(
             stream,
             collisions,
@@ -270,9 +281,6 @@ impl Gear {
             feet,
             now,
         ) {
-            return true;
-        }
-        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
             return true;
         }
         // Chapter 3: Tools & Hearth — iron/stone tools, furnace, torches, cooking, and stores.
@@ -458,9 +466,6 @@ impl Gear {
                 return true;
             }
             self.forage(stream, collisions, player, feet, now, true);
-            return true;
-        }
-        if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
             return true;
         }
         if self.tend_garden(stream, collisions, player, feet, now) {
@@ -912,18 +917,59 @@ impl Gear {
     ) -> bool {
         let site = self.shelter.as_ref().unwrap();
         let (_, d_max, a_min, a_max, _) = site.room_bounds().unwrap_or((3, 5, -1, 1, 3));
-        let p = site.cell((d_max - 1).max(2), 0, (a_min + a_max) / 2);
-        if terrain::identifier(stream, collisions, p) != Some("minecraft:bed") {
+        // Keep the bed a cell back from the far wall: its second cell lies
+        // in the same cavity row, so a room at least three deep holds both.
+        let d = (d_max - 1).max(2);
+        let a = (a_min + a_max) / 2;
+        let p = site.cell(d, 0, a);
+        let neighbours = [
+            site.cell(d.saturating_sub(1), 0, a),
+            site.cell(d + 1, 0, a),
+            site.cell(d, 0, a - 1),
+            site.cell(d, 0, a + 1),
+        ];
+        let bed_at =
+            |q: [i32; 3]| terrain::identifier(stream, collisions, q) == Some("minecraft:bed");
+        // Both halves of a Bedrock bed share the identifier; confirm the
+        // companion cell too before treating the placement as complete.
+        let placed = bed_at(p) && neighbours.iter().copied().any(bed_at);
+        if !placed {
+            if self.camp.bed_search_defer_until.is_some_and(|until| now >= until) {
+                self.camp.bed_search_defer_until = None;
+                self.camp.bed_search_started_at = None;
+                self.camp.bed_search_goal = None;
+                self.camp.bed_search_leg = None;
+            }
             let has_bed =
                 super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
-            let has_wool =
-                super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
-            let sheep_near = stream.authority().remote_actors().any(|a| {
-                super::health::prey(a)
-                    && matches!(&a.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")
-                    && (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]) < 32.
+            // The recipe needs three of one colour, not three mixed colours.
+            let has_wool = super::health::wool_of_one_colour(player) >= 3;
+            if has_bed || has_wool {
+                self.camp.bed_search_defer_until = None;
+                self.camp.bed_search_started_at = None;
+                self.camp.bed_search_goal = None;
+                self.camp.bed_search_leg = None;
+            } else {
+                if self.camp.bed_search_defer_until.is_some() {
+                    return false;
+                }
+                let sheep_near = stream.authority().remote_actors().any(|actor| {
+                    super::health::prey(actor)
+                        && matches!(&actor.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")
+                        && (actor.position[0] - feet[0]).hypot(actor.position[2] - feet[2]) < 32.
+                        && super::health::open_ground(stream, collisions, actor.position)
+                });
+                if !sheep_near {
+                    return false;
+                }
+            }
+            // A bed takes two horizontal cells; place only where a clear
+            // cavity neighbour can hold its second half.
+            let companion = neighbours.iter().copied().find(|q| {
+                site.cavity.contains(q)
+                    && terrain::identifier(stream, collisions, *q) == Some("minecraft:air")
             });
-            if !has_bed && !has_wool && !sheep_near {
+            if companion.is_none() {
                 return false;
             }
             if !self.ensure_supply(

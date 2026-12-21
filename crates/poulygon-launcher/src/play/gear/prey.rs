@@ -1,6 +1,7 @@
 //! Where food animals were last seen, so a hungry player has somewhere to go.
-use super::{Gear, close, health::prey, select_tool, strategy::Objective};
+use super::{Gear, close, health, health::prey, select_tool, strategy::Objective};
 use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
@@ -107,6 +108,7 @@ impl Gear {
     pub(super) fn visit_prey(
         &mut self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
@@ -123,6 +125,7 @@ impl Gear {
                     && flat(s.position, feet) < VISIT_RANGE
                     && danger.is_none_or(|d| flat(s.position, d) > 40.)
                     && self.sightings.allowed(s.animal, now)
+                    && health::open_ground(stream, collisions, s.position)
             })
             .min_by(|a, b| flat(a.position, feet).total_cmp(&flat(b.position, feet)))
             .copied();

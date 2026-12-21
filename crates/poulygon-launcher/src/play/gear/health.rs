@@ -3,7 +3,7 @@ use super::{Gear, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Conservative automatic-food policy; unfamiliar foods and harmful effects stay excluded.
 pub(crate) fn safe_food(id: &str) -> bool {
@@ -138,8 +138,20 @@ fn prey_priority(actor: &client_world::ActorSnapshot) -> u8 {
     }
 }
 
+/// Largest stack of one wool colour currently carried. The bed recipe
+/// takes three of a single colour, not three mixed colours.
+pub(crate) fn wool_of_one_colour(player: &PlayerState) -> u32 {
+    let mut by_colour: BTreeMap<&str, u32> = BTreeMap::new();
+    for (_, id, count) in items(player) {
+        if id.ends_with("_wool") || id == "minecraft:wool" {
+            *by_colour.entry(id).or_default() += count;
+        }
+    }
+    by_colour.into_values().max().unwrap_or(0)
+}
+
 /// Ensure no player-built pen, fence, or structure surrounds the animal.
-fn open_ground(
+pub(super) fn open_ground(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     position: [f32; 3],
@@ -512,6 +524,103 @@ impl Gear {
                 .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 6)
     }
 
+    /// One bounded daylight walk to natural open ground where a wild sheep
+    /// may be. Short committed legs keep the goal inside the navigator's
+    /// search radius; exhaustion defers bed work so chest and hearth work
+    /// proceeds instead of parking the player in the field.
+    fn bed_search_leg(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let safe_daylight = !self.dark
+            && !self.dusk_near
+            && !critically_hungry(player)
+            && self.seconds_until_dusk.is_some_and(|s| s >= 120.);
+        let needs_wool = wool_of_one_colour(player) < 3
+            && super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") == 0;
+        if !safe_daylight || !needs_wool {
+            // Night cover, critical hunger or gathered wool ends this
+            // search; the next daylight window gets a fresh budget.
+            self.camp.bed_search_started_at = None;
+            self.camp.bed_search_goal = None;
+            self.camp.bed_search_leg = None;
+            return false;
+        }
+        if self.camp.bed_search_defer_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if self.camp.bed_search_defer_until.is_some() {
+            self.camp.bed_search_defer_until = None;
+            self.camp.bed_search_started_at = None;
+            self.camp.bed_search_goal = None;
+            self.camp.bed_search_leg = None;
+        }
+        let started = *self.camp.bed_search_started_at.get_or_insert(now);
+        if now.saturating_sub(started) >= Duration::from_secs(180) {
+            self.camp.bed_search_defer_until = Some(now + Duration::from_secs(180));
+            self.camp.bed_search_started_at = None;
+            self.camp.bed_search_goal = None;
+            self.camp.bed_search_leg = None;
+            self.events.push(serde_json::json!({
+                "kind": "bed_search_deferred", "seconds": 180,
+            }));
+            return false;
+        }
+        if self.camp.bed_search_goal.is_none() {
+            self.camp.bed_search_goal = food_relocation_goal(
+                stream,
+                collisions,
+                feet,
+                [None, None],
+                &self.rejected,
+            );
+            if let Some(goal) = self.camp.bed_search_goal {
+                self.camp.bed_search_leg = None;
+                self.events.push(serde_json::json!({
+                    "kind": "bed_search_selected", "goal": goal,
+                }));
+            }
+        }
+        let Some(target) = self.camp.bed_search_goal else {
+            return false;
+        };
+        if (feet[0] - target[0]).hypot(feet[2] - target[2]) < 8. {
+            self.camp.bed_search_goal = None;
+            self.camp.bed_search_leg = None;
+            return false;
+        }
+        let held = self.camp.bed_search_leg.filter(|leg| {
+            let to_leg = (feet[0] - leg[0]).hypot(feet[2] - leg[2]);
+            let to_target = (feet[0] - target[0]).hypot(feet[2] - target[2]);
+            let leg_to_target = (leg[0] - target[0]).hypot(leg[2] - target[2]);
+            to_leg > 6. && leg_to_target + 8. >= to_target
+        });
+        let leg = match held {
+            Some(leg) => leg,
+            None => {
+                let dx = target[0] - feet[0];
+                let dz = target[2] - feet[2];
+                let distance = dx.hypot(dz).max(0.1);
+                let step = (24.0_f32).min(distance) / distance;
+                let next = [feet[0] + dx * step, target[1], feet[2] + dz * step];
+                self.camp.bed_search_leg = Some(next);
+                next
+            }
+        };
+        close(player);
+        self.goal = Some(leg);
+        self.pursue(
+            super::Objective::BuildHome,
+            "Search open ground for a wild sheep for bed wool",
+        );
+        self.note("Forage: searching daylight open ground for bed wool");
+        true
+    }
+
     pub(super) fn forage(
         &mut self,
         stream: &WorldStream,
@@ -556,7 +665,7 @@ impl Gear {
         let bed_hunt = self.shelter.is_some()
             && self.camp.rooms >= 1
             && !self.camp.bed_registered
-            && super::count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") < 3;
+            && wool_of_one_colour(player) < 3;
         let needs_reserve = reserve && carried_food < 8 + 16u32.saturating_sub(stored);
         if !hungry && !low_buffer && !needs_reserve && !self.health_recovery && !bed_hunt {
             return false;
@@ -581,7 +690,11 @@ impl Gear {
                 .iter()
                 .filter(|d| {
                     d.item.identifier.as_deref().is_some_and(|id| {
-                        safe_food(id) || (want_leather && id == "minecraft:leather")
+                        safe_food(id)
+                            || (want_leather && id == "minecraft:leather")
+                            || (bed_hunt
+                                && (id.ends_with("_wool") || id == "minecraft:wool")
+                                && open_ground(stream, collisions, d.position))
                     }) && (d.position[1] - feet[1]).abs() < 4.
                         && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 16.
                         && !self.rejected.iter().any(|(point, _)| {
@@ -814,7 +927,10 @@ impl Gear {
                 return true;
             }
         }
-        if seek_food && self.visit_prey(stream, player, feet, now) {
+        if seek_food && self.visit_prey(stream, collisions, player, feet, now) {
+            return true;
+        }
+        if bed_hunt && self.bed_search_leg(stream, collisions, player, feet, now) {
             return true;
         }
         // No source in range: a starving, foodless player cannot wait in the

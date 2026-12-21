@@ -239,10 +239,10 @@ impl Gear {
         let home_done = usize::from(refuge_ready)
             + usize::from(room0_ready)
             + usize::from(has_table)
-            + usize::from(has_chest)
-            + usize::from(bed_bound);
+            + usize::from(bed_bound)
+            + usize::from(has_chest);
         let has_bed_item = count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
-        let has_wool = count(player, |id| id.ends_with("_wool") || id == "minecraft:wool") >= 3;
+        let has_wool = health::wool_of_one_colour(player) >= 3;
         let sheep_near = animal_near(stream, feet, "minecraft:sheep", 32.);
         let can_bind_bed = !bed_bound && (has_bed_item || has_wool || sheep_near);
 
@@ -319,15 +319,15 @@ impl Gear {
                 "Excavate sanctuary Room 0".into()
             } else if !has_table {
                 "Place indoor crafting table".into()
-            } else if !has_chest {
-                "Place indoor storage chest".into()
-            } else if has_bed_item {
+            } else if !bed_bound && has_bed_item {
                 "Place and bind sanctuary bed".into()
-            } else if has_wool {
+            } else if !bed_bound && has_wool {
                 "Craft sanctuary bed at workbench".into()
-            } else {
-                let wool = count(player, |id| id.ends_with("_wool") || id == "minecraft:wool");
+            } else if can_bind_bed {
+                let wool = health::wool_of_one_colour(player);
                 format!("Hunt sheep for bed wool ({wool}/3)")
+            } else {
+                "Place indoor storage chest".into()
             };
             (Chapter::SanctuaryAnchor, home_done, 5, step)
         } else if hearth_done < 5 {
