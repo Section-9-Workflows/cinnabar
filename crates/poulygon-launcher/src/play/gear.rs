@@ -1511,6 +1511,13 @@ impl Gear {
         if self.walk_out(stream, collisions, player, feet, now, blocked) {
             return;
         }
+        if !escaping
+            && health::critically_hungry(player)
+            && count(player, health::edible_food) == 0
+            && self.forage(stream, collisions, player, feet, now, false)
+        {
+            return;
+        }
         if self.take_night_cover(stream, collisions, player, feet, now, escaping) {
             return;
         }
