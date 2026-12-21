@@ -651,14 +651,15 @@ impl Gear {
             && destination::usable(stream, collisions, feet);
         let emerged_from_roof = escape.origin_sky < 10 && sky >= 12 && feet[1] >= 60.0;
         let climbed_out_of_pit = escape.origin[1] < 60.0 && feet[1] >= 62.0 && sky >= 12;
-        // A vertical staircase exit surfaces on a narrow ledge that often
-        // fails the full `usable` check (two reversible walking exits), so
-        // recovery kept escalating toward ever-higher peaks instead of
-        // finishing. Standing at surface elevation alone is not enough to
-        // finish a pit climb: the sealed top of the bot's own stairway also
-        // satisfies it. Require a real connected walk to ground that does
-        // offer its own walking exits before ending the climb. Roof emergence
-        // keeps its own standing-ground rule.
+        // The two surface-arrival arms are keyed to where the climb began:
+        // `emerged_from_roof` is a dark-roof origin (origin_sky < 10) now
+        // under open sky at y >= 60, and `climbed_out_of_pit` is an origin
+        // below surface elevation (y < 60) now at y >= 62 under sky. A sealed
+        // stairway ledge satisfies both, so neither may finish on standing
+        // ground alone: require a real connected walk to a stance
+        // `destination::usable` confirms has its own two walking exits. A
+        // genuine roof emergence onto walkable open ground passes that same
+        // walk and still ends the climb.
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),
@@ -669,9 +670,9 @@ impl Gear {
                 .is_some_and(|s| (s[1] - feet[1]).abs() < 0.15);
         let popped_to_surface = !escape.fixed
             && !on_tree
+            && (emerged_from_roof || climbed_out_of_pit)
             && standing_here
-            && (emerged_from_roof
-                || (climbed_out_of_pit && walks_to_open_ground(stream, collisions, &world, feet)));
+            && walks_to_open_ground(stream, collisions, &world, feet);
         let arrived = if escape.fixed {
             (feet[0] - goal[0]).hypot(feet[2] - goal[2]) < 0.65 && (feet[1] - goal[1]).abs() < 0.3
         } else {
