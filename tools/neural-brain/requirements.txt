@@ -1,0 +1,6 @@
+# Install torch from the CPU wheel index:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+onnx
+onnxruntime
+pyarrow
+numpy
