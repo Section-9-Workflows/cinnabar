@@ -511,6 +511,11 @@ pub fn run(
                         }
                     }
                     let storage_snap = game.storage.snapshot();
+                    let state_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.);
+                    let state_monotonic_ms = game.manders.monotonic_now_ms();
                     let mut observation = serde_json::json!({
                         "frame": sequence,
                         "t": started.elapsed().as_secs_f64(),
@@ -586,20 +591,41 @@ pub fn run(
                             "quarantined_segments": storage_snap.quarantined_segments,
                         },
                     });
+                    let sent_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.);
+                    let sent_monotonic_ms = game.manders.monotonic_now_ms();
+                    game.manders.observe_state_read(
+                        state_at,
+                        state_monotonic_ms,
+                        Some(sequence),
+                        sent_at,
+                        sent_monotonic_ms,
+                        Some(sequence),
+                    );
                     let timing = game.manders.timing_snapshot();
                     let executed = game.gear.executed_brain.as_ref();
                     observation["observation_state_tick"] =
                         serde_json::json!(timing.state_tick);
                     observation["observation_state_at"] = serde_json::json!(timing.state_at);
+                    observation["observation_state_monotonic_ms"] =
+                        serde_json::json!(timing.state_monotonic_ms);
                     observation["observation_sent_at"] = serde_json::json!(timing.sent_at);
+                    observation["observation_sent_monotonic_ms"] =
+                        serde_json::json!(timing.sent_monotonic_ms);
                     observation["decision_received_tick"] =
                         serde_json::json!(timing.received_tick);
                     observation["decision_received_at"] = serde_json::json!(timing.received_at);
+                    observation["decision_received_monotonic_ms"] =
+                        serde_json::json!(timing.received_monotonic_ms);
                     observation["action_applied_tick"] =
                         serde_json::json!(executed.and_then(|e| e.tick));
                     observation["action_applied_at"] =
                         serde_json::json!(executed.and_then(|_| timing.applied_at));
-                    game.manders.observe(observation, Some(sequence));
+                    observation["action_applied_monotonic_ms"] =
+                        serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
+                    game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
                             game.manders.record_applied(&id, exec.tick);
