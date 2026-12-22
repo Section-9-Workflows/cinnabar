@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from .model import NeuralBrain
-from .schema import NUMERIC_FEATURES
+from .schema import CANDIDATES, NUMERIC_FEATURES
 from .train import chunk_episode, collate, load_episodes, run_model
 
 
@@ -45,7 +45,7 @@ def main() -> int:
     model.load_state_dict(ckpt["state_dict"]); model.eval()
     hidden = model.hidden
     dummy = (torch.zeros(1, len(NUMERIC_FEATURES)),
-             torch.zeros(1, dtype=torch.long), torch.ones(1, 5), torch.zeros(1, 1, hidden))
+             torch.zeros(1, dtype=torch.long), torch.ones(1, len(CANDIDATES)), torch.zeros(1, 1, hidden))
     onnx_path = os.path.join(args.out, "neural_brain.onnx")
     torch.onnx.export(OnnxWrapper(model), dummy, onnx_path,
                       input_names=["numeric", "objective", "candidate_mask", "hidden"],

@@ -20,6 +20,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 import random
 
@@ -33,6 +34,49 @@ from .schema import CANDIDATES, candidate_idx
 from .table_baseline import TableModel
 
 MAX_LEN = 64
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def load_outcomes(data_dir: str) -> list[dict]:
+    """Load real outcome-record parquet shards as encoded episode steps."""
+    import pyarrow.parquet as pq
+    manifest_path = os.path.join(data_dir, "manifest.json")
+    if not os.path.exists(manifest_path):
+        return []
+    manifest = json.load(open(manifest_path))
+    rows = []
+    for shard in manifest["shards"]:
+        if shard.get("parquet"):
+            rows.extend(pq.read_table(os.path.join(data_dir, shard["parquet"])).to_pylist())
+    rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
+    episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    for r in rows:
+        episodes[str(r.get("episode_id") or r.get("session") or "unknown")].append(r)
+    out = []
+    for ep_id, ep_rows in episodes.items():
+        ep_rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
+        encoded = []
+        for r in ep_rows:
+            outcome_reward = _num(r.get("outcome_reward"))
+            encoded.append({
+                "numeric": encode_step(r, None), "objective": objective_idx(r),
+                "mask": candidate_mask(r), "row": r,
+                "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+                "reward": outcome_reward,
+                "value": outcome_reward if outcome_reward is not None else float(r.get("value") or 0.0),
+                "died60": float(r.get("died_60s") or 0),
+                "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
+                             float(r.get("out_food_loss") or 0) / 20.0,
+                             float(r.get("out_campaign_steps") or 0),
+                             float(r.get("out_useful_items") or 0)],
+            })
+        if encoded:
+            out.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
+    out.sort(key=lambda e: e["start"])
+    return out
 
 
 def load_episodes(data_dir: str) -> list[dict]:
@@ -55,6 +99,7 @@ def load_episodes(data_dir: str) -> list[dict]:
                 "numeric": encode_step(r, prev), "objective": objective_idx(r),
                 "mask": candidate_mask(r), "row": r,
                 "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+                "reward": _num(r.get("outcome_reward")),
                 "value": float(r.get("value") or 0.0),
                 "died60": float(r.get("died_60s") or 0),
                 "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
@@ -86,7 +131,7 @@ class ChunkDataset(Dataset):
 
 def collate(batch):
     maxlen = max(len(c) for c in batch)
-    numeric, objective, mask, executed, value, died, outcomes, lengths = [], [], [], [], [], [], [], []
+    numeric, objective, mask, executed, value, reward, died, outcomes, lengths = [], [], [], [], [], [], [], [], []
     for chunk in batch:
         pad = maxlen - len(chunk)
         numeric.append([s["numeric"] for s in chunk] + [[0.0] * len(chunk[0]["numeric"])] * pad)
@@ -94,12 +139,14 @@ def collate(batch):
         mask.append([s["mask"] for s in chunk] + [[0.0] * len(CANDIDATES)] * pad)
         executed.append([s["executed"] for s in chunk] + [-1] * pad)
         value.append([s["value"] for s in chunk] + [0.0] * pad)
+        reward.append([s.get("reward") if s.get("reward") is not None else s["value"]
+                       for s in chunk] + [0.0] * pad)
         died.append([s["died60"] for s in chunk] + [0.0] * pad)
         outcomes.append([s["outcomes"] for s in chunk] + [[0.0] * 4] * pad)
         lengths.append(len(chunk))
     return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
-            torch.tensor(executed), torch.tensor(value), torch.tensor(died),
-            torch.tensor(outcomes), lengths)
+            torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
+            torch.tensor(died), torch.tensor(outcomes), lengths)
 
 
 def run_model(model, batch, device):
@@ -201,12 +248,15 @@ def train_constants(train_eps: list[dict]) -> dict:
 
 def loss_for_batch(model, batch, ce):
     logits, values, outcomes = run_model(model, batch, "cpu")
-    executed, value, died, out_t = batch[3], batch[4], batch[5], batch[6]
+    executed, value, reward, died, out_t = batch[3], batch[4], batch[5], batch[6], batch[7]
     # Policy learns only where execution is proven; value/outcome heads
-    # learn on every real (non-padded) step.
-    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[7]).unsqueeze(1)
-    loss_policy = ce(logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1))
-    loss_value = ((values - value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
+    # learn on every real (non-padded) step. Padded positions are excluded
+    # so a chunk without executed actions never produces a NaN loss.
+    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[8]).unsqueeze(1)
+    policy_valid = valid & (executed >= 0)
+    loss_policy = ce(logits[policy_valid], executed[policy_valid]) if policy_valid.any() else torch.tensor(0.0)
+    target_value = torch.where(torch.isfinite(reward), reward, value)
+    loss_value = ((values - target_value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
     death_loss = nn.functional.binary_cross_entropy_with_logits(
         outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
     out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
@@ -279,6 +329,7 @@ def ray_train_loop(config):
                 "numeric": encode_step(r, prev), "objective": objective_idx(r),
                 "mask": candidate_mask(r), "row": r,
                 "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+                "reward": _num(r.get("outcome_reward")),
                 "value": float(r.get("value") or 0.0), "died60": float(r.get("died_60s") or 0),
                 "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
                              float(r.get("out_food_loss") or 0) / 20.0,
@@ -288,6 +339,11 @@ def ray_train_loop(config):
             prev = r
         episodes.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
     episodes.sort(key=lambda e: e["start"])
+    if config.get("outcomes"):
+        outcome_eps = load_outcomes(config["outcomes"])
+        episodes.extend(outcome_eps)
+        episodes.sort(key=lambda e: e["start"])
+        print(f"rank {rank}: loaded {len(outcome_eps)} outcome-record episodes", flush=True)
 
     train_eps, val_eps, test_eps = split_episodes(episodes)
     constants = train_constants(train_eps)
@@ -326,6 +382,8 @@ def ray_train_loop(config):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
+    ap.add_argument("--outcomes", default=None,
+                    help="directory of real outcome-record parquet shards with before/after/delta")
     ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
     ap.add_argument("--epochs", type=int, default=8)
@@ -345,6 +403,11 @@ def main() -> int:
     torch.manual_seed(args.seed); random.seed(args.seed)
     device = "cpu"
     episodes = load_episodes(args.data)
+    if args.outcomes:
+        outcome_eps = load_outcomes(args.outcomes)
+        episodes.extend(outcome_eps)
+        episodes.sort(key=lambda e: e["start"])
+        print(f"loaded {len(outcome_eps)} outcome-record episodes from {args.outcomes}", flush=True)
     train_eps, val_eps, test_eps = split_episodes(episodes)
     constants = train_constants(train_eps)
     table = TableModel(json.load(open(args.served_model)))
@@ -375,7 +438,8 @@ def _ray_main(args: argparse.Namespace) -> int:
         ray.init(address="auto")
     threads = args.threads_per_worker or max(1, min(args.cpus_per_worker, 4))
     config = {
-        "data_dir": args.data, "served_model": args.served_model, "out": args.out,
+        "data_dir": args.data, "outcomes": args.outcomes,
+        "served_model": args.served_model, "out": args.out,
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
         "threads_per_worker": threads, "run_name": args.run_name,
     }

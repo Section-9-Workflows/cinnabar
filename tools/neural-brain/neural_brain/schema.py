@@ -1,20 +1,30 @@
-"""Versioned sequence-dataset schema for the Manders neural brain.
+"""Versioned sequence-dataset schema for the Manders menu-v2 neural brain.
 
-Schema ``1.0.0`` covers the capture available today. Richer capture
-(look direction, velocity, nearby blocks/entities, low-level actions at a
-higher rate) slots in as nullable columns without breaking ``1.x`` readers:
-readers must ignore unknown columns and treat missing rich columns as null.
-A breaking change (renamed/re-typed column) bumps the major version.
+Schema ``2.0.0`` carries the wide behavior menu ids from
+``BEHAVIOR-MENU.md`` (menu_version 2). Old capture has only the legacy
+candidate ids; its known executions map onto the matching menu ids and the
+new menu ids begin from exploration. No older model is compatible.
 """
 from __future__ import annotations
 
-SCHEMA_VERSION = "1.0.0"
-DATASET_NAME = "manders-fly-brain-sequences"
+SCHEMA_VERSION = "2.0.0"
+DATASET_NAME = "manders-menu-v2-sequences"
 
-# Candidate vocabulary observed in the archive. ``other`` absorbs any future
-# candidate id so old encoders never crash on new server content.
-CANDIDATES = ["continue", "hide", "return_home", "relocate", "other"]
+# Every id offered by menu_version 2 (19 behaviour choices plus `continue`).
+CANDIDATES = [
+    "continue", "eat", "forage_food", "hunt_animals", "heal", "rest",
+    "sleep_in_bed", "flee", "fight", "hide", "go_home", "gather_wood",
+    "mine", "craft", "build_shelter", "place_bed", "collect_drops",
+    "explore", "follow_route", "work_on_monument",
+]
 CANDIDATE_TO_IDX = {c: i for i, c in enumerate(CANDIDATES)}
+
+# Legacy ids map onto their menu-v2 counterpart; anything unknown maps to
+# `continue` so no legacy execution is silently dropped.
+LEGACY_CANDIDATE_MAP = {
+    "continue": "continue", "hide": "hide",
+    "return_home": "go_home", "relocate": "explore", "other": "continue",
+}
 
 OBJECTIVES = [
     "escape", "rest_at_refuge", "secure_shelter", "equip_weapon", "respawn",
@@ -22,13 +32,10 @@ OBJECTIVES = [
 ]
 OBJECTIVE_TO_IDX = {c: i for i, c in enumerate(OBJECTIVES)}
 
-CHAPTERS = [
-    "starter_kit", "sanctuary_anchor", "unknown", "other",
-]
-# Chapters are open-ended in the archive; unknown chapters map to "other"
-# at encode time and the raw string is kept in ``campaign_chapter``.
+CHAPTERS = ["starter_kit", "sanctuary_anchor", "unknown", "other"]
 
-# Numeric state features available today, in fixed encoder order.
+# Fixed encoder order. Old shards lack the menu-v2 columns; the encoder
+# treats absent/null as 0 rather than inventing values.
 NUMERIC_FEATURES = [
     "health", "hunger", "pos_x", "pos_y", "pos_z",
     "night", "storm", "shelter_closed",
@@ -36,12 +43,15 @@ NUMERIC_FEATURES = [
     "inv_total", "inv_types", "inv_useful_types", "has_food", "has_tool", "armed",
     "campaign_done_frac", "campaign_steps_done", "monument_frac",
     "dist_spawn", "dist_home", "health_delta_prev", "moved_prev",
-    "last_damage_amount",  # null in schema 1.0 capture; filled by richer capture
-    "hour_sin", "hour_cos",
+    "last_damage_amount", "hour_sin", "hour_cos",
+    "time_of_day_sin", "time_of_day_cos", "dusk_near", "after_dawn",
+    "seconds_until_dusk", "threat_count", "in_combat", "nearest_threat_dist",
+    "nearby_players_count", "home_distance", "bed_distance", "bed_occupied",
+    "res_trees", "res_ore", "res_natural_ground", "res_food_animals",
+    "res_berries", "res_dropped_items", "res_crafted_table", "res_bed", "res_water",
+    "menu_v2",
 ]
 
-# Nullable columns reserved for the richer capture. Present (null) in 1.0.0
-# shards so 1.1+ writers only have to fill them.
 FUTURE_COLUMNS = [
     "look_yaw", "look_pitch", "vel_x", "vel_y", "vel_z",
     "nearby_blocks_json", "nearby_entities_json", "low_level_action",
@@ -49,28 +59,70 @@ FUTURE_COLUMNS = [
 
 OUTCOME_HORIZON_SECONDS = 180.0
 DEATH_HORIZON_SECONDS = 60.0
-# A decision was acted on by the game when the answering observation's
-# ``answered_observation_seq`` is within this many steps of the decision seq.
 EXECUTION_SEQ_TOLERANCE = 5
 TELEPORT_JUMP_BLOCKS = 50.0
 
-# Frozen outcome weights, identical to the served table model (exec15) so
-# neural and table values are directly comparable.
 VALUE_WEIGHTS = {
     "death": -10.0, "campaign_step": 3.0, "monument_block": 5.0,
     "health_lost_per_point": -0.3, "food_lost_per_point": -0.1,
     "useful_item": 0.2, "stuck_per_minute": -1.0, "not_sealed_at_dusk": -2.0,
+    "health_gained_per_point": 0.8, "hunger_gained_per_point": 0.35,
+    "useful_item_gained": 0.6, "failed_penalty": -0.5,
 }
 IGNORED_PLAYERS = frozenset({"Buttetsu9466", "MobileCreepers"})
 USEFUL_ITEM_TOKENS = (
     "log", "wood", "plank", "stone", "cobble", "ore", "coal", "iron",
     "gold", "diamond", "apple", "bread", "food", "meat", "carrot",
-    "pickaxe", "axe", "shovel", "sword", "hoe",
+    "pickaxe", "axe", "shovel", "sword", "hoe", "wool", "bed", "stick",
+)
+
+RESOURCE_KEYS = (
+    "trees", "ore", "natural_ground", "food_animals", "berries",
+    "dropped_items", "crafted_table", "bed", "water",
 )
 
 
 def candidate_idx(name) -> int:
-    return CANDIDATE_TO_IDX.get(str(name), CANDIDATE_TO_IDX["other"])
+    mapped = LEGACY_CANDIDATE_MAP.get(str(name), str(name))
+    return CANDIDATE_TO_IDX.get(mapped, CANDIDATE_TO_IDX["continue"])
+
+
+def is_menu_candidate(name) -> bool:
+    return str(name) in CANDIDATE_TO_IDX
+
+
+def outcome_reward(delta: dict | None, status: str | None, reason: str | None = None) -> float:
+    """Reward from a real outcome record's before/after deltas and status.
+
+    Health and hunger are 0..1 fractions; inventory delta maps item counts
+    to useful-item gains. Deaths are attributed by `status`/`reason`.
+    """
+    w = VALUE_WEIGHTS
+    delta = delta if isinstance(delta, dict) else {}
+    health = delta.get("health")
+    hunger = delta.get("hunger")
+    inv = delta.get("inventory") if isinstance(delta.get("inventory"), dict) else {}
+    health_val = float(health) if isinstance(health, (int, float)) else 0.0
+    hunger_val = float(hunger) if isinstance(hunger, (int, float)) else 0.0
+    gained = sum(
+        int(n) for k, n in inv.items()
+        if isinstance(n, (int, float)) and n > 0
+        and any(t in str(k).lower() for t in USEFUL_ITEM_TOKENS)
+    )
+    reward = (
+        (w["health_gained_per_point"] * health_val if health_val > 0
+         else w["health_lost_per_point"] * health_val * 20.0)
+        + (w["hunger_gained_per_point"] * hunger_val if hunger_val > 0
+           else w["food_lost_per_point"] * hunger_val * 20.0)
+        + w["useful_item_gained"] * gained
+    )
+    if status == "failed":
+        reward += w["failed_penalty"]
+        if reason and "died" in str(reason):
+            reward += w["death"]
+    elif status == "fallback":
+        reward += w["failed_penalty"]
+    return reward
 
 
 def combined_value(outcomes: dict, died_180: int) -> float:
