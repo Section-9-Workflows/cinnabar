@@ -533,6 +533,26 @@ impl Gear {
         let dimension = stream.current_dimension();
         let own_cells = self.own_structure_cells(dimension);
         let choice = active.choice.as_str();
+        if matches!(
+            choice,
+            "go_home" | "explore" | "follow_route" | "gather_wood" | "build_shelter" | "collect_drops"
+        ) {
+            self.ensure_escape_route(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                route_blocked,
+                active.params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
+                    Some([
+                        a.first()?.as_f64()? as f32,
+                        a.get(1)?.as_f64()? as f32,
+                        a.get(2)?.as_f64()? as f32,
+                    ])
+                }),
+            );
+        }
         let result = match choice {
             "eat" => {
                 let wanted = active.params.get("item").and_then(|v| v.as_str());
@@ -826,6 +846,59 @@ impl Gear {
             Ok(false) => MenuOutcome::Active,
             Err(reason) => self.finish_decision(&reason, now, stream, player, feet),
         }
+    }
+
+    /// When the walking navigator has no route off an enclosure, let the
+    /// existing terrain-recovery skill dig out through natural ground only.
+    /// Escape cuts carry the owner's structure guard: no placed block and
+    /// nothing touching or under one is ever mined.
+    fn ensure_escape_route(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        route_blocked: bool,
+        goal: Option<[f32; 3]>,
+    ) {
+        if !self.recovering() && !route_blocked {
+            return;
+        }
+        let handled = self.recover_ground(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            true,
+            true,
+            None,
+            None,
+            goal,
+        );
+        if self.recovery.has_active() {
+            if !self.dig_out_active {
+                self.dig_out_active = true;
+                self.dig_out_started_at = Some(now);
+                self.dig_out_no_dest_since = None;
+                self.dig_out_refusals.borrow_mut().clear();
+                self.trapped_cut_event_cell = None;
+                self.dig_out_relocated_to = None;
+                self.dig_out_relocated_at = None;
+                self.dig_out_no_safe_step = false;
+                self.dig_out_timed_out_cells.clear();
+                self.dig_out_found_logged = false;
+                self.dig_out_relocation_given_up = false;
+                self.dig_out_relocation_cell = None;
+                self.dig_out_blocked_mobs.clear();
+                self.dig_out_relocated_none_sent = false;
+                self.dig_out_refused_sent.set(false);
+            }
+        } else if self.dig_out_active {
+            self.end_dig_out("no_route", feet, now);
+        }
+        let _ = handled;
     }
 
     fn exploration_goal(
