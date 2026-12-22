@@ -151,7 +151,9 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                 decisions[(r.get("session"), r.get("obs_seq"))] = r
             decisions_ordered.append(r)
 
-    # Group observations by session, ordered by seq/time.
+    # Group observations by (session, client epoch/run), ordered by seq/time.
+    # One session can span several runs whose seq counters restart, so
+    # grouping by session alone would interleave different runs.
     stats: collections.Counter = collections.Counter()
     by_session: dict[str, list[dict]] = collections.defaultdict(list)
     seen_obs: set = set()
@@ -163,13 +165,14 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                 stats["duplicate_observations_dropped"] += 1
                 continue
             seen_obs.add(key)
-            by_session[r.get("session")].append(r)
+            by_session[f"{r.get('session')}|{r.get('epoch')}"].append(r)
         elif r.get("kind") == "outcome" and (r.get("detail") or {}).get("label") == "death":
             death_outcome_seqs.add((r.get("session"), r.get("seq")))
 
     rows = []
     episode_seq = 0
-    for session, obs_list in by_session.items():
+    for group_key, obs_list in by_session.items():
+        session = obs_list[0].get("session") if obs_list else group_key
         obs_list.sort(key=lambda r: (r.get("seq") if isinstance(r.get("seq"), int) else 1 << 60, _ts(r) or 0.0))
         # Join brain picks: exact obs_seq, else the next decision in archive
         # order after this observation (legacy records without obs_seq).
@@ -199,19 +202,23 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                 dec = pick_by_id.get(id(obs))
                 pick = dec.get("candidate") if dec else None
                 model_version = dec.get("model_version") if dec else prev_model
-                # Executed action from the next observation (trainer rule):
-                # answered seq must be within tolerance of this step's seq.
-                executed, action_source = None, "unknown"
+                # Executed action is the raw executed_action on the next
+                # observation. A brain decision counts as acted on only
+                # when that observation's answered_observation_seq is
+                # within 5 of this step's seq (assignment rule); otherwise
+                # a proven execution is the game's own local logic.
+                executed, action_source, brain_acted = None, "unknown", False
                 if j + 1 < len(obs_list):
                     nxt = obs_list[j + 1]
-                    answered = nxt.get("answered_observation_seq")
-                    if nxt.get("executed_action") and isinstance(answered, (int, float)) \
-                            and isinstance(obs.get("seq"), int) and abs(answered - obs["seq"]) <= EXECUTION_SEQ_TOLERANCE:
-                        executed = str(nxt["executed_action"])
-                    elif nxt.get("executed_action") and not isinstance(answered, (int, float)):
-                        executed = str(nxt["executed_action"])
-                if executed is not None:
-                    action_source = "brain" if (pick is not None and executed == pick) else "game_local"
+                    raw_executed = nxt.get("executed_action")
+                    if isinstance(raw_executed, str) and raw_executed != "none":
+                        executed = raw_executed
+                        answered = nxt.get("answered_observation_seq")
+                        brain_acted = bool(
+                            isinstance(answered, (int, float)) and isinstance(obs.get("seq"), int)
+                            and abs(answered - obs["seq"]) <= EXECUTION_SEQ_TOLERANCE
+                            and pick is not None and executed == pick)
+                        action_source = "brain" if brain_acted else "game_local"
                 pos = obs.get("position") or [None, None, None]
                 inv = obs.get("inventory") or {}
                 campaign = obs.get("campaign") or {}
@@ -259,6 +266,7 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                     "dist_spawn": dist_spawn, "dist_home": dist_home,
                     "candidates_json": json.dumps([c.get("id") for c in (obs.get("candidates") or []) if isinstance(c, dict)]),
                     "brain_pick": pick, "executed_action": executed, "action_source": action_source,
+                    "brain_acted": brain_acted,
                     "model_version": model_version, "model_sha256": model_sha.get(obs.get("_epoch")),
                     "client_build": builds.get(session, "unrecorded"),
                     "explored": bool(dec.get("explored")) if dec else False,
