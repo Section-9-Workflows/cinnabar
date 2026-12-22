@@ -1,5 +1,5 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
-pub(super) mod navigation;
+pub(in crate::play) mod navigation;
 mod routes;
 mod survival;
 mod swim;

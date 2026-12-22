@@ -382,6 +382,58 @@ fn water_cost(h2: i32) -> i32 {
     }
 }
 
+/// Candidate trunk base cells within `radius` blocks, before route-cost ranking.
+pub fn tree_cells(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    rejected: &[([i32; 3], std::time::Duration)],
+    radius: i32,
+) -> Vec<[i32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let dim = stream.current_dimension();
+    let store = stream.collision_store();
+    let mode = stream.network_id_mode();
+    let mut out = Vec::new();
+    let clock = std::time::Instant::now();
+    for dy in -6..=6 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if clock.elapsed() >= std::time::Duration::from_millis(10) {
+                    return out;
+                }
+                let wx = base[0] + dx;
+                let wz = base[2] + dz;
+                let wy = base[1] + dy;
+                let cy = wy >> 4;
+                let Some(section) = store.sub_chunk_ref(world::SubChunkKey::new(
+                    dim, wx >> 4, cy, wz >> 4,
+                )) else {
+                    continue;
+                };
+                let Some(rid) = section.runtime_id(0, (wx & 15) as u8, (wy & 15) as u8, (wz & 15) as u8) else {
+                    continue;
+                };
+                let Some(id) = collisions.block_identifier(mode, rid) else {
+                    continue;
+                };
+                if !super::log(id) {
+                    continue;
+                }
+                let cell = [wx, wy, wz];
+                if identifier(stream, collisions, [wx, wy - 1, wz]).is_some_and(super::log) {
+                    continue;
+                }
+                if rejected.iter().any(|(p, _)| p[0] == wx && p[2] == wz) {
+                    continue;
+                }
+                out.push(cell);
+            }
+        }
+    }
+    out
+}
+
 pub fn tree(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,

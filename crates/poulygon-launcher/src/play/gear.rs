@@ -478,6 +478,9 @@ pub struct Gear {
     /// otherwise walled in by its own block.
     own_plugs: Vec<(i32, [i32; 3])>,
     rejected: Vec<([i32; 3], Duration)>,
+    /// Targets whose walking route failed, with an expiry. A movement choice
+    /// moves on to the next reachable target instead of timing out on one tree.
+    unreachable_targets: Vec<([i32; 3], Duration)>,
     best_distance: f32,
     last_progress: Duration,
     /// Anchor for real campaign/position progress; unlike `last_progress` this

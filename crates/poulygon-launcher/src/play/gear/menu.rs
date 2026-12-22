@@ -22,6 +22,10 @@ pub(in crate::play) struct MenuState {
     pub nearby_players: Vec<Value>,
     pub resources: BTreeMap<String, u32>,
     pub nearest: BTreeMap<String, [f32; 3]>,
+    pub tree_cells: Vec<[i32; 3]>,
+    pub ore_cells: Vec<[i32; 3]>,
+    pub berry_cells: Vec<[i32; 3]>,
+    pub drop_cells: Vec<[i32; 3]>,
     pub time_of_day: Option<f32>,
     pub night: bool,
     pub storm: bool,
@@ -96,6 +100,132 @@ impl ActiveDecision {
     }
 }
 
+const ROUTE_RADIUS: i32 = 24;
+const ROUTE_EXPANSIONS: usize = 1200;
+
+/// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
+/// verified standing surface (water, sheer drops, enclosed pits) are absent,
+/// so target ranking uses actual route reachability and cost rather than
+/// straight-line distance.
+fn route_costs(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+) -> BTreeMap<[i32; 3], f32> {
+    let mut costs = BTreeMap::new();
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    use super::super::observer::navigation as nav;
+    let Some(start) = nav::standing(&world, feet[0], feet[2], feet[1] + 0.35) else {
+        return costs;
+    };
+    let start_cell = start.map(|v| v.floor() as i32);
+    costs.insert(start_cell, 0.);
+    let mut frontier: Vec<(f32, [f32; 3])> = vec![(0., start)];
+    let dirs = [
+        (1, 0, 1.), (-1, 0, 1.), (0, 1, 1.), (0, -1, 1.),
+        (1, 1, std::f32::consts::SQRT_2), (1, -1, std::f32::consts::SQRT_2),
+        (-1, 1, std::f32::consts::SQRT_2), (-1, -1, std::f32::consts::SQRT_2),
+    ];
+    let mut expansions = 0;
+    while let Some((cost, from)) = frontier
+        .iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(c, p)| (*c, *p))
+    {
+        if let Some(pos) = frontier.iter().position(|(c, p)| *c == cost && *p == from) {
+            frontier.remove(pos);
+        }
+        if expansions >= ROUTE_EXPANSIONS {
+            break;
+        }
+        expansions += 1;
+        let base = from.map(|v| v.floor() as i32);
+        for (dx, dz, step) in dirs {
+            let nx = base[0] + dx;
+            let nz = base[2] + dz;
+            if (nx - start_cell[0]).abs() > ROUTE_RADIUS
+                || (nz - start_cell[2]).abs() > ROUTE_RADIUS
+            {
+                continue;
+            }
+            let Some(to) = nav::standing(&world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35)
+            else {
+                continue;
+            };
+            if nav::passage_with_drop(&world, from, to, 2.) != Some(true) {
+                continue;
+            }
+            let dy = to[1] - from[1];
+            let next_cost = cost + step + dy.abs() * 0.8 + if dy < 0. { -dy * 0.4 } else { 0. };
+            let cell = to.map(|v| v.floor() as i32);
+            if costs.get(&cell).is_some_and(|&best| best <= next_cost) {
+                continue;
+            }
+            costs.insert(cell, next_cost);
+            frontier.push((next_cost, to));
+        }
+    }
+    costs
+}
+
+/// Cheapest reachable standing cell next to `target`, with its route cost.
+fn approach_cost(costs: &BTreeMap<[i32; 3], f32>, target: [i32; 3]) -> Option<([f32; 3], f32)> {
+    let mut best: Option<(f32, [f32; 3])> = None;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let nx = target[0] + dx;
+        let nz = target[2] + dz;
+        for dy in -1..=1 {
+            let cell = [nx, target[1] + dy, nz];
+            if let Some(&cost) = costs.get(&cell)
+                && best.is_none_or(|(b, _)| cost < b)
+            {
+                best = Some((cost, [
+                    cell[0] as f32 + 0.5,
+                    cell[1] as f32,
+                    cell[2] as f32 + 0.5,
+                ]));
+            }
+        }
+    }
+    best.map(|(cost, pos)| (pos, cost))
+}
+
+/// Rank candidate target cells by reachable route cost and keep only those
+/// whose standing approach is reachable and passes the structure guard.
+fn choose_reachable(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    costs: &BTreeMap<[i32; 3], f32>,
+    feet: [f32; 3],
+    cells: &[[i32; 3]],
+    own: &[[i32; 3]],
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Option<([f32; 3], [i32; 3], f32)> {
+    let mut best: Option<(f32, [f32; 3], [i32; 3])> = None;
+    for &cell in cells {
+        if rejected.iter().any(|(c, until)| *until > now && *c == cell) {
+            continue;
+        }
+        if terrain::constructed_near(stream, collisions, cell, 3)
+            || terrain::threatens_structure(stream, collisions, cell, own)
+        {
+            continue;
+        }
+        if let Some((pos, cost)) = approach_cost(costs, cell) {
+            let total = cost + horizontal(feet, pos) * 0.02;
+            if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
+                best = Some((total, pos, cell));
+            }
+        }
+    }
+    best.map(|(cost, pos, cell)| (pos, cell, cost))
+}
+
 /// Snapshot of the state the trainer needs to choose well, built from live
 /// client facts rather than from the local objective.
 pub(in crate::play) fn observe_state(
@@ -165,6 +295,10 @@ pub(in crate::play) fn observe_state(
     });
     let mut resources = BTreeMap::<String, u32>::new();
     let mut nearest = BTreeMap::<String, [f32; 3]>::new();
+    let mut tree_cells = Vec::new();
+    let mut ore_cells = Vec::new();
+    let mut berry_cells = Vec::new();
+    let mut drop_cells = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
     for dy in -3..=6 {
         for dx in -SCAN_RADIUS..=SCAN_RADIUS {
@@ -176,8 +310,12 @@ pub(in crate::play) fn observe_state(
                 let cat = resource_category(id);
                 if let Some(cat) = cat {
                     *resources.entry(cat.to_owned()).or_default() += 1;
-                    let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-                    nearest.entry(cat.to_owned()).or_insert(pos);
+                    match cat {
+                        "trees" => tree_cells.push(cell),
+                        "ore" => ore_cells.push(cell),
+                        "berries" => berry_cells.push(cell),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -197,16 +335,32 @@ pub(in crate::play) fn observe_state(
                 && distance(feet, actor.position) <= THREAT_RADIUS
             {
                 *resources.entry(cat.to_owned()).or_default() += 1;
-                let pos = actor.position;
-                nearest.entry(cat.to_owned()).or_insert(pos);
+                if cat == "dropped_items" {
+                    drop_cells.push(actor.position.map(|v| v.floor() as i32));
+                }
             }
         }
     }
+    let costs = route_costs(stream, collisions, feet);
+    let own: &[[i32; 3]] = &[];
+    let mut rank = |cells: &[[i32; 3]], cat: &str| {
+        if let Some((pos, _, _)) = choose_reachable(stream, collisions, &costs, feet, cells, own, &[], Duration::ZERO) {
+            nearest.insert(cat.to_owned(), pos);
+        }
+    };
+    rank(&tree_cells, "trees");
+    rank(&ore_cells, "ore");
+    rank(&berry_cells, "berries");
+    rank(&drop_cells, "dropped_items");
     MenuState {
         threats,
         nearby_players,
         resources,
         nearest,
+        tree_cells,
+        ore_cells,
+        berry_cells,
+        drop_cells,
         time_of_day,
         night,
         storm,
@@ -732,9 +886,49 @@ impl Gear {
                 }
             }
             "gather_wood" => {
-                self.gather(stream, collisions, feet, now);
-                self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
-                Ok("gathering wood")
+                if route_blocked
+                    && now.saturating_sub(active.started_at) >= Duration::from_secs(8)
+                    && let Some(cell) = self.tree
+                {
+                    self.mark_unreachable(cell, now);
+                    self.tree = None;
+                    self.rejected.push((cell, now + Duration::from_secs(90)));
+                    tracing::info!(?cell, "Gathering marked unreachable tree; choosing next");
+                }
+                if self.tree.is_none() {
+                    let mut cells = state.tree_cells.clone();
+                    if let Some((pos, cell, _)) =
+                        self.reachable_target(stream, collisions, feet, now, &cells)
+                    {
+                        self.tree = Some(cell);
+                        self.goal = Some(pos);
+                        self.tree_since = now;
+                        self.tree_anchor = feet;
+                        self.tree_travel = 0.;
+                        self.tree_start_distance = horizontal(feet, pos);
+                        self.tree_near_since = None;
+                    } else {
+                        cells = super::terrain::tree_cells(stream, collisions, feet, &self.rejected, 48);
+                        if let Some((pos, cell, _)) =
+                            self.reachable_target(stream, collisions, feet, now, &cells)
+                        {
+                            self.tree = Some(cell);
+                            self.goal = Some(pos);
+                            self.tree_since = now;
+                            self.tree_anchor = feet;
+                            self.tree_travel = 0.;
+                            self.tree_start_distance = horizontal(feet, pos);
+                            self.tree_near_since = None;
+                        }
+                    }
+                }
+                if self.tree.is_none() {
+                    Err("no_reachable_tree")
+                } else {
+                    self.gather(stream, collisions, feet, now);
+                    self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
+                    Ok("gathering wood")
+                }
             }
             "mine" => {
                 let target = active
@@ -747,24 +941,31 @@ impl Gear {
                             a.get(1)?.as_i64()? as i32,
                             a.get(2)?.as_i64()? as i32,
                         ])
-                    })
-                    .or_else(|| state.nearest.get("ore").map(|p| p.map(|v| v.floor() as i32)));
-                if let Some(cell) = target {
+                    });
+                let (pos, cell) = if let Some(cell) = target {
+                    let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    (pos, cell)
+                } else if let Some((pos, cell, _)) =
+                    self.reachable_target(stream, collisions, feet, now, &state.ore_cells)
+                {
+                    (pos, cell)
+                } else {
+                    return self.finish_decision("no_reachable_target", now, stream, player, feet);
+                };
+                {
                     if terrain::identifier(stream, collisions, cell)
                         .is_some_and(super::terrain::natural_solid)
                         && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
                     {
                         self.mine = Some(cell);
                         self.mine_exact = true;
-                        self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+                        self.goal = Some(pos);
                         self.pursue(Objective::ImproveTools, "Brain choice: mine ore");
                         self.note("Mining natural ore");
                         Ok("mining")
                     } else {
                         Err("structure_guard")
                     }
-                } else {
-                    Err("no_target")
                 }
             }
             "craft" => {
@@ -912,6 +1113,38 @@ impl Gear {
             Ok(false) => MenuOutcome::Active,
             Err(reason) => self.finish_decision(&reason, now, stream, player, feet),
         }
+    }
+
+    /// Remember a target whose route failed for a bounded window so the
+    /// same choice can move on to the next reachable target.
+    fn mark_unreachable(&mut self, cell: [i32; 3], now: Duration) {
+        self.unreachable_targets.retain(|(_, until)| *until > now);
+        if self.unreachable_targets.len() >= 32 {
+            self.unreachable_targets.remove(0);
+        }
+        self.unreachable_targets.push((cell, now + Duration::from_secs(90)));
+    }
+
+    fn reachable_target(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        cells: &[[i32; 3]],
+    ) -> Option<([f32; 3], [i32; 3], f32)> {
+        let costs = route_costs(stream, collisions, feet);
+        let own = self.own_structure_cells(stream.current_dimension());
+        choose_reachable(
+            stream,
+            collisions,
+            &costs,
+            feet,
+            cells,
+            &own,
+            &self.unreachable_targets,
+            now,
+        )
     }
 
     /// When the walking navigator has no route off an enclosure, let the
