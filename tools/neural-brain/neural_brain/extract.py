@@ -9,6 +9,7 @@ in parallel). A ``manifest.json`` records per-source-file provenance.
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
 import hashlib
 import json
@@ -192,10 +193,12 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
         def flush(end_idx):
             # Outcomes need the full life, so rows are finalised at episode end.
             recent_executed: list = []
+            ep_ts = [_ts(o) or 0.0 for o in obs_list]
             for j in range(ep_start_idx, end_idx):
                 obs = obs_list[j]
-                future = [o for o in obs_list[j + 1:] if (_ts(o) or 0) - (_ts(obs) or 0) <= OUTCOME_HORIZON_SECONDS
-                          and (_ts(o) or 0) >= (_ts(obs) or 0)]
+                start_ts = ep_ts[j]
+                hi = bisect.bisect_right(ep_ts, start_ts + OUTCOME_HORIZON_SECONDS, lo=j + 1)
+                future = obs_list[j + 1:hi]
                 outcome, died_60, died_180 = _window_outcomes(obs, future)
                 if (session, obs.get("seq")) in death_outcome_seqs:
                     died_60 = died_180 = 1
