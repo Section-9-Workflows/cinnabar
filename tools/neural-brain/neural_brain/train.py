@@ -40,7 +40,7 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
-def load_outcomes(data_dir: str) -> list[dict]:
+def load_outcomes(data_dir: str, weight: float = 3.0) -> list[dict]:
     """Load real outcome-record parquet shards as encoded episode steps."""
     import pyarrow.parquet as pq
     manifest_path = os.path.join(data_dir, "manifest.json")
@@ -61,6 +61,7 @@ def load_outcomes(data_dir: str) -> list[dict]:
         encoded = []
         for r in ep_rows:
             encoded.append(_encode_raw_row(r, None))
+            encoded[-1]["weight"] = weight
             if encoded[-1]["reward"] is not None:
                 encoded[-1]["value"] = encoded[-1]["reward"]
         if encoded:
@@ -106,6 +107,7 @@ def _encode_raw_row(r: dict, prev: dict | None) -> dict:
         "reward": _num(r.get("outcome_reward")),
         "value": float(r.get("value") or 0.0),
         "died60": float(r.get("died_60s") or 0),
+        "weight": 1.0,
         "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
                      float(r.get("out_food_loss") or 0) / 20.0,
                      float(r.get("out_campaign_steps") or 0),
@@ -179,7 +181,7 @@ class ChunkDataset(Dataset):
 
 def collate(batch):
     maxlen = max(len(c) for c in batch)
-    numeric, objective, mask, executed, value, reward, died, outcomes, lengths = [], [], [], [], [], [], [], [], []
+    numeric, objective, mask, executed, value, reward, died, outcomes, weights, lengths = [], [], [], [], [], [], [], [], [], []
     for chunk in batch:
         pad = maxlen - len(chunk)
         numeric.append([s["numeric"] for s in chunk] + [[0.0] * len(chunk[0]["numeric"])] * pad)
@@ -191,10 +193,11 @@ def collate(batch):
                        for s in chunk] + [0.0] * pad)
         died.append([s["died60"] for s in chunk] + [0.0] * pad)
         outcomes.append([s["outcomes"] for s in chunk] + [[0.0] * 4] * pad)
+        weights.append([s.get("weight", 1.0) for s in chunk] + [0.0] * pad)
         lengths.append(len(chunk))
     return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
             torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
-            torch.tensor(died), torch.tensor(outcomes), lengths)
+            torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths)
 
 
 def run_model(model, batch, device):
@@ -296,15 +299,25 @@ def train_constants(train_eps: list[dict]) -> dict:
 
 def loss_for_batch(model, batch, ce):
     logits, values, outcomes = run_model(model, batch, "cpu")
-    executed, value, reward, died, out_t = batch[3], batch[4], batch[5], batch[6], batch[7]
+    executed, value, reward, died, out_t, weights = (
+        batch[3], batch[4], batch[5], batch[6], batch[7], batch[8])
     # Policy learns only where execution is proven; value/outcome heads
     # learn on every real (non-padded) step. Padded positions are excluded
     # so a chunk without executed actions never produces a NaN loss.
-    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[8]).unsqueeze(1)
+    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[9]).unsqueeze(1)
     policy_valid = valid & (executed >= 0)
-    loss_policy = ce(logits[policy_valid], executed[policy_valid]) if policy_valid.any() else torch.tensor(0.0)
+    if policy_valid.any():
+        per_step_ce = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1), reduction="none"
+        ).reshape(logits.shape[0], logits.shape[1])
+        w = weights[policy_valid]
+        loss_policy = (per_step_ce[policy_valid] * w).sum() / w.sum().clamp_min(1e-6)
+    else:
+        loss_policy = torch.tensor(0.0)
     target_value = torch.where(torch.isfinite(reward), reward, value)
-    loss_value = ((values - target_value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
+    vw = weights[valid]
+    loss_value = ((((values - target_value) ** 2)[valid] * vw).sum() / vw.sum().clamp_min(1e-6)
+                  if valid.any() else torch.tensor(0.0))
     death_loss = nn.functional.binary_cross_entropy_with_logits(
         outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
     out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
@@ -375,7 +388,7 @@ def ray_train_loop(config):
     by_ep.clear()
     episodes.sort(key=lambda e: e["start"])
     if config.get("outcomes"):
-        outcome_eps = load_outcomes(config["outcomes"])
+        outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0))
         episodes.extend(outcome_eps)
         episodes.sort(key=lambda e: e["start"])
         print(f"rank {rank}: loaded {len(outcome_eps)} outcome-record episodes", flush=True)
@@ -419,6 +432,8 @@ def main() -> int:
     ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
     ap.add_argument("--outcomes", default=None,
                     help="directory of real outcome-record parquet shards with before/after/delta")
+    ap.add_argument("--outcome-weight", type=float, default=3.0,
+                    help="loss weight multiplier on real outcome-record steps")
     ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
     ap.add_argument("--epochs", type=int, default=8)
@@ -439,7 +454,7 @@ def main() -> int:
     device = "cpu"
     episodes = load_episodes(args.data)
     if args.outcomes:
-        outcome_eps = load_outcomes(args.outcomes)
+        outcome_eps = load_outcomes(args.outcomes, args.outcome_weight)
         episodes.extend(outcome_eps)
         episodes.sort(key=lambda e: e["start"])
         print(f"loaded {len(outcome_eps)} outcome-record episodes from {args.outcomes}", flush=True)
@@ -474,6 +489,7 @@ def _ray_main(args: argparse.Namespace) -> int:
     threads = args.threads_per_worker or max(1, min(args.cpus_per_worker, 4))
     config = {
         "data_dir": args.data, "outcomes": args.outcomes,
+        "outcome_weight": args.outcome_weight,
         "served_model": args.served_model, "out": args.out,
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
         "threads_per_worker": threads, "run_name": args.run_name,

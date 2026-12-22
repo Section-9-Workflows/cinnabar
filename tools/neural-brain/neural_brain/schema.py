@@ -68,6 +68,7 @@ VALUE_WEIGHTS = {
     "useful_item": 0.2, "stuck_per_minute": -1.0, "not_sealed_at_dusk": -2.0,
     "health_gained_per_point": 0.8, "hunger_gained_per_point": 0.35,
     "useful_item_gained": 0.6, "failed_penalty": -0.5,
+    "no_progress_penalty": -1.2, "success_bonus": 0.3,
 }
 IGNORED_PLAYERS = frozenset({"Buttetsu9466", "MobileCreepers"})
 USEFUL_ITEM_TOKENS = (
@@ -91,11 +92,14 @@ def is_menu_candidate(name) -> bool:
     return str(name) in CANDIDATE_TO_IDX
 
 
-def outcome_reward(delta: dict | None, status: str | None, reason: str | None = None) -> float:
+def outcome_reward(delta: dict | None, status: str | None, reason: str | None = None,
+                   choice: str | None = None) -> float:
     """Reward from a real outcome record's before/after deltas and status.
 
     Health and hunger are 0..1 fractions; inventory delta maps item counts
     to useful-item gains. Deaths are attributed by `status`/`reason`.
+    `continue` with no measurable delta is penalized so legacy `continue`
+    bias does not carry over to menu outcomes.
     """
     w = VALUE_WEIGHTS
     delta = delta if isinstance(delta, dict) else {}
@@ -116,7 +120,14 @@ def outcome_reward(delta: dict | None, status: str | None, reason: str | None = 
            else w["food_lost_per_point"] * hunger_val * 20.0)
         + w["useful_item_gained"] * gained
     )
-    if status == "failed":
+    progressed = gained > 0 or health_val > 0 or hunger_val > 0
+    if choice == "continue" and not progressed:
+        reward += w["no_progress_penalty"]
+    if status == "succeeded":
+        reward += w["success_bonus"]
+        if not progressed and choice != "continue":
+            reward += w["no_progress_penalty"] * 0.5
+    elif status == "failed":
         reward += w["failed_penalty"]
         if reason and "died" in str(reason):
             reward += w["death"]

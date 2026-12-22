@@ -88,7 +88,8 @@ def _outcome_row(obs: dict, prev: dict | None, outcome: dict,
     others = [p for p in players if p not in IGNORED_PLAYERS]
     choices = [str(c.get("id")) for c in (obs.get("candidates") or []) if isinstance(c, dict)]
     status = str(outcome.get("status") or "unknown")
-    reward = outcome_reward(delta, status, outcome.get("reason"))
+    reward = outcome_reward(delta, status, outcome.get("reason"),
+                            outcome.get("choice"))
     died = int(status == "failed" and "died" in str(outcome.get("reason") or ""))
     return {
         "episode_id": episode_id, "step_in_episode": step,
