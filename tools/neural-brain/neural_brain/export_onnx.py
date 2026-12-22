@@ -101,7 +101,7 @@ def main() -> int:
         "latency_ms_per_step_mean": sum(latencies) / len(latencies) * 1000 if latencies else None,
         "latency_ms_per_step_p50": latencies[len(latencies) // 2] * 1000 if latencies else None,
         "latency_ms_per_step_p95": latencies[int(len(latencies) * 0.95)] * 1000 if latencies else None,
-        "trajectories": "real recorded test episodes (first 20), no synthetic inputs",
+        "trajectories": "real recorded latest episodes (20 of the last 30), no synthetic inputs",
     }
     with open(os.path.join(args.out, "onnx_check.json"), "w") as fh:
         json.dump(report, fh, indent=1)
