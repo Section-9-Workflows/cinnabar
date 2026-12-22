@@ -879,6 +879,7 @@ pub(in crate::play) fn offer(
         && gear.hide.is_none()
         && !at_home_doorstep
         && gear.may_dig_in_at(feet, now)
+        && gear.may_dig_in_by_day(feet, now, false)
     {
         add(
             "hide",
@@ -1025,7 +1026,8 @@ impl Gear {
         if matches!(
             choice,
             "go_home" | "explore" | "follow_route" | "gather_wood" | "build_shelter" | "collect_drops"
-        ) {
+        ) && !(choice == "gather_wood" && self.wood_trip.is_some())
+        {
             self.ensure_escape_route(
                 stream,
                 collisions,
@@ -1259,6 +1261,16 @@ impl Gear {
                     self.pursue(Objective::Escape, "Brain choice: explore");
                     self.note("Exploring");
                     Ok("exploring")
+                } else if self.surface_exit(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    None,
+                ) {
+                    self.pursue(Objective::Escape, "Brain choice: exit to surface for exploration");
+                    Ok("digging out to explore")
                 } else {
                     Err("no_route")
                 }
@@ -1337,11 +1349,12 @@ impl Gear {
                     target.is_some_and(|goal| horizontal(feet, goal) <= 2.)
                 }
                 "explore" => moved >= 18.,
-                "flee" => state
-                    .threats
-                    .first()
-                    .and_then(|t| t["distance"].as_f64())
-                    .is_some_and(|d| d > 16.),
+                "flee" => moved >= 8.
+                    && state
+                        .threats
+                        .first()
+                        .and_then(|t| t["distance"].as_f64())
+                        .is_some_and(|d| d > 16.),
                 "rest" => self.in_closed_refuge || state.shelter_closed,
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
@@ -1579,7 +1592,7 @@ impl Gear {
             let held = self.wood_trip.filter(|(target, leg, at)| {
                 horizontal(*target, goal) <= 2.
                     && now.saturating_sub(*at) < WOOD_TRIP_TIMEOUT
-                    && horizontal(feet, *leg) > 6.
+                    && horizontal(feet, *leg) > 2.
                     && horizontal(*leg, *target) + 8. <= horizontal(feet, *target)
             });
             let leg = match held {
@@ -1634,6 +1647,7 @@ impl Gear {
         standing_count: usize,
         capture: &picker_capture::Capture,
     ) -> GatherStep {
+        self.wood_trip = None;
         let key = self
             .active_decision
             .as_ref()

@@ -670,6 +670,90 @@ def trip_selection(record):
     return r
 
 
+def exploration_goal(grid, feet, exempt_constructed=True):
+    """Port of menu::exploration_goal: an 8-block leg on natural ground."""
+    base = [math.floor(v) for v in feet]
+    for dx, dz in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)]:
+        p = [base[0] + dx * 8, base[1], base[2] + dz * 8]
+        if not natural_solid(grid.at([p[0], p[1] - 1, p[2]])):
+            continue
+        if exempt_constructed and first_constructed(grid, p):
+            continue
+        return [p[0] + 0.5, p[1], p[2] + 0.5]
+    return None
+
+
+def surface_exit_cell(grid, feet):
+    """Port of the escape-dig step: nearest verified natural-ground surface."""
+    base = [math.floor(v) for v in feet]
+    best = None
+    for dx in range(-3, 4):
+        for dz in range(-3, 4):
+            for y in range(base[1] - 6, base[1] + 5):
+                cell = [base[0] + dx, y, base[2] + dz]
+                support = grid.at([cell[0], y - 1, cell[2]])
+                if not natural_solid(support) or first_constructed(grid, cell):
+                    continue
+                pos = standing(grid, cell[0] + 0.5, cell[2] + 0.5, y + 0.35, PLANNED_DROP)
+                if pos is None or abs(pos[1] - y) > 1.1:
+                    continue
+                reached, _, _, _ = planner_route(grid, feet, pos)
+                if reached:
+                    d = horizontal(feet, pos)
+                    if best is None or d < best[0]:
+                        best = (d, pos)
+    return best[1] if best else None
+
+
+def stage_check(record, fixed):
+    """Replay the trip and explore stages of the wood trip on one capture."""
+    grid = Grid(record["neighbourhood"])
+    feet = record["feet"]
+    r = trip_selection(record)
+    legs = 0
+    if r["result"] == "trip_routable" and r.get("far_goal") and r.get("leg"):
+        goal = r["far_goal"]
+        pos = r["leg"]
+        legs = 1
+        for _ in range(3):
+            if horizontal(pos, goal) <= 2.0:
+                break
+            dx, dz = goal[0] - pos[0], goal[2] - pos[2]
+            distance = math.hypot(dx, dz) or 0.1
+            nxt = None
+            for fraction in (1.0, 0.75, 0.5, 0.25):
+                length = min(14.0, distance) * fraction
+                x, z = math.floor(pos[0] + dx / distance * length), math.floor(pos[2] + dz / distance * length)
+                for y in range(math.floor(pos[1]) + 3, math.floor(pos[1]) - 4, -1):
+                    cand = standing(grid, x + 0.5, z + 0.5, y + 0.35, PLANNED_DROP)
+                    if cand is None or abs(cand[1] - y) > 1.1:
+                        continue
+                    reached, _, _, _ = planner_route(grid, pos, cand)
+                    if reached and (not fixed or horizontal(pos, cand) > 2.0):
+                        nxt = cand
+                        break
+                if nxt:
+                    break
+            if nxt is None:
+                break
+            pos = nxt
+            legs += 1
+    explore_goal = exploration_goal(grid, feet)
+    exit_cell = None
+    explore_after_exit = None
+    if explore_goal is None and fixed:
+        exit_cell = surface_exit_cell(grid, feet)
+        if exit_cell:
+            explore_after_exit = exploration_goal(grid, exit_cell)
+    return {
+        "trip_routable": r["result"] == "trip_routable",
+        "legs": legs,
+        "explore_goal": explore_goal is not None,
+        "exit_cell": exit_cell,
+        "explore_after_exit": explore_after_exit,
+    }
+
+
 def main():
     captures = []
     for line in open(sys.argv[1]):
@@ -686,6 +770,16 @@ def main():
     elif mode == "fix":
         results = [selection(c, reach=4.5, drop_limit=2.0, tree_anchored=True, stand_radius=4)
                    for c in captures]
+    elif mode in ("stage-before", "stage-after"):
+        fixed = mode == "stage-after"
+        stages = [stage_check(c, fixed) for c in captures]
+        print(f"mode={mode} captures={len(captures)}")
+        print("trip_routable", sum(s["trip_routable"] for s in stages))
+        print("leg_counts", collections.Counter(s["legs"] for s in stages))
+        print("explore_goal_now", sum(s["explore_goal"] for s in stages))
+        print("surface_exit_cells", sum(s["exit_cell"] is not None for s in stages))
+        print("explore_goal_after_exit", sum(s["explore_after_exit"] is not None for s in stages))
+        return
     elif mode == "trip":
         results = [trip_selection(c) for c in captures]
     elif mode == "captured":

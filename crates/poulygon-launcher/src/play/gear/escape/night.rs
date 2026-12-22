@@ -141,7 +141,7 @@ impl Gear {
     /// Whether a daylight dig-in may start. One that ended quietly nearby is
     /// repeated only for a hit or a mob at arm's length, and never twice: the
     /// same distant mob otherwise kept a hurt player underground all day.
-    pub(super) fn may_dig_in_by_day(
+    pub(in crate::play::gear) fn may_dig_in_by_day(
         &self,
         feet: [f32; 3],
         now: Duration,
