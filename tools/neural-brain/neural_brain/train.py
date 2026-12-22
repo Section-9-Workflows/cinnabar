@@ -401,13 +401,14 @@ def ray_train_loop(config):
         episodes.append(_encode_episode_rows(ep_id, ep_rows))
     by_ep.clear()
     episodes.sort(key=lambda e: e["start"])
+    train_eps, val_eps, test_eps = split_episodes(episodes)
     if config.get("outcomes"):
         outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0))
-        episodes.extend(outcome_eps)
-        episodes.sort(key=lambda e: e["start"])
-        print(f"rank {rank}: loaded {len(outcome_eps)} outcome-record episodes", flush=True)
-
-    train_eps, val_eps, test_eps = split_episodes(episodes)
+        cut = int(len(outcome_eps) * 0.8)
+        train_eps = train_eps + outcome_eps[:cut]
+        test_eps = test_eps + outcome_eps[cut:]
+        print(f"rank {rank}: loaded {len(outcome_eps)} outcome-record episodes "
+              f"({cut} train, {len(outcome_eps) - cut} test)", flush=True)
     constants = train_constants(train_eps)
     world_size = train.get_context().get_world_size()
     # Whole episodes assigned to ranks; no episode (or its sequence) is
@@ -467,12 +468,14 @@ def main() -> int:
     torch.manual_seed(args.seed); random.seed(args.seed)
     device = "cpu"
     episodes = load_episodes(args.data)
+    train_eps, val_eps, test_eps = split_episodes(episodes)
     if args.outcomes:
         outcome_eps = load_outcomes(args.outcomes, args.outcome_weight)
-        episodes.extend(outcome_eps)
-        episodes.sort(key=lambda e: e["start"])
-        print(f"loaded {len(outcome_eps)} outcome-record episodes from {args.outcomes}", flush=True)
-    train_eps, val_eps, test_eps = split_episodes(episodes)
+        cut = int(len(outcome_eps) * 0.8)
+        train_eps = train_eps + outcome_eps[:cut]
+        test_eps = test_eps + outcome_eps[cut:]
+        print(f"loaded {len(outcome_eps)} outcome-record episodes from {args.outcomes} "
+              f"({cut} train, {len(outcome_eps) - cut} test)", flush=True)
     constants = train_constants(train_eps)
     table = TableModel(json.load(open(args.served_model)))
     model = NeuralBrain(hidden=args.hidden)
