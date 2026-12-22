@@ -53,8 +53,21 @@ def load_outcomes(data_dir: str, weight: float = 3.0) -> list[dict]:
             rows.extend(pq.read_table(os.path.join(data_dir, shard["parquet"])).to_pylist())
     rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
     episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    ep_idx = 0
+    prev_session = None
+    prev_ts = None
+    prev_seq = None
     for r in rows:
-        episodes[str(r.get("episode_id") or r.get("session") or "unknown")].append(r)
+        session = str(r.get("session") or "unknown")
+        ts = _num(r.get("ts"))
+        seq = r.get("seq")
+        new_ep = (session != prev_session
+                  or (prev_ts is not None and ts is not None and ts - prev_ts > 10.0)
+                  or (isinstance(seq, int) and isinstance(prev_seq, int) and seq - prev_seq > 10))
+        if new_ep:
+            ep_idx += 1
+        episodes[f"{session}:o{ep_idx}"].append(r)
+        prev_session, prev_ts, prev_seq = session, ts, seq
     out = []
     for ep_id, ep_rows in episodes.items():
         ep_rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
@@ -308,7 +321,8 @@ def loss_for_batch(model, batch, ce):
     policy_valid = valid & (executed >= 0)
     if policy_valid.any():
         per_step_ce = torch.nn.functional.cross_entropy(
-            logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1), reduction="none"
+            logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1),
+            ignore_index=-1, reduction="none"
         ).reshape(logits.shape[0], logits.shape[1])
         w = weights[policy_valid]
         loss_policy = (per_step_ce[policy_valid] * w).sum() / w.sum().clamp_min(1e-6)
