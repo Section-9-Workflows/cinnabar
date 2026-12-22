@@ -124,16 +124,21 @@ def release_lease():
 def seed_auth():
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(STATE_DIR, 0o700)
+    names = ("auth.json", "device.json", "auth.json.join-auth-v1",
+             "clientId.txt", "selected-realm.json")
     target = STATE_DIR / "auth.json"
     if target.exists():
         log("using existing PVC credential copy (never overwritten from Secret)")
+        for name in names:
+            dst = STATE_DIR / name
+            if dst.exists():
+                os.chmod(dst, 0o600)
         return True
     source = AUTH_MOUNT / "auth.json"
     if not source.exists():
         log("no credential on PVC and none in Secret; cannot sign in yet")
         return False
-    for name in ("auth.json", "device.json", "auth.json.join-auth-v1",
-                 "clientId.txt", "selected-realm.json"):
+    for name in names:
         src = AUTH_MOUNT / name
         if src.exists():
             dst = STATE_DIR / name
