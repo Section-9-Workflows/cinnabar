@@ -282,9 +282,9 @@ fn top_block(
     z: i32,
     from_y: i32,
 ) -> Option<i32> {
-    (from_y..from_y.saturating_sub(64)).find(|&y| {
-        name(stream, collisions, [x, y, z]).is_some_and(|id| !is_air(id))
-    })
+    (0..64)
+        .map(|depth| from_y - depth)
+        .find(|&y| name(stream, collisions, [x, y, z]).is_some_and(|id| !is_air(id)))
 }
 
 fn colour_hex([r, g, b]: [u8; 3], shade: f32) -> String {
@@ -346,53 +346,53 @@ fn site_markers(out: &mut String, input: &ViewInput<'_>) {
 
 fn topdown_svg(input: &ViewInput<'_>) -> String {
     let center_y = input.feet[1].floor() as i32;
-    let mut out = String::with_capacity(24 * 1024);
+    let base_x = input.feet[0].floor() as i32;
+    let base_z = input.feet[2].floor() as i32;
+    let mut out = String::with_capacity(16 * 1024);
     out.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {s} {s}\" width=\"{s}\" height=\"{s}\" shape-rendering=\"crispEdges\">",
         s = 2 * RADIUS
     ));
     out.push_str("<rect width=\"48\" height=\"48\" fill=\"#161620\"/>");
-    let mut y_max: i32 = i32::MIN;
-    let mut surface = Vec::with_capacity((2 * RADIUS) as usize);
-    for z in -RADIUS..RADIUS {
-        let mut row = Vec::with_capacity((2 * RADIUS) as usize);
-        for x in -RADIUS..RADIUS {
-            let top = top_block(
-                input.stream,
-                input.collisions,
-                input.feet[0].floor() as i32 + x,
-                input.feet[2].floor() as i32 + z,
-                center_y + 4,
-            );
-            let colour = top
+    // Group horizontal runs by colour into one path per shade: 48x48 full
+    // detail stays far below the 96 KB message budget so the PNG survives.
+    let mut paths: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (zi, z) in (-RADIUS..RADIUS).enumerate() {
+        let row: Vec<Option<String>> = (-RADIUS..RADIUS)
+            .map(|x| {
+                top_block(
+                    input.stream,
+                    input.collisions,
+                    base_x + x,
+                    base_z + z,
+                    center_y + 4,
+                )
                 .and_then(|y| {
-                    y_max = y_max.max(y);
-                    name(
-                        input.stream,
-                        input.collisions,
-                        [
-                            input.feet[0].floor() as i32 + x,
-                            y,
-                            input.feet[2].floor() as i32 + z,
-                        ],
-                    )
-                    .map(block_colour)
+                    let shade = (1.0 + (y - center_y) as f32 * 0.06).clamp(0.55, 1.6);
+                    name(input.stream, input.collisions, [base_x + x, y, base_z + z])
+                        .map(|id| colour_hex(block_colour(id), shade))
                 })
-                .unwrap_or([22, 22, 32]);
-            row.push(colour);
+            })
+            .collect();
+        let mut xi = 0;
+        while xi < row.len() {
+            let cell = &row[xi];
+            let mut run = 1;
+            while xi + run < row.len() && &row[xi + run] == cell {
+                run += 1;
+            }
+            if let Some(colour) = cell {
+                paths
+                    .entry(colour.clone())
+                    .or_default()
+                    .push_str(&format!("M{xi} {zi}h{run}v1h-{run}z"));
+            }
+            xi += run;
         }
-        surface.push(row);
     }
-    let base = if y_max == i32::MIN { center_y } else { y_max };
-    for (zi, row) in surface.iter().enumerate() {
-        for (xi, colour) in row.iter().enumerate() {
-            out.push_str(&format!(
-                "<rect x=\"{xi}\" y=\"{zi}\" width=\"1\" height=\"1\" fill=\"{}\"/>",
-                colour_hex(*colour, 1.0)
-            ));
-        }
+    for (colour, d) in paths {
+        out.push_str(&format!("<path fill=\"{colour}\" d=\"{d}\"/>"));
     }
-    let _ = base;
     site_markers(&mut out, input);
     out.push_str(&entity_markers(input));
     // Player triangle points along yaw; yaw 0 faces +Z in Bedrock.
