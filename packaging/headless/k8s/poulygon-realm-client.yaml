@@ -1,0 +1,129 @@
+# Headless Poulygon Realm client — single-active-client deployment.
+# Apply order: PVC (exists: poulygon-realm-state, 16Gi, longhorn-rwo, Bound
+# 2026-12-22), then RBAC (needs an admin: the orca deployer SA cannot create
+# Roles), then the Deployment once Secret poulygon-realm-auth exists.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: poulygon-realm-client
+  namespace: orca-workloads
+---
+# The pod identity may only touch its own Lease. Without this Role the client
+# fails closed: it exits before starting bedrock-core or signing in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: poulygon-realm-client
+  namespace: orca-workloads
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["poulygon-realm-client"]
+    verbs: ["get", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: poulygon-realm-client
+  namespace: orca-workloads
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: poulygon-realm-client
+subjects:
+  - kind: ServiceAccount
+    name: poulygon-realm-client
+    namespace: orca-workloads
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: poulygon-realm-client
+  namespace: orca-workloads
+  labels:
+    app.kubernetes.io/name: poulygon-realm-client
+spec:
+  # Exactly one pod, never overlapped: Recreate kills the old pod before the
+  # new one starts, and the in-pod Lease guards every other race (reschedule,
+  # manual pods, the current Windows host coexistence is procedural — see cutover plan).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: poulygon-realm-client
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: poulygon-realm-client
+    spec:
+      serviceAccountName: poulygon-realm-client
+      imagePullSecrets:
+        - name: depot-registry-pull
+      automountServiceAccountToken: true
+      # Substitute BRAIN_TLS_NAME and BRAIN_SERVICE_CLUSTER_IP at deploy
+      # time (values from the cluster brain client config; not committed).
+      # The brain TLS cert is issued for that name only (verified
+      # 2026-12-22, Let's Encrypt), so the service DNS name cannot be
+      # used for wss. Resolve the name to the brain Service ClusterIP instead.
+      hostAliases:
+        - ip: "BRAIN_SERVICE_CLUSTER_IP"
+          hostnames: ["BRAIN_TLS_NAME"]
+      securityContext:
+        runAsUser: 1000
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: client
+          # Depot build 4czbt3231b from source 93838e1ab (2026-12-22T02:42:26Z).
+          image: "registry.depot.dev/04pq4c9316:headless-93838e1a@sha256:1b306a1ef21ec12bb838b277bf6407830175a9990dcf9f051c4cd85a37549ddf"
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: MANDERS_URL
+              value: "wss://BRAIN_TLS_NAME:8443/"
+            - name: MANDERS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: manders-brain-token
+                  key: token
+                  optional: true
+          ports:
+            - name: health
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits: { cpu: "2", memory: "4Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: state
+              mountPath: /data
+            - name: realm-auth
+              mountPath: /mnt/realm-auth
+              readOnly: true
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: poulygon-realm-state
+        - name: realm-auth
+          secret:
+            secretName: poulygon-realm-auth
+            optional: true
+            defaultMode: 0o400
