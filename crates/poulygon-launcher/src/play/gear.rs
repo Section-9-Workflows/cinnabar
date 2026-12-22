@@ -8,6 +8,7 @@ mod gather;
 pub(super) mod health;
 mod hotbar;
 mod memory;
+pub(super) mod menu;
 mod outfit;
 mod prey;
 mod repair;
@@ -67,6 +68,7 @@ pub struct BrainExecution {
     pub at: Duration,
     pub answered_observation_seq: Option<u64>,
     pub decision_id: Option<String>,
+    pub tick: Option<u64>,
 }
 
 #[derive(Default)]
@@ -462,6 +464,9 @@ pub struct Gear {
     /// execution time and the decision it answered. Kept on the gear so the
     /// observation stream can report it without changing existing fields.
     pub executed_brain: Option<BrainExecution>,
+    pub(super) last_tick: Option<u64>,
+    pub(super) menu_state: menu::MenuState,
+    pub(super) active_decision: Option<menu::ActiveDecision>,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -475,6 +480,16 @@ pub struct Gear {
     rejected: Vec<([i32; 3], Duration)>,
     best_distance: f32,
     last_progress: Duration,
+    /// Anchor for real campaign/position progress; unlike `last_progress` this
+    /// is never refreshed by transient interrupts (water, fighting, fleeing).
+    real_progress_at: Duration,
+    real_progress_anchor: [f32; 3],
+    real_progress_counters: [u64; 4],
+    /// Widen the brain's choices with executable food/relocation picks.
+    brain_food_candidates: bool,
+    /// Brain-facing food choices enabled for this tick.
+    forage_candidate: bool,
+    relocate_candidate_goal: Option<[f32; 3]>,
     table: Option<[i32; 3]>,
     table_dimension: Option<i32>,
     /// Consecutive failed workbench verifications; a flickering terrain
@@ -490,6 +505,7 @@ pub struct Gear {
     waiting_craft: Option<crafting::Craft>,
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
+    pub(super) menu_outcomes: Vec<serde_json::Value>,
     stock: [u32; 9],
 }
 
@@ -1149,7 +1165,7 @@ impl Gear {
     /// Called from the branches that run a skill, so `continue` (no brain
     /// skill taken) is recorded only when a decision was active and fell
     /// through to local rules. One record per decision id/sequence.
-    fn record_brain_execution(&mut self, action: &str, now: Duration) {
+    fn record_brain_execution(&mut self, action: &str, now: Duration, tick: Option<u64>) {
         let (seq, id) = self
             .brain_choice
             .as_ref()
@@ -1167,6 +1183,7 @@ impl Gear {
             at: now,
             answered_observation_seq: seq,
             decision_id: id,
+            tick,
         });
     }
 
@@ -1181,6 +1198,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         alive: bool,
+        tick: Option<u64>,
     ) {
         self.brain_directive = None;
         let Some((id, until, seq, decision_id)) = self.brain_choice.clone() else {
@@ -1191,7 +1209,7 @@ impl Gear {
         }
         let goal = self.brain_directive_goal(&id, stream, feet);
         self.brain_directive = Some((id.clone(), goal, seq, decision_id));
-        self.record_brain_execution(&id, now);
+        self.record_brain_execution(&id, now, tick);
     }
 
     /// The travel goal for an allowed relocate, reconstructed from the same
@@ -1210,6 +1228,7 @@ impl Gear {
             .filter(|(dim, _)| *dim == stream.current_dimension())
             .map(|(_, goal)| goal)
             .filter(|goal| (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 3.)
+            .or(self.relocate_candidate_goal)
     }
 
     fn stop(&mut self, player: &mut PlayerState, message: &str) {
@@ -1473,7 +1492,29 @@ impl Gear {
     /// The brain keys its unproductive-wandering rule on this: the
     /// bot can move for minutes without gaining anything.
     pub fn progress_age(&self, now: Duration) -> u64 {
-        now.saturating_sub(self.last_progress).as_secs()
+        now.saturating_sub(self.real_progress_at).as_secs()
+    }
+
+    /// Advance the real-progress clock only on actual campaign or position gain.
+    /// Interrupts (water, fighting, fleeing, tunnel hops) must not reset it.
+    fn observe_real_progress(&mut self, feet: [f32; 3], now: Duration) {
+        let counters = [
+            self.campaign.done as u64,
+            self.campaign.kit_done as u64,
+            self.campaign.home_done as u64,
+            self.campaign.monument_placed as u64,
+        ];
+        let moved = (feet[0] - self.real_progress_anchor[0])
+            .hypot(feet[2] - self.real_progress_anchor[2]);
+        let camp_gained = counters
+            .iter()
+            .zip(self.real_progress_counters)
+            .any(|(a, b)| *a > b);
+        if camp_gained || moved >= 3.0 {
+            self.real_progress_at = now;
+            self.real_progress_anchor = feet;
+            self.real_progress_counters = counters;
+        }
     }
 
     /// Candidate options offered to the Manders brain this tick.
@@ -1569,7 +1610,51 @@ impl Gear {
                 "goal": null,
             }));
         }
+        if self.brain_food_candidates {
+            self.append_food_candidates(&mut out);
+        }
         out
+    }
+
+    /// Food-oriented choices the brain can pick when hunger or health is low.
+    /// Only the brain's accepted ids are offered: `continue` means forage,
+    /// `relocate` leaves for ground with food, and `return_home` uses the
+    /// home stash. Every choice is executed by the existing local skills.
+    fn append_food_candidates(&mut self, out: &mut Vec<serde_json::Value>) {
+        let low_health = self.health_fraction.is_some_and(|h| h < 1.0);
+        let stash_food = self
+            .camp
+            .stored
+            .iter()
+            .any(|(id, n)| *n > 0 && health::reserve_food(id));
+        if low_health || stash_food {
+            self.forage_candidate = true;
+            if let Some(first) = out.first_mut() {
+                first["reason"] = serde_json::json!(
+                    "Forage or harvest nearby natural food to restore hunger and health"
+                );
+            }
+        } else {
+            self.forage_candidate = false;
+        }
+        if !out
+            .iter()
+            .any(|c| c.get("id").and_then(|v| v.as_str()) == Some("relocate"))
+        {
+            let goal = self.food_relocation.or_else(|| {
+                self.safe_exit
+                    .filter(|(dim, _)| *dim == 0)
+                    .map(|(_, p)| p)
+            });
+            out.push(serde_json::json!({
+                "id": "relocate",
+                "reason": "Leave this area for ground with food and a walkable route",
+                "goal": goal,
+            }));
+            self.relocate_candidate_goal = goal;
+        } else {
+            self.relocate_candidate_goal = None;
+        }
     }
 
     pub(super) fn selected_tree(&self) -> Option<[i32; 3]> {
@@ -1592,8 +1677,13 @@ impl Gear {
         route_blocked: bool,
         tree_route_block: Option<(u8, bool)>,
         prefer_refuge: bool,
+        tick: Option<u64>,
+        sites: &serde_json::Value,
     ) {
         self.excavation_safe = excavation_safe;
+        self.brain_food_candidates =
+            std::env::var_os("POULYGON_BRAIN_FOOD").is_some_and(|v| v == "1");
+        self.observe_real_progress(feet, now);
         self.holding_now = false;
         self.door_hands_off = false;
         let travelling_to_work = self.goal.is_some() && !self.digging;
@@ -1614,7 +1704,23 @@ impl Gear {
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
-        self.take_brain_decision(stream, feet, now, alive);
+        self.last_tick = tick;
+        self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive && self.active_decision.is_some() {
+            if let menu::MenuOutcome::Finished(record) = self.execute_brain_choice(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                escaping,
+                route_blocked,
+                sites,
+            ) {
+                self.menu_outcomes.push(record);
+            }
+            return;
+        }
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)
@@ -2064,6 +2170,31 @@ impl Gear {
         let brain_relocate = brain.as_ref().is_some_and(|(id, _, _, _)| id == "relocate");
         if let Some((id, goal, _, _)) = brain {
             match (id.as_str(), goal) {
+                ("continue", _) if self.forage_candidate
+                    && (self.health_fraction.is_some_and(|h| h < 1.0)
+                        || self.hunt_target.is_some()
+                        || self.food_animal.is_some()
+                        || self.food_target.is_some()
+                        || self.pickup.is_some()
+                        || self.food_relocation.is_some()) =>
+                {
+                    if self.forage(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        false,
+                        escaping,
+                        false,
+                        route_blocked,
+                    ) {
+                        return;
+                    }
+                    if self.nourish(stream, collisions, player, feet, now, escaping) {
+                        return;
+                    }
+                }
                 ("return_home", _) => {
                     if self.build_shelter(stream, collisions, player, feet, now) {
                         self.securing_refuge = true;

@@ -75,7 +75,7 @@ impl Shelter {
         ]
     }
 
-    pub(super) fn center(&self) -> [f32; 3] {
+    pub(in crate::play) fn center(&self) -> [f32; 3] {
         let p = self.cell(ROOM_DEPTH - 1, 0, 0);
         [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]
     }

@@ -54,7 +54,7 @@ const CAMP_REACH: f32 = 64.;
 impl Camp {
     /// The registered bed cell to click for sleep. Older saves that only
     /// recorded the registration derive it from the owned placement.
-    pub(super) fn bed_cell(&self) -> Option<[i32; 3]> {
+    pub(in crate::play) fn bed_cell(&self) -> Option<[i32; 3]> {
         self.bed_cell.or_else(|| {
             self.owned
                 .iter()

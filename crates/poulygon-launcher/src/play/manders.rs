@@ -29,6 +29,48 @@ const PROTOCOL_VERSION: u32 = 1;
 const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Enable state-change-triggered observations in addition to the 1 s timer.
+fn state_change_observations() -> bool {
+    std::env::var_os("POULYGON_STATE_OBSERVATIONS").is_some_and(|v| v == "1")
+}
+
+fn now_epoch_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.)
+}
+
+/// Monotonic clock origin shared with all timing records in this process.
+fn monotonic_origin() -> Instant {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+fn now_monotonic_ms() -> f64 {
+    monotonic_origin().elapsed().as_secs_f64() * 1000.
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DecisionTiming {
+    pub decision_id: String,
+    pub answered_observation_seq: Option<u64>,
+    pub state_at: f64,
+    pub state_monotonic_ms: f64,
+    pub state_tick: Option<u64>,
+    pub sent_at: f64,
+    pub sent_monotonic_ms: f64,
+    pub sent_tick: Option<u64>,
+    pub received_at: f64,
+    pub received_monotonic_ms: f64,
+    pub received_tick: Option<u64>,
+    pub applied_at: Option<f64>,
+    pub applied_monotonic_ms: Option<f64>,
+    pub applied_tick: Option<u64>,
+}
 
 /// Previous observation, kept so the link can label outcomes
 /// (deaths, gains, shelter transitions) without the game loop
@@ -55,12 +97,16 @@ pub struct MandersLink {
     /// Observation sequence the most recently spooled observation carries.
     /// A brain decision answers the observation that was live when it arrived.
     last_obs_seq: AtomicU64,
+    /// Timing of the decision currently awaiting application, guarded by `timing`.
+    timing: Arc<Mutex<DecisionTiming>>,
     session: String,
     prev: Option<PrevObs>,
     last_sites_sha: Option<String>,
     last_sites_id: Option<String>,
     sites_seq: u64,
     obs_since_sites_snap: u32,
+    /// Last observation signature for flag-gated state-change sends.
+    last_state_sig: Option<u64>,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -105,18 +151,22 @@ impl MandersLink {
                 last_decision: Arc::new(Mutex::new(None)),
                 last_sent: None,
                 last_obs_seq: AtomicU64::new(0),
+                timing: Arc::new(Mutex::new(DecisionTiming::default())),
                 session,
                 prev: None,
                 last_sites_sha: None,
                 last_sites_id: None,
                 sites_seq: 0,
                 obs_since_sites_snap: 0,
+                last_state_sig: None,
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let decisions = Arc::new(Mutex::new(None));
+        let timing = Arc::new(Mutex::new(DecisionTiming::default()));
         let thread_decisions = Arc::clone(&decisions);
+        let thread_timing = Arc::clone(&timing);
         let thread_session = session.clone();
         let thread_storage = Arc::clone(&storage);
         let thread_shutdown = Arc::clone(&shutdown);
@@ -136,6 +186,7 @@ impl MandersLink {
                     thread_session,
                     receiver,
                     thread_decisions,
+                    thread_timing,
                     thread_storage,
                     thread_shutdown,
                 );
@@ -149,12 +200,14 @@ impl MandersLink {
             last_decision: decisions,
             last_sent: None,
             last_obs_seq: AtomicU64::new(0),
+            timing,
             session,
             prev: None,
             last_sites_sha: None,
             last_sites_id: None,
             sites_seq: 0,
             obs_since_sites_snap: 0,
+            last_state_sig: None,
         }
     }
 
@@ -219,6 +272,18 @@ impl MandersLink {
         }))
     }
 
+    /// Spool and best-effort live-send a behavior-menu outcome record.
+    pub fn outcome_message(&self, mut message: serde_json::Value) {
+        message["v"] = serde_json::json!(PROTOCOL_VERSION);
+        message["kind"] = serde_json::json!("outcome");
+        message["session"] = serde_json::json!(self.session);
+        self.send_live_best_effort(&message);
+        if let Err(err) = self.storage.append_json("observations", message) {
+            self.storage
+                .trigger_stop(&format!("outcome spool failed: {err}"));
+        }
+    }
+
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.
@@ -226,14 +291,42 @@ impl MandersLink {
         if self.out.is_none() {
             return;
         }
-        if self
-            .last_sent
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+        let now = Instant::now();
+        let elapsed = self.last_sent.map_or(Duration::MAX, |at| now.duration_since(at));
+        let state_sig = state_change_observations().then(|| {
+            let mut h = u64::from(0xcbf29ce484222325_u64);
+            for key in [
+                "position",
+                "health",
+                "hunger",
+                "alive",
+                "life_state",
+                "objective",
+                "navigation",
+                "inventory",
+                "candidates",
+                "campaign",
+            ] {
+                let bytes = serde_json::to_vec(&observation.get(key)).unwrap_or_default();
+                for b in bytes {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3_u64);
+                }
+            }
+            h
+        });
+        let state_changed = state_sig.is_some_and(|sig| self.last_state_sig != Some(sig))
+            && elapsed >= STATE_CHANGE_MIN_INTERVAL;
+        if elapsed < Duration::from_secs(1) && !state_changed {
             return;
         }
-        self.last_sent = Some(Instant::now());
+        self.last_sent = Some(now);
+        if let Some(sig) = state_sig {
+            self.last_state_sig = Some(sig);
+        }
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
+        observation["state_change_triggered"] =
+            serde_json::json!(state_changed);
 
         // Lossless sites change-event + periodic checkpoint compaction.
         // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
@@ -412,15 +505,83 @@ impl MandersLink {
         }
     }
 
+    /// Monotonic milliseconds since this process's timing origin.
+    pub fn monotonic_now_ms(&self) -> f64 {
+        now_monotonic_ms()
+    }
+
+    /// Whether the current brain decision has already been consumed by a tick.
+    pub fn decision_pending(&self) -> bool {
+        let Ok(Some(text)) = self.last_decision.lock().map(|guard| guard.clone()) else {
+            return false;
+        };
+        let Some(id) = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| value.get("decision_id").and_then(|v| v.as_str()).map(str::to_string))
+        else {
+            return false;
+        };
+        let Ok(timing) = self.timing.lock() else {
+            return false;
+        };
+        timing.received_tick.is_none() && timing.decision_id == id
+    }
+
+    /// Snapshot of the current state-to-action timing for observation records.
+    pub fn timing_snapshot(&self) -> DecisionTiming {
+        self.timing
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    /// Capture the exact instant the game state was read, before sending.
+    pub fn observe_state_read(
+        &self,
+        state_at: f64,
+        state_monotonic_ms: f64,
+        state_tick: Option<u64>,
+        sent_at: f64,
+        sent_monotonic_ms: f64,
+        sent_tick: Option<u64>,
+    ) {
+        if let Ok(mut timing) = self.timing.lock()
+            && timing.applied_at.is_none()
+            && sent_monotonic_ms > timing.sent_monotonic_ms
+        {
+            timing.state_at = state_at;
+            timing.state_monotonic_ms = state_monotonic_ms;
+            timing.state_tick = state_tick;
+            timing.sent_at = sent_at;
+            timing.sent_monotonic_ms = sent_monotonic_ms;
+            timing.sent_tick = sent_tick;
+        }
+    }
+
     /// Latest brain decision as (candidate, mode, expires_in_ms,
     /// answered_observation_seq, decision_id), parsed fresh each call. The
     /// caller applies drive-mode decisions only to candidates it offered.
     /// `answered_observation_seq` is the observation that was live when the
     /// decision arrived; `decision_id` is the raw id from the brain frame.
-    pub fn decision(&self) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
+    pub fn decision(
+        &self,
+        tick: Option<u64>,
+    ) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
         let text = self.last_decision.lock().ok()?.clone()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let seq = self.last_obs_seq.load(Ordering::Acquire);
+        let decision_id = value
+            .get("decision_id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string);
+        if let Ok(mut timing) = self.timing.lock()
+            && decision_id.as_deref() == Some(timing.decision_id.as_str())
+            && timing.received_tick.is_none()
+        {
+            timing.received_at = now_epoch_secs();
+            timing.received_monotonic_ms = now_monotonic_ms();
+            timing.received_tick = tick;
+        }
         Some((
             value.get("candidate")?.as_str()?.to_string(),
             value
@@ -433,11 +594,70 @@ impl MandersLink {
                 .and_then(|e| e.as_u64())
                 .unwrap_or(1500),
             (seq != 0).then_some(seq),
-            value
-                .get("decision_id")
-                .and_then(|id| id.as_str())
-                .map(str::to_string),
+            decision_id,
         ))
+    }
+
+    /// Parameters carried by the most recent brain decision frame.
+    pub fn decision_params(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let Ok(Some(text)) = self.last_decision.lock().map(|d| d.clone()) else {
+            return std::collections::BTreeMap::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return std::collections::BTreeMap::new();
+        };
+        match value.get("params") {
+            Some(serde_json::Value::Object(map)) => map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Mark the decision that was actually applied at gear execution time and
+    /// spool the complete state-to-action timing record in the client archive.
+    pub fn record_applied(&self, decision_id: &str, tick: Option<u64>) {
+        let Ok(mut timing) = self.timing.lock() else {
+            return;
+        };
+        if timing.decision_id != decision_id || timing.applied_at.is_some() {
+            return;
+        }
+        let applied_at = now_epoch_secs();
+        let applied_monotonic_ms = now_monotonic_ms();
+        if timing.state_monotonic_ms == 0. || timing.received_monotonic_ms == 0. {
+            return;
+        }
+        timing.applied_at = Some(applied_at);
+        timing.applied_monotonic_ms = Some(applied_monotonic_ms);
+        timing.applied_tick = tick;
+        let record = serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "kind": "decision_timing",
+            "session": self.session,
+            "decision_id": timing.decision_id,
+            "answered_observation_seq": timing.answered_observation_seq,
+            "state_at": timing.state_at,
+            "state_monotonic_ms": timing.state_monotonic_ms,
+            "state_tick": timing.state_tick,
+            "sent_at": timing.sent_at,
+            "sent_monotonic_ms": timing.sent_monotonic_ms,
+            "sent_tick": timing.sent_tick,
+            "decision_received_at": timing.received_at,
+            "decision_received_monotonic_ms": timing.received_monotonic_ms,
+            "decision_received_tick": timing.received_tick,
+            "action_applied_at": applied_at,
+            "action_applied_monotonic_ms": applied_monotonic_ms,
+            "action_applied_tick": timing.applied_tick,
+            "state_to_decision_ms": timing.received_monotonic_ms - timing.state_monotonic_ms,
+            "sent_to_applied_ms": applied_monotonic_ms - timing.sent_monotonic_ms,
+            "latency_ms": applied_monotonic_ms - timing.state_monotonic_ms,
+            "send_delay_ms": timing.sent_monotonic_ms - timing.state_monotonic_ms,
+            "roundtrip_ms": timing.received_monotonic_ms - timing.sent_monotonic_ms,
+            "apply_delay_ms": applied_monotonic_ms - timing.received_monotonic_ms,
+        });
+        let _ = self.storage.append_json("observations", record);
     }
 
     /// Clears any retained brain decision so a pre-death or pre-hold choice
@@ -445,6 +665,11 @@ impl MandersLink {
     pub fn clear_decision(&self) {
         if let Ok(mut guard) = self.last_decision.lock() {
             *guard = None;
+        }
+        if let Ok(mut timing) = self.timing.lock() {
+            let monotonic = timing.sent_monotonic_ms;
+            *timing = DecisionTiming::default();
+            timing.sent_monotonic_ms = monotonic;
         }
     }
 }
@@ -546,6 +771,7 @@ fn run_link(
     session: String,
     receiver: Receiver<String>,
     decisions: Arc<Mutex<Option<String>>>,
+    timing: Arc<Mutex<DecisionTiming>>,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -558,6 +784,7 @@ fn run_link(
                 &session,
                 &receiver,
                 &decisions,
+                &timing,
                 &storage,
                 &shutdown,
                 &mut last_log,
@@ -666,6 +893,7 @@ fn session_loop(
     session: &str,
     receiver: &Receiver<String>,
     decisions: &Arc<Mutex<Option<String>>>,
+    timing: &Arc<Mutex<DecisionTiming>>,
     storage: &Arc<StorageManager>,
     shutdown: &Arc<AtomicBool>,
     last_log: &mut Option<(String, u64)>,
@@ -770,6 +998,27 @@ fn session_loop(
                             let _ = storage.append_json("decisions", value.clone());
                             if let Ok(mut slot) = decisions.lock() {
                                 *slot = Some(text.to_string());
+                            }
+                            let id = value
+                                .get("decision_id")
+                                .and_then(|id| id.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if let Ok(mut timing) = timing.lock() {
+                                if timing.decision_id != id {
+                                    *timing = DecisionTiming {
+                                        decision_id: id,
+                                        answered_observation_seq: value
+                                            .get("obs_seq")
+                                            .and_then(|v| v.as_u64()),
+                                        received_at: now_epoch_secs(),
+                                        received_monotonic_ms: now_monotonic_ms(),
+                                        ..DecisionTiming::default()
+                                    };
+                                } else if timing.received_at == 0. {
+                                    timing.received_at = now_epoch_secs();
+                                    timing.received_monotonic_ms = now_monotonic_ms();
+                                }
                             }
                         }
                         Some("segment_ack") => {

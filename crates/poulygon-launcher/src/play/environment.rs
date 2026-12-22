@@ -65,6 +65,11 @@ impl Environment {
         environment::visual_world_time(self.clock, self.elapsed).rem_euclid(celestial::DAY_TICKS)
             / celestial::DAY_TICKS
     }
+    /// World-day phase `0..=1` used by the behavior menu.
+    pub fn time_of_day(&self, dimension: i32) -> Option<f32> {
+        (dimension == 0).then(|| self.phase() as f32)
+    }
+
     /// Night by the world clock alone, without the thunderstorm
     /// clause: a caller can tell clock darkness from storm darkness.
     pub fn is_night(&self, dimension: i32) -> bool {
