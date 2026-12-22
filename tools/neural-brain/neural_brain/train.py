@@ -95,17 +95,15 @@ def collate(batch):
 
 
 def run_model(model, batch, device):
+    """Run a padded chunk batch through encoder+GRU in one GRU call."""
     numeric, objective, mask, *_ = batch
     numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
     bsz, steps = numeric.shape[0], numeric.shape[1]
-    flat_out = None
-    hidden = None
-    logits, values, outcomes = [], [], []
-    for t in range(steps):
-        out = model(numeric[:, t], objective[:, t], mask[:, t], hidden)
-        hidden = out["hidden"]
-        logits.append(out["policy_logits"]); values.append(out["value"]); outcomes.append(out["outcomes"])
-    return torch.stack(logits, 1), torch.stack(values, 1), torch.stack(outcomes, 1)
+    emb = model.objective_emb(objective)
+    x = torch.cat([numeric, emb, mask], dim=-1)
+    x = model.encoder(x.reshape(bsz * steps, -1)).reshape(bsz, steps, -1)
+    out, _ = model.gru(x)
+    return model.policy_head(out), model.value_head(out).squeeze(-1), model.outcome_head(out)
 
 
 def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
