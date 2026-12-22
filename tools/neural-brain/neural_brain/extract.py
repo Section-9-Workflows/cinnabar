@@ -118,6 +118,52 @@ def _window_outcomes(obs, future):
     return out, died_60, died_180
 
 
+def _fast_window_outcomes(arrays, j, hi):
+    """Outcomes over (ts_j, ts_j+180s] from precomputed per-row arrays.
+
+    Semantics match `_window_outcomes`; aggregates are computed once per
+    observation instead of once per (step, future row) pair.
+    """
+    import numpy as np
+    ts, health, hunger, useful, camp, mono, dark, seal, prog, pos_x, pos_z, dead = arrays
+    start = float(ts[j])
+    health0, food0 = health[j], hunger[j]
+    camp0, mono0, useful0 = camp[j], mono[j], useful[j]
+    if hi > j + 1:
+        h_slice, f_slice = health[j + 1:hi], hunger[j + 1:hi]
+        min_h = float(np.nanmin(h_slice)) if np.isfinite(h_slice).any() else health0
+        min_f = float(np.nanmin(f_slice)) if np.isfinite(f_slice).any() else food0
+        max_useful = float(np.max(useful[j + 1:hi])); camp1 = float(np.max(camp[j + 1:hi])); mono1 = float(np.max(mono[j + 1:hi]))
+        dists = np.hypot(pos_x[j + 1:hi] - pos_x[j], pos_z[j + 1:hi] - pos_z[j])
+        max_moved = float(np.max(dists)) if dists.size else 0.0
+        dead_idx = np.flatnonzero(dead[j + 1:hi])
+        died_180 = int(dead_idx.size > 0)
+        died_60 = int(dead_idx.size > 0 and ts[j + 1 + int(dead_idx[0])] - start <= DEATH_HORIZON_SECONDS)
+        prog_idx = np.flatnonzero(prog[j + 1:hi] >= 120.0)
+        no_prog_since = float(ts[j + 1 + int(prog_idx[0])]) if prog_idx.size else None
+        dark_idx = np.flatnonzero(dark[j + 1:hi]); seal_idx = np.flatnonzero(seal[j + 1:hi])
+        dark_ts = start if dark[j] else (float(ts[j + 1 + int(dark_idx[0])]) if dark_idx.size else None)
+        seal_ts = start if seal[j] else (float(ts[j + 1 + int(seal_idx[0])]) if seal_idx.size else None)
+    else:
+        min_h, min_f, max_useful, camp1, mono1, max_moved = health0, food0, useful0, camp0, mono0, 0.0
+        died_60 = died_180 = 0; no_prog_since = None
+        dark_ts = start if dark[j] else None; seal_ts = start if seal[j] else None
+    health_loss = 20.0 * max(0.0, float(health0) - min_h) if np.isfinite(health0) and np.isfinite(min_h) else 0.0
+    food_loss = 20.0 * max(0.0, float(food0) - min_f) if np.isfinite(food0) and np.isfinite(min_f) else 0.0
+    stuck_minutes = 0.0
+    if no_prog_since is not None and max_moved < 3.0:
+        stuck_minutes = max(0.0, (start + OUTCOME_HORIZON_SECONDS - no_prog_since) / 60.0)
+    sealed_by_dark = seal_ts is not None and (dark_ts is None or seal_ts <= dark_ts)
+    out = {
+        "health_loss": health_loss, "food_loss": food_loss,
+        "useful_items": max(0, int(max_useful - useful0)),
+        "campaign_steps": max(0, int(camp1 - camp0)), "monument_blocks": max(0, int(mono1 - mono0)),
+        "stuck_minutes": stuck_minutes,
+        "not_sealed_at_dusk": int(dark_ts is not None and not sealed_by_dark),
+    }
+    return out, died_60, died_180
+
+
 def _is_dead(obs) -> bool:
     h = _num(obs.get("health"))
     return obs.get("life_state") == "dead" or obs.get("alive") is False or (h is not None and h <= 0)
@@ -192,14 +238,34 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
 
         def flush(end_idx):
             # Outcomes need the full life, so rows are finalised at episode end.
+            # Windows never cross the episode boundary (end_idx).
+            import numpy as np
             recent_executed: list = []
             ep_ts = [_ts(o) or 0.0 for o in obs_list]
-            for j in range(ep_start_idx, end_idx):
+            seg = obs_list[ep_start_idx:end_idx]
+            def _arr(vals):
+                return np.array(vals, dtype=float)
+            seg_ts = _arr([_ts(o) or 0.0 for o in seg])
+            arrays = (
+                seg_ts,
+                _arr([_num(o.get("health")) if _num(o.get("health")) is not None else np.nan for o in seg]),
+                _arr([_num(o.get("hunger")) if _num(o.get("hunger")) is not None else np.nan for o in seg]),
+                _arr([_useful_types(o.get("inventory") or {}) for o in seg]),
+                _arr([_campaign_counts(o.get("campaign"))[0] for o in seg]),
+                _arr([_campaign_counts(o.get("campaign"))[1] for o in seg]),
+                np.array([bool(o.get("night") or o.get("storm")) for o in seg]),
+                np.array([bool(o.get("shelter_closed")) for o in seg]),
+                _arr([_num(o.get("progress_age_seconds")) or 0.0 for o in seg]),
+                _arr([(o.get("position") or [0.0])[0] if (o.get("position") or [None])[0] is not None else 0.0 for o in seg]),
+                _arr([((o.get("position") or [0, 0, 0])[2] if len(o.get("position") or []) >= 3 else 0.0) or 0.0 for o in seg]),
+                np.array([_is_dead(o) for o in seg]),
+            )
+            for local_j, j in enumerate(range(ep_start_idx, end_idx)):
                 obs = obs_list[j]
                 start_ts = ep_ts[j]
-                hi = bisect.bisect_right(ep_ts, start_ts + OUTCOME_HORIZON_SECONDS, lo=j + 1)
-                future = obs_list[j + 1:hi]
-                outcome, died_60, died_180 = _window_outcomes(obs, future)
+                hi_global = bisect.bisect_right(ep_ts, start_ts + OUTCOME_HORIZON_SECONDS, lo=j + 1)
+                hi = min(hi_global, end_idx) - ep_start_idx
+                outcome, died_60, died_180 = _fast_window_outcomes(arrays, local_j, hi)
                 if (session, obs.get("seq")) in death_outcome_seqs:
                     died_60 = died_180 = 1
                 dec = pick_by_id.get(id(obs))
@@ -211,7 +277,7 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                 # within 5 of this step's seq (assignment rule); otherwise
                 # a proven execution is the game's own local logic.
                 executed, action_source, brain_acted = None, "unknown", False
-                if j + 1 < len(obs_list):
+                if j + 1 < end_idx:
                     nxt = obs_list[j + 1]
                     raw_executed = nxt.get("executed_action")
                     if isinstance(raw_executed, str) and raw_executed != "none":
