@@ -6,6 +6,7 @@ seeding from the mounted Secret, one-time carrier setup, the reconnect loop
 (mirroring the Windows survival supervisor contract), and a health endpoint.
 No credential or token material is ever printed.
 """
+import calendar
 import json
 import os
 import shutil
@@ -57,7 +58,7 @@ def api(path, method="GET", body=None):
 
 
 def lease_body(holder, renew):
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
     return {"spec": {"holderIdentity": holder, "leaseDurationSeconds": LEASE_SECONDS,
                      "renewTime": now, "acquireTime": now}}
 
@@ -82,7 +83,7 @@ def acquire_lease():
         return renew_lease(body)
     # Take over only when the recorded lease has expired.
     try:
-        expiry = time.mktime(time.strptime(renew, "%Y-%m-%dT%H:%M:%SZ")) + \
+        expiry = calendar.timegm(time.strptime(renew.split(".")[0].rstrip("Z"), "%Y-%m-%dT%H:%M:%S")) + \
             int(body.get("spec", {}).get("leaseDurationSeconds", LEASE_SECONDS))
     except Exception:
         expiry = 0
@@ -113,7 +114,7 @@ def release_lease():
     status, body = api(path)
     if status == 200 and body.get("spec", {}).get("holderIdentity") == HOLDER:
         body["spec"]["leaseDurationSeconds"] = 1
-        body["spec"]["renewTime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        body["spec"]["renewTime"] = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
         api(path, "PUT", body)
         log("lease released")
 
