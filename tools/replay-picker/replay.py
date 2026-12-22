@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Replay the wood picker against captured real neighbourhoods.
+
+Line-for-line port of route_costs and the selection loop in
+crates/poulygon-launcher/src/play/gear/menu.rs, plus tree_cells in
+gear/terrain.rs, over the block grid captured by gear/picker_capture.rs.
+Only real captured records are read; no terrain is generated.
+"""
+import base64
+import collections
+import gzip
+import json
+import math
+import sys
+
+ROUTE_RADIUS = 24
+ROUTE_EXPANSIONS = 1200
+MAX_DROP = 2.0
+PLAYER_HEIGHT = 1.8
+PLAYER_RADIUS = 0.3
+SCAN_RADIUS = 12
+INTERACTION_DISTANCE = 3.4
+
+
+def is_log(ident):
+    return ident is not None and ident.startswith("minecraft:") and ident.endswith("_log") and "stripped" not in ident
+
+
+def is_constructed(ident):
+    if ident is None:
+        return False
+    if ident.startswith("minecraft:") and ident.endswith("_planks"):
+        return True
+    if ident.startswith("minecraft:") and ident.endswith("_door") and "iron" not in ident and "copper" not in ident:
+        return True
+    for suffix in ("_fence", "_fence_gate", "_wall", "_trapdoor", "_stairs", "_slab", "_bricks", "_glass", "_glass_pane", "_bed", "_wool", "_carpet", "_concrete", "_terracotta", "_sign", "_hanging_sign"):
+        if ident.endswith(suffix):
+            return True
+    return ident in {
+        "minecraft:fence", "minecraft:fence_gate", "minecraft:cobblestone", "minecraft:stonebrick",
+        "minecraft:brick_block", "minecraft:glass", "minecraft:glass_pane", "minecraft:bed",
+        "minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest", "minecraft:barrel",
+        "minecraft:furnace", "minecraft:lit_furnace", "minecraft:blast_furnace", "minecraft:smoker",
+        "minecraft:crafting_table", "minecraft:bookshelf", "minecraft:iron_bars", "minecraft:lantern",
+        "minecraft:soul_lantern", "minecraft:torch", "minecraft:farmland", "minecraft:hay_block",
+        "minecraft:anvil", "minecraft:enchanting_table", "minecraft:brewing_stand", "minecraft:beacon",
+        "minecraft:shulker_box",
+    }
+
+
+class Grid:
+    def __init__(self, neighbourhood):
+        n = neighbourhood
+        raw = gzip.decompress(base64.b64decode(n["data"]))
+        runs = [(int.from_bytes(raw[i:i + 2], "little"), int.from_bytes(raw[i + 2:i + 4], "little"))
+                for i in range(0, len(raw), 4)]
+        cells = []
+        for idx, count in runs:
+            cells.extend([n["palette"][idx]] * count)
+        self.origin = n["origin"]
+        self.dims = n["dims"]
+        self.cells = cells
+        assert len(cells) == self.dims[0] * self.dims[1] * self.dims[2]
+
+    def at(self, p):
+        dx, dy, dz = p[0] - self.origin[0] + self.dims[0] // 2, p[1] - self.origin[1] + 6, p[2] - self.origin[2] + self.dims[2] // 2
+        if not (0 <= dx < self.dims[0] and 0 <= dy < self.dims[1] and 0 <= dz < self.dims[2]):
+            return None
+        return self.cells[(dy * self.dims[0] + dx) * self.dims[2] + dz]
+
+    def solid(self, p):
+        ident = self.at(p)
+        return ident is not None and ident not in ("minecraft:air", "minecraft:unknown")
+
+    def boxes(self, bounds):
+        lo, hi = bounds
+        out = []
+        for x in range(math.floor(lo[0]), math.floor(hi[0]) + 1):
+            for y in range(math.floor(lo[1]), math.floor(hi[1]) + 1):
+                for z in range(math.floor(lo[2]), math.floor(hi[2]) + 1):
+                    ident = self.at([x, y, z])
+                    if ident is None:
+                        return None
+                    if ident != "minecraft:air":
+                        out.append(([x, y, z], [x + 1, y + 1, z + 1], ident))
+        return out
+
+
+def overlaps(a, b):
+    return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
+
+
+def obstructs(bounds, shape):
+    lo, hi = bounds
+    slo, shi = shape
+    ox = min(hi[0], shi[0]) - max(lo[0], slo[0])
+    oy = min(hi[1], shi[1]) - max(lo[1], slo[1])
+    oz = min(hi[2], shi[2]) - max(lo[2], slo[2])
+    return ox > 0.0001 and oy > 0.0001 and oz > 0.0001 and ox * ox + oy * oy + oz * oz > 0.0001 ** 2
+
+
+def body(p, height=PLAYER_HEIGHT):
+    return ([p[0] - PLAYER_RADIUS, p[1] + 0.02, p[2] - PLAYER_RADIUS],
+            [p[0] + PLAYER_RADIUS, p[1] + height, p[2] + PLAYER_RADIUS])
+
+
+def standing(grid, x, z, from_y, max_drop=MAX_DROP):
+    footprint = body([x, from_y, z])
+    column = ([footprint[0][0], from_y - max_drop - 0.05, footprint[0][2]],
+              [footprint[1][0], from_y + 1.05, footprint[1][2]])
+    boxes = grid.boxes(column)
+    if boxes is None:
+        return None
+    candidates = sorted({s[1][1] for s in boxes if overlaps(column, s[:2])}, reverse=True)
+    for y in candidates:
+        if y > from_y + 1.01 or y < from_y - max_drop - 0.01:
+            continue
+        p = [x, y, z]
+        bounds = body(p)
+        collisions = grid.boxes(bounds)
+        if collisions is None or any(obstructs(bounds, s[:2]) for s in collisions):
+            continue
+        unsafe = False
+        for bx in range(math.floor(bounds[0][0]), math.floor(bounds[1][0]) + 1):
+            for bz in range(math.floor(bounds[0][2]), math.floor(bounds[1][2]) + 1):
+                for by in range(math.floor(y - 0.05), math.floor(y + 1.79) + 1):
+                    ident = grid.at([bx, by, bz])
+                    if ident is None or ident in ("minecraft:water", "minecraft:flowing_water"):
+                        unsafe = True
+        if not unsafe:
+            return p
+    return None
+
+
+def passage_with_drop(grid, frm, to, max_drop=MAX_DROP):
+    landing = standing(grid, to[0], to[2], frm[1], max_drop)
+    if landing is None or abs(landing[1] - to[1]) > 0.12:
+        return None
+    bottom = max(frm[1], to[1])
+    sweep = ([min(frm[0], to[0]) - 0.3, bottom + 0.02, min(frm[2], to[2]) - 0.3],
+             [max(frm[0], to[0]) + 0.3, bottom + 1.8, max(frm[2], to[2]) + 0.3])
+    boxes = grid.boxes(sweep)
+    if boxes is None or any(obstructs(sweep, s[:2]) for s in boxes):
+        return None
+    return True
+
+
+def route_costs(grid, feet):
+    costs = {}
+    start = standing(grid, feet[0], feet[2], feet[1] + 0.35)
+    if start is None:
+        return costs
+    start_cell = [math.floor(v) for v in start]
+    costs[tuple(start_cell)] = 0.0
+    frontier = [(0.0, start)]
+    dirs = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, math.sqrt(2)), (1, -1, math.sqrt(2)), (-1, 1, math.sqrt(2)), (-1, -1, math.sqrt(2))]
+    expansions = 0
+    while frontier:
+        cost, frm = min(frontier, key=lambda e: e[0])
+        frontier.remove((cost, frm))
+        if expansions >= ROUTE_EXPANSIONS:
+            break
+        expansions += 1
+        base = [math.floor(v) for v in frm]
+        for dx, dz, step in dirs:
+            nx, nz = base[0] + dx, base[2] + dz
+            if abs(nx - start_cell[0]) > ROUTE_RADIUS or abs(nz - start_cell[2]) > ROUTE_RADIUS:
+                continue
+            to = standing(grid, nx + 0.5, nz + 0.5, frm[1] + 0.35)
+            if to is None:
+                continue
+            if passage_with_drop(grid, frm, to) is None:
+                continue
+            dy = to[1] - frm[1]
+            next_cost = cost + step + abs(dy) * 0.8 + (-dy * 0.4 if dy < 0 else 0.0)
+            cell = tuple(math.floor(v) for v in to)
+            if cell in costs and costs[cell] <= next_cost:
+                continue
+            costs[cell] = next_cost
+            frontier.append((next_cost, to))
+    return costs
+
+
+def constructed_near(grid, p, radius):
+    for x in range(p[0] - radius, p[0] + radius + 1):
+        for y in range(p[1] - 2, p[1] + 5):
+            for z in range(p[2] - radius, p[2] + radius + 1):
+                if is_constructed(grid.at([x, y, z])):
+                    return True
+    return False
+
+
+def first_constructed(grid, p):
+    for dy in range(-6, 13):
+        radius = 3 if -2 <= dy <= 2 else 2
+        for x in range(-radius, radius + 1):
+            for z in range(-radius, radius + 1):
+                if is_constructed(grid.at([p[0] + x, p[1] + dy, p[2] + z])):
+                    return True
+    return False
+
+
+def block_center(grid, block):
+    boxes = grid.boxes(([block[0] + 0.001, block[1] + 0.001, block[2] + 0.001],
+                        [block[0] + 0.999, block[1] + 0.999, block[2] + 0.999]))
+    if boxes:
+        s = boxes[0][1]
+        return [(s[i] + boxes[0][0][i]) * 0.5 for i in range(3)]
+    return [block[0] + 0.5, block[1] + 0.5, block[2] + 0.5]
+
+
+def ray(grid, eye, direction, distance):
+    step = 0.02
+    for i in range(1, int(distance / step) + 1):
+        t = i * step
+        p = [eye[0] + direction[0] * t, eye[1] + direction[1] * t, eye[2] + direction[2] * t]
+        cell = [math.floor(v) for v in p]
+        ident = grid.at(cell)
+        if ident is None:
+            return None
+        if ident != "minecraft:air":
+            return cell
+    return None
+
+
+def los(grid, pos, log, reach):
+    eye = [pos[0], pos[1] + 1.62, pos[2]]
+    aim = block_center(grid, log)
+    d = [aim[i] - eye[i] for i in range(3)]
+    dist = math.sqrt(sum(v * v for v in d))
+    if dist > reach:
+        return (False, "too_far", None)
+    direction = [v / max(dist, 0.01) for v in d]
+    hit = ray(grid, eye, direction, 6.0)
+    if hit is None:
+        return (False, "ray_failed", None)
+    if hit == log:
+        return (True, "exact", None)
+    ident = grid.at(hit)
+    if ident is not None and ident.endswith("_leaves") and abs(hit[0] - log[0]) <= 2 and abs(hit[2] - log[2]) <= 2:
+        return (False, "leaf", hit)
+    return (False, "hit_other", hit)
+
+
+def horizontal(a, b):
+    return math.hypot(a[0] - b[0], a[2] - b[2])
+
+
+def tree_cells(grid, feet, radius):
+    base = [math.floor(v) for v in feet]
+    out = []
+    for dy in range(-6, 7):
+        for dx in range(-radius, radius + 1):
+            for dz in range(-radius, radius + 1):
+                cell = [base[0] + dx, base[1] + dy, base[2] + dz]
+                if not is_log(grid.at(cell)):
+                    continue
+                if is_log(grid.at([cell[0], cell[1] - 1, cell[2]])):
+                    continue
+                out.append(cell)
+    return out
+
+
+def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anchored=False, stand_radius=4):
+    grid = Grid(record["neighbourhood"])
+    feet = record["feet"]
+    costs = route_costs(grid, feet)
+    standing_cells = [(feet, 0.0)]
+    for cell, cost in costs.items():
+        if abs(cell[1] - feet[1]) <= 4.0:
+            standing_cells.append(([cell[0] + 0.5, cell[1], cell[2] + 0.5], cost))
+    trunks = [list(t) for t in record["trunks"]]
+    trunks.sort(key=lambda a: horizontal(feet, [a[0] + 0.5, a[1], a[2] + 0.5]) + abs(a[1] - feet[1]) * 2.0)
+    reasons = collections.Counter()
+    guards = collections.Counter()
+    for trunk in trunks:
+        if constructed_near(grid, trunk, 3) or first_constructed(grid, trunk):
+            guards["structure_guard"] += 1
+            continue
+        logs = []
+        for dy in range(-1, 6):
+            cell = [trunk[0], trunk[1] + dy, trunk[2]]
+            if is_log(grid.at(cell)) and not constructed_near(grid, cell, 3):
+                logs.append(cell)
+        if not logs:
+            guards["no_logs"] += 1
+            continue
+        best = None
+        for pos, cost in standing_cells:
+            for log in logs:
+                exact, reason, hit = los(grid, pos, log, reach)
+                reasons[reason] += 1
+                if reason not in ("exact", "leaf"):
+                    continue
+                total = cost + horizontal(pos, [log[0] + 0.5, log[1], log[2] + 0.5]) * 0.1
+                if best is None or total < best[0]:
+                    best = (total, pos, log, exact)
+        if best is None and stand_near_tree:
+            offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)] if not tree_anchored else [
+                (dx, dz) for dx in range(-stand_radius, stand_radius + 1)
+                for dz in range(-stand_radius, stand_radius + 1) if dx or dz]
+            anchor_y = trunk[1] + 2.0 if tree_anchored else feet[1] + 2.0
+            for dx, dz in offsets:
+                x, z = trunk[0] + 0.5 + dx, trunk[2] + 0.5 + dz
+                pos = standing(grid, x, z, anchor_y, drop_limit)
+                if pos is None:
+                    continue
+                if tree_anchored:
+                    if abs(pos[1] - trunk[1]) > 4.0 or horizontal(feet, pos) > 28.0:
+                        continue
+                elif abs(pos[1] - feet[1]) > 4.0 or horizontal(feet, pos) > 28.0:
+                    continue
+                standing_cells.append((pos, horizontal(feet, pos)))
+                for log in logs:
+                    exact, reason, hit = los(grid, pos, log, reach)
+                    reasons[reason] += 1
+                    if reason not in ("exact", "leaf"):
+                        continue
+                    total = horizontal(feet, pos)
+                    if best is None or total < best[0]:
+                        best = (total, pos, log, exact)
+        if best is not None:
+            return {"result": "ready", "stand": best[1], "log": best[2], "trunk": trunk,
+                    "costs": len(costs), "standing": len(standing_cells), "reasons": dict(reasons),
+                    "guards": dict(guards)}
+    return {"result": "blocked", "costs": len(costs), "standing": len(standing_cells),
+            "reasons": dict(reasons), "guards": dict(guards)}
+
+
+def captured_selection(record, fix=False):
+    grid = Grid(record["neighbourhood"])
+    feet = record["feet"]
+    standing_cells = [(feet, 0.0)]
+    seen = {tuple(feet)}
+    for r in record["rejections"]:
+        p = tuple(r["stand"])
+        if p not in seen:
+            seen.add(p)
+            standing_cells.append((list(p), horizontal(feet, list(p))))
+    trunks = [list(t) for t in record["trunks"]]
+    trunks.sort(key=lambda a: horizontal(feet, [a[0] + 0.5, a[1], a[2] + 0.5]) + abs(a[1] - feet[1]) * 2.0)
+    reasons = collections.Counter()
+    for trunk in trunks:
+        if any(t == trunk and k == "structure_guard" for t, k in record["guard_skips"]):
+            continue
+        if constructed_near(grid, trunk, 3) or first_constructed(grid, trunk):
+            continue
+        logs = []
+        for dy in range(-1, 6):
+            cell = [trunk[0], trunk[1] + dy, trunk[2]]
+            if is_log(grid.at(cell)) and not constructed_near(grid, cell, 3):
+                logs.append(cell)
+        if not logs:
+            continue
+        best = None
+        candidates = list(standing_cells)
+        if fix:
+            for dx in range(-4, 5):
+                for dz in range(-4, 5):
+                    if not dx and not dz:
+                        continue
+                    x, z = trunk[0] + 0.5 + dx, trunk[2] + 0.5 + dz
+                    pos = standing(grid, x, z, trunk[1] + 2.0)
+                    if pos is None or abs(pos[1] - trunk[1]) > 4.0 or horizontal(feet, pos) > 28.0:
+                        continue
+                    candidates.append((pos, horizontal(feet, pos)))
+        for pos, cost in candidates:
+            for log in logs:
+                exact, reason, hit = los(grid, pos, log, 4.5)
+                reasons[reason] += 1
+                if reason not in ("exact", "leaf"):
+                    continue
+                total = cost + horizontal(pos, [log[0] + 0.5, log[1], log[2] + 0.5]) * 0.1
+                if best is None or total < best[0]:
+                    best = (total, pos, log, exact)
+        if best is not None:
+            return {"result": "ready", "stand": best[1], "log": best[2], "trunk": trunk,
+                    "costs": record["route_costs"], "standing": len(standing_cells),
+                    "reasons": dict(reasons), "guards": {}}
+    return {"result": "blocked", "costs": record["route_costs"], "standing": len(standing_cells),
+            "reasons": dict(reasons), "guards": {}}
+
+
+def main():
+    captures = []
+    for line in open(sys.argv[1]):
+        outer = json.loads(line)
+        payload = outer["line"].split("picker_capture: ", 1)[1]
+        captures.append(json.loads(payload))
+    mode = sys.argv[2] if len(sys.argv) > 2 else "check"
+    opts = {}
+    if mode == "fix":
+        opts = {"reach": 4.5, "drop_limit": 2.0, "tree_anchored": True, "stand_radius": 4}
+    results = ([captured_selection(c, mode == "captured-fix") for c in captures]
+               if mode.startswith("captured") else [selection(c, **opts) for c in captures])
+    ready = sum(r["result"] == "ready" for r in results)
+    print(f"mode={mode} captures={len(captures)} ready={ready} blocked={len(results) - ready}")
+    print("route_cost_sizes", collections.Counter(r["costs"] for r in results))
+    print("standing_sizes", collections.Counter(r["standing"] for r in results))
+    print("reasons", collections.Counter({k: sum(r["reasons"].get(k, 0) for r in results) for k in
+                                          set(k for r in results for k in r["reasons"])}))
+    print("guards", collections.Counter({k: sum(r["guards"].get(k, 0) for r in results) for k in
+                                         set(k for r in results for k in r["guards"])}))
+    for c, r in zip(captures, results):
+        print(c["attempt"], c["feet"], r["result"], r.get("stand"), r.get("log"))
+
+
+if __name__ == "__main__":
+    main()

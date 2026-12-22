@@ -102,6 +102,10 @@ impl ActiveDecision {
 
 const ROUTE_RADIUS: i32 = 24;
 const ROUTE_EXPANSIONS: usize = 1200;
+/// Eye-to-block reach for breaking a log, in blocks.
+const GATHER_REACH: f32 = 4.5;
+/// Horizontal search for a standing cell beside a trunk.
+const GATHER_STAND_RADIUS: i32 = 4;
 
 /// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
 /// verified standing surface (water, sheer drops, enclosed pits) are absent,
@@ -1166,7 +1170,7 @@ impl Gear {
             let dy = aim[1] - eye[1];
             let dz = aim[2] - eye[2];
             let dist = (dx * dx + dy * dy + dz).sqrt();
-            if dist > 6.0 {
+            if dist > GATHER_REACH {
                 return Some((false, picker_capture::LosReason::TooFar, None));
             }
             let dir = [dx / dist.max(0.01), dy / dist.max(0.01), dz / dist.max(0.01)];
@@ -1174,7 +1178,7 @@ impl Gear {
                 .block_interaction_ray_current(
                     sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
                     sim::Vec3::new(dir[0].into(), dir[1].into(), dir[2].into()),
-                    6.0,
+                    f64::from(GATHER_REACH) + 0.5,
                 )
                 .ok()
                 .flatten()
@@ -1249,7 +1253,9 @@ impl Gear {
             for &(pos, cost) in &standing {
                 for &log in &logs {
                     if let Some((exact, reason, hit)) = los(pos, log) {
-                        if !exact {
+                        if reason != picker_capture::LosReason::Exact
+                            && reason != picker_capture::LosReason::Leaf
+                        {
                             capture.reject(picker_capture::StandRejection {
                                 trunk, stand: pos, log, reason, hit,
                             });
@@ -1265,17 +1271,27 @@ impl Gear {
                 }
             }
             if best.is_none() {
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let x = trunk[0] as f32 + 0.5 + dx as f32;
-                    let z = trunk[2] as f32 + 0.5 + dz as f32;
-                    if let Some(pos) = nav::standing(&world, x, z, feet[1] + 2.)
-                        && (pos[1] - feet[1]).abs() <= 4.
-                        && horizontal(feet, pos) <= 28.
-                    {
+                for dx in -GATHER_STAND_RADIUS..=GATHER_STAND_RADIUS {
+                    for dz in -GATHER_STAND_RADIUS..=GATHER_STAND_RADIUS {
+                        if dx == 0 && dz == 0 {
+                            continue;
+                        }
+                        let x = trunk[0] as f32 + 0.5 + dx as f32;
+                        let z = trunk[2] as f32 + 0.5 + dz as f32;
+                        let Some(pos) = nav::standing(&world, x, z, trunk[1] as f32 + 2.) else {
+                            continue;
+                        };
+                        if (pos[1] - trunk[1] as f32).abs() > 4.
+                            || horizontal(feet, pos) > 28.
+                        {
+                            continue;
+                        }
                         standing.push((pos, horizontal(feet, pos)));
                         for &log in &logs {
                             if let Some((exact, reason, hit)) = los(pos, log) {
-                                if !exact {
+                                if reason != picker_capture::LosReason::Exact
+                                    && reason != picker_capture::LosReason::Leaf
+                                {
                                     capture.reject(picker_capture::StandRejection {
                                         trunk, stand: pos, log, reason, hit,
                                     });
@@ -1306,7 +1322,6 @@ impl Gear {
                 };
                 return GatherStep::Ready;
             }
-            self.mark_unreachable(trunk, now);
         }
         let exit_goal = state
             .tree_cells
