@@ -10,6 +10,7 @@ mod hotbar;
 mod memory;
 pub(super) mod menu;
 mod outfit;
+pub(super) mod picker_capture;
 mod prey;
 mod repair;
 use hotbar::{close, equip, select_tool, tool_tier};
@@ -481,6 +482,8 @@ pub struct Gear {
     /// Targets whose walking route failed, with an expiry. A movement choice
     /// moves on to the next reachable target instead of timing out on one tree.
     unreachable_targets: Vec<([i32; 3], Duration)>,
+    /// Brain decision id whose failed wood selection has already been captured.
+    picker_capture_key: Option<String>,
     best_distance: f32,
     last_progress: Duration,
     /// Anchor for real campaign/position progress; unlike `last_progress` this

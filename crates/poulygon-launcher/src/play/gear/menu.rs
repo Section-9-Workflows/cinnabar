@@ -4,7 +4,7 @@
 //! executable choice maps onto an existing survival skill, guarded by the
 //! owner's hard rules (no damage or loot of other players' builds; escape-dig
 //! only natural ground with no touching or under placed block).
-use super::{Gear, Objective, items, terrain};
+use super::{Gear, Objective, items, picker_capture, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -1159,35 +1159,39 @@ impl Gear {
                 ], cost));
             }
         }
-        let los = |pos: [f32; 3], log: [i32; 3]| -> Option<bool> {
+        let los = |pos: [f32; 3], log: [i32; 3]| -> Option<(bool, picker_capture::LosReason, Option<[i32; 3]>)> {
             let eye = [pos[0], pos[1] + 1.62, pos[2]];
             let aim = super::terrain::block_center(&world, log);
             let dx = aim[0] - eye[0];
             let dy = aim[1] - eye[1];
             let dz = aim[2] - eye[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let dist = (dx * dx + dy * dy + dz).sqrt();
             if dist > 6.0 {
-                return None;
+                return Some((false, picker_capture::LosReason::TooFar, None));
             }
             let dir = [dx / dist.max(0.01), dy / dist.max(0.01), dz / dist.max(0.01)];
-            let hit = world
+            let hit = match world
                 .block_interaction_ray_current(
                     sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
                     sim::Vec3::new(dir[0].into(), dir[1].into(), dir[2].into()),
                     6.0,
                 )
                 .ok()
-                .flatten()?;
+                .flatten()
+            {
+                Some(hit) => hit,
+                None => return Some((false, picker_capture::LosReason::RayFailed, None)),
+            };
             if hit.block_pos == log {
-                Some(true)
+                Some((true, picker_capture::LosReason::Exact, None))
             } else if terrain::identifier(stream, collisions, hit.block_pos)
                 .is_some_and(|id| id.ends_with("_leaves"))
                 && (hit.block_pos[0] - log[0]).abs() <= 2
                 && (hit.block_pos[2] - log[2]).abs() <= 2
             {
-                Some(false)
+                Some((false, picker_capture::LosReason::Leaf, Some(hit.block_pos)))
             } else {
-                None
+                Some((false, picker_capture::LosReason::HitOther, Some(hit.block_pos)))
             }
         };
         let mut trunks = state.tree_cells.clone();
@@ -1215,13 +1219,17 @@ impl Gear {
             self.tree = None;
             tracing::info!(?cell, "Gathering marked unreachable trunk; switching tree");
         }
+        let mut capture = picker_capture::Capture::default();
+        capture.trunks = trunks.clone();
         for trunk in trunks {
             if self.unreachable_targets.iter().any(|(c, until)| *until > now && *c == trunk) {
+                capture.guard_skips.push((trunk, "unreachable"));
                 continue;
             }
             if terrain::constructed_near(stream, collisions, trunk, 3)
                 || terrain::threatens_structure(stream, collisions, trunk, own_cells)
             {
+                capture.guard_skips.push((trunk, "structure_guard"));
                 continue;
             }
             let mut logs = Vec::new();
@@ -1234,12 +1242,19 @@ impl Gear {
                 }
             }
             if logs.is_empty() {
+                capture.no_logs.push(trunk);
                 continue;
             }
             let mut best: Option<(f32, [f32; 3], [i32; 3], bool)> = None;
             for &(pos, cost) in &standing {
                 for &log in &logs {
-                    if let Some(exact) = los(pos, log) {
+                    if let Some((exact, reason, hit)) = los(pos, log) {
+                        if !exact {
+                            capture.reject(picker_capture::StandRejection {
+                                trunk, stand: pos, log, reason, hit,
+                            });
+                            continue;
+                        }
                         let total = cost + horizontal(pos, [
                             log[0] as f32 + 0.5, log[1] as f32, log[2] as f32 + 0.5,
                         ]) * 0.1;
@@ -1259,7 +1274,13 @@ impl Gear {
                     {
                         standing.push((pos, horizontal(feet, pos)));
                         for &log in &logs {
-                            if let Some(exact) = los(pos, log) {
+                            if let Some((exact, reason, hit)) = los(pos, log) {
+                                if !exact {
+                                    capture.reject(picker_capture::StandRejection {
+                                        trunk, stand: pos, log, reason, hit,
+                                    });
+                                    continue;
+                                }
                                 let total = horizontal(feet, pos);
                                 if best.as_ref().is_none_or(|(b, _, _, _)| total < *b) {
                                     best = Some((total, pos, log, exact));
@@ -1302,6 +1323,25 @@ impl Gear {
         ) {
             GatherStep::DiggingOut
         } else {
+            let key = self
+                .active_decision
+                .as_ref()
+                .and_then(|d| d.decision_id.clone())
+                .unwrap_or_default();
+            if self.picker_capture_key.as_deref() != Some(key.as_str()) {
+                self.picker_capture_key = Some(key.clone());
+                picker_capture::emit(
+                    &key,
+                    stream,
+                    collisions,
+                    feet,
+                    feet,
+                    now,
+                    costs.len(),
+                    standing.len(),
+                    &capture,
+                );
+            }
             GatherStep::Blocked
         }
     }
