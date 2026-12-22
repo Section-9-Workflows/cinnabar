@@ -312,11 +312,11 @@ pub(in crate::play) fn timeout_for(
     let seconds = match choice {
         "gather_wood" => {
             let chop = if has_axe { 10 } else { 45 };
-            walk(distance_to(state.nearest.get("trees").copied())) + chop + 45
+            walk(distance_to(state.nearest.get("trees").copied())) + chop + 90
         }
-        "go_home" => walk(state.home_distance.unwrap_or(24.)) + 75,
-        "follow_route" => walk(distance_to(goal)) + 75,
-        "explore" => walk(18.) + 70,
+        "go_home" => walk(state.home_distance.unwrap_or(24.)) + 150,
+        "follow_route" => walk(distance_to(goal)) + 150,
+        "explore" => walk(18.) + 120,
         "hide" => if has_pickaxe { 90 } else { 150 },
         "build_shelter" => 180,
         "place_bed" => 120,
@@ -456,7 +456,16 @@ pub(in crate::play) fn offer(
     if threat_reach && (has_sword || has_axe) {
         add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
     }
-    if natural_near && gear.hide.is_none() {
+    let at_home_doorstep = gear.shelter.as_ref().is_some_and(|site| {
+        let center = site.center();
+        (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 9.
+            && (feet[1] - center[1]).abs() <= 6.
+    });
+    if natural_near
+        && gear.hide.is_none()
+        && !at_home_doorstep
+        && gear.may_dig_in_at(feet, now)
+    {
         add(
             "hide",
             "Natural ground available for a safe dig-in",

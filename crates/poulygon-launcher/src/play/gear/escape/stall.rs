@@ -119,7 +119,7 @@ impl Gear {
     }
 
     /// Whether a dig-in may start here, away from spots just given up.
-    pub(super) fn may_dig_in_at(&self, feet: [f32; 3], now: Duration) -> bool {
+    pub(in crate::play::gear) fn may_dig_in_at(&self, feet: [f32; 3], now: Duration) -> bool {
         !self.given_up.iter().any(|(p, until)| {
             *until > now
                 && (p[0] - feet[0]).hypot(p[2] - feet[2]) <= 4.
