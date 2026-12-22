@@ -224,7 +224,12 @@ fn name<'a>(
     collisions: &'a PhysicsCollisionRegistries,
     p: [i32; 3],
 ) -> Option<&'a str> {
-    collisions.block_identifier(stream.network_id_mode(), block_id(stream, p)?)
+    let internal = block_id(stream, p)?;
+    let sequential = match stream.network_id_mode() {
+        assets::NetworkIdMode::Sequential => internal,
+        assets::NetworkIdMode::Hashed => stream.runtime_assets().sequential_id_for_hash(internal)?,
+    };
+    collisions.block_identifier(assets::NetworkIdMode::Sequential, sequential)
 }
 
 fn is_air(id: &str) -> bool {
