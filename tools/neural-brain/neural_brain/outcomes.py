@@ -8,6 +8,7 @@ outcome. No synthetic data is generated.
 """
 from __future__ import annotations
 
+import argparse
 import bisect
 import collections
 import gzip
@@ -121,8 +122,8 @@ def _outcome_row(obs: dict, prev: dict | None, outcome: dict,
         "bed_distance": _num(obs.get("bed_distance")),
         "bed_occupied": bool((obs.get("bed") or {}).get("occupied")) if isinstance(obs.get("bed"), dict) else False,
         "objective": str(obs.get("objective") or "unknown"),
-        "choice": str(outcome.get("choice") or outcome.get("status") or "continue"),
-        "executed_action": str(outcome.get("choice")) if outcome.get("choice") else None,
+        "choice": str(outcome.get("choice") or "continue"),
+        "executed_action": str(outcome.get("choice")) if outcome.get("choice") else "",
         "status": status, "reason": outcome.get("reason"),
         "outcome_reward": reward, "outcome_delta": delta,
         "died_60s": died, "died_180s": died,
@@ -148,7 +149,10 @@ def extract_outcome_epoch(tok, epoch_prefix: str, items: list[dict]) -> list[dic
         kind = r.get("kind")
         if kind == "observation":
             by_session[str(r.get("session") or "")].append(r)
-        elif kind == "outcome" and r.get("status") in ("succeeded", "failed", "fallback", "expired"):
+        elif kind == "outcome" and (
+                r.get("status") in ("succeeded", "failed", "fallback", "expired")
+                or (isinstance(r.get("detail"), dict)
+                    and r["detail"].get("label") == "death")):
             outcomes[str(r.get("session") or "")].append(r)
     rows = []
     for session, obs_list in by_session.items():
@@ -172,8 +176,13 @@ def extract_outcome_epoch(tok, epoch_prefix: str, items: list[dict]) -> list[dic
                 continue
             obs = obs_list[idx]
             prev = obs_list[idx - 1] if idx > 0 else None
+            if out.get("status") is None:
+                out = dict(out)
+                out["status"] = "failed"
+                out["reason"] = "died"
+                out["choice"] = None
             cid = str(out.get("choice") or "")
-            if cid not in CANDIDATES and cid not in ("continue", "hide", "return_home", "relocate", "other"):
+            if cid and cid not in CANDIDATES and cid not in ("continue", "hide", "return_home", "relocate", "other"):
                 continue
             choices = [str(c.get("id")) for c in (obs.get("candidates") or []) if isinstance(c, dict)]
             if choices and cid not in choices and cid != "fallback":
