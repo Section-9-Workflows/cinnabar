@@ -913,70 +913,20 @@ impl Gear {
                 }
             }
             "gather_wood" => {
-                if route_blocked
-                    && now.saturating_sub(active.started_at) >= Duration::from_secs(8)
-                    && let Some(cell) = self.tree
-                {
-                    self.mark_unreachable(cell, now);
-                    self.tree = None;
-                    self.rejected.push((cell, now + Duration::from_secs(90)));
-                    tracing::info!(?cell, "Gathering marked unreachable tree; choosing next");
-                }
-                if self.tree.is_none() {
-                    let mut cells = state.tree_cells.clone();
-                    if let Some((pos, cell, _)) =
-                        self.reachable_target(stream, collisions, feet, now, &cells)
-                    {
-                        self.tree = Some(cell);
-                        self.goal = Some(pos);
-                        self.tree_since = now;
-                        self.tree_anchor = feet;
-                        self.tree_travel = 0.;
-                        self.tree_start_distance = horizontal(feet, pos);
-                        self.tree_near_since = None;
-                    } else {
-                        cells = super::terrain::tree_cells(stream, collisions, feet, &self.rejected, 48);
-                        if let Some((pos, cell, _)) =
-                            self.reachable_target(stream, collisions, feet, now, &cells)
-                        {
-                            self.tree = Some(cell);
-                            self.goal = Some(pos);
-                            self.tree_since = now;
-                            self.tree_anchor = feet;
-                            self.tree_travel = 0.;
-                            self.tree_start_distance = horizontal(feet, pos);
-                            self.tree_near_since = None;
-                        } else if let Some(cell) = super::terrain::tree(
-                            stream,
-                            collisions,
-                            feet,
-                            &self.rejected,
-                            &own_cells,
-                        ) {
-                            self.tree = Some(cell);
-                            self.goal = Some([
-                                cell[0] as f32 + 0.5,
-                                cell[1] as f32,
-                                cell[2] as f32 + 0.5,
-                            ]);
-                            self.tree_since = now;
-                            self.tree_anchor = feet;
-                            self.tree_travel = 0.;
-                            self.tree_start_distance = horizontal(feet, [
-                                cell[0] as f32 + 0.5,
-                                cell[1] as f32,
-                                cell[2] as f32 + 0.5,
-                            ]);
-                            self.tree_near_since = None;
-                        }
-                    }
-                }
-                if self.tree.is_none() {
-                    Err("no_reachable_tree")
-                } else {
-                    self.gather(stream, collisions, feet, now);
+                if self.gather_wood_step(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    route_blocked,
+                    &state,
+                    &own_cells,
+                ) {
                     self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
                     Ok("gathering wood")
+                } else {
+                    Err("no_reachable_tree")
                 }
             }
             "mine" => {
@@ -1162,6 +1112,162 @@ impl Gear {
             Ok(false) => MenuOutcome::Active,
             Err(reason) => self.finish_decision(&reason, now, stream, player, feet),
         }
+    }
+
+    /// Carry out a brain `gather_wood` choice by picking the nearest trunk
+    /// whose log blocks can be reached with line of sight from the current
+    /// position or a nearby standing cell, then aiming and swinging at that
+    /// log through the existing mining drive. Never cuts a log that is part
+    /// of or touches another player's build.
+    fn gather_wood_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        route_blocked: bool,
+        state: &MenuState,
+        own_cells: &[[i32; 3]],
+    ) -> bool {
+        use sim::CollisionWorld;
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let costs = route_costs(stream, collisions, feet);
+        use super::super::observer::navigation as nav;
+        let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
+        for (cell, &cost) in &costs {
+            standing.push(([
+                cell[0] as f32 + 0.5,
+                cell[1] as f32,
+                cell[2] as f32 + 0.5,
+            ], cost));
+        }
+        let los = |pos: [f32; 3], log: [i32; 3]| -> bool {
+            let eye = [pos[0], pos[1] + 1.62, pos[2]];
+            let aim = super::terrain::block_center(&world, log);
+            let dx = aim[0] - eye[0];
+            let dy = aim[1] - eye[1];
+            let dz = aim[2] - eye[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > 4.5 {
+                return false;
+            }
+            let dir = [dx / dist.max(0.01), dy / dist.max(0.01), dz / dist.max(0.01)];
+            world
+                .block_interaction_ray_current(
+                    sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                    sim::Vec3::new(dir[0].into(), dir[1].into(), dir[2].into()),
+                    4.5,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|hit| hit.block_pos == log)
+        };
+        let mut trunks = state.tree_cells.clone();
+        if trunks.is_empty() {
+            trunks = super::terrain::tree_cells(stream, collisions, feet, &self.rejected, 32);
+        }
+        if trunks.is_empty()
+            && let Some(cell) = super::terrain::tree(stream, collisions, feet, &self.rejected, own_cells)
+        {
+            trunks.push(cell);
+        }
+        trunks.sort_by(|a, b| {
+            let da = horizontal(feet, [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5])
+                + (a[1] as f32 - feet[1]).abs() * 2.;
+            let db = horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
+                + (b[1] as f32 - feet[1]).abs() * 2.;
+            da.total_cmp(&db)
+        });
+        if route_blocked
+            && now.saturating_sub(self.tree_since) >= Duration::from_secs(6)
+            && let Some(cell) = self.tree
+        {
+            self.mark_unreachable(cell, now);
+            self.rejected.push((cell, now + Duration::from_secs(90)));
+            self.tree = None;
+            tracing::info!(?cell, "Gathering marked unreachable trunk; switching tree");
+        }
+        for trunk in trunks {
+            if self.unreachable_targets.iter().any(|(c, until)| *until > now && *c == trunk) {
+                continue;
+            }
+            if terrain::constructed_near(stream, collisions, trunk, 3)
+                || terrain::threatens_structure(stream, collisions, trunk, own_cells)
+            {
+                continue;
+            }
+            let mut logs = Vec::new();
+            for dy in -1..=5 {
+                let cell = [trunk[0], trunk[1] + dy, trunk[2]];
+                if terrain::identifier(stream, collisions, cell).is_some_and(super::log)
+                    && !terrain::constructed_near(stream, collisions, cell, 3)
+                {
+                    logs.push(cell);
+                }
+            }
+            if logs.is_empty() {
+                continue;
+            }
+            let mut best: Option<(f32, [f32; 3], [i32; 3])> = None;
+            for &(pos, cost) in &standing {
+                for &log in &logs {
+                    if los(pos, log) {
+                        let total = cost + horizontal(pos, [
+                            log[0] as f32 + 0.5, log[1] as f32, log[2] as f32 + 0.5,
+                        ]) * 0.1;
+                        if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
+                            best = Some((total, pos, log));
+                        }
+                    }
+                }
+            }
+            if best.is_none() {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let x = trunk[0] as f32 + 0.5 + dx as f32;
+                    let z = trunk[2] as f32 + 0.5 + dz as f32;
+                    if let Some(pos) = nav::standing(&world, x, z, trunk[1] as f32 + 2.)
+                        && horizontal(feet, pos) <= 28.
+                    {
+                        standing.push((pos, horizontal(feet, pos)));
+                        for &log in &logs {
+                            if los(pos, log) {
+                                let total = horizontal(feet, pos);
+                                if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
+                                    best = Some((total, pos, log));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, pos, log)) = best {
+                self.tree = Some(trunk);
+                self.tree_since = now;
+                self.tree_anchor = feet;
+                self.tree_travel = 0.;
+                self.tree_start_distance = horizontal(feet, pos);
+                self.tree_near_since = None;
+                self.mine = Some(log);
+                self.mine_exact = true;
+                self.goal = if horizontal(feet, pos) > 0.7 {
+                    Some(pos)
+                } else {
+                    None
+                };
+                tracing::info!(
+                    ?trunk, ?log, stand = ?pos,
+                    "Gathering selected reachable log with line of sight"
+                );
+                return true;
+            }
+            self.mark_unreachable(trunk, now);
+        }
+        false
     }
 
     /// Remember a target whose route failed for a bounded window so the

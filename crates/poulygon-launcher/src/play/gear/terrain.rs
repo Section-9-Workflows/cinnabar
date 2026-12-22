@@ -524,13 +524,10 @@ pub fn tree(
                         0
                     };
                     let foot = p[1] - overhang;
-                    let ground = identifier(stream, collisions, [p[0], foot - 1, p[2]]);
-                    if !ground.is_some_and(|id| {
-                        natural_solid(id) || super::log(id) || id == "minecraft:mud"
-                    }) {
-                        skip(p, h2, "ground");
-                        continue;
-                    }
+                    // A log block is a tree whatever lies beneath it; the
+                    // structure guard below is what protects other players'
+                    // builds, so ground material must never veto a trunk.
+                    let _ = foot;
                     let reachable_footing =
                         [(1, 0), (-1, 0), (0, 1), (0, -1)]
                             .into_iter()
