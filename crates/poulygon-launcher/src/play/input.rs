@@ -23,6 +23,27 @@ pub struct Input {
 }
 
 impl Input {
+    /// Device-less input for headless runs: autonomy writes movement, buttons
+    /// and actions into this state exactly as it does for console input.
+    pub fn headless() -> Self {
+        Self {
+            devices: Vec::new(),
+            previous: [false; 3],
+            jump: Default::default(),
+            attack: Default::default(),
+            interact: false,
+            sprint: Default::default(),
+            sneak: Default::default(),
+            buttons: Default::default(),
+            movement: [0.0; 2],
+            look: [0.0; 2],
+            quit: false,
+            escape_pressed: false,
+            hotbar: None,
+            scroll: 0,
+        }
+    }
+
     pub fn open() -> Result<Self> {
         #[cfg(unix)]
         let devices = {

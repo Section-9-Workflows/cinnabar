@@ -18,6 +18,7 @@ const HELP: &str = "Poulygon native Bedrock client
 
 Use a Microsoft/Xbox account with access to the Bedrock Realm.
 On Linux, play needs an active console and device access. Windows opens a game window.
+Set POULYGON_HEADLESS=1 to run play or observe with no display, input devices or audio.
 It supports world loading and movement; full survival gameplay is still in development.
 Tokens stay in your private local state directory. Ctrl+C cancels sign-in.
 ";

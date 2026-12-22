@@ -29,7 +29,15 @@ pub fn run(
     progress: super::progress::Progress,
     storage: Arc<crate::storage::StorageManager>,
 ) -> Result<()> {
-    let mut audio = super::audio::Audio::open(&resources)?;
+    // Headless runs (cluster) have no display, input devices or audio output;
+    // presentation is skipped and the same session, physics and decision code
+    // runs without it. Desktop and irix behaviour is unchanged without the flag.
+    let headless = std::env::var_os("POULYGON_HEADLESS").is_some_and(|value| value == "1");
+    let mut audio = if headless {
+        None
+    } else {
+        Some(super::audio::Audio::open(&resources)?)
+    };
     let mut skin_report = None;
     let mut timings = timing::Timings::new();
     let language = Arc::new(resources.carriers.language);
@@ -183,7 +191,12 @@ pub fn run(
                         rotation: player_rotation,
                         display: None,
                         frame: None,
-                        input: None,
+                        input: if headless {
+                            Some(super::input::Input::headless())
+                        } else {
+                            None
+                        },
+                        headless,
                         observer,
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
@@ -777,16 +790,18 @@ pub fn run(
             game.environment
                 .advance(delta, started.elapsed().as_secs_f64());
             timings.mark("movement");
-            audio.frame(
-                &mut game.stream,
-                &resources.collisions,
-                &mut game.movement,
-                game.position,
-                game.rotation[1],
-                delta.as_secs_f32(),
-                &game.environment.rain_ticks,
-                &game.player,
-            );
+            if let Some(audio) = &mut audio {
+                audio.frame(
+                    &mut game.stream,
+                    &resources.collisions,
+                    &mut game.movement,
+                    game.position,
+                    game.rotation[1],
+                    delta.as_secs_f32(),
+                    &game.environment.rain_ticks,
+                    &game.player,
+                );
+            }
             timings.mark("audio");
             omitted_effects[1] += game.stream.take_committed_particles().len() as u64;
             omitted_effects[2] += game.stream.take_committed_camera().len() as u64;
@@ -795,7 +810,9 @@ pub fn run(
             }
             game.requests(network)?;
             if now.duration_since(report) >= Duration::from_secs(5) {
-                audio.report();
+                if let Some(audio) = &mut audio {
+                    audio.report();
+                }
                 super::resources::report_skin(&game.stream, &resources.skin, &mut skin_report);
                 game.environment.report(game.stream.current_dimension());
                 game.players.report(&game.stream);
@@ -870,9 +887,14 @@ pub fn run(
                 }
             }
             while let Some(change) = game.stream.pop_mesh_change() {
-                game.scene
-                    .apply(change, &game.stream)
-                    .map_err(|(error, _)| error)?;
+                if game.headless {
+                    // No GPU scene to feed; drain so the change queue stays bounded.
+                    drop(change);
+                } else {
+                    game.scene
+                        .apply(change, &game.stream)
+                        .map_err(|(error, _)| error)?;
+                }
             }
             timings.mark("mesh_and_reports");
             if !game.draw(&resources.collisions, started.elapsed())? {
@@ -880,7 +902,7 @@ pub fn run(
             }
             timings.mark("draw");
             if !game.playing
-                && game.display.is_some()
+                && (game.headless || game.display.is_some())
                 && game.stream.dimension_transfer_presentable(game.position)
                 && network.finish_loading()
             {
@@ -931,6 +953,8 @@ struct Game {
     display: Option<Display>,
     frame: Option<Frame>,
     input: Option<super::input::Input>,
+    /// Headless runs never open a display; autonomy starts on load completion.
+    headless: bool,
     observer: super::observer::Observer,
     gear: super::gear::Gear,
     /// Remote Manders brain link; inert unless MANDERS_URL is set.
@@ -1051,6 +1075,9 @@ impl Game {
         collisions: &gameplay::movement::PhysicsCollisionRegistries,
         elapsed: Duration,
     ) -> Result<bool> {
+        if self.headless {
+            return Ok(true);
+        }
         if self.scene.storage_bytes() == 0 {
             return Ok(true);
         }
