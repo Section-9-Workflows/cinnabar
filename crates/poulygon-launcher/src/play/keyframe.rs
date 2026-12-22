@@ -225,11 +225,11 @@ fn name<'a>(
     p: [i32; 3],
 ) -> Option<&'a str> {
     let internal = block_id(stream, p)?;
-    let sequential = match stream.network_id_mode() {
-        assets::NetworkIdMode::Sequential => internal,
-        assets::NetworkIdMode::Hashed => stream.runtime_assets().sequential_id_for_hash(internal)?,
-    };
-    collisions.block_identifier(assets::NetworkIdMode::Sequential, sequential)
+    let mode = stream.network_id_mode();
+    collisions.block_identifier(mode, internal).or_else(|| {
+        let sequential = stream.runtime_assets().sequential_id_for_hash(internal)?;
+        collisions.block_identifier(assets::NetworkIdMode::Sequential, sequential)
+    })
 }
 
 fn is_air(id: &str) -> bool {
