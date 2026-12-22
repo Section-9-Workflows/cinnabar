@@ -18,7 +18,7 @@ import torch
 
 from .model import NeuralBrain
 from .schema import CANDIDATES, NUMERIC_FEATURES
-from .train import chunk_episode, collate, load_episodes, run_model
+from .train import chunk_episode, collate, load_latest_episodes, run_model
 
 
 class OnnxWrapper(torch.nn.Module):
@@ -37,6 +37,8 @@ def main() -> int:
     ap.add_argument("--model", default=os.path.join(os.path.dirname(__file__), "..", "artifacts", "neural_brain.pt"))
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--tail-episodes", type=int, default=30,
+                    help="number of latest real episodes for agreement/latency checks")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     import onnxruntime as ort
@@ -57,11 +59,7 @@ def main() -> int:
                                     "outcomes": {0: "batch"}, "new_hidden": {0: "batch"}},
                       opset_version=17, dynamo=False)
 
-    episodes = load_episodes(args.data)
-    # Latest real episodes (time-ordered); the long later lives carry the
-    # executed-action telemetry, so take a fixed tail rather than 20% of
-    # the many small legacy fragments.
-    test_eps = episodes[-30:]
+    test_eps = load_latest_episodes(args.data, args.tail_episodes)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = args.threads
     opts.inter_op_num_threads = 1

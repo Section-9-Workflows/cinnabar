@@ -60,57 +60,100 @@ def load_outcomes(data_dir: str) -> list[dict]:
         ep_rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
         encoded = []
         for r in ep_rows:
-            outcome_reward = _num(r.get("outcome_reward"))
-            encoded.append({
-                "numeric": encode_step(r, None), "objective": objective_idx(r),
-                "mask": candidate_mask(r), "row": r,
-                "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
-                "reward": outcome_reward,
-                "value": outcome_reward if outcome_reward is not None else float(r.get("value") or 0.0),
-                "died60": float(r.get("died_60s") or 0),
-                "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
-                             float(r.get("out_food_loss") or 0) / 20.0,
-                             float(r.get("out_campaign_steps") or 0),
-                             float(r.get("out_useful_items") or 0)],
-            })
+            encoded.append(_encode_raw_row(r, None))
+            if encoded[-1]["reward"] is not None:
+                encoded[-1]["value"] = encoded[-1]["reward"]
         if encoded:
             out.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
     out.sort(key=lambda e: e["start"])
     return out
 
 
+TABLE_ROW_KEYS = (
+    "action_source", "candidates_json", "executed_action", "campaign_json",
+    "inventory_json", "players_online_json", "night", "storm", "health",
+    "armed", "dist_spawn", "hunger", "has_food", "has_tool", "shelter_closed",
+)
+
+
+PARQUET_COLUMNS = (
+    "episode_id", "step_in_episode", "ts", "health", "hunger",
+    "pos_x", "pos_y", "pos_z", "night", "storm", "shelter_closed",
+    "progress_age_seconds", "players_online_count", "other_players_count",
+    "players_online_json", "objective", "campaign_json", "inv_total",
+    "inv_types", "inv_useful_types", "has_food", "has_tool", "armed",
+    "inventory_json", "last_damage_amount", "dist_spawn", "dist_home",
+    "candidates_json", "executed_action", "action_source", "died_60s",
+    "out_health_loss", "out_food_loss", "out_campaign_steps", "out_useful_items",
+    "value", "outcome_reward",
+    "time_of_day", "dusk_near", "after_dawn", "seconds_until_dusk",
+    "threats_json", "nearby_players_count", "in_combat",
+    "nearby_resources_json", "bed_distance", "bed_occupied", "menu_version",
+)
+
+
+def _encode_raw_row(r: dict, prev: dict | None) -> dict:
+    return {
+        "numeric": encode_step(r, prev), "objective": objective_idx(r),
+        "mask": candidate_mask(r),
+        "row": {k: r.get(k) for k in TABLE_ROW_KEYS},
+        "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+        "reward": _num(r.get("outcome_reward")),
+        "value": float(r.get("value") or 0.0),
+        "died60": float(r.get("died_60s") or 0),
+        "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
+                     float(r.get("out_food_loss") or 0) / 20.0,
+                     float(r.get("out_campaign_steps") or 0),
+                     float(r.get("out_useful_items") or 0)],
+    }
+
+
+def _encode_episode_rows(ep_id: str, ep_rows: list[dict]) -> dict:
+    ep_rows.sort(key=lambda r: (r.get("step_in_episode") or 0, r.get("ts") or 0))
+    encoded = []
+    prev = None
+    for r in ep_rows:
+        encoded.append(_encode_raw_row(r, prev))
+        prev = r
+    return {"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded}
+
+
 def load_episodes(data_dir: str) -> list[dict]:
     import pyarrow.parquet as pq
     manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
-    rows = []
-    for shard in manifest["shards"]:
-        if shard.get("parquet"):
-            rows.extend(pq.read_table(os.path.join(data_dir, shard["parquet"])).to_pylist())
     episodes: dict[str, list[dict]] = collections.defaultdict(list)
-    for r in rows:
-        episodes[r["episode_id"]].append(r)
-    out = []
-    for ep_id, ep_rows in episodes.items():
-        ep_rows.sort(key=lambda r: (r.get("step_in_episode") or 0, r.get("ts") or 0))
-        encoded = []
-        prev = None
-        for r in ep_rows:
-            encoded.append({
-                "numeric": encode_step(r, prev), "objective": objective_idx(r),
-                "mask": candidate_mask(r), "row": r,
-                "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
-                "reward": _num(r.get("outcome_reward")),
-                "value": float(r.get("value") or 0.0),
-                "died60": float(r.get("died_60s") or 0),
-                "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
-                             float(r.get("out_food_loss") or 0) / 20.0,
-                             float(r.get("out_campaign_steps") or 0),
-                             float(r.get("out_useful_items") or 0)],
-            })
-            prev = r
-        out.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
+    for shard in manifest["shards"]:
+        if not shard.get("parquet"):
+            continue
+        table = pq.read_table(os.path.join(data_dir, shard["parquet"]),
+                              columns=list(PARQUET_COLUMNS))
+        for r in table.to_pylist():
+            episodes[r["episode_id"]].append(r)
+        del table
+    out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
+    episodes.clear()
     out.sort(key=lambda e: e["start"])
     return out
+
+
+def load_latest_episodes(data_dir: str, n: int = 30) -> list[dict]:
+    """Load only the latest `n` real episodes for export agreement checks."""
+    import pyarrow.parquet as pq
+    manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
+    episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    shards = [s for s in manifest["shards"] if s.get("parquet")]
+    for shard in reversed(shards):
+        table = pq.read_table(os.path.join(data_dir, shard["parquet"]),
+                              columns=list(PARQUET_COLUMNS))
+        for r in table.to_pylist():
+            episodes[r["episode_id"]].append(r)
+        del table
+        if len(episodes) >= n * 4:
+            break
+    out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
+    episodes.clear()
+    out.sort(key=lambda e: e["start"])
+    return out[-n:]
 
 
 def chunk_episode(ep: dict) -> list[list[dict]]:
@@ -315,29 +358,16 @@ def ray_train_loop(config):
     rows = []
     for shard in manifest["shards"]:
         if shard.get("parquet"):
-            rows.extend(pq.read_table(os.path.join(config["data_dir"], shard["parquet"])).to_pylist())
+            rows.extend(pq.read_table(os.path.join(config["data_dir"], shard["parquet"]),
+                                      columns=list(PARQUET_COLUMNS)).to_pylist())
     by_ep = collections.defaultdict(list)
     for r in rows:
         by_ep[r["episode_id"]].append(r)
     from .features import candidate_mask, encode_step, objective_idx
     episodes = []
     for ep_id, ep_rows in by_ep.items():
-        ep_rows.sort(key=lambda r: (r.get("step_in_episode") or 0, r.get("ts") or 0))
-        encoded, prev = [], None
-        for r in ep_rows:
-            encoded.append({
-                "numeric": encode_step(r, prev), "objective": objective_idx(r),
-                "mask": candidate_mask(r), "row": r,
-                "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
-                "reward": _num(r.get("outcome_reward")),
-                "value": float(r.get("value") or 0.0), "died60": float(r.get("died_60s") or 0),
-                "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
-                             float(r.get("out_food_loss") or 0) / 20.0,
-                             float(r.get("out_campaign_steps") or 0),
-                             float(r.get("out_useful_items") or 0)],
-            })
-            prev = r
-        episodes.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
+        episodes.append(_encode_episode_rows(ep_id, ep_rows))
+    by_ep.clear()
     episodes.sort(key=lambda e: e["start"])
     if config.get("outcomes"):
         outcome_eps = load_outcomes(config["outcomes"])
