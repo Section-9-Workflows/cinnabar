@@ -18,7 +18,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-sys.path.insert(0, "/home/agent/migration/baseline-work")
+sys.path.insert(0, os.environ.get("GCS_HELPER_DIR", "/home/agent/migration/baseline-work"))
 import gcs  # noqa: E402
 
 from .schema import (  # noqa: E402
@@ -172,7 +172,11 @@ def _is_dead(obs) -> bool:
 def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
     records, provenance = [], []
     for item in items:
-        recs = gcs.lines(tok, BUCKET, item["name"])
+        if item.get("_local"):
+            with open(item["_local"], "rb") as fh:
+                recs = [json.loads(ln) for ln in fh.read().splitlines() if ln.strip()]
+        else:
+            recs = gcs.lines(tok, BUCKET, item["name"])
         for r in recs:
             r["_file"] = item["name"]
             records.append(r)
@@ -397,12 +401,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
     ap.add_argument("--epochs", default=None, help="comma-separated brain-epoch ids; default all")
+    ap.add_argument("--raw-dir", default=None,
+                    help="local directory of <epoch_id>/ files downloaded from the GCS prefix (raw kept separate)")
     args = ap.parse_args()
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    tok = gcs.token()
-    _, epoch_prefixes = gcs.gcs_list(tok, BUCKET, PREFIX, delimiter="/")
+    tok = None if args.raw_dir else gcs.token()
+    _, epoch_prefixes = gcs.gcs_list(tok, BUCKET, PREFIX, delimiter="/") if tok else (
+        [], [f"{d}/" for d in sorted(os.listdir(args.raw_dir)) if os.path.isdir(os.path.join(args.raw_dir, d))])
     if args.epochs:
         wanted = set(args.epochs.split(","))
         epoch_prefixes = [e for e in epoch_prefixes if e.rstrip("/").split("/")[-1] in wanted]
@@ -414,8 +421,16 @@ def main() -> int:
         # List files per epoch first (cheap), then extract epochs in parallel.
         listed = {}
         for ep in epoch_prefixes:
-            items, _ = gcs.gcs_list(tok, BUCKET, ep + "brain/")
-            listed[ep] = sorted(items, key=lambda x: x["name"])
+            if args.raw_dir:
+                d = os.path.join(args.raw_dir, ep.rstrip("/"))
+                prov = json.load(open(os.path.join(d, "provenance.json")))
+                listed[ep] = [{"name": p["gcs_object"], "size": p["size_bytes"],
+                               "md5Hash": p["md5_hash_b64"], "generation": p["generation"],
+                               "_local": os.path.join(d, os.path.basename(p["gcs_object"]))}
+                              for p in prov]
+            else:
+                items, _ = gcs.gcs_list(tok, BUCKET, ep + "brain/")
+                listed[ep] = sorted(items, key=lambda x: x["name"])
         futures = {ep: pool.submit(extract_epoch, tok, ep, items) for ep, items in listed.items()}
         for ep in epoch_prefixes:
             result = futures[ep].result()

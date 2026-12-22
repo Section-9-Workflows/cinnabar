@@ -1,0 +1,107 @@
+{
+ "window_utc": [
+  "2026-12-22T05:23:06.197941+00:00",
+  "2026-12-22T13:15:34.413786+00:00"
+ ],
+ "window_epoch": [
+  1797916986.1979406,
+  1797945334.4137862
+ ],
+ "window_hours": 7.874504401551353,
+ "observation_count": 50077,
+ "observation_rate_per_s": 1.766495650829444,
+ "observation_interval_p50_s": 0.864039421081543,
+ "observation_interval_p95_s": 1.1558659076690674,
+ "alive_hours": 7.874504401551353,
+ "deaths_outcome_records": 0,
+ "dead_observations": 0,
+ "deaths_per_alive_hour_from_outcomes": 0.0,
+ "deaths_per_alive_hour_from_dead_obs": 0.0,
+ "campaign_first": {
+  "kit": 0,
+  "home": 0,
+  "outfit": 0,
+  "monument": 0,
+  "chapter": "starter_kit",
+  "step": "Craft a sword for defense",
+  "summary": "KIT:0/4  HOME:0/5  OUTFIT:0/5  MONUMENT:0/0"
+ },
+ "campaign_last": {
+  "kit": 0,
+  "home": 0,
+  "outfit": 0,
+  "monument": 0,
+  "chapter": "starter_kit",
+  "step": "Craft a sword for defense",
+  "summary": "KIT:0/4  HOME:0/5  OUTFIT:0/5  MONUMENT:0/0"
+ },
+ "campaign_max": {
+  "kit": 0,
+  "home": 0,
+  "outfit": 0,
+  "monument": 0
+ },
+ "objective_seconds": {
+  "recover_health": 21881.2,
+  "escape": 4876.5,
+  "equip_weapon": 1590.5
+ },
+ "objective_share": {
+  "recover_health": 0.7719,
+  "escape": 0.172,
+  "equip_weapon": 0.0561
+ },
+ "no_progress_ge_120s_seconds": 0.0,
+ "no_progress_ge_120s_share": 0.0,
+ "stuck_seconds": 0.0,
+ "max_progress_age_seconds": 62,
+ "drive_decisions": 50077,
+ "neural_pick_applied": 49954,
+ "neural_pick_applied_share": 0.9975437825748348,
+ "neural_pick_offered_share": 0.9990614453741239,
+ "table_pick_sent_share": 0.0024562174251652456,
+ "fallback_share": 0.0009385546258761507,
+ "fallbacks": 47,
+ "fallback_reasons": {
+  "service:service_error:TimeoutError": 47
+ },
+ "neural_table_pick_agreement": 0.7700541166603431,
+ "neural_total_ms_p50": 1.972,
+ "neural_total_ms_p95": 2.201,
+ "neural_total_ms_p99": 2.373,
+ "neural_service_ms_p50": 0.362,
+ "neural_service_ms_p95": 0.408,
+ "neural_service_ms_p99": 0.464,
+ "neural_model_shas": {
+  "588f065820ee84f8102d4b2bf062a189e23012f9b974ff552c4d56ebd7db82ab": 50030,
+  "None": 47
+ },
+ "sessions": {
+  "client-1797916420": 26718,
+  "client-1797942707": 19198,
+  "client-1797943219": 800,
+  "client-1797943449": 1766,
+  "client-1797944187": 1282,
+  "client-1797945095": 313
+ },
+ "client_builds": {
+  "headless-d03d974d": 1,
+  "headless-b8e586a76": 2,
+  "headless-2f7adb341": 2,
+  "headless-0f6f68781": 2,
+  "headless-3275deaee": 2,
+  "headless-4a982d3b3": 1
+ },
+ "record_kinds": {
+  "brain_epoch_open": 1,
+  "model_identity": 1,
+  "session_started": 10,
+  "observation": 50077,
+  "player_event": 10,
+  "neural_drive": 50077,
+  "decision_sent": 50077,
+  "keyframe": 754,
+  "sites_snapshot": 169,
+  "brain_epoch_close": 1
+ }
+}

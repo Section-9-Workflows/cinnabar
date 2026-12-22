@@ -1,0 +1,138 @@
+{
+ "cycle-s8-lr5e4": {
+  "status": "SUCCEEDED",
+  "wall_s": 693.1,
+  "checkpoint": "neural-ray-neural-worker-worker-52xgk",
+  "pt_sha": "7faaa898a67fe36d6e66aa831fbd41a974465a5a0e6b5877c86dcebf7cef3cdb",
+  "onnx_sha": "57852ddb7afd2e04b07a033754b505f2cd57d71ee8948d82c7e90a92c54b213b",
+  "onnx_agreement": {
+   "steps_checked": 36018,
+   "actions_agreeing": 36018,
+   "action_agreement": 1.0,
+   "max_abs_policy_logit_diff": 1.710653305053711e-05,
+   "max_abs_value_diff": 8.58306884765625e-06,
+   "ort_threads": 2
+  },
+  "action_match": 0.9468585429046157,
+  "value_mse": 24.31867168713691,
+  "death60_brier": 0.03876763664937707,
+  "per_action_recall": {
+   "continue": {
+    "n": 35269,
+    "recall": 0.950069466103377
+   },
+   "hide": {
+    "n": 50,
+    "recall": 0.1
+   },
+   "return_home": {
+    "n": 190,
+    "recall": 0.5736842105263158
+   }
+  },
+  "latency_p50": 0.13397098518908024,
+  "latency_p95": 0.14804201782681048
+ },
+ "cycle-s10-wd1e3": {
+  "status": "SUCCEEDED",
+  "wall_s": 838.8,
+  "checkpoint": "neural-ray-neural-worker-worker-vx2tj",
+  "pt_sha": "fb0ab8a71027df427ae3fb2f0ac0c4d2c6e9a5796676f22565bed7e08d249a1a",
+  "onnx_sha": "68ec6be95fb6cfa8a03797379ddc6451bd4496297b0a70fa6539640fa6635917",
+  "onnx_agreement": {
+   "steps_checked": 36018,
+   "actions_agreeing": 36018,
+   "action_agreement": 1.0,
+   "max_abs_policy_logit_diff": 0.0001316070556640625,
+   "max_abs_value_diff": 9.775161743164062e-05,
+   "ort_threads": 2
+  },
+  "action_match": 0.9875242896167169,
+  "value_mse": 48.79939402364576,
+  "death60_brier": 0.06638755766951548,
+  "per_action_recall": {
+   "continue": {
+    "n": 35269,
+    "recall": 0.9942158836371885
+   },
+   "hide": {
+    "n": 50,
+    "recall": 0.02
+   },
+   "return_home": {
+    "n": 190,
+    "recall": 0.0
+   }
+  },
+  "latency_p50": 0.13521499931812286,
+  "latency_p95": 0.1509329886175692
+ },
+ "cycle-s9-lr3e4-e10": {
+  "status": "SUCCEEDED",
+  "wall_s": 969.9,
+  "checkpoint": "neural-ray-neural-worker-worker-52xgk",
+  "pt_sha": "526f88b3a132c3848fc6bb69fc37ea4af08804136b1f4a418475841672962f85",
+  "onnx_sha": "6a52af0fc6f91f6a66c664a2a6212a64026f6e60b6b791797cbc8297014b4454",
+  "onnx_agreement": {
+   "steps_checked": 36018,
+   "actions_agreeing": 36018,
+   "action_agreement": 1.0,
+   "max_abs_policy_logit_diff": 4.76837158203125e-06,
+   "max_abs_value_diff": 8.58306884765625e-06,
+   "ort_threads": 2
+  },
+  "action_match": 0.9753020361035231,
+  "value_mse": 23.0150394480789,
+  "death60_brier": 0.055337487444549416,
+  "per_action_recall": {
+   "continue": {
+    "n": 35269,
+    "recall": 0.9814568034251042
+   },
+   "hide": {
+    "n": 50,
+    "recall": 0.1
+   },
+   "return_home": {
+    "n": 190,
+    "recall": 0.06315789473684211
+   }
+  },
+  "latency_p50": 0.13518700143322349,
+  "latency_p95": 0.1517490018159151
+ },
+ "cycle-s7-e6-lr5e4": {
+  "status": "SUCCEEDED",
+  "wall_s": 705.1,
+  "checkpoint": "neural-ray-neural-worker-worker-vx2tj",
+  "pt_sha": "1770468de4530ee4a2bd84436dce02baf766380c041e56d92652252dc7a5f30d",
+  "onnx_sha": "a6ce4d24b27f26bcdabc8b825eac1d4ec52832dc67be797d016189189903a602",
+  "onnx_agreement": {
+   "steps_checked": 36018,
+   "actions_agreeing": 36018,
+   "action_agreement": 1.0,
+   "max_abs_policy_logit_diff": 7.152557373046875e-06,
+   "max_abs_value_diff": 7.62939453125e-06,
+   "ort_threads": 2
+  },
+  "action_match": 0.9567715227125517,
+  "value_mse": 17.270049295419994,
+  "death60_brier": 0.02461848274587019,
+  "per_action_recall": {
+   "continue": {
+    "n": 35269,
+    "recall": 0.9625450111996371
+   },
+   "hide": {
+    "n": 50,
+    "recall": 0.0
+   },
+   "return_home": {
+    "n": 190,
+    "recall": 0.1368421052631579
+   }
+  },
+  "latency_p50": 0.13174000196158886,
+  "latency_p95": 0.147072016261518
+ }
+}

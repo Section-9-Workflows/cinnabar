@@ -1,0 +1,17 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: neural-cycle-20261222-v2b
+  namespace: orca-workloads
+spec:
+  entrypoint: cd /tmp/neural-code && python3 -m neural_brain.train --ray --workers 4 --cpus-per-worker 5 --threads-per-worker 5 --data /tmp/neural-data/v2 --served-model /tmp/neural-data/served_r6.json --out /tmp/neural-out/neural-cycle-20261222-v2b --run-name neural-cycle-20261222-v2b --epochs 8 --seed 7
+  entrypointNumCpus: 1
+  runtimeEnvYAML: |
+    env_vars:
+      PYTHONPATH: /tmp/neural-code:/app
+      OMP_NUM_THREADS: "5"
+      MKL_NUM_THREADS: "5"
+  clusterSelector:
+    ray.io/cluster: neural-ray
+  submissionMode: HTTPMode
+  shutdownAfterJobFinishes: false

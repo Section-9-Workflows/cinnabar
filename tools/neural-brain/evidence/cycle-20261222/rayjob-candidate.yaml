@@ -1,0 +1,17 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: cycle-s8-lr5e4
+  namespace: orca-workloads
+spec:
+  entrypoint: cd /tmp/neural-code && python3 -m neural_brain.train --ray --workers 4 --cpus-per-worker 5 --threads-per-worker 5 --data /tmp/neural-data/v2 --served-model /tmp/neural-data/served_r6.json --out /tmp/neural-out/cycle-s8-lr5e4 --run-name cycle-s8-lr5e4 --epochs 8 --seed 8 --lr 0.0005 --weight-decay 0.001 --hidden 128
+  entrypointNumCpus: 1
+  runtimeEnvYAML: |
+    env_vars:
+      PYTHONPATH: /tmp/neural-code:/app
+      OMP_NUM_THREADS: "5"
+      MKL_NUM_THREADS: "5"
+  clusterSelector:
+    ray.io/cluster: neural-ray
+  submissionMode: HTTPMode
+  shutdownAfterJobFinishes: false

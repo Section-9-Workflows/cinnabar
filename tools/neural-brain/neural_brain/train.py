@@ -205,7 +205,10 @@ def loss_for_batch(model, batch, ce):
     # Policy learns only where execution is proven; value/outcome heads
     # learn on every real (non-padded) step.
     valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[7]).unsqueeze(1)
-    loss_policy = ce(logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1))
+    policy_valid = executed >= 0
+    loss_policy = (ce(logits.reshape(-1, len(CANDIDATES))[policy_valid.reshape(-1)],
+                      executed.reshape(-1)[policy_valid.reshape(-1)])
+                   if policy_valid.any() else torch.tensor(0.0))
     loss_value = ((values - value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
     death_loss = nn.functional.binary_cross_entropy_with_logits(
         outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
@@ -299,13 +302,15 @@ def ray_train_loop(config):
     loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
 
     model = NeuralBrain(hidden=config["hidden"])
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=config["lr"], weight_decay=config["weight_decay"])
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     model = ray_torch.prepare_model(model)
     for epoch in range(config["epochs"]):
         model.train(); total = 0.0; nb = 0
         for batch in loader:
             loss = loss_for_batch(model, batch, ce)
+            if not torch.isfinite(loss):
+                raise ValueError(f"non-finite training loss: {loss.item()}")
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss); nb += 1
         train.report({"epoch": epoch, "loss": total / max(1, nb), "chunks": len(loader.dataset)})
@@ -331,6 +336,8 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--hidden", type=int, default=128)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--ray", action="store_true", help="use Ray Train (TorchTrainer, CPU, Gloo)")
     ap.add_argument("--workers", type=int, default=2, help="Ray Train workers (with --ray)")
     ap.add_argument("--cpus-per-worker", type=int, default=6, help="CPU allocation per Ray worker")
@@ -349,13 +356,15 @@ def main() -> int:
     constants = train_constants(train_eps)
     table = TableModel(json.load(open(args.served_model)))
     model = NeuralBrain(hidden=args.hidden)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     loader = DataLoader(ChunkDataset(train_eps), batch_size=32, shuffle=True, collate_fn=collate)
     for epoch in range(args.epochs):
         model.train(); total = 0.0
         for batch in loader:
             loss = loss_for_batch(model, batch, ce)
+            if not torch.isfinite(loss):
+                raise ValueError(f"non-finite training loss: {loss.item()}")
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss)
         print(f"epoch {epoch}: loss {total / max(1, len(loader)):.4f}", flush=True)
@@ -377,6 +386,7 @@ def _ray_main(args: argparse.Namespace) -> int:
     config = {
         "data_dir": args.data, "served_model": args.served_model, "out": args.out,
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
+        "lr": args.lr, "weight_decay": args.weight_decay,
         "threads_per_worker": threads, "run_name": args.run_name,
     }
     trainer = TorchTrainer(
