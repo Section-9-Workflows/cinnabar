@@ -38,6 +38,7 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
     ap.add_argument("--threads", type=int, default=2)
     args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
     import onnxruntime as ort
 
     ckpt = torch.load(args.model, map_location="cpu", weights_only=False)
