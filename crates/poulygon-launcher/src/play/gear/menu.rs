@@ -740,6 +740,12 @@ fn has_safe_ground(
     })
 }
 
+pub(in crate::play) enum GatherStep {
+    Ready,
+    DiggingOut,
+    Blocked,
+}
+
 /// Result of one tick of authoritative choice execution.
 pub(in crate::play) enum MenuOutcome {
     /// The brain choice owned this tick and a terminal decision record is ready.
@@ -913,7 +919,7 @@ impl Gear {
                 }
             }
             "gather_wood" => {
-                if self.gather_wood_step(
+                match self.gather_wood_step(
                     stream,
                     collisions,
                     player,
@@ -923,10 +929,15 @@ impl Gear {
                     &state,
                     &own_cells,
                 ) {
-                    self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
-                    Ok("gathering wood")
-                } else {
-                    Err("no_reachable_tree")
+                    GatherStep::Ready => {
+                        self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
+                        Ok("gathering wood")
+                    }
+                    GatherStep::DiggingOut => {
+                        self.pursue(Objective::Escape, "Brain choice: exit to surface for wood");
+                        Ok("digging out to surface")
+                    }
+                    GatherStep::Blocked => Err("no_reachable_tree"),
                 }
             }
             "mine" => {
@@ -1129,7 +1140,7 @@ impl Gear {
         route_blocked: bool,
         state: &MenuState,
         own_cells: &[[i32; 3]],
-    ) -> bool {
+    ) -> GatherStep {
         use sim::CollisionWorld;
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
@@ -1140,7 +1151,7 @@ impl Gear {
         use super::super::observer::navigation as nav;
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
         for (cell, &cost) in &costs {
-            if (cell[1] as f32 - feet[1]).abs() <= 3. {
+            if (cell[1] as f32 - feet[1]).abs() <= 4. {
                 standing.push(([
                     cell[0] as f32 + 0.5,
                     cell[1] as f32,
@@ -1243,7 +1254,7 @@ impl Gear {
                     let x = trunk[0] as f32 + 0.5 + dx as f32;
                     let z = trunk[2] as f32 + 0.5 + dz as f32;
                     if let Some(pos) = nav::standing(&world, x, z, feet[1] + 2.)
-                        && (pos[1] - feet[1]).abs() <= 3.
+                        && (pos[1] - feet[1]).abs() <= 4.
                         && horizontal(feet, pos) <= 28.
                     {
                         standing.push((pos, horizontal(feet, pos)));
@@ -1272,11 +1283,79 @@ impl Gear {
                 } else {
                     None
                 };
-                return true;
+                return GatherStep::Ready;
             }
             self.mark_unreachable(trunk, now);
         }
-        false
+        let exit_goal = state
+            .tree_cells
+            .first()
+            .map(|c| [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5])
+            .or(state.nearest.get("trees").copied());
+        if self.surface_exit(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            exit_goal,
+        ) {
+            GatherStep::DiggingOut
+        } else {
+            GatherStep::Blocked
+        }
+    }
+
+    /// Dig a natural-ground staircase out of an enclosure when a surface
+    /// choice has no reachable standing cell with line of sight. Escape cuts
+    /// keep the owner's structure guard: no placed block and nothing touching
+    /// or under one is ever mined.
+    fn surface_exit(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        goal: Option<[f32; 3]>,
+    ) -> bool {
+        let handled = self.recover_ground(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            true,
+            true,
+            None,
+            None,
+            goal,
+        );
+        if self.recovery.has_active() {
+            if !self.dig_out_active {
+                self.dig_out_active = true;
+                self.dig_out_started_at = Some(now);
+                self.dig_out_no_dest_since = None;
+                self.dig_out_refusals.borrow_mut().clear();
+                self.trapped_cut_event_cell = None;
+                self.dig_out_relocated_to = None;
+                self.dig_out_relocated_at = None;
+                self.dig_out_no_safe_step = false;
+                self.dig_out_timed_out_cells.clear();
+                self.dig_out_found_logged = false;
+                self.dig_out_relocation_given_up = false;
+                self.dig_out_relocation_cell = None;
+                self.dig_out_blocked_mobs.clear();
+                self.dig_out_relocated_none_sent = false;
+                self.dig_out_refused_sent.set(false);
+            }
+            true
+        } else {
+            if self.dig_out_active {
+                self.end_dig_out("no_route", feet, now);
+            }
+            handled
+        }
     }
 
     /// Remember a target whose route failed for a bounded window so the
