@@ -383,6 +383,7 @@ def _ray_main(args: argparse.Namespace) -> int:
         scaling_config=ScalingConfig(
             num_workers=args.workers, use_gpu=False,
             resources_per_worker={"CPU": args.cpus_per_worker},
+            trainer_resources={"CPU": 0},
         ),
         torch_config=TorchConfig(backend="gloo"),
         run_config=RunConfig(name=args.run_name, storage_path=args.out,
