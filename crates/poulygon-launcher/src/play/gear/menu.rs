@@ -1146,26 +1146,36 @@ impl Gear {
                 cell[2] as f32 + 0.5,
             ], cost));
         }
-        let los = |pos: [f32; 3], log: [i32; 3]| -> bool {
+        let los = |pos: [f32; 3], log: [i32; 3]| -> Option<bool> {
             let eye = [pos[0], pos[1] + 1.62, pos[2]];
             let aim = super::terrain::block_center(&world, log);
             let dx = aim[0] - eye[0];
             let dy = aim[1] - eye[1];
             let dz = aim[2] - eye[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist > 4.5 {
-                return false;
+            if dist > 6.0 {
+                return None;
             }
             let dir = [dx / dist.max(0.01), dy / dist.max(0.01), dz / dist.max(0.01)];
-            world
+            let hit = world
                 .block_interaction_ray_current(
                     sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
                     sim::Vec3::new(dir[0].into(), dir[1].into(), dir[2].into()),
-                    4.5,
+                    6.0,
                 )
                 .ok()
-                .flatten()
-                .is_some_and(|hit| hit.block_pos == log)
+                .flatten()?;
+            if hit.block_pos == log {
+                Some(true)
+            } else if terrain::identifier(stream, collisions, hit.block_pos)
+                .is_some_and(|id| id.ends_with("_leaves"))
+                && (hit.block_pos[0] - log[0]).abs() <= 2
+                && (hit.block_pos[2] - log[2]).abs() <= 2
+            {
+                Some(false)
+            } else {
+                None
+            }
         };
         let mut trunks = state.tree_cells.clone();
         if trunks.is_empty() {
@@ -1213,15 +1223,15 @@ impl Gear {
             if logs.is_empty() {
                 continue;
             }
-            let mut best: Option<(f32, [f32; 3], [i32; 3])> = None;
+            let mut best: Option<(f32, [f32; 3], [i32; 3], bool)> = None;
             for &(pos, cost) in &standing {
                 for &log in &logs {
-                    if los(pos, log) {
+                    if let Some(exact) = los(pos, log) {
                         let total = cost + horizontal(pos, [
                             log[0] as f32 + 0.5, log[1] as f32, log[2] as f32 + 0.5,
                         ]) * 0.1;
-                        if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
-                            best = Some((total, pos, log));
+                        if best.as_ref().is_none_or(|(b, _, _, _)| total < *b) {
+                            best = Some((total, pos, log, exact));
                         }
                     }
                 }
@@ -1235,17 +1245,17 @@ impl Gear {
                     {
                         standing.push((pos, horizontal(feet, pos)));
                         for &log in &logs {
-                            if los(pos, log) {
+                            if let Some(exact) = los(pos, log) {
                                 let total = horizontal(feet, pos);
-                                if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
-                                    best = Some((total, pos, log));
+                                if best.as_ref().is_none_or(|(b, _, _, _)| total < *b) {
+                                    best = Some((total, pos, log, exact));
                                 }
                             }
                         }
                     }
                 }
             }
-            if let Some((_, pos, log)) = best {
+            if let Some((_, pos, log, exact)) = best {
                 self.tree = Some(trunk);
                 self.tree_since = now;
                 self.tree_anchor = feet;
@@ -1253,7 +1263,7 @@ impl Gear {
                 self.tree_start_distance = horizontal(feet, pos);
                 self.tree_near_since = None;
                 self.mine = Some(log);
-                self.mine_exact = true;
+                self.mine_exact = exact;
                 self.goal = if horizontal(feet, pos) > 0.7 {
                     Some(pos)
                 } else {
