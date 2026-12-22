@@ -509,16 +509,10 @@ pub fn run(
                         "hunger": game.player.facts.hunger()
                             .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
                         "last_damage": game.movement.retaliation.last_damage().map(|damage| {
-                            let scale = game
-                                .ui
-                                .hud()
-                                .health()
-                                .map(|h| f32::from(h.scale()))
-                                .unwrap_or(1.0);
                             serde_json::json!({
                                 "kind": damage.source.clone()
                                     .unwrap_or_else(|| "unknown".to_owned()),
-                                "amount": damage.amount * scale,
+                                "amount": damage.amount,
                                 "age_seconds": started.elapsed()
                                     .saturating_sub(damage.at).as_secs_f64(),
                             })
