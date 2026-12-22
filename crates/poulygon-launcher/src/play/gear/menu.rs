@@ -172,22 +172,21 @@ fn route_costs(
     costs
 }
 
-/// Cheapest reachable standing cell next to `target`, with its route cost.
+/// Cheapest reachable standing cell adjacent to `target`, with its route cost.
 fn approach_cost(costs: &BTreeMap<[i32; 3], f32>, target: [i32; 3]) -> Option<([f32; 3], f32)> {
     let mut best: Option<(f32, [f32; 3])> = None;
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let nx = target[0] + dx;
-        let nz = target[2] + dz;
-        for dy in -1..=1 {
-            let cell = [nx, target[1] + dy, nz];
-            if let Some(&cost) = costs.get(&cell)
-                && best.is_none_or(|(b, _)| cost < b)
-            {
-                best = Some((cost, [
-                    cell[0] as f32 + 0.5,
-                    cell[1] as f32,
-                    cell[2] as f32 + 0.5,
-                ]));
+    for (cell, &cost) in costs {
+        let dh = (cell[0] - target[0]).abs().max(cell[2] - target[2]).abs();
+        let dv = (cell[1] - target[1]).abs();
+        if dh <= 2 && dv <= 2 {
+            let pos = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32,
+                cell[2] as f32 + 0.5,
+            ];
+            let total = cost + dh as f32 * 0.6 + dv as f32 * 1.2;
+            if best.as_ref().is_none_or(|(b, _)| total < *b) {
+                best = Some((total, pos));
             }
         }
     }
