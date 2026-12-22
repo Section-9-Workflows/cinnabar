@@ -104,14 +104,15 @@ def collate(batch):
 
 def run_model(model, batch, device):
     """Run a padded chunk batch through encoder+GRU in one GRU call."""
+    raw = getattr(model, "module", model)
     numeric, objective, mask, *_ = batch
     numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
     bsz, steps = numeric.shape[0], numeric.shape[1]
-    emb = model.objective_emb(objective)
+    emb = raw.objective_emb(objective)
     x = torch.cat([numeric, emb, mask], dim=-1)
-    x = model.encoder(x.reshape(bsz * steps, -1)).reshape(bsz, steps, -1)
-    out, _ = model.gru(x)
-    return model.policy_head(out), model.value_head(out).squeeze(-1), model.outcome_head(out)
+    x = raw.encoder(x.reshape(bsz * steps, -1)).reshape(bsz, steps, -1)
+    out, _ = raw.gru(x)
+    return raw.policy_head(out), raw.value_head(out).squeeze(-1), raw.outcome_head(out)
 
 
 def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
