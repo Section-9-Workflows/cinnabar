@@ -35,7 +35,7 @@ ENV POULYGON_BUILD_TAG=$BUILD_TAG
 ARG SOURCE_REVISION
 RUN --mount=type=cache,id=cinnabar-headless-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cinnabar-headless-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=cinnabar-headless-target,target=/target \
+    --mount=type=cache,id=cinnabar-headless-target-clean,target=/target \
     cargo build --profile poulygon -p poulygon-launcher --bin poulygon-realms \
       -p asset-compiler --bin assetc \
     && mkdir -p /realms/bin /realms/share/cinnabar \
