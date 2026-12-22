@@ -1714,12 +1714,13 @@ impl Gear {
         // the pack has no plug to close the shaft with. A player already
         // carrying dirt can dig in on hard ground as one on soft ground can.
         let plug_in_pack = super::seal::carries_plug(player);
-        let slow_bare_handed = no_pickaxe
+        let slow_bare_handed = !force
+            && no_pickaxe
             && !plug_in_pack
             && ![(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(x, z)| {
                 Self::heading_soft(stream, collisions, base, *x, *z)
             });
-        let hand_plug_heading = if no_pickaxe && !plug_in_pack {
+        let hand_plug_heading = if !force && no_pickaxe && !plug_in_pack {
             let early_world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
                 collisions.registry(stream.network_id_mode()),

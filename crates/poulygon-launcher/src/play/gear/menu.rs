@@ -47,6 +47,7 @@ pub(in crate::play) struct ActiveDecision {
     pub answered_observation_seq: Option<u64>,
     pub started_epoch: f64,
     pub started_at: Duration,
+    pub timeout: Duration,
     pub started_feet: [f32; 3],
     pub before_health: Option<f32>,
     pub before_hunger: Option<f32>,
@@ -284,6 +285,56 @@ pub(in crate::play) fn inventory_snapshot(player: &PlayerState) -> BTreeMap<Stri
     out
 }
 
+/// Realistic execution budget for one choice, sized from the travel distance
+/// to its goal and the tool actually held. Walking is ~4 blocks/s; bare-handed
+/// stone takes ~7.5 s per block and wood ~15 s, versus ~2.5 s with a tool.
+pub(in crate::play) fn timeout_for(
+    choice: &str,
+    params: &BTreeMap<String, Value>,
+    state: &MenuState,
+    feet: [f32; 3],
+    player: &PlayerState,
+) -> Duration {
+    let inv = inventory_snapshot(player);
+    let has_axe = inv.keys().any(|id| id.ends_with("_axe"));
+    let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
+    let distance_to = |pos: Option<[f32; 3]>| -> f32 {
+        pos.map_or(12., |p| horizontal(feet, p))
+    };
+    let goal = params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
+        Some([
+            a.first()?.as_f64()? as f32,
+            a.get(1)?.as_f64()? as f32,
+            a.get(2)?.as_f64()? as f32,
+        ])
+    });
+    let walk = |d: f32| (d / 4.0).ceil() as u64;
+    let seconds = match choice {
+        "gather_wood" => {
+            let chop = if has_axe { 10 } else { 45 };
+            walk(distance_to(state.nearest.get("trees").copied())) + chop + 45
+        }
+        "go_home" => walk(state.home_distance.unwrap_or(24.)) + 75,
+        "follow_route" => walk(distance_to(goal)) + 75,
+        "explore" => walk(18.) + 70,
+        "hide" => if has_pickaxe { 90 } else { 150 },
+        "build_shelter" => 180,
+        "place_bed" => 120,
+        "work_on_monument" => 120,
+        "mine" => walk(distance_to(state.nearest.get("ore").copied()))
+            + if has_pickaxe { 60 } else { 90 },
+        "forage_food" | "hunt_animals" | "collect_drops" => {
+            walk(distance_to(state.nearest.get("berries").or_else(|| {
+                state.nearest.get("food_animals").or_else(|| state.nearest.get("dropped_items"))
+            }).copied())) + 60
+        }
+        "flee" | "fight" => 90,
+        "eat" | "heal" | "rest" | "sleep_in_bed" | "craft" => 60,
+        _ => 90,
+    };
+    Duration::from_secs(seconds.clamp(30, 300))
+}
+
 /// Every choice currently executable, derived from real state. The local
 /// objective never restricts the menu.
 pub(in crate::play) fn offer(
@@ -373,7 +424,7 @@ pub(in crate::play) fn offer(
     if (health_low || hunger_low) && (state.shelter_closed || gear.in_closed_refuge) {
         add("rest", "Protected in own refuge", json!({}), None);
     }
-    if dark && bed_dist.is_some_and(|d| d < 48.) {
+    if dark && gear.camp.bed_registered && bed_dist.is_some_and(|d| d < 48.) {
         add(
             "sleep_in_bed",
             "Night or storm with registered bed nearby",
@@ -437,7 +488,12 @@ pub(in crate::play) fn offer(
             state.nearest.get("ore").copied(),
         );
     }
-    if inv.keys().any(|id| id.ends_with("_log") || id.ends_with("_planks")) {
+    let wood_count: u32 = inv
+        .iter()
+        .filter(|(id, _)| id.ends_with("_log") || id.ends_with("_planks"))
+        .map(|(_, n)| *n)
+        .sum();
+    if wood_count >= 2 && gear.waiting_craft.is_none() {
         add("craft", "Wood materials available", json!({}), None);
     }
     if natural_near && gear.shelter.is_none() {
@@ -463,7 +519,8 @@ pub(in crate::play) fn offer(
     {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }
-    if gear.campaign.monument_total > 0
+    if gear.refuge_ready(stream, collisions)
+        && gear.campaign.monument_total > 0
         && gear.campaign.monument_placed < gear.campaign.monument_total
     {
         add(
@@ -648,7 +705,7 @@ impl Gear {
                 }
             }
             "hide" => {
-                if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
+                if self.dig_in(stream, collisions, player, feet, now, true, true, true) {
                     Ok("dig-in started")
                 } else if let Some(reason) = self.dig_refusal {
                     Err(reason)
@@ -800,7 +857,7 @@ impl Gear {
                 "mine" => inv_changed,
                 "craft" => inv_changed,
                 "sleep_in_bed" => self.sleep.confirmed,
-                "hide" => self.hide.is_some(),
+                    "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
                 "go_home" => state
                     .home
                     .is_some_and(|home| horizontal(feet, home) <= 2.),

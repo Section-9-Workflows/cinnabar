@@ -1185,6 +1185,13 @@ impl Game {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.);
+        let timeout = super::gear::menu::timeout_for(
+            choice,
+            &params,
+            &self.gear.menu_state,
+            feet,
+            &self.player,
+        );
         let active = super::gear::menu::ActiveDecision {
             choice: choice.to_owned(),
             params,
@@ -1192,6 +1199,7 @@ impl Game {
             answered_observation_seq,
             started_epoch: epoch,
             started_at: now,
+            timeout,
             started_feet: feet,
             before_health: self.gear.health_fraction,
             before_hunger: self.player.facts.hunger().map(|h| {
@@ -1219,7 +1227,7 @@ impl Game {
             .gear
             .active_decision
             .as_ref()
-            .is_some_and(|active| now.saturating_sub(active.started_at) > Duration::from_secs(120));
+            .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
         if expired {
             let Some(active) = self.gear.active_decision.take() else {
                 return;
