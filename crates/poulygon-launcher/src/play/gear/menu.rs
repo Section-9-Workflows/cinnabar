@@ -1140,11 +1140,13 @@ impl Gear {
         use super::super::observer::navigation as nav;
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
         for (cell, &cost) in &costs {
-            standing.push(([
-                cell[0] as f32 + 0.5,
-                cell[1] as f32,
-                cell[2] as f32 + 0.5,
-            ], cost));
+            if (cell[1] as f32 - feet[1]).abs() <= 3. {
+                standing.push(([
+                    cell[0] as f32 + 0.5,
+                    cell[1] as f32,
+                    cell[2] as f32 + 0.5,
+                ], cost));
+            }
         }
         let los = |pos: [f32; 3], log: [i32; 3]| -> Option<bool> {
             let eye = [pos[0], pos[1] + 1.62, pos[2]];
@@ -1240,7 +1242,8 @@ impl Gear {
                 for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let x = trunk[0] as f32 + 0.5 + dx as f32;
                     let z = trunk[2] as f32 + 0.5 + dz as f32;
-                    if let Some(pos) = nav::standing(&world, x, z, trunk[1] as f32 + 2.)
+                    if let Some(pos) = nav::standing(&world, x, z, feet[1] + 2.)
+                        && (pos[1] - feet[1]).abs() <= 3.
                         && horizontal(feet, pos) <= 28.
                     {
                         standing.push((pos, horizontal(feet, pos)));
@@ -1269,10 +1272,6 @@ impl Gear {
                 } else {
                     None
                 };
-                tracing::info!(
-                    ?trunk, ?log, stand = ?pos,
-                    "Gathering selected reachable log with line of sight"
-                );
                 return true;
             }
             self.mark_unreachable(trunk, now);
