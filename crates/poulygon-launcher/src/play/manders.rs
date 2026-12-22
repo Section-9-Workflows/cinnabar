@@ -29,6 +29,7 @@ const PROTOCOL_VERSION: u32 = 1;
 const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
 
 /// Enable state-change-triggered observations in addition to the 1 s timer.
 fn state_change_observations() -> bool {
@@ -42,17 +43,32 @@ fn now_epoch_secs() -> f64 {
         .unwrap_or(0.)
 }
 
+/// Monotonic clock origin shared with all timing records in this process.
+fn monotonic_origin() -> Instant {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+fn now_monotonic_ms() -> f64 {
+    monotonic_origin().elapsed().as_secs_f64() * 1000.
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DecisionTiming {
     pub decision_id: String,
     pub answered_observation_seq: Option<u64>,
     pub state_at: f64,
+    pub state_monotonic_ms: f64,
     pub state_tick: Option<u64>,
     pub sent_at: f64,
+    pub sent_monotonic_ms: f64,
     pub sent_tick: Option<u64>,
     pub received_at: f64,
+    pub received_monotonic_ms: f64,
     pub received_tick: Option<u64>,
     pub applied_at: Option<f64>,
+    pub applied_monotonic_ms: Option<f64>,
     pub applied_tick: Option<u64>,
 }
 
@@ -246,13 +262,12 @@ impl MandersLink {
         }
     }
 
-    fn outcome(&self, t: f64, label: &str, detail: serde_json::Value, tick: Option<u64>) -> bool {
+    fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
         self.record_and_send(serde_json::json!({
             "v": PROTOCOL_VERSION,
             "kind": "outcome",
             "session": self.session,
             "t": t,
-            "tick": tick,
             "detail": {"label": label, "data": detail},
         }))
     }
@@ -260,7 +275,7 @@ impl MandersLink {
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.
-    pub fn observe(&mut self, mut observation: serde_json::Value, tick: Option<u64>) {
+    pub fn observe(&mut self, mut observation: serde_json::Value) {
         if self.out.is_none() {
             return;
         }
@@ -288,7 +303,8 @@ impl MandersLink {
             }
             h
         });
-        let state_changed = state_sig.is_some_and(|sig| self.last_state_sig != Some(sig));
+        let state_changed = state_sig.is_some_and(|sig| self.last_state_sig != Some(sig))
+            && elapsed >= STATE_CHANGE_MIN_INTERVAL;
         if elapsed < Duration::from_secs(1) && !state_changed {
             return;
         }
@@ -296,17 +312,9 @@ impl MandersLink {
         if let Some(sig) = state_sig {
             self.last_state_sig = Some(sig);
         }
-        if let Ok(mut timing) = self.timing.lock()
-            && timing.applied_at.is_none()
-        {
-            timing.state_at = now_epoch_secs();
-            timing.state_tick = tick;
-            timing.sent_at = now_epoch_secs();
-            timing.sent_tick = tick;
-        }
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
         observation["state_change_triggered"] =
-            serde_json::json!(state_changed && elapsed < Duration::from_secs(1));
+            serde_json::json!(state_changed);
 
         // Lossless sites change-event + periodic checkpoint compaction.
         // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
@@ -399,10 +407,10 @@ impl MandersLink {
                 .unwrap_or(false),
         };
         if let Some(prev) = &self.prev {
-            if died_now && !self.outcome(t, "death", serde_json::json!({}), tick) {
+            if died_now && !self.outcome(t, "death", serde_json::json!({})) {
                 return;
             }
-            if respawned_now && !self.outcome(t, "respawned", serde_json::json!({}), tick) {
+            if respawned_now && !self.outcome(t, "respawned", serde_json::json!({})) {
                 return;
             }
             if prev.alive == Some(true) && raw_alive == Some(true) {
@@ -419,16 +427,16 @@ impl MandersLink {
                         .iter()
                         .map(|(id, n)| (id.to_string(), serde_json::json!(n)))
                         .collect();
-                    if !self.outcome(t, "items_gained", serde_json::Value::Object(items), tick) {
+                    if !self.outcome(t, "items_gained", serde_json::Value::Object(items)) {
                         return;
                     }
                     if gained.iter().any(|(id, _)| id.ends_with("_sword"))
-                        && !self.outcome(t, "weapon_gained", serde_json::json!({}), tick)
+                        && !self.outcome(t, "weapon_gained", serde_json::json!({}))
                     {
                         return;
                     }
                     if gained.iter().any(|(id, _)| id.ends_with("_pickaxe"))
-                        && !self.outcome(t, "tool_gained", serde_json::json!({}), tick)
+                        && !self.outcome(t, "tool_gained", serde_json::json!({}))
                     {
                         return;
                     }
@@ -436,13 +444,13 @@ impl MandersLink {
             }
             if !prev.shelter_closed
                 && current.shelter_closed
-                && !self.outcome(t, "shelter_closed", serde_json::json!({}), tick)
+                && !self.outcome(t, "shelter_closed", serde_json::json!({}))
             {
                 return;
             }
             if prev.shelter_closed
                 && !current.shelter_closed
-                && !self.outcome(t, "shelter_left", serde_json::json!({}), tick)
+                && !self.outcome(t, "shelter_left", serde_json::json!({}))
             {
                 return;
             }
@@ -452,7 +460,6 @@ impl MandersLink {
                     t,
                     "campaign_changed",
                     serde_json::json!({"summary": current.campaign_summary}),
-                    tick,
                 )
             {
                 return;
@@ -462,7 +469,6 @@ impl MandersLink {
                     t,
                     "monument_placed",
                     serde_json::json!({"placed": current.monument_placed}),
-                    tick,
                 )
             {
                 return;
@@ -472,9 +478,6 @@ impl MandersLink {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("observation");
         message["session"] = serde_json::json!(self.session);
-        if let Some(tick) = tick {
-            message["tick"] = serde_json::json!(tick);
-        }
         // Update `prev` ONLY after durable spool capture succeeds so transitions
         // are never lost if a write fails. Carry forward the last known life
         // flags across transient unknown (`None`) readings so `true -> None -> false`
@@ -490,12 +493,40 @@ impl MandersLink {
         }
     }
 
+    /// Monotonic milliseconds since this process's timing origin.
+    pub fn monotonic_now_ms(&self) -> f64 {
+        now_monotonic_ms()
+    }
+
     /// Snapshot of the current state-to-action timing for observation records.
     pub fn timing_snapshot(&self) -> DecisionTiming {
         self.timing
             .lock()
             .map(|t| t.clone())
             .unwrap_or_default()
+    }
+
+    /// Capture the exact instant the game state was read, before sending.
+    pub fn observe_state_read(
+        &self,
+        state_at: f64,
+        state_monotonic_ms: f64,
+        state_tick: Option<u64>,
+        sent_at: f64,
+        sent_monotonic_ms: f64,
+        sent_tick: Option<u64>,
+    ) {
+        if let Ok(mut timing) = self.timing.lock()
+            && timing.applied_at.is_none()
+            && sent_monotonic_ms > timing.sent_monotonic_ms
+        {
+            timing.state_at = state_at;
+            timing.state_monotonic_ms = state_monotonic_ms;
+            timing.state_tick = state_tick;
+            timing.sent_at = sent_at;
+            timing.sent_monotonic_ms = sent_monotonic_ms;
+            timing.sent_tick = sent_tick;
+        }
     }
 
     /// Latest brain decision as (candidate, mode, expires_in_ms,
@@ -519,6 +550,7 @@ impl MandersLink {
             && timing.received_tick.is_none()
         {
             timing.received_at = now_epoch_secs();
+            timing.received_monotonic_ms = now_monotonic_ms();
             timing.received_tick = tick;
         }
         Some((
@@ -547,10 +579,12 @@ impl MandersLink {
             return;
         }
         let applied_at = now_epoch_secs();
-        if timing.state_at == 0. || timing.received_at == 0. {
+        let applied_monotonic_ms = now_monotonic_ms();
+        if timing.state_monotonic_ms == 0. || timing.received_monotonic_ms == 0. {
             return;
         }
         timing.applied_at = Some(applied_at);
+        timing.applied_monotonic_ms = Some(applied_monotonic_ms);
         timing.applied_tick = tick;
         let record = serde_json::json!({
             "v": PROTOCOL_VERSION,
@@ -559,19 +593,25 @@ impl MandersLink {
             "decision_id": timing.decision_id,
             "answered_observation_seq": timing.answered_observation_seq,
             "state_at": timing.state_at,
+            "state_monotonic_ms": timing.state_monotonic_ms,
             "state_tick": timing.state_tick,
             "sent_at": timing.sent_at,
+            "sent_monotonic_ms": timing.sent_monotonic_ms,
             "sent_tick": timing.sent_tick,
             "decision_received_at": timing.received_at,
+            "decision_received_monotonic_ms": timing.received_monotonic_ms,
             "decision_received_tick": timing.received_tick,
             "action_applied_at": applied_at,
+            "action_applied_monotonic_ms": applied_monotonic_ms,
             "action_applied_tick": timing.applied_tick,
-            "latency_ms": (applied_at - timing.state_at) * 1000.,
-            "send_delay_ms": (timing.sent_at - timing.state_at) * 1000.,
-            "roundtrip_ms": (timing.received_at - timing.sent_at) * 1000.,
-            "apply_delay_ms": (applied_at - timing.received_at) * 1000.,
+            "state_to_decision_ms": timing.received_monotonic_ms - timing.state_monotonic_ms,
+            "sent_to_applied_ms": applied_monotonic_ms - timing.sent_monotonic_ms,
+            "latency_ms": applied_monotonic_ms - timing.state_monotonic_ms,
+            "send_delay_ms": timing.sent_monotonic_ms - timing.state_monotonic_ms,
+            "roundtrip_ms": timing.received_monotonic_ms - timing.sent_monotonic_ms,
+            "apply_delay_ms": applied_monotonic_ms - timing.received_monotonic_ms,
         });
-        let _ = self.storage.append_json("decision_timings", record);
+        let _ = self.storage.append_json("observations", record);
     }
 
     /// Clears any retained brain decision so a pre-death or pre-hold choice
@@ -581,7 +621,9 @@ impl MandersLink {
             *guard = None;
         }
         if let Ok(mut timing) = self.timing.lock() {
+            let monotonic = timing.sent_monotonic_ms;
             *timing = DecisionTiming::default();
+            timing.sent_monotonic_ms = monotonic;
         }
     }
 }
@@ -924,10 +966,12 @@ fn session_loop(
                                             .get("obs_seq")
                                             .and_then(|v| v.as_u64()),
                                         received_at: now_epoch_secs(),
+                                        received_monotonic_ms: now_monotonic_ms(),
                                         ..DecisionTiming::default()
                                     };
                                 } else if timing.received_at == 0. {
                                     timing.received_at = now_epoch_secs();
+                                    timing.received_monotonic_ms = now_monotonic_ms();
                                 }
                             }
                         }
