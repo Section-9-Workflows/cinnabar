@@ -484,7 +484,7 @@ pub struct Gear {
     /// is never refreshed by transient interrupts (water, fighting, fleeing).
     real_progress_at: Duration,
     real_progress_anchor: [f32; 3],
-    real_progress_counters: [u64; 4],
+    real_progress_counters: [u64; 5],
     /// Widen the brain's choices with executable food/relocation picks.
     brain_food_candidates: bool,
     /// Brain-facing food choices enabled for this tick.
@@ -1495,22 +1495,27 @@ impl Gear {
         now.saturating_sub(self.real_progress_at).as_secs()
     }
 
-    /// Advance the real-progress clock only on actual campaign or position gain.
-    /// Interrupts (water, fighting, fleeing, tunnel hops) must not reset it.
-    fn observe_real_progress(&mut self, feet: [f32; 3], now: Duration) {
+    /// Advance the real-progress clock only on actual campaign, inventory or
+    /// position gain. Interrupts (water, fighting, fleeing, tunnel hops) must
+    /// not reset it, and eating consumed food alone is not progress.
+    fn observe_real_progress(&mut self, player: &PlayerState, feet: [f32; 3], now: Duration) {
         let counters = [
             self.campaign.done as u64,
             self.campaign.kit_done as u64,
             self.campaign.home_done as u64,
             self.campaign.monument_placed as u64,
+            super::gear::menu::inventory_snapshot(player)
+                .values()
+                .map(|n| u64::from(*n))
+                .sum(),
         ];
         let moved = (feet[0] - self.real_progress_anchor[0])
             .hypot(feet[2] - self.real_progress_anchor[2]);
-        let camp_gained = counters
+        let gained = counters
             .iter()
             .zip(self.real_progress_counters)
             .any(|(a, b)| *a > b);
-        if camp_gained || moved >= 3.0 {
+        if gained || moved >= 3.0 {
             self.real_progress_at = now;
             self.real_progress_anchor = feet;
             self.real_progress_counters = counters;
@@ -1683,7 +1688,7 @@ impl Gear {
         self.excavation_safe = excavation_safe;
         self.brain_food_candidates =
             std::env::var_os("POULYGON_BRAIN_FOOD").is_some_and(|v| v == "1");
-        self.observe_real_progress(feet, now);
+        self.observe_real_progress(player, feet, now);
         self.holding_now = false;
         self.door_hands_off = false;
         let travelling_to_work = self.goal.is_some() && !self.digging;

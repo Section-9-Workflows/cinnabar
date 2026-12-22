@@ -301,7 +301,7 @@ pub(in crate::play) fn offer(
         .find(|(id, _)| super::health::edible_food(id))
         .map(|(id, _)| id.clone());
     let has_food = food.is_some();
-    let hunger_low = state.hunger.is_some_and(|h| h < 0.95);
+    let hunger_low = state.hunger.is_some_and(|h| h < 0.999);
     let health_low = state.health.is_some_and(|h| h < 0.99);
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
     let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
@@ -348,10 +348,9 @@ pub(in crate::play) fn offer(
             None,
         );
     }
-    if (state.resources.get("berries").copied().unwrap_or(0) > 0
+    if state.resources.get("berries").copied().unwrap_or(0) > 0
         || state.resources.get("food_animals").copied().unwrap_or(0) > 0
-        || hunger_low)
-        && !threat_reach
+        || hunger_low
     {
         add(
             "forage_food",
