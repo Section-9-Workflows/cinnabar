@@ -162,6 +162,15 @@ impl MandersLink {
         self.out.is_some()
     }
 
+    /// Session label and latest observation sequence for keyframe attribution.
+    pub fn identity(&self) -> (String, u64, String) {
+        (
+            self.session.clone(),
+            self.last_obs_seq.load(Ordering::Acquire),
+            self.storage.epoch(),
+        )
+    }
+
     fn send_live_best_effort(&self, message: &serde_json::Value) {
         if let Some(out) = &self.out {
             let _ = out.try_send(message.to_string());
@@ -188,6 +197,15 @@ impl MandersLink {
                     .trigger_stop(&format!("observation spool failed: {err}"));
                 false
             }
+        }
+    }
+
+    /// Spools and best-effort live-sends one keyframe. Kept behind the
+    /// `POULYGON_KEYFRAMES=1` gate by the caller so an unknowing brain is
+    /// unaffected: a `kind:keyframe` frame is additive on both paths.
+    pub fn keyframe(&self, message: serde_json::Value) {
+        if self.storage.append_json("keyframes", message.clone()).is_ok() {
+            self.send_live_best_effort(&message);
         }
     }
 

@@ -4,6 +4,7 @@ mod environment;
 mod gear;
 mod held;
 mod input;
+mod keyframe;
 mod life;
 mod manders;
 mod mobs;
