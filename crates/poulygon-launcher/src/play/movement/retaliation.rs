@@ -9,6 +9,27 @@ const RETALIATION_DURATION: Duration = Duration::from_secs(15);
 const DISENGAGE_DISTANCE: f32 = 20.0;
 const DISENGAGE_GRACE: Duration = Duration::from_secs(6);
 
+/// Last damage received, retained for observation telemetry. The source is
+/// only ever an attacker the retaliation correlation already identified; no
+/// cause (fall, fire, explosion) is inferred from a bare health drop.
+#[derive(Clone, Debug)]
+pub struct DamageRecord {
+    /// Mob identifier or player username of the correlated attacker, or
+    /// `None` when the damage could not be attributed.
+    pub source: Option<String>,
+    /// Health lost in the units supplied to `update` (hearts).
+    pub amount: f32,
+    /// Session elapsed time when the damage arrived.
+    pub at: Duration,
+}
+
+fn damage_source(actor: &client_world::ActorSnapshot) -> Option<String> {
+    match &actor.kind {
+        protocol::ActorKind::Entity { identifier } => Some(identifier.to_string()),
+        protocol::ActorKind::Player { username, .. } => Some(username.to_string()),
+    }
+}
+
 pub struct Retaliation {
     pub enabled: bool,
     sequence: Option<u64>,
@@ -18,6 +39,7 @@ pub struct Retaliation {
     hurt_at: Option<Duration>,
     target: Option<(u64, u64, u64, Duration)>,
     far_since: Option<Duration>,
+    last_damage: Option<DamageRecord>,
 }
 
 impl Default for Retaliation {
@@ -31,6 +53,7 @@ impl Default for Retaliation {
             hurt_at: None,
             target: None,
             far_since: None,
+            last_damage: None,
         }
     }
 }
@@ -52,10 +75,19 @@ fn is_projectile(actor: &client_world::ActorSnapshot) -> bool {
 
 impl Retaliation {
     pub fn clear(&mut self) {
+        let enabled = self.enabled;
+        let last_damage = self.last_damage.take();
         *self = Self {
-            enabled: self.enabled,
+            enabled,
+            last_damage,
             ..Self::default()
         };
+    }
+
+    /// Last attributed damage for the observation stream. Absence means no
+    /// damage has been seen, not that the source was guessed.
+    pub fn last_damage(&self) -> Option<&DamageRecord> {
+        self.last_damage.as_ref()
     }
 
     pub fn active_target(&self, now: Duration) -> Option<u64> {
@@ -89,6 +121,11 @@ impl Retaliation {
     ) {
         let authority = stream.authority();
         let initialized = self.sequence.is_some();
+        let damage_amount = self
+            .health
+            .zip(health)
+            .map(|(before, after)| (before - after).max(0.0))
+            .unwrap_or(0.0);
         let mut hurt = initialized && self.health.zip(health).is_some_and(|(a, b)| b < a);
         if poison_exempt
             && self
@@ -106,6 +143,19 @@ impl Retaliation {
                     && event.kind == client_world::ActorCombatKind::Hurt;
             }
             self.hurt_revision = self.hurt_revision.max(event.revision);
+        }
+        if hurt {
+            let source = self.target.and_then(|(id, spawn, life, _)| {
+                authority
+                    .actor(id)
+                    .filter(|actor| actor.spawn_revision == spawn && actor.life().life == life)
+                    .and_then(damage_source)
+            });
+            self.last_damage = Some(DamageRecord {
+                source,
+                amount: damage_amount,
+                at: now,
+            });
         }
         self.swings
             .retain(|&(_, _, at)| now.saturating_sub(at) < SWING_WINDOW);
@@ -290,6 +340,12 @@ impl Retaliation {
         self.far_since = None;
         self.hurt_at = None;
         self.swings.retain(|&(id, _, _)| id != actor.runtime_id);
+        if let Some(record) = self.last_damage.as_mut()
+            && record.at == now
+            && record.source.is_none()
+        {
+            record.source = damage_source(actor);
+        }
         tracing::warn!(
             target = actor.runtime_id,
             kind = ?actor.kind,

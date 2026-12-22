@@ -1272,6 +1272,25 @@ impl Gear {
             .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(1))
     }
 
+    /// Heal-first gate for discretionary outings. A wound (health below the
+    /// 90% point where `observe_health` clears recovery, or the recovery latch
+    /// itself) defers wood, wool, tool and explore trips. A player still short
+    /// of full health is also deferred while hunger is below the 90%
+    /// regeneration line. A fully healthy player with low hunger keeps its
+    /// existing food-search behaviour instead of being left idle. Eating,
+    /// resting, the food search, escape/dig-in and the route home are outside
+    /// this gate.
+    pub(super) fn heal_first_defers(&self, player: &PlayerState) -> bool {
+        let hurt = self.health_recovery || self.health_fraction.is_some_and(|h| h < 0.9);
+        // 90% of maximum hunger is the `nourish` regeneration rule: a player
+        // still short of full health and below that line must eat first.
+        let not_fully_fed = player.facts.hunger().is_some_and(|h| {
+            u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
+        });
+        let healing = self.health_fraction.is_some_and(|h| h < 1.0);
+        hurt || (healing && not_fully_fed)
+    }
+
     /// Whether the player sits in its own shaft behind a placed plug.
     pub(super) fn covered(&self) -> bool {
         self.hide.is_some() && self.hide_sealed
@@ -2072,6 +2091,7 @@ impl Gear {
             }
             Some("relocate")
                 if (self.death_nest.is_none() || self.death_nest_reached)
+                    && !self.heal_first_defers(player)
                     // A bot wedged on wall vines never moves, so
                     // returning here every tick starves the
                     // stuck-pocket breakout below that can mine
@@ -2596,7 +2616,7 @@ impl Gear {
         if let Some((blocks, unreachable)) = tree_route_block {
             // Sealed cover stays sealed: only an unfinished dig-in ends.
             let sealed = self.hide.is_some() && self.hide_sealed;
-            if needs_weapon_wood && surface_tree && !sealed {
+            if needs_weapon_wood && surface_tree && !sealed && !self.heal_first_defers(player) {
                 // Replanning while the trip still covers ground is a detour.
                 // Dropping the trunk there sent the player to another one in
                 // the opposite direction every twenty seconds.
@@ -2990,7 +3010,10 @@ impl Gear {
                 return;
             }
         }
-        if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
+        if !refuge
+            && !self.heal_first_defers(player)
+            && self.gather_starter(stream, collisions, player, feet, now)
+        {
             return;
         }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
@@ -3044,7 +3067,7 @@ impl Gear {
                 "minecraft:wooden_shovel"
             }
         } else {
-            if patch_waiting && count(player, log) < 16 {
+            if patch_waiting && count(player, log) < 16 && !self.heal_first_defers(player) {
                 self.pursue(Objective::ImproveTools, "Gather wood while the refuge patch waits");
                 close(player);
                 self.gather(stream, collisions, feet, now);
@@ -3130,7 +3153,7 @@ impl Gear {
         // book cannot offer there. That wait cost a full harvest at the
         // refuge door. Fall through to the workbench path below, which
         // crafts and places a table first.
-        if logs == 0 && boards < need_boards {
+        if logs == 0 && boards < need_boards && !self.heal_first_defers(player) {
             close(player);
             select_tool(player, "_axe");
             self.gather(stream, collisions, feet, now);
