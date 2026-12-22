@@ -295,7 +295,8 @@ def ray_train_loop(config):
     # Whole episodes assigned to ranks; no episode (or its sequence) is
     # split across workers. Round-robin balances chunk counts roughly.
     my_eps = train_eps[rank::world_size]
-    loader = DataLoader(ChunkDataset(my_eps), batch_size=32, shuffle=True, collate_fn=collate)
+    local_batch = max(1, 32 // world_size)
+    loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
 
     model = NeuralBrain(hidden=config["hidden"])
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -391,7 +392,7 @@ def _ray_main(args: argparse.Namespace) -> int:
                              verbose=1),
     )
     result = trainer.fit()
-    print(json.dumps({"run": args.run_name, "status": str(result.status),
+    print(json.dumps({"run": args.run_name,
                       "workers": args.workers, "threads_per_worker": threads,
                       "metrics": result.metrics}), flush=True)
     return 0
