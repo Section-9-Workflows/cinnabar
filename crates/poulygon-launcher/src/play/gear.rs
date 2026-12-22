@@ -449,18 +449,15 @@ pub struct Gear {
     death_nest_goal: Option<[f32; 3]>,
     /// Latest drive-mode choice from the Manders brain: a candidate
     /// id plus the elapsed time it stops being valid. The brain only
-    /// picks among candidates this gear offered, and the local
-    /// branches below still run the skills and the safety vetoes. The seq
-    /// and id identify the observation the decision answered.
+    /// picks among candidates this gear offered; the deep executor carries
+    /// the pick out. The seq and id identify the observation the decision
+    /// answered.
     pub brain_choice: Option<(String, Duration, Option<u64>, Option<String>)>,
     /// An allowed decision handed to the deep executor this tick: choice id,
     /// optional travel goal, answered seq and decision id. Refreshed by the
     /// decision-intake step, so an early tick owner never executes a stale
     /// directive on a later tick.
     pub(super) brain_directive: Option<(String, Option<[f32; 3]>, Option<u64>, Option<String>)>,
-    /// Last (decision id, seq) whose veto was journalled, so a decision that
-    /// stays live across frames cannot flood the journal with overrides.
-    pub(super) brain_override_at: Option<(Option<String>, Option<u64>)>,
     /// Last action actually carried out for a brain decision, with the
     /// execution time and the decision it answered. Kept on the gear so the
     /// observation stream can report it without changing existing fields.
@@ -1175,48 +1172,21 @@ impl Gear {
 
     /// Intake a fresh drive decision once per tick, before any tick owner can
     /// return. The chosen action is recorded immediately so observations stay
-    /// fresh even when the skill itself is never reached; an allowed choice is
-    /// handed to the executor below, a vetoed one is recorded as `continue`
-    /// and cleared so it cannot execute later this tick. No answer, a late
-    /// answer and a dead player all leave the game's own plan in charge.
+    /// fresh even when the skill itself is never reached; every fresh,
+    /// in-date choice while alive is handed to the executor below. No answer,
+    /// a late answer and a dead player all leave the game's own plan in charge.
     fn take_brain_decision(
         &mut self,
         stream: &WorldStream,
-        collisions: &gameplay::movement::PhysicsCollisionRegistries,
-        player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
         alive: bool,
-        escaping: bool,
-        fighting: bool,
     ) {
         self.brain_directive = None;
         let Some((id, until, seq, decision_id)) = self.brain_choice.clone() else {
             return;
         };
         if !alive || now > until {
-            return;
-        }
-        let veto = self.brain_veto_reason(
-            stream, collisions, player, feet, now, &id, escaping, fighting,
-        );
-        if let Some(reason) = veto {
-            let key = (decision_id.clone(), seq);
-            if self.brain_override_at.as_ref() != Some(&key) {
-                self.brain_override_at = Some(key);
-                self.events.push(serde_json::json!({
-                    "kind": "brain_override",
-                    "chosen": id,
-                    "applied": "continue",
-                    "reason": reason,
-                    "objective": self.objective.id(),
-                    "seq": seq,
-                    "decision_id": decision_id,
-                    "at": now.as_secs_f64(),
-                }));
-            }
-            self.record_brain_execution("continue", now);
-            self.brain_choice = None;
             return;
         }
         let goal = self.brain_directive_goal(&id, stream, feet);
@@ -1240,136 +1210,6 @@ impl Gear {
             .filter(|(dim, _)| *dim == stream.current_dimension())
             .map(|(_, goal)| goal)
             .filter(|goal| (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 3.)
-    }
-
-    /// Why a brain choice must yield to the game's own plan, or `None` when
-    /// the skill may run. Every input is already-computed tick state; the
-    /// structure guard is deliberately not duplicated here, because `hide`
-    /// still routes through `dig_in` and its final swing guard.
-    fn brain_veto_reason(
-        &self,
-        stream: &WorldStream,
-        collisions: &gameplay::movement::PhysicsCollisionRegistries,
-        player: &PlayerState,
-        feet: [f32; 3],
-        now: Duration,
-        id: &str,
-        escaping: bool,
-        fighting: bool,
-    ) -> Option<&'static str> {
-        if id == "continue" {
-            return None;
-        }
-        if self.dark && self.shelter.as_ref().is_some_and(|site| site.contains(feet)) {
-            return Some("night_cover");
-        }
-        let stalled = self
-            .still
-            .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(20));
-        let mid_fight = || fighting || self.exposed_threat(stream, collisions, feet);
-        let no_route =
-            self.retreat_has_route == Some(false) && !self.recovering() && !self.dig_out_active;
-        let in_shaft = self.hide.is_some();
-        let hurt_in_shaft =
-            in_shaft && (self.health_recovery || self.health_fraction.is_some_and(|h| h <= 0.35));
-        let sealed = self.hide_sealed || self.in_closed_refuge || in_shaft;
-        let food_leg_committed = health::critically_hungry(player)
-            && count(player, health::edible_food) == 0
-            && self.food_relocation.is_some();
-        // `salvage.target` is private to the salvage submodule; this objective
-        // is the same tick's already-computed signal that a trip owns the game.
-        let salvage_in_progress = self.objective == Objective::RecoverItems;
-        match id {
-            "return_home" => {
-                if mid_fight() {
-                    return Some("mid_fight");
-                }
-                if hurt_in_shaft {
-                    return Some("critical_health_in_shaft");
-                }
-                if sealed {
-                    return Some("sealed_cover");
-                }
-                if no_route {
-                    return Some("no_route");
-                }
-                if self.wood_first {
-                    return Some("wood_first");
-                }
-                if stalled {
-                    return Some("stalled");
-                }
-                if self.tunnel_out.is_some() {
-                    return Some("tunnel_out");
-                }
-                if self.recovering() {
-                    return Some("recovering");
-                }
-                if self.heal_first_defers(player) {
-                    return Some("heal_first");
-                }
-                if food_leg_committed {
-                    return Some("food_leg_committed");
-                }
-                if salvage_in_progress {
-                    return Some("salvage_in_progress");
-                }
-                let inside = self.shelter.as_ref().map(|s| s.contains(feet)).unwrap_or(true);
-                if inside {
-                    return Some("already_home");
-                }
-                if self.home_patch_not_due(stream, collisions, now) {
-                    return Some("home_patch_not_due");
-                }
-                None
-            }
-            "relocate" => {
-                if mid_fight() {
-                    return Some("mid_fight");
-                }
-                if hurt_in_shaft {
-                    return Some("critical_health_in_shaft");
-                }
-                if sealed {
-                    return Some("sealed_cover");
-                }
-                if no_route {
-                    return Some("no_route");
-                }
-                if self.home_unfinished() {
-                    return Some("home_unfinished");
-                }
-                if !(self.dark
-                    || self.campaign.kit_done >= 4
-                    || (!escaping && self.progress_age(now) > 120))
-                {
-                    return Some("kit_not_ready");
-                }
-                if stalled {
-                    return Some("stalled");
-                }
-                if self.heal_first_defers(player) {
-                    return Some("heal_first");
-                }
-                if food_leg_committed {
-                    return Some("food_leg_committed");
-                }
-                if salvage_in_progress {
-                    return Some("salvage_in_progress");
-                }
-                None
-            }
-            "hide" => {
-                if in_shaft {
-                    return Some("already_hidden");
-                }
-                if now < self.hide_retry_at {
-                    return Some("tree_route_blocked");
-                }
-                None
-            }
-            _ => None,
-        }
     }
 
     fn stop(&mut self, player: &mut PlayerState, message: &str) {
@@ -1480,25 +1320,6 @@ impl Gear {
     pub(in super::super) fn hurt_recently(&self, now: Duration) -> bool {
         self.hurt_at
             .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(1))
-    }
-
-    /// Heal-first gate for discretionary outings. A wound (health below the
-    /// 90% point where `observe_health` clears recovery, or the recovery latch
-    /// itself) defers wood, wool, tool and explore trips. A player still short
-    /// of full health is also deferred while hunger is below the 90%
-    /// regeneration line. A fully healthy player with low hunger keeps its
-    /// existing food-search behaviour instead of being left idle. Eating,
-    /// resting, the food search, escape/dig-in and the route home are outside
-    /// this gate.
-    pub(super) fn heal_first_defers(&self, player: &PlayerState) -> bool {
-        let hurt = self.health_recovery || self.health_fraction.is_some_and(|h| h < 0.9);
-        // 90% of maximum hunger is the `nourish` regeneration rule: a player
-        // still short of full health and below that line must eat first.
-        let not_fully_fed = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
-        });
-        let healing = self.health_fraction.is_some_and(|h| h < 1.0);
-        hurt || (healing && not_fully_fed)
     }
 
     /// Whether the player sits in its own shaft behind a placed plug.
@@ -1793,9 +1614,7 @@ impl Gear {
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
-        self.take_brain_decision(
-            stream, collisions, player, feet, now, alive, escaping, fighting,
-        );
+        self.take_brain_decision(stream, feet, now, alive);
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)
@@ -2238,8 +2057,9 @@ impl Gear {
             }
         }
         // Manders drive choice: intake has already recorded this decision and
-        // applied every veto, so the directive is a pure executor of an allowed
-        // choice. No further filter here may turn it into a different plan.
+        // handed every fresh pick here, so the directive is a pure executor of
+        // the brain's choice. No further filter here may turn it into a
+        // different plan.
         let brain = self.brain_directive.take();
         let brain_relocate = brain.as_ref().is_some_and(|(id, _, _, _)| id == "relocate");
         if let Some((id, goal, _, _)) = brain {
@@ -2761,7 +2581,7 @@ impl Gear {
         if let Some((blocks, unreachable)) = tree_route_block {
             // Sealed cover stays sealed: only an unfinished dig-in ends.
             let sealed = self.hide.is_some() && self.hide_sealed;
-            if needs_weapon_wood && surface_tree && !sealed && !self.heal_first_defers(player) {
+            if needs_weapon_wood && surface_tree && !sealed {
                 // Replanning while the trip still covers ground is a detour.
                 // Dropping the trunk there sent the player to another one in
                 // the opposite direction every twenty seconds.
@@ -3155,10 +2975,7 @@ impl Gear {
                 return;
             }
         }
-        if !refuge
-            && !self.heal_first_defers(player)
-            && self.gather_starter(stream, collisions, player, feet, now)
-        {
+        if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;
         }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
@@ -3212,7 +3029,7 @@ impl Gear {
                 "minecraft:wooden_shovel"
             }
         } else {
-            if patch_waiting && count(player, log) < 16 && !self.heal_first_defers(player) {
+            if patch_waiting && count(player, log) < 16 {
                 self.pursue(Objective::ImproveTools, "Gather wood while the refuge patch waits");
                 close(player);
                 self.gather(stream, collisions, feet, now);
@@ -3298,7 +3115,7 @@ impl Gear {
         // book cannot offer there. That wait cost a full harvest at the
         // refuge door. Fall through to the workbench path below, which
         // crafts and places a table first.
-        if logs == 0 && boards < need_boards && !self.heal_first_defers(player) {
+        if logs == 0 && boards < need_boards {
             close(player);
             select_tool(player, "_axe");
             self.gather(stream, collisions, feet, now);

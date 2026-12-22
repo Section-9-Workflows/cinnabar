@@ -310,7 +310,6 @@ impl Progress {
             "spawn": self.data["spawn_point"],
             "deaths": deaths,
             "vetoes": self.data["guard_vetoes"],
-            "brain_overrides": self.data["brain_overrides"],
             "repairs": self.data["repairs"],
             "digs": digs,
         })
@@ -397,26 +396,6 @@ impl Progress {
                 let total = vetoes.len();
                 self.data["guard_vetoes"] =
                     json!(vetoes[total.saturating_sub(100)..].to_vec());
-            }
-            if event["kind"] == "brain_override" {
-                let mut overrides: Vec<serde_json::Value> =
-                    serde_json::from_value(self.data["brain_overrides"].clone())
-                        .unwrap_or_default();
-                if !overrides.iter().any(|entry| {
-                    entry["decision_id"] == event["decision_id"] && entry["seq"] == event["seq"]
-                }) {
-                    overrides.push(json!({
-                        "decision_id": event["decision_id"],
-                        "seq": event["seq"],
-                        "chosen": event["chosen"],
-                        "reason": event["reason"],
-                        "objective": event["objective"],
-                        "time": stamp(),
-                    }));
-                }
-                let total = overrides.len();
-                self.data["brain_overrides"] =
-                    json!(overrides[total.saturating_sub(100)..].to_vec());
             }
             if event["kind"] == "structure_encountered"
                 || event["kind"] == "structure_repaired"

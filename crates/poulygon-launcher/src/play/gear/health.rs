@@ -616,7 +616,6 @@ impl Gear {
             && !self.dusk_near
             && !critically_hungry(player)
             && self.health_fraction.is_none_or(|h| h >= 0.5)
-            && !self.heal_first_defers(player)
             && self.seconds_until_dusk.is_some_and(|s| s >= 120.);
         let needs_wool = wool_of_one_colour(player) < 3
             && super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") == 0;
