@@ -57,7 +57,10 @@ def main() -> int:
                       opset_version=17, dynamo=False)
 
     episodes = load_episodes(args.data)
-    test_eps = episodes[-max(1, int(len(episodes) * 0.2)):]
+    # Latest real episodes (time-ordered); the long later lives carry the
+    # executed-action telemetry, so take a fixed tail rather than 20% of
+    # the many small legacy fragments.
+    test_eps = episodes[-30:]
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = args.threads
     opts.inter_op_num_threads = 1
