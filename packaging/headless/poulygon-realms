@@ -1,0 +1,8 @@
+#!/bin/sh
+# Packaged launcher wrapper (x86_64 system loader; no bundled ld-linux).
+set -eu
+root=/opt/poulygon
+export POULYGON_CORE="$root/bin/bedrock-core"
+export POULYGON_LAUNCHER="$root/bin/poulygon-realms"
+export SSL_CERT_FILE="$root/ca-certificates.crt"
+exec "$root/bin/poulygon-realms" "$@"
