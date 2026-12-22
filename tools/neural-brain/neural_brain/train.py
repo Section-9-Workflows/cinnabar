@@ -169,9 +169,24 @@ def main() -> int:
     torch.manual_seed(args.seed); random.seed(args.seed)
     device = "cpu"
     episodes = load_episodes(args.data)
-    n_test = max(1, int(len(episodes) * 0.2)); n_val = max(1, int(len(episodes) * 0.1))
-    test_eps, val_eps = episodes[-n_test:], episodes[-(n_test + n_val):-n_test]
-    train_eps = episodes[:-(n_test + n_val)]
+    # Time-separated, episode-separated split: episodes are ordered by start
+    # time and assigned whole to one split. Cut points are chosen so the
+    # test set holds the latest ~20% of steps with known execution (early
+    # legacy fragments carry no executed_action telemetry at all, so an
+    # episode-count split would put every learnable step in the test set).
+    known_per_ep = [sum(1 for s in ep["steps"] if s["executed"] >= 0) for ep in episodes]
+    total_known = sum(known_per_ep)
+    def _cut(target_from_end):
+        acc, idx = 0, len(episodes)
+        for i in range(len(episodes) - 1, -1, -1):
+            acc += known_per_ep[i]
+            if acc >= target_from_end:
+                idx = i
+                break
+        return idx
+    test_start = _cut(int(total_known * 0.2))
+    val_start = _cut(int(total_known * 0.3))
+    train_eps, val_eps, test_eps = episodes[:val_start], episodes[val_start:test_start], episodes[test_start:]
     train_steps = [s for ep in train_eps for s in ep["steps"] if s["executed"] >= 0]
     constants = {
         "action": collections.Counter(s["executed"] for s in train_steps).most_common(1)[0][0],
@@ -188,12 +203,14 @@ def main() -> int:
         for batch in loader:
             logits, values, outcomes = run_model(model, batch, device)
             executed, value, died, out_t = batch[3], batch[4], batch[5], batch[6]
-            mask_steps = executed >= 0
+            # Policy learns only where execution is proven; value/outcome
+            # heads learn on every real (non-padded) step.
+            valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[7]).unsqueeze(1)
             loss_policy = ce(logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1))
-            loss_value = ((values - value) ** 2)[mask_steps].mean() if mask_steps.any() else torch.tensor(0.0)
+            loss_value = ((values - value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
             death_loss = nn.functional.binary_cross_entropy_with_logits(
-                outcomes[..., 0][mask_steps], died[mask_steps]) if mask_steps.any() else torch.tensor(0.0)
-            out_loss = ((outcomes[..., 1:][mask_steps] - out_t[mask_steps]) ** 2).mean() if mask_steps.any() else torch.tensor(0.0)
+                outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
+            out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
             loss = loss_policy + 0.5 * loss_value + 0.5 * death_loss + 0.25 * out_loss
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss)
