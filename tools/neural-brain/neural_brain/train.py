@@ -92,6 +92,11 @@ PARQUET_COLUMNS = (
 )
 
 
+def _columns_for(pq, path: str) -> list[str]:
+    available = set(pq.read_schema(path).names)
+    return [c for c in PARQUET_COLUMNS if c in available]
+
+
 def _encode_raw_row(r: dict, prev: dict | None) -> dict:
     return {
         "numeric": encode_step(r, prev), "objective": objective_idx(r),
@@ -125,8 +130,8 @@ def load_episodes(data_dir: str) -> list[dict]:
     for shard in manifest["shards"]:
         if not shard.get("parquet"):
             continue
-        table = pq.read_table(os.path.join(data_dir, shard["parquet"]),
-                              columns=list(PARQUET_COLUMNS))
+        path = os.path.join(data_dir, shard["parquet"])
+        table = pq.read_table(path, columns=_columns_for(pq, path))
         for r in table.to_pylist():
             episodes[r["episode_id"]].append(r)
         del table
@@ -143,8 +148,8 @@ def load_latest_episodes(data_dir: str, n: int = 30) -> list[dict]:
     episodes: dict[str, list[dict]] = collections.defaultdict(list)
     shards = [s for s in manifest["shards"] if s.get("parquet")]
     for shard in reversed(shards):
-        table = pq.read_table(os.path.join(data_dir, shard["parquet"]),
-                              columns=list(PARQUET_COLUMNS))
+        path = os.path.join(data_dir, shard["parquet"])
+        table = pq.read_table(path, columns=_columns_for(pq, path))
         for r in table.to_pylist():
             episodes[r["episode_id"]].append(r)
         del table
@@ -358,8 +363,8 @@ def ray_train_loop(config):
     rows = []
     for shard in manifest["shards"]:
         if shard.get("parquet"):
-            rows.extend(pq.read_table(os.path.join(config["data_dir"], shard["parquet"]),
-                                      columns=list(PARQUET_COLUMNS)).to_pylist())
+            path = os.path.join(config["data_dir"], shard["parquet"])
+            rows.extend(pq.read_table(path, columns=_columns_for(pq, path)).to_pylist())
     by_ep = collections.defaultdict(list)
     for r in rows:
         by_ep[r["episode_id"]].append(r)
