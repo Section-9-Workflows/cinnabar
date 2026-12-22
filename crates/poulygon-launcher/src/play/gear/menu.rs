@@ -1313,6 +1313,25 @@ impl Gear {
             .first()
             .map(|c| [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5])
             .or(state.nearest.get("trees").copied());
+        let key = self
+            .active_decision
+            .as_ref()
+            .and_then(|d| d.decision_id.clone())
+            .unwrap_or_default();
+        if self.picker_capture_key.as_deref() != Some(key.as_str()) {
+            self.picker_capture_key = Some(key.clone());
+            picker_capture::emit(
+                &key,
+                stream,
+                collisions,
+                feet,
+                feet,
+                now,
+                costs.len(),
+                standing.len(),
+                &capture,
+            );
+        }
         if self.surface_exit(
             stream,
             collisions,
@@ -1323,25 +1342,6 @@ impl Gear {
         ) {
             GatherStep::DiggingOut
         } else {
-            let key = self
-                .active_decision
-                .as_ref()
-                .and_then(|d| d.decision_id.clone())
-                .unwrap_or_default();
-            if self.picker_capture_key.as_deref() != Some(key.as_str()) {
-                self.picker_capture_key = Some(key.clone());
-                picker_capture::emit(
-                    &key,
-                    stream,
-                    collisions,
-                    feet,
-                    feet,
-                    now,
-                    costs.len(),
-                    standing.len(),
-                    &capture,
-                );
-            }
             GatherStep::Blocked
         }
     }
