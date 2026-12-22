@@ -200,6 +200,7 @@ pub fn run(
                         observer,
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
+                        keyframer: super::keyframe::Keyframer::default(),
                         storage: Arc::clone(&storage),
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
@@ -583,6 +584,7 @@ pub fn run(
                             "quarantined_segments": storage_snap.quarantined_segments,
                         },
                     }));
+                    game.maybe_keyframe(&resources.collisions, &life_snap, objective);
                     // Drive-mode brain decisions apply from the next
                     // tick, only while alive and to a candidate the gear just offered.
                     if alive {
@@ -967,6 +969,8 @@ struct Game {
     gear: super::gear::Gear,
     /// Remote Manders brain link; inert unless MANDERS_URL is set.
     manders: super::manders::MandersLink,
+    /// CPU-only, flag-gated keyframe capture of the client's own world state.
+    keyframer: super::keyframe::Keyframer,
     storage: Arc<crate::storage::StorageManager>,
     /// One keep-inventory command attempt per session, and whether the
     /// server's answer (rule broadcast or silence) has been journaled.
@@ -984,6 +988,91 @@ struct Game {
 }
 
 impl Game {
+    /// Emits one bounded keyframe from the client's own published world state.
+    /// Everything is gated by `POULYGON_KEYFRAMES=1`; without it this is a no-op.
+    fn maybe_keyframe(
+        &mut self,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        life: &super::life::LocalLifeSnapshot,
+        objective: &str,
+    ) {
+        use super::keyframe::{Trigger, ViewInput};
+        if !super::keyframe::Keyframer::enabled()
+            || !self.manders.enabled()
+            || self.display.is_some()
+        {
+            return;
+        }
+        let damage = self.movement.retaliation.last_damage().map(|d| d.at.as_secs());
+        let preferred = match life.life_state {
+            super::life::LifeState::Dead => Trigger::Death,
+            super::life::LifeState::RespawnSearch | super::life::LifeState::RespawnCompleting => {
+                Trigger::Respawn
+            }
+            _ if self.gear.campaign.monument_placed > 0 => Trigger::Placed,
+            _ => Trigger::Periodic,
+        };
+        let now = web_time::Instant::now();
+        let Some(trigger) = self
+            .keyframer
+            .should_capture(now, preferred, damage, objective)
+        else {
+            return;
+        };
+        let sites = self.progress.map_sites();
+        let point = |v: &serde_json::Value| -> Option<[f32; 3]> {
+            let a = v.as_array()?;
+            if a.len() < 3 {
+                return None;
+            }
+            Some(std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.) as f32))
+        };
+        let home = point(&sites["home"]).or_else(|| point(&sites["spawn"]));
+        let death = sites["deaths"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(point);
+        let goal = self
+            .observer
+            .work_goal
+            .or(self.observer.retreat_goal);
+        let feet = self.movement.feet().unwrap_or(self.position);
+        let actors: Vec<_> = self.stream.authority().remote_actors().collect();
+        let input = ViewInput {
+            stream: &self.stream,
+            collisions,
+            feet,
+            yaw_deg: self.rotation[1],
+            pitch_deg: self.rotation[0],
+            health: self
+                .ui
+                .hud()
+                .health()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.))
+                .unwrap_or(0.),
+            objective,
+            goal,
+            home,
+            death,
+            actors,
+        };
+        let (session, seq, epoch) = self.manders.identity();
+        let captured_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.);
+        if let Some(frame) = self.keyframer.capture(
+            &session,
+            seq,
+            &epoch,
+            captured_at,
+            trigger,
+            &input,
+        ) {
+            self.manders.keyframe(frame);
+        }
+    }
+
     fn ingress(&mut self, network: &NetworkHandle<()>, ingress: WorldIngress) -> Result<()> {
         anyhow::ensure!(
             ingress.identity().0 == 1,
