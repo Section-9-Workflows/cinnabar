@@ -162,6 +162,26 @@ impl WorldStream {
         })
     }
 
+    pub fn headless_presentation_gate(&self, position: [f32; 3]) -> String {
+        let ready = self.dimension_transfer_ready(position);
+        let presentable = self.dimension_transfer_presentable(position);
+        let keys = self.transfer_mesh_keys(position);
+        let probe = format!(
+            "ready={ready} presentable={presentable} keys={:?} details={:?}",
+            keys,
+            keys.map(|keys| keys.map(|key| (
+                key,
+                self.known_air.contains(&key),
+                self.resident.contains(&key),
+                self.light_is_current(key),
+                self.is_mesh_clean(key),
+                self.lighting.revisions.dirty(key).is_some(),
+                self.authority.terrain().is_sub_chunk_loaded(key),
+            )))
+        );
+        probe
+    }
+
     pub(super) fn transfer_probe_position(&self, mut position: [f32; 3]) -> Option<[f32; 3]> {
         if position.iter().any(|component| !component.is_finite()) {
             return None;

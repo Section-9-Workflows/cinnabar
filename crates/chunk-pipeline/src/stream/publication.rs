@@ -125,6 +125,24 @@ impl WorldStream {
             .mesh_changes_dequeued
             .saturating_add(discarded as u64);
     }
+    pub fn acknowledge_mesh_change(&mut self, change: &WorldMeshChange, applied_at: Instant) {
+        let (key, generation, dirty_since) = match change {
+            WorldMeshChange::Upsert {
+                key,
+                generation,
+                dirty_since,
+                ..
+            }
+            | WorldMeshChange::Remove {
+                key,
+                generation,
+                dirty_since,
+                ..
+            } => (*key, *generation, *dirty_since),
+        };
+        self.acknowledge_mesh_upload(key, generation, dirty_since, applied_at);
+    }
+
     pub fn acknowledge_mesh_upload(
         &mut self,
         key: SubChunkKey,

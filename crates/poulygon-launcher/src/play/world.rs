@@ -867,6 +867,14 @@ pub fn run(
                     game.scene.storage_bytes() as f64 / (1024. * 1024.),
                     game.stream.loaded_column_count(),
                 )?;
+                if game.headless && !game.playing {
+                    writeln!(
+                        std::io::stderr(),
+                        "Headless gate: position {:?}, {}",
+                        game.position,
+                        game.stream.headless_presentation_gate(game.position),
+                    )?;
+                }
                 if let Some((vertices, prepare_ms, timing)) = game.last_render {
                     writeln!(
                         std::io::stderr(),
@@ -888,7 +896,7 @@ pub fn run(
             }
             while let Some(change) = game.stream.pop_mesh_change() {
                 if game.headless {
-                    // No GPU scene to feed; drain so the change queue stays bounded.
+                    game.stream.acknowledge_mesh_change(&change, Instant::now());
                     drop(change);
                 } else {
                     game.scene
