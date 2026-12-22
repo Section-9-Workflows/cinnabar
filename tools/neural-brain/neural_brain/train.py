@@ -5,6 +5,14 @@ start time, the latest episodes form the test set, and no episode appears
 in more than one split. Baselines are the served table model r6 and a
 constant (train-majority action / train-mean value / train death rate).
 No synthetic data is used anywhere.
+
+Two entry points share the same data, split, model and hyperparameters:
+
+* ``python -m neural_brain.train`` runs the original single-process loop.
+* ``python -m neural_brain.train --ray --workers N`` runs the same loop
+  through Ray Train (TorchTrainer, CPU, Gloo). Episodes are assigned whole
+  to ranks, so no episode/sequence is split; only rank 0 evaluates and
+  writes the checkpoint and metrics, to one output directory per run.
 """
 from __future__ import annotations
 
@@ -157,25 +165,16 @@ def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
     }
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
-    ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
-    ap.add_argument("--epochs", type=int, default=8)
-    ap.add_argument("--hidden", type=int, default=128)
-    ap.add_argument("--seed", type=int, default=7)
-    args = ap.parse_args()
-    torch.manual_seed(args.seed); random.seed(args.seed)
-    device = "cpu"
-    episodes = load_episodes(args.data)
-    # Time-separated, episode-separated split: episodes are ordered by start
-    # time and assigned whole to one split. Cut points are chosen so the
-    # test set holds the latest ~20% of steps with known execution (early
-    # legacy fragments carry no executed_action telemetry at all, so an
-    # episode-count split would put every learnable step in the test set).
+def split_episodes(episodes: list[dict]):
+    """Time-separated, episode-separated split with the baseline cut points.
+
+    Cut points are chosen so the test set holds the latest ~20% of steps
+    with known execution (early legacy fragments have no executed_action
+    telemetry), matching the original single-process trainer exactly.
+    """
     known_per_ep = [sum(1 for s in ep["steps"] if s["executed"] >= 0) for ep in episodes]
     total_known = sum(known_per_ep)
+
     def _cut(target_from_end):
         acc, idx = 0, len(episodes)
         for i in range(len(episodes) - 1, -1, -1):
@@ -184,15 +183,168 @@ def main() -> int:
                 idx = i
                 break
         return idx
+
     test_start = _cut(int(total_known * 0.2))
     val_start = _cut(int(total_known * 0.3))
-    train_eps, val_eps, test_eps = episodes[:val_start], episodes[val_start:test_start], episodes[test_start:]
+    return episodes[:val_start], episodes[val_start:test_start], episodes[test_start:]
+
+
+def train_constants(train_eps: list[dict]) -> dict:
     train_steps = [s for ep in train_eps for s in ep["steps"] if s["executed"] >= 0]
-    constants = {
+    return {
         "action": collections.Counter(s["executed"] for s in train_steps).most_common(1)[0][0],
         "value": sum(s["value"] for s in train_steps) / max(1, len(train_steps)),
         "death_rate": sum(s["died60"] for s in train_steps) / max(1, len(train_steps)),
     }
+
+
+def loss_for_batch(model, batch, ce):
+    logits, values, outcomes = run_model(model, batch, "cpu")
+    executed, value, died, out_t = batch[3], batch[4], batch[5], batch[6]
+    # Policy learns only where execution is proven; value/outcome heads
+    # learn on every real (non-padded) step.
+    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[7]).unsqueeze(1)
+    loss_policy = ce(logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1))
+    loss_value = ((values - value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
+    death_loss = nn.functional.binary_cross_entropy_with_logits(
+        outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
+    out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
+    return loss_policy + 0.5 * loss_value + 0.5 * death_loss + 0.25 * out_loss
+
+
+def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_eps, table):
+    os.makedirs(out_dir, exist_ok=True)
+    model_path = os.path.join(out_dir, "neural_brain.pt")
+    torch.save({"state_dict": model.state_dict(), "hidden": args.hidden,
+                "constants": constants, "seed": args.seed}, model_path)
+    metrics = {
+        "split": split_info,
+        "constants_train": {"action": CANDIDATES[constants["action"]], "value": constants["value"],
+                            "death_rate": constants["death_rate"]},
+        "table_model": {"version": table.version},
+        "val": evaluate(model, val_eps, table, constants, "cpu"),
+        "test": evaluate(model, test_eps, table, constants, "cpu"),
+        "model_sha256": hashlib.sha256(open(model_path, "rb").read()).hexdigest(),
+    }
+    with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+        json.dump(metrics, fh, indent=1)
+    return metrics
+
+
+def _split_info(episodes, train_eps, val_eps, test_eps):
+    return {"episodes_total": len(episodes), "train_episodes": len(train_eps),
+            "val_episodes": len(val_eps), "test_episodes": len(test_eps),
+            "test_start_ts": test_eps[0]["start"] if test_eps else None,
+            "train_end_ts": train_eps[-1]["start"] if train_eps else None,
+            "note": "time-ordered by episode start; no episode crosses splits"}
+
+
+def ray_train_loop(config):
+    """Ray Train worker: train on whole episodes assigned to this rank.
+
+    Rank 0 unwraps the DDP model, runs the single global evaluation and is
+    the only writer of the checkpoint and metrics, at ``config['out']``.
+    """
+    import ray.train as train
+    import ray.train.torch as ray_torch
+
+    rank = train.get_context().get_world_rank()
+    threads = config["threads_per_worker"]
+    torch.set_num_threads(threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    torch.manual_seed(config["seed"] + rank)
+    random.seed(config["seed"] + rank)
+
+    import pyarrow.parquet as pq
+    manifest_path = os.path.join(config["data_dir"], "manifest.json")
+    manifest = json.load(open(manifest_path))
+    rows = []
+    for shard in manifest["shards"]:
+        if shard.get("parquet"):
+            rows.extend(pq.read_table(os.path.join(config["data_dir"], shard["parquet"])).to_pylist())
+    by_ep = collections.defaultdict(list)
+    for r in rows:
+        by_ep[r["episode_id"]].append(r)
+    from .features import candidate_mask, encode_step, objective_idx
+    episodes = []
+    for ep_id, ep_rows in by_ep.items():
+        ep_rows.sort(key=lambda r: (r.get("step_in_episode") or 0, r.get("ts") or 0))
+        encoded, prev = [], None
+        for r in ep_rows:
+            encoded.append({
+                "numeric": encode_step(r, prev), "objective": objective_idx(r),
+                "mask": candidate_mask(r), "row": r,
+                "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+                "value": float(r.get("value") or 0.0), "died60": float(r.get("died_60s") or 0),
+                "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
+                             float(r.get("out_food_loss") or 0) / 20.0,
+                             float(r.get("out_campaign_steps") or 0),
+                             float(r.get("out_useful_items") or 0)],
+            })
+            prev = r
+        episodes.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
+    episodes.sort(key=lambda e: e["start"])
+
+    train_eps, val_eps, test_eps = split_episodes(episodes)
+    constants = train_constants(train_eps)
+    world_size = train.get_context().get_world_size()
+    # Whole episodes assigned to ranks; no episode (or its sequence) is
+    # split across workers. Round-robin balances chunk counts roughly.
+    my_eps = train_eps[rank::world_size]
+    loader = DataLoader(ChunkDataset(my_eps), batch_size=32, shuffle=True, collate_fn=collate)
+
+    model = NeuralBrain(hidden=config["hidden"])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    ce = nn.CrossEntropyLoss(ignore_index=-1)
+    model = ray_torch.prepare_model(model)
+    for epoch in range(config["epochs"]):
+        model.train(); total = 0.0; nb = 0
+        for batch in loader:
+            loss = loss_for_batch(model, batch, ce)
+            opt.zero_grad(); loss.backward(); opt.step()
+            total += float(loss); nb += 1
+        train.report({"epoch": epoch, "loss": total / max(1, nb), "chunks": len(loader.dataset)})
+
+    unwrapped = getattr(model, "module", model)
+    if rank == 0:
+        table = TableModel(json.load(open(config["served_model"])))
+        info = _split_info(episodes, train_eps, val_eps, test_eps)
+        metrics = _write_outputs(config["out"], unwrapped, constants,
+                                 argparse.Namespace(hidden=config["hidden"], seed=config["seed"]),
+                                 info, val_eps, test_eps, table)
+        print(json.dumps({"run": config["run_name"], "rank": 0, "workers": world_size,
+                          "threads_per_worker": threads, "out": config["out"],
+                          "test_policy_neural": metrics["test"]["policy_accuracy"]["neural"],
+                          "test_episodes": metrics["split"]["test_episodes"]}), flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
+    ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--ray", action="store_true", help="use Ray Train (TorchTrainer, CPU, Gloo)")
+    ap.add_argument("--workers", type=int, default=2, help="Ray Train workers (with --ray)")
+    ap.add_argument("--cpus-per-worker", type=int, default=6, help="CPU allocation per Ray worker")
+    ap.add_argument("--threads-per-worker", type=int, default=0,
+                    help="torch threads per worker (0 = min(cpus-per-worker, 4))")
+    ap.add_argument("--run-name", default="ray-train", help="unique name for a Ray run")
+    args = ap.parse_args()
+
+    if args.ray:
+        return _ray_main(args)
+
+    torch.manual_seed(args.seed); random.seed(args.seed)
+    device = "cpu"
+    episodes = load_episodes(args.data)
+    train_eps, val_eps, test_eps = split_episodes(episodes)
+    constants = train_constants(train_eps)
     table = TableModel(json.load(open(args.served_model)))
     model = NeuralBrain(hidden=args.hidden)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -201,42 +353,45 @@ def main() -> int:
     for epoch in range(args.epochs):
         model.train(); total = 0.0
         for batch in loader:
-            logits, values, outcomes = run_model(model, batch, device)
-            executed, value, died, out_t = batch[3], batch[4], batch[5], batch[6]
-            # Policy learns only where execution is proven; value/outcome
-            # heads learn on every real (non-padded) step.
-            valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[7]).unsqueeze(1)
-            loss_policy = ce(logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1))
-            loss_value = ((values - value) ** 2)[valid].mean() if valid.any() else torch.tensor(0.0)
-            death_loss = nn.functional.binary_cross_entropy_with_logits(
-                outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
-            out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
-            loss = loss_policy + 0.5 * loss_value + 0.5 * death_loss + 0.25 * out_loss
+            loss = loss_for_batch(model, batch, ce)
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss)
         print(f"epoch {epoch}: loss {total / max(1, len(loader)):.4f}", flush=True)
-    os.makedirs(args.out, exist_ok=True)
-    model_path = os.path.join(args.out, "neural_brain.pt")
-    torch.save({"state_dict": model.state_dict(), "hidden": args.hidden,
-                "constants": constants, "seed": args.seed}, model_path)
-    metrics = {
-        "split": {"episodes_total": len(episodes), "train_episodes": len(train_eps),
-                  "val_episodes": len(val_eps), "test_episodes": len(test_eps),
-                  "test_start_ts": test_eps[0]["start"] if test_eps else None,
-                  "train_end_ts": train_eps[-1]["start"] if train_eps else None,
-                  "note": "time-ordered by episode start; no episode crosses splits"},
-        "constants_train": {"action": CANDIDATES[constants["action"]], "value": constants["value"],
-                            "death_rate": constants["death_rate"]},
-        "table_model": {"version": table.version},
-        "val": evaluate(model, val_eps, table, constants, device),
-        "test": evaluate(model, test_eps, table, constants, device),
-    }
-    with open(os.path.join(args.out, "metrics.json"), "w") as fh:
-        json.dump(metrics, fh, indent=1)
-    metrics["model_sha256"] = hashlib.sha256(open(model_path, "rb").read()).hexdigest()
-    with open(os.path.join(args.out, "metrics.json"), "w") as fh:
-        json.dump(metrics, fh, indent=1)
+    metrics = _write_outputs(args.out, model, constants, args,
+                             _split_info(episodes, train_eps, val_eps, test_eps),
+                             val_eps, test_eps, table)
     print(json.dumps(metrics, indent=1))
+    return 0
+
+
+def _ray_main(args: argparse.Namespace) -> int:
+    import ray
+    from ray.train import RunConfig, ScalingConfig
+    from ray.train.torch import TorchConfig, TorchTrainer
+
+    if not ray.is_initialized():
+        ray.init(address="auto")
+    threads = args.threads_per_worker or max(1, min(args.cpus_per_worker, 4))
+    config = {
+        "data_dir": args.data, "served_model": args.served_model, "out": args.out,
+        "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
+        "threads_per_worker": threads, "run_name": args.run_name,
+    }
+    trainer = TorchTrainer(
+        train_loop_per_worker=ray_train_loop,
+        train_loop_config=config,
+        scaling_config=ScalingConfig(
+            num_workers=args.workers, use_gpu=False,
+            resources_per_worker={"CPU": args.cpus_per_worker},
+        ),
+        torch_config=TorchConfig(backend="gloo"),
+        run_config=RunConfig(name=args.run_name, storage_path=args.out,
+                             verbose=1),
+    )
+    result = trainer.fit()
+    print(json.dumps({"run": args.run_name, "status": str(result.status),
+                      "workers": args.workers, "threads_per_worker": threads,
+                      "metrics": result.metrics}), flush=True)
     return 0
 
 
