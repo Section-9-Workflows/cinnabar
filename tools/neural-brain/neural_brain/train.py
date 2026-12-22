@@ -40,7 +40,8 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
-def load_outcomes(data_dir: str, weight: float = 3.0) -> list[dict]:
+def load_outcomes(data_dir: str, weight: float = 3.0,
+                  exclude_reasons: frozenset[str] = frozenset()) -> list[dict]:
     """Load real outcome-record parquet shards as encoded episode steps."""
     import pyarrow.parquet as pq
     manifest_path = os.path.join(data_dir, "manifest.json")
@@ -51,6 +52,11 @@ def load_outcomes(data_dir: str, weight: float = 3.0) -> list[dict]:
     for shard in manifest["shards"]:
         if shard.get("parquet"):
             rows.extend(pq.read_table(os.path.join(data_dir, shard["parquet"])).to_pylist())
+    if exclude_reasons:
+        before = len(rows)
+        rows = [r for r in rows if str(r.get("reason") or "") not in exclude_reasons]
+        print(f"excluded {before - len(rows)} artificial client-failure outcome rows "
+              f"({sorted(exclude_reasons)})", flush=True)
     rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
     episodes: dict[str, list[dict]] = collections.defaultdict(list)
     ep_idx = 0
@@ -404,7 +410,8 @@ def ray_train_loop(config):
     episodes.sort(key=lambda e: e["start"])
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if config.get("outcomes"):
-        outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0))
+        outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0),
+                                    frozenset(config.get("exclude_reasons") or []))
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -450,6 +457,8 @@ def main() -> int:
                     help="directory of real outcome-record parquet shards with before/after/delta")
     ap.add_argument("--outcome-weight", type=float, default=3.0,
                     help="loss weight multiplier on real outcome-record steps")
+    ap.add_argument("--exclude-reasons", default="",
+                    help="comma-separated artificial client failure reasons to exclude")
     ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
     ap.add_argument("--epochs", type=int, default=8)
@@ -471,7 +480,8 @@ def main() -> int:
     episodes = load_episodes(args.data)
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if args.outcomes:
-        outcome_eps = load_outcomes(args.outcomes, args.outcome_weight)
+        outcome_eps = load_outcomes(args.outcomes, args.outcome_weight,
+                                    frozenset(s for s in args.exclude_reasons.split(",") if s))
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -508,6 +518,7 @@ def _ray_main(args: argparse.Namespace) -> int:
     config = {
         "data_dir": args.data, "outcomes": args.outcomes,
         "outcome_weight": args.outcome_weight,
+        "exclude_reasons": [s for s in args.exclude_reasons.split(",") if s],
         "served_model": args.served_model, "out": args.out,
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
         "threads_per_worker": threads, "run_name": args.run_name,
