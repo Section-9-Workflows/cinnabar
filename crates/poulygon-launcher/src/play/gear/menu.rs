@@ -156,25 +156,24 @@ fn route_costs(
             {
                 continue;
             }
-            let Some(to) = nav::standing_with_drop(
-                &world,
-                nx as f32 + 0.5,
-                nz as f32 + 0.5,
-                from[1] + 0.35,
-                super::super::observer::navigation::PLANNED_DROP,
-            ) else {
-                continue;
-            };
-            if nav::passage_with_drop(
-                &world,
-                from,
-                to,
-                super::super::observer::navigation::PLANNED_DROP,
+            let drop = super::super::observer::navigation::PLANNED_DROP;
+            let walked = nav::standing_with_drop(
+                &world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35, drop,
             )
-            .is_none()
-            {
-                continue;
-            }
+            .filter(|to| {
+                nav::passage_with_drop(&world, from, *to, drop).is_some()
+            });
+            let (to, dig_cost) = match walked {
+                Some(to) => (to, 0.),
+                None if dx == 0 || dz == 0 => {
+                    let Some((to, price)) = natural_dig_step(&world, stream, collisions, from, nx, nz)
+                    else {
+                        continue;
+                    };
+                    (to, price)
+                }
+                None => continue,
+            };
             if dx != 0
                 && dz != 0
                 && nav::diagonal_pit(
@@ -190,7 +189,8 @@ fn route_costs(
                 continue;
             }
             let dy = to[1] - from[1];
-            let next_cost = cost + step + dy.abs() * 0.8 + if dy < 0. { -dy * 0.4 } else { 0. };
+            let next_cost = cost + step + dig_cost + dy.abs() * 0.8
+                + if dy < 0. { -dy * 0.4 } else { 0. };
             let cell = to.map(|v| v.floor() as i32);
             if costs.get(&cell).is_some_and(|&best| best <= next_cost) {
                 continue;
@@ -200,6 +200,215 @@ fn route_costs(
         }
     }
     costs
+}
+
+/// A cardinal step whose one-block rise is blocked only by natural ground or
+/// leaves. The navigator's own dig candidate may cut these under the escape
+/// rule; the picker just needs to count the resulting standing surface as
+/// reachable. Placed blocks, anything touching or under one, and wet cuts
+/// are refused here.
+fn natural_dig_step(
+    world: &sim::PaletteWorld<'_>,
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    from: [f32; 3],
+    nx: i32,
+    nz: i32,
+) -> Option<([f32; 3], f32)> {
+    use sim::CollisionWorld;
+    for feet_y in [from[1], from[1] + 1., from[1] - 1.] {
+        let support_y = (feet_y - 0.05).floor() as i32;
+        let support = [nx, support_y, nz];
+        if !terrain::identifier(stream, collisions, support).is_some_and(terrain::natural_solid)
+            || terrain::constructed_near(stream, collisions, support, 2)
+            || terrain::threatens_structure(stream, collisions, support, &[])
+        {
+            continue;
+        }
+        let mut cuts = 0_f32;
+        let mut feasible = true;
+        for cy in support_y + 1..=support_y + 2 {
+            let cell = [nx, cy, nz];
+            let id = terrain::identifier(stream, collisions, cell);
+            if id.is_none_or(|id| id == "minecraft:air") {
+                continue;
+            }
+            let diggable = id.is_some_and(|id| {
+                terrain::natural_solid(id) || id.ends_with("_leaves")
+            });
+            let near_water = [
+                [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1],
+            ]
+            .iter()
+            .any(|d| {
+                world
+                    .block_physics([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]])
+                    .is_ok_and(|s| {
+                        s.layers.iter().any(|l| {
+                            l.fluid_height_blocks > 0.
+                                || l.flags.contains(sim::BlockPhysicsFlags::LAVA)
+                        })
+                    })
+            });
+            if !diggable
+                || near_water
+                || terrain::constructed_near(stream, collisions, cell, 2)
+                || terrain::threatens_structure(stream, collisions, cell, &[])
+            {
+                feasible = false;
+                break;
+            }
+            cuts += if id.is_some_and(|id| id.ends_with("_leaves")) {
+                1.5
+            } else {
+                8.
+            };
+        }
+        if !feasible || cuts == 0. {
+            continue;
+        }
+        let landing = [nx as f32 + 0.5, support_y as f32 + 1., nz as f32 + 0.5];
+        if (landing[1] - from[1]).abs() <= 1.01
+            && super::super::observer::navigation::standing_with_drop(
+                world,
+                landing[0],
+                landing[2],
+                landing[1],
+                super::super::observer::navigation::PLANNED_DROP,
+            )
+            .is_some()
+        {
+            return Some((landing, cuts));
+        }
+    }
+    None
+}
+
+/// Radius the observer's route search can plan in one pass.
+const PLANNER_RADIUS: i32 = 16;
+/// Length of one committed leg of a long wood trip.
+const WOOD_TRIP_LEG: f32 = 14.;
+/// Longest a wood trip may run before its goal is replaced.
+const WOOD_TRIP_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Legal trunks beyond the planner radius, nearest first. Structure-guarded
+/// and recently unreachable trunks are excluded.
+fn far_legal_trunks(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    state: &MenuState,
+    rejected: &[([i32; 3], Duration)],
+    unreachable: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Vec<[i32; 3]> {
+    let mut cells = terrain::tree_cells(stream, collisions, feet, rejected, 76);
+    cells.extend(state.tree_cells.iter().copied());
+    if let Some(cell) = terrain::tree(stream, collisions, feet, rejected, &[]) {
+        cells.push(cell);
+    }
+    cells.sort_by_key(|c| c[0] * c[0] + c[2] * c[2]);
+    cells.dedup();
+    cells.retain(|cell| {
+        let legal = (cell[0] as f32 + 0.5 - feet[0]).hypot(cell[2] as f32 + 0.5 - feet[2])
+            > PLANNER_RADIUS as f32
+            && !terrain::constructed_near(stream, collisions, *cell, 3)
+            && !terrain::threatens_structure(stream, collisions, *cell, &[])
+            && !unreachable.iter().any(|(c, until)| *until > now && *c == *cell);
+        legal
+    });
+    cells.sort_by(|a, b| {
+        let da = horizontal(feet, [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5]);
+        let db = horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5]);
+        da.total_cmp(&db)
+    });
+    cells
+}
+
+/// A verified standing cell on natural ground away from built structures,
+/// used when no legal trunk is known. Shallow water is left to the swimmer.
+fn natural_ground_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    use super::super::observer::navigation as nav;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let base = feet.map(|v| v.floor() as i32);
+    for distance in [24, 32, 40, 48] {
+        for (dx, dz) in [
+            (1, 0), (-1, 0), (0, 1), (0, -1),
+            (1, 1), (1, -1), (-1, 1), (-1, -1),
+        ] {
+            let x = base[0] + dx * distance;
+            let z = base[2] + dz * distance;
+            for y in (base[1] - 4..=base[1] + 4).rev() {
+                let cell = [x, y, z];
+                if rejected.iter().any(|(p, until)| *p == cell && *until > now) {
+                    continue;
+                }
+                let Some(pos) = nav::standing(&world, x as f32 + 0.5, z as f32 + 0.5, y as f32)
+                else {
+                    continue;
+                };
+                if (pos[1] - y as f32).abs() > 0.2 {
+                    continue;
+                }
+                let support = terrain::identifier(stream, collisions, [x, y - 1, z]);
+                if !support.is_some_and(terrain::natural_solid)
+                    || terrain::constructed_near(stream, collisions, cell, 3)
+                    || terrain::threatens_structure(stream, collisions, cell, &[])
+                {
+                    continue;
+                }
+                return Some([x as f32 + 0.5, pos[1], z as f32 + 0.5]);
+            }
+        }
+    }
+    None
+}
+
+/// Snaps a leg toward `goal` onto a verified standing cell.
+fn wood_trip_leg(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    use super::super::observer::navigation as nav;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let dx = goal[0] - feet[0];
+    let dz = goal[2] - feet[2];
+    let distance = dx.hypot(dz).max(0.1);
+    for fraction in [1., 0.75, 0.5, 0.25] {
+        let length = WOOD_TRIP_LEG.min(distance) * fraction;
+        let raw = [feet[0] + dx / distance * length, feet[2] + dz / distance * length];
+        let x = raw[0].floor() as i32;
+        let z = raw[1].floor() as i32;
+        for y in (feet[1].floor() as i32 - 3..=feet[1].floor() as i32 + 3).rev() {
+            if rejected.iter().any(|(p, until)| *p == [x, y, z] && *until > now) {
+                continue;
+            }
+            if let Some(pos) = nav::standing(&world, x as f32 + 0.5, z as f32 + 0.5, y as f32 + 0.35)
+                && (pos[1] - y as f32).abs() < 1.1
+            {
+                return Some([x as f32 + 0.5, pos[1], z as f32 + 0.5]);
+            }
+        }
+    }
+    None
 }
 
 /// Cheapest reachable standing cell adjacent to `target`, with its route cost.
@@ -505,7 +714,6 @@ pub(in crate::play) fn timeout_for(
     player: &PlayerState,
 ) -> Duration {
     let inv = inventory_snapshot(player);
-    let has_axe = inv.keys().any(|id| id.ends_with("_axe"));
     let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
     let distance_to = |pos: Option<[f32; 3]>| -> f32 {
         pos.map_or(12., |p| horizontal(feet, p))
@@ -519,10 +727,7 @@ pub(in crate::play) fn timeout_for(
     });
     let walk = |d: f32| (d / 4.0).ceil() as u64;
     let seconds = match choice {
-        "gather_wood" => {
-            let chop = if has_axe { 10 } else { 45 };
-            walk(distance_to(state.nearest.get("trees").copied())) + chop + 90
-        }
+        "gather_wood" => 300,
         "go_home" => walk(state.home_distance.unwrap_or(24.)) + 150,
         "follow_route" => walk(distance_to(goal)) + 150,
         "explore" => walk(18.) + 120,
@@ -772,6 +977,7 @@ fn has_safe_ground(
 
 pub(in crate::play) enum GatherStep {
     Ready,
+    Travelling,
     DiggingOut,
     Blocked,
 }
@@ -962,6 +1168,10 @@ impl Gear {
                     GatherStep::Ready => {
                         self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
                         Ok("gathering wood")
+                    }
+                    GatherStep::Travelling => {
+                        self.pursue(Objective::EquipWeapon, "Brain choice: travel for wood");
+                        Ok("travelling to a legal tree")
                     }
                     GatherStep::DiggingOut => {
                         self.pursue(Objective::Escape, "Brain choice: exit to surface for wood");
@@ -1330,6 +1540,7 @@ impl Gear {
                 }
             }
             if let Some((_, pos, log, exact)) = best {
+                self.wood_trip = None;
                 self.tree = Some(trunk);
                 self.tree_since = now;
                 self.tree_anchor = feet;
@@ -1347,11 +1558,82 @@ impl Gear {
             }
             self.mark_unreachable(trunk, now);
         }
-        let exit_goal = state
-            .tree_cells
+        let far = far_legal_trunks(
+            stream,
+            collisions,
+            feet,
+            state,
+            &self.rejected,
+            &self.unreachable_targets,
+            now,
+        );
+        let exit_goal = far
             .first()
             .map(|c| [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5])
             .or(state.nearest.get("trees").copied());
+        let destination = far
+            .first()
+            .map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5])
+            .or_else(|| natural_ground_goal(stream, collisions, feet, &self.rejected, now));
+        if let Some(goal) = destination {
+            let held = self.wood_trip.filter(|(target, leg, at)| {
+                horizontal(*target, goal) <= 2.
+                    && now.saturating_sub(*at) < WOOD_TRIP_TIMEOUT
+                    && horizontal(feet, *leg) > 6.
+                    && horizontal(*leg, *target) + 8. <= horizontal(feet, *target)
+            });
+            let leg = match held {
+                Some((_, leg, _)) => leg,
+                None => {
+                    match wood_trip_leg(stream, collisions, feet, goal, &self.rejected, now) {
+                        Some(leg) => leg,
+                        None => {
+                            self.rejected.push((
+                                goal.map(|v| v.floor() as i32),
+                                now + Duration::from_secs(90),
+                            ));
+                            self.wood_trip = None;
+                            return self.trip_failure(
+                                stream, collisions, player, feet, now, exit_goal,
+                                costs.len(), standing.len(), &capture,
+                            );
+                        }
+                    }
+                }
+            };
+            let trip_start = self
+                .wood_trip
+                .as_ref()
+                .filter(|(target, _, _)| horizontal(*target, goal) <= 2.)
+                .map(|(_, _, at)| *at)
+                .unwrap_or(now);
+            self.wood_trip = Some((goal, leg, trip_start));
+            self.tree = None;
+            self.mine = None;
+            self.goal = Some(leg);
+            self.note("Gathering: travelling toward a legal tree");
+            return GatherStep::Travelling;
+        }
+        self.wood_trip = None;
+        self.trip_failure(
+            stream, collisions, player, feet, now, exit_goal,
+            costs.len(), standing.len(), &capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trip_failure(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        exit_goal: Option<[f32; 3]>,
+        cost_count: usize,
+        standing_count: usize,
+        capture: &picker_capture::Capture,
+    ) -> GatherStep {
         let key = self
             .active_decision
             .as_ref()
@@ -1360,25 +1642,11 @@ impl Gear {
         if self.picker_capture_key.as_deref() != Some(key.as_str()) {
             self.picker_capture_key = Some(key.clone());
             picker_capture::emit(
-                &key,
-                stream,
-                collisions,
-                feet,
-                feet,
-                now,
-                costs.len(),
-                standing.len(),
-                &capture,
+                &key, stream, collisions, feet, feet, now,
+                cost_count, standing_count, capture,
             );
         }
-        if self.surface_exit(
-            stream,
-            collisions,
-            player,
-            feet,
-            now,
-            exit_goal,
-        ) {
+        if self.surface_exit(stream, collisions, player, feet, now, exit_goal) {
             GatherStep::DiggingOut
         } else {
             GatherStep::Blocked

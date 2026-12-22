@@ -158,6 +158,38 @@ def passage_with_drop(grid, frm, to, max_drop=MAX_DROP):
     return jump
 
 
+def natural_dig_step(grid, frm, nx, nz):
+    """Port of menu::natural_dig_step: a one-block step cut into natural ground."""
+    for feet_y in (frm[1], frm[1] + 1., frm[1] - 1.):
+        support_y = math.floor(feet_y - 0.05)
+        support = [nx, support_y, nz]
+        if not natural_solid(grid.at(support)) or constructed_near(grid, support, 2) or first_constructed(grid, support):
+            continue
+        cuts = 0.0
+        feasible = True
+        for cy in (support_y + 1, support_y + 2):
+            cell = [nx, cy, nz]
+            ident = grid.at(cell)
+            if ident is None or ident == "minecraft:air":
+                continue
+            diggable_here = natural_solid(ident) or ident.endswith("_leaves")
+            near_water = any(
+                grid.at([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]) in
+                ("minecraft:water", "minecraft:flowing_water")
+                for d in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)])
+            if (not diggable_here or near_water or constructed_near(grid, cell, 2)
+                    or first_constructed(grid, cell)):
+                feasible = False
+                break
+            cuts += 1.5 if ident.endswith("_leaves") else 8.0
+        if not feasible or cuts == 0.0:
+            continue
+        landing = [nx + 0.5, support_y + 1.0, nz + 0.5]
+        if abs(landing[1] - frm[1]) <= 1.01 and standing(grid, landing[0], landing[2], landing[1], PLANNED_DROP) is not None:
+            return (landing, cuts)
+    return None
+
+
 def route_costs(grid, feet):
     costs = {}
     start = standing(grid, feet[0], feet[2], feet[1] + 0.35)
@@ -180,13 +212,21 @@ def route_costs(grid, feet):
             nx, nz = base[0] + dx, base[2] + dz
             if abs(nx - start_cell[0]) > ROUTE_RADIUS or abs(nz - start_cell[2]) > ROUTE_RADIUS:
                 continue
-            to = standing(grid, nx + 0.5, nz + 0.5, frm[1] + 0.35)
-            if to is None:
+            walked = standing(grid, nx + 0.5, nz + 0.5, frm[1] + 0.35, PLANNED_DROP)
+            if walked is not None and passage_with_drop(grid, frm, walked, PLANNED_DROP) is None:
+                walked = None
+            dig_cost = 0.0
+            if walked is None and (dx == 0 or dz == 0):
+                dug = natural_dig_step(grid, frm, nx, nz)
+                if dug is not None:
+                    walked, dig_cost = dug
+            if walked is None:
                 continue
-            if passage_with_drop(grid, frm, to) is None:
+            to = walked
+            if dx != 0 and dz != 0 and diagonal_pit(grid, base, dx, dz, min(frm[1], to[1])):
                 continue
             dy = to[1] - frm[1]
-            next_cost = cost + step + abs(dy) * 0.8 + (-dy * 0.4 if dy < 0 else 0.0)
+            next_cost = cost + step + dig_cost + abs(dy) * 0.8 + (-dy * 0.4 if dy < 0 else 0.0)
             cell = tuple(math.floor(v) for v in to)
             if cell in costs and costs[cell] <= next_cost:
                 continue
@@ -569,6 +609,67 @@ def captured_selection(record, fix=False, require_route=False, costs_only=False)
             "reasons": dict(reasons), "guards": {}}
 
 
+def trip_selection(record):
+    """Port of the new gather_wood trip logic on one captured neighbourhood."""
+    r = captured_selection(record, require_route=True, costs_only=True)
+    if r["result"] == "ready_routable":
+        return r
+    grid = Grid(record["neighbourhood"])
+    feet = record["feet"]
+    far = []
+    for t in record["trunks"]:
+        if constructed_near(grid, list(t), 3) or first_constructed(grid, list(t)):
+            continue
+        d = horizontal(feet, [t[0] + 0.5, t[1], t[2] + 0.5])
+        if d > NAV_RADIUS:
+            far.append((d, [t[0] + 0.5, t[1], t[2] + 0.5]))
+    far.sort()
+    goal = far[0][1] if far else None
+    if goal is None:
+        base = [math.floor(v) for v in feet]
+        candidates = []
+        for distance in (8, 10, 12):
+            for dx, dz in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]:
+                x, z = base[0] + dx * distance, base[2] + dz * distance
+                for y in range(base[1] + 4, base[1] - 5, -1):
+                    support = grid.at([x, y - 1, z])
+                    cell = [x, y, z]
+                    if not natural_solid(support) or first_constructed(grid, cell):
+                        continue
+                    pos = standing(grid, x + 0.5, z + 0.5, y + 0.35, PLANNED_DROP)
+                    if pos is None or abs(pos[1] - y) > 1.1:
+                        continue
+                    constructed = sum(
+                        1 for cx in range(x - 3, x + 4) for cy in range(y - 2, y + 5)
+                        for cz in range(z - 3, z + 4)
+                        if is_constructed(grid.at([cx, cy, cz])))
+                    candidates.append((constructed, -horizontal(feet, pos), pos))
+        candidates.sort()
+        goal = candidates[0][2] if candidates else None
+    r["far_goal"] = goal
+    if goal is None:
+        return r
+    dx, dz = goal[0] - feet[0], goal[2] - feet[2]
+    distance = math.hypot(dx, dz) or 0.1
+    for fraction in (1.0, 0.75, 0.5, 0.25):
+        length = min(14.0, distance) * fraction
+        x = math.floor(feet[0] + dx / distance * length)
+        z = math.floor(feet[2] + dz / distance * length)
+        for y in range(math.floor(feet[1]) + 3, math.floor(feet[1]) - 4, -1):
+            pos = standing(grid, x + 0.5, z + 0.5, y + 0.35, PLANNED_DROP)
+            if pos is None or abs(pos[1] - y) > 1.1:
+                continue
+            reached, expanded, fail_standing, fail_passage = planner_route(grid, feet, pos)
+            r["leg"] = pos
+            r["expanded"] = expanded
+            r["fail_standing"] = fail_standing
+            r["fail_passage"] = fail_passage
+            if reached:
+                r["result"] = "trip_routable"
+                return r
+    return r
+
+
 def main():
     captures = []
     for line in open(sys.argv[1]):
@@ -585,6 +686,8 @@ def main():
     elif mode == "fix":
         results = [selection(c, reach=4.5, drop_limit=2.0, tree_anchored=True, stand_radius=4)
                    for c in captures]
+    elif mode == "trip":
+        results = [trip_selection(c) for c in captures]
     elif mode == "captured":
         results = [captured_selection(c) for c in captures]
     elif mode == "captured-fix":
@@ -593,7 +696,8 @@ def main():
         raise SystemExit(f"unknown mode {mode}")
     ready = sum(r["result"] == "ready" for r in results)
     routable = sum(r["result"] == "ready_routable" for r in results)
-    print(f"mode={mode} captures={len(captures)} ready={ready} ready_routable={routable} blocked={len(results) - ready - routable}")
+    trip = sum(r["result"] == "trip_routable" for r in results)
+    print(f"mode={mode} captures={len(captures)} ready={ready} ready_routable={routable} trip_routable={trip} blocked={len(results) - ready - routable - trip}")
     print("route_cost_sizes", collections.Counter(r["costs"] for r in results))
     print("standing_sizes", collections.Counter(r["standing"] for r in results))
     print("reasons", collections.Counter({k: sum(r["reasons"].get(k, 0) for r in results) for k in

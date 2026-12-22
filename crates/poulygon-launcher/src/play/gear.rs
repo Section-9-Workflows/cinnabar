@@ -390,6 +390,9 @@ pub struct Gear {
     hide_roof: Option<[i32; 3]>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
+    /// A gather_wood trip to a legal tree or natural ground beyond the
+    /// planner radius: final destination, current short leg and start time.
+    wood_trip: Option<([f32; 3], [f32; 3], Duration)>,
     /// Threat interruptions of the current tree trip; a guarded trunk is
     /// abandoned for another after repeated interruptions.
     tree_interruptions: u8,
