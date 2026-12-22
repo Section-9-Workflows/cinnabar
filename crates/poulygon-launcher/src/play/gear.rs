@@ -67,6 +67,7 @@ pub struct BrainExecution {
     pub at: Duration,
     pub answered_observation_seq: Option<u64>,
     pub decision_id: Option<String>,
+    pub tick: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1149,7 +1150,7 @@ impl Gear {
     /// Called from the branches that run a skill, so `continue` (no brain
     /// skill taken) is recorded only when a decision was active and fell
     /// through to local rules. One record per decision id/sequence.
-    fn record_brain_execution(&mut self, action: &str, now: Duration) {
+    fn record_brain_execution(&mut self, action: &str, now: Duration, tick: Option<u64>) {
         let (seq, id) = self
             .brain_choice
             .as_ref()
@@ -1167,6 +1168,7 @@ impl Gear {
             at: now,
             answered_observation_seq: seq,
             decision_id: id,
+            tick,
         });
     }
 
@@ -1181,6 +1183,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         alive: bool,
+        tick: Option<u64>,
     ) {
         self.brain_directive = None;
         let Some((id, until, seq, decision_id)) = self.brain_choice.clone() else {
@@ -1191,7 +1194,7 @@ impl Gear {
         }
         let goal = self.brain_directive_goal(&id, stream, feet);
         self.brain_directive = Some((id.clone(), goal, seq, decision_id));
-        self.record_brain_execution(&id, now);
+        self.record_brain_execution(&id, now, tick);
     }
 
     /// The travel goal for an allowed relocate, reconstructed from the same
@@ -1592,6 +1595,7 @@ impl Gear {
         route_blocked: bool,
         tree_route_block: Option<(u8, bool)>,
         prefer_refuge: bool,
+        tick: Option<u64>,
     ) {
         self.excavation_safe = excavation_safe;
         self.holding_now = false;
@@ -1614,7 +1618,7 @@ impl Gear {
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
-        self.take_brain_decision(stream, feet, now, alive);
+        self.take_brain_decision(stream, feet, now, alive, tick);
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)

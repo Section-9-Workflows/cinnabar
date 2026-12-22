@@ -475,6 +475,7 @@ pub fn run(
                         .tree_route_block(started.elapsed(), game.gear.selected_tree()),
                     game.environment
                         .prefer_refuge(game.stream.current_dimension()),
+                    Some(sequence),
                 );
                 game.gear.refresh_campaign(
                     &game.stream,
@@ -510,7 +511,8 @@ pub fn run(
                         }
                     }
                     let storage_snap = game.storage.snapshot();
-                    game.manders.observe(serde_json::json!({
+                    let mut observation = serde_json::json!({
+                        "frame": sequence,
                         "t": started.elapsed().as_secs_f64(),
                         "position": game.movement.feet().unwrap_or(game.position),
                         "alive": life_snap.observed_alive(),
@@ -583,13 +585,32 @@ pub fn run(
                             "ready_segments": storage_snap.ready_segments,
                             "quarantined_segments": storage_snap.quarantined_segments,
                         },
-                    }));
+                    });
+                    let timing = game.manders.timing_snapshot();
+                    let executed = game.gear.executed_brain.as_ref();
+                    observation["observation_state_tick"] =
+                        serde_json::json!(timing.state_tick);
+                    observation["observation_state_at"] = serde_json::json!(timing.state_at);
+                    observation["observation_sent_at"] = serde_json::json!(timing.sent_at);
+                    observation["decision_received_tick"] =
+                        serde_json::json!(timing.received_tick);
+                    observation["decision_received_at"] = serde_json::json!(timing.received_at);
+                    observation["action_applied_tick"] =
+                        serde_json::json!(executed.and_then(|e| e.tick));
+                    observation["action_applied_at"] =
+                        serde_json::json!(executed.and_then(|_| timing.applied_at));
+                    game.manders.observe(observation, Some(sequence));
+                    if let Some(exec) = game.gear.executed_brain.as_ref() {
+                        if let Some(id) = exec.decision_id.clone() {
+                            game.manders.record_applied(&id, exec.tick);
+                        }
+                    }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
                     // Drive-mode brain decisions apply from the next
                     // tick, only while alive and to a candidate the gear just offered.
                     if alive {
                         if let Some((candidate, mode, expires_ms, answered_seq, decision_id)) =
-                            game.manders.decision()
+                            game.manders.decision(Some(sequence))
                             && mode == "drive"
                         {
                             game.gear.brain_choice = Some((

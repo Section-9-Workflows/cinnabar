@@ -30,6 +30,32 @@ const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Enable state-change-triggered observations in addition to the 1 s timer.
+fn state_change_observations() -> bool {
+    std::env::var_os("POULYGON_STATE_OBSERVATIONS").is_some_and(|v| v == "1")
+}
+
+fn now_epoch_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DecisionTiming {
+    pub decision_id: String,
+    pub answered_observation_seq: Option<u64>,
+    pub state_at: f64,
+    pub state_tick: Option<u64>,
+    pub sent_at: f64,
+    pub sent_tick: Option<u64>,
+    pub received_at: f64,
+    pub received_tick: Option<u64>,
+    pub applied_at: Option<f64>,
+    pub applied_tick: Option<u64>,
+}
+
 /// Previous observation, kept so the link can label outcomes
 /// (deaths, gains, shelter transitions) without the game loop
 /// having to know the brain exists.
@@ -55,12 +81,16 @@ pub struct MandersLink {
     /// Observation sequence the most recently spooled observation carries.
     /// A brain decision answers the observation that was live when it arrived.
     last_obs_seq: AtomicU64,
+    /// Timing of the decision currently awaiting application, guarded by `timing`.
+    timing: Arc<Mutex<DecisionTiming>>,
     session: String,
     prev: Option<PrevObs>,
     last_sites_sha: Option<String>,
     last_sites_id: Option<String>,
     sites_seq: u64,
     obs_since_sites_snap: u32,
+    /// Last observation signature for flag-gated state-change sends.
+    last_state_sig: Option<u64>,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -105,18 +135,22 @@ impl MandersLink {
                 last_decision: Arc::new(Mutex::new(None)),
                 last_sent: None,
                 last_obs_seq: AtomicU64::new(0),
+                timing: Arc::new(Mutex::new(DecisionTiming::default())),
                 session,
                 prev: None,
                 last_sites_sha: None,
                 last_sites_id: None,
                 sites_seq: 0,
                 obs_since_sites_snap: 0,
+                last_state_sig: None,
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let decisions = Arc::new(Mutex::new(None));
+        let timing = Arc::new(Mutex::new(DecisionTiming::default()));
         let thread_decisions = Arc::clone(&decisions);
+        let thread_timing = Arc::clone(&timing);
         let thread_session = session.clone();
         let thread_storage = Arc::clone(&storage);
         let thread_shutdown = Arc::clone(&shutdown);
@@ -136,6 +170,7 @@ impl MandersLink {
                     thread_session,
                     receiver,
                     thread_decisions,
+                    thread_timing,
                     thread_storage,
                     thread_shutdown,
                 );
@@ -149,12 +184,14 @@ impl MandersLink {
             last_decision: decisions,
             last_sent: None,
             last_obs_seq: AtomicU64::new(0),
+            timing,
             session,
             prev: None,
             last_sites_sha: None,
             last_sites_id: None,
             sites_seq: 0,
             obs_since_sites_snap: 0,
+            last_state_sig: None,
         }
     }
 
@@ -209,12 +246,13 @@ impl MandersLink {
         }
     }
 
-    fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
+    fn outcome(&self, t: f64, label: &str, detail: serde_json::Value, tick: Option<u64>) -> bool {
         self.record_and_send(serde_json::json!({
             "v": PROTOCOL_VERSION,
             "kind": "outcome",
             "session": self.session,
             "t": t,
+            "tick": tick,
             "detail": {"label": label, "data": detail},
         }))
     }
@@ -222,18 +260,53 @@ impl MandersLink {
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.
-    pub fn observe(&mut self, mut observation: serde_json::Value) {
+    pub fn observe(&mut self, mut observation: serde_json::Value, tick: Option<u64>) {
         if self.out.is_none() {
             return;
         }
-        if self
-            .last_sent
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+        let now = Instant::now();
+        let elapsed = self.last_sent.map_or(Duration::MAX, |at| now.duration_since(at));
+        let state_sig = state_change_observations().then(|| {
+            let mut h = u64::from(0xcbf29ce484222325_u64);
+            for key in [
+                "position",
+                "health",
+                "hunger",
+                "alive",
+                "life_state",
+                "objective",
+                "navigation",
+                "inventory",
+                "candidates",
+                "campaign",
+            ] {
+                let bytes = serde_json::to_vec(&observation.get(key)).unwrap_or_default();
+                for b in bytes {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3_u64);
+                }
+            }
+            h
+        });
+        let state_changed = state_sig.is_some_and(|sig| self.last_state_sig != Some(sig));
+        if elapsed < Duration::from_secs(1) && !state_changed {
             return;
         }
-        self.last_sent = Some(Instant::now());
+        self.last_sent = Some(now);
+        if let Some(sig) = state_sig {
+            self.last_state_sig = Some(sig);
+        }
+        if let Ok(mut timing) = self.timing.lock()
+            && timing.applied_at.is_none()
+        {
+            timing.state_at = now_epoch_secs();
+            timing.state_tick = tick;
+            timing.sent_at = now_epoch_secs();
+            timing.sent_tick = tick;
+        }
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
+        observation["state_change_triggered"] =
+            serde_json::json!(state_changed && elapsed < Duration::from_secs(1));
 
         // Lossless sites change-event + periodic checkpoint compaction.
         // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
@@ -326,10 +399,10 @@ impl MandersLink {
                 .unwrap_or(false),
         };
         if let Some(prev) = &self.prev {
-            if died_now && !self.outcome(t, "death", serde_json::json!({})) {
+            if died_now && !self.outcome(t, "death", serde_json::json!({}), tick) {
                 return;
             }
-            if respawned_now && !self.outcome(t, "respawned", serde_json::json!({})) {
+            if respawned_now && !self.outcome(t, "respawned", serde_json::json!({}), tick) {
                 return;
             }
             if prev.alive == Some(true) && raw_alive == Some(true) {
@@ -346,16 +419,16 @@ impl MandersLink {
                         .iter()
                         .map(|(id, n)| (id.to_string(), serde_json::json!(n)))
                         .collect();
-                    if !self.outcome(t, "items_gained", serde_json::Value::Object(items)) {
+                    if !self.outcome(t, "items_gained", serde_json::Value::Object(items), tick) {
                         return;
                     }
                     if gained.iter().any(|(id, _)| id.ends_with("_sword"))
-                        && !self.outcome(t, "weapon_gained", serde_json::json!({}))
+                        && !self.outcome(t, "weapon_gained", serde_json::json!({}), tick)
                     {
                         return;
                     }
                     if gained.iter().any(|(id, _)| id.ends_with("_pickaxe"))
-                        && !self.outcome(t, "tool_gained", serde_json::json!({}))
+                        && !self.outcome(t, "tool_gained", serde_json::json!({}), tick)
                     {
                         return;
                     }
@@ -363,13 +436,13 @@ impl MandersLink {
             }
             if !prev.shelter_closed
                 && current.shelter_closed
-                && !self.outcome(t, "shelter_closed", serde_json::json!({}))
+                && !self.outcome(t, "shelter_closed", serde_json::json!({}), tick)
             {
                 return;
             }
             if prev.shelter_closed
                 && !current.shelter_closed
-                && !self.outcome(t, "shelter_left", serde_json::json!({}))
+                && !self.outcome(t, "shelter_left", serde_json::json!({}), tick)
             {
                 return;
             }
@@ -379,6 +452,7 @@ impl MandersLink {
                     t,
                     "campaign_changed",
                     serde_json::json!({"summary": current.campaign_summary}),
+                    tick,
                 )
             {
                 return;
@@ -388,6 +462,7 @@ impl MandersLink {
                     t,
                     "monument_placed",
                     serde_json::json!({"placed": current.monument_placed}),
+                    tick,
                 )
             {
                 return;
@@ -397,6 +472,9 @@ impl MandersLink {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("observation");
         message["session"] = serde_json::json!(self.session);
+        if let Some(tick) = tick {
+            message["tick"] = serde_json::json!(tick);
+        }
         // Update `prev` ONLY after durable spool capture succeeds so transitions
         // are never lost if a write fails. Carry forward the last known life
         // flags across transient unknown (`None`) readings so `true -> None -> false`
@@ -412,15 +490,37 @@ impl MandersLink {
         }
     }
 
+    /// Snapshot of the current state-to-action timing for observation records.
+    pub fn timing_snapshot(&self) -> DecisionTiming {
+        self.timing
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
     /// Latest brain decision as (candidate, mode, expires_in_ms,
     /// answered_observation_seq, decision_id), parsed fresh each call. The
     /// caller applies drive-mode decisions only to candidates it offered.
     /// `answered_observation_seq` is the observation that was live when the
     /// decision arrived; `decision_id` is the raw id from the brain frame.
-    pub fn decision(&self) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
+    pub fn decision(
+        &self,
+        tick: Option<u64>,
+    ) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
         let text = self.last_decision.lock().ok()?.clone()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let seq = self.last_obs_seq.load(Ordering::Acquire);
+        let decision_id = value
+            .get("decision_id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string);
+        if let Ok(mut timing) = self.timing.lock()
+            && decision_id.as_deref() == Some(timing.decision_id.as_str())
+            && timing.received_tick.is_none()
+        {
+            timing.received_at = now_epoch_secs();
+            timing.received_tick = tick;
+        }
         Some((
             value.get("candidate")?.as_str()?.to_string(),
             value
@@ -433,11 +533,45 @@ impl MandersLink {
                 .and_then(|e| e.as_u64())
                 .unwrap_or(1500),
             (seq != 0).then_some(seq),
-            value
-                .get("decision_id")
-                .and_then(|id| id.as_str())
-                .map(str::to_string),
+            decision_id,
         ))
+    }
+
+    /// Mark the decision that was actually applied at gear execution time and
+    /// spool the complete state-to-action timing record in the client archive.
+    pub fn record_applied(&self, decision_id: &str, tick: Option<u64>) {
+        let Ok(mut timing) = self.timing.lock() else {
+            return;
+        };
+        if timing.decision_id != decision_id || timing.applied_at.is_some() {
+            return;
+        }
+        let applied_at = now_epoch_secs();
+        if timing.state_at == 0. || timing.received_at == 0. {
+            return;
+        }
+        timing.applied_at = Some(applied_at);
+        timing.applied_tick = tick;
+        let record = serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "kind": "decision_timing",
+            "session": self.session,
+            "decision_id": timing.decision_id,
+            "answered_observation_seq": timing.answered_observation_seq,
+            "state_at": timing.state_at,
+            "state_tick": timing.state_tick,
+            "sent_at": timing.sent_at,
+            "sent_tick": timing.sent_tick,
+            "decision_received_at": timing.received_at,
+            "decision_received_tick": timing.received_tick,
+            "action_applied_at": applied_at,
+            "action_applied_tick": timing.applied_tick,
+            "latency_ms": (applied_at - timing.state_at) * 1000.,
+            "send_delay_ms": (timing.sent_at - timing.state_at) * 1000.,
+            "roundtrip_ms": (timing.received_at - timing.sent_at) * 1000.,
+            "apply_delay_ms": (applied_at - timing.received_at) * 1000.,
+        });
+        let _ = self.storage.append_json("decision_timings", record);
     }
 
     /// Clears any retained brain decision so a pre-death or pre-hold choice
@@ -445,6 +579,9 @@ impl MandersLink {
     pub fn clear_decision(&self) {
         if let Ok(mut guard) = self.last_decision.lock() {
             *guard = None;
+        }
+        if let Ok(mut timing) = self.timing.lock() {
+            *timing = DecisionTiming::default();
         }
     }
 }
@@ -546,6 +683,7 @@ fn run_link(
     session: String,
     receiver: Receiver<String>,
     decisions: Arc<Mutex<Option<String>>>,
+    timing: Arc<Mutex<DecisionTiming>>,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -558,6 +696,7 @@ fn run_link(
                 &session,
                 &receiver,
                 &decisions,
+                &timing,
                 &storage,
                 &shutdown,
                 &mut last_log,
@@ -666,6 +805,7 @@ fn session_loop(
     session: &str,
     receiver: &Receiver<String>,
     decisions: &Arc<Mutex<Option<String>>>,
+    timing: &Arc<Mutex<DecisionTiming>>,
     storage: &Arc<StorageManager>,
     shutdown: &Arc<AtomicBool>,
     last_log: &mut Option<(String, u64)>,
@@ -770,6 +910,25 @@ fn session_loop(
                             let _ = storage.append_json("decisions", value.clone());
                             if let Ok(mut slot) = decisions.lock() {
                                 *slot = Some(text.to_string());
+                            }
+                            let id = value
+                                .get("decision_id")
+                                .and_then(|id| id.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if let Ok(mut timing) = timing.lock() {
+                                if timing.decision_id != id {
+                                    *timing = DecisionTiming {
+                                        decision_id: id,
+                                        answered_observation_seq: value
+                                            .get("obs_seq")
+                                            .and_then(|v| v.as_u64()),
+                                        received_at: now_epoch_secs(),
+                                        ..DecisionTiming::default()
+                                    };
+                                } else if timing.received_at == 0. {
+                                    timing.received_at = now_epoch_secs();
+                                }
                             }
                         }
                         Some("segment_ack") => {
