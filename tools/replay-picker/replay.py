@@ -13,6 +13,10 @@ import json
 import math
 import sys
 
+PLANNED_DROP = 3.0
+NAV_RADIUS = 16
+NAV_MAX_NODES = 2048
+ARRIVAL_DISTANCE = 0.15
 ROUTE_RADIUS = 24
 ROUTE_EXPANSIONS = 1200
 MAX_DROP = 2.0
@@ -133,16 +137,25 @@ def standing(grid, x, z, from_y, max_drop=MAX_DROP):
 
 
 def passage_with_drop(grid, frm, to, max_drop=MAX_DROP):
+    """Port of navigation::checked_passage_inner; returns the `jump` flag."""
     landing = standing(grid, to[0], to[2], frm[1], max_drop)
     if landing is None or abs(landing[1] - to[1]) > 0.12:
         return None
+    rise = to[1] - frm[1]
+    jump = rise > 0.55
     bottom = max(frm[1], to[1])
     sweep = ([min(frm[0], to[0]) - 0.3, bottom + 0.02, min(frm[2], to[2]) - 0.3],
              [max(frm[0], to[0]) + 0.3, bottom + 1.8, max(frm[2], to[2]) + 0.3])
     boxes = grid.boxes(sweep)
     if boxes is None or any(obstructs(sweep, s[:2]) for s in boxes):
         return None
-    return True
+    if jump:
+        head = ([frm[0] - 0.3, frm[1] + 1.8, frm[2] - 0.3],
+                [frm[0] + 0.3, frm[1] + 2.95, frm[2] + 0.3])
+        boxes = grid.boxes(head)
+        if boxes is None or any(obstructs(head, s[:2]) for s in boxes):
+            return None
+    return jump
 
 
 def route_costs(grid, feet):
@@ -180,6 +193,139 @@ def route_costs(grid, feet):
             costs[cell] = next_cost
             frontier.append((next_cost, to))
     return costs
+
+
+def natural_solid(ident):
+    if ident is None:
+        return False
+    if ident.startswith("minecraft:") and ident.endswith("_ore"):
+        return True
+    return ident in {
+        "minecraft:dirt", "minecraft:grass_block", "minecraft:grass", "minecraft:coarse_dirt",
+        "minecraft:podzol", "minecraft:rooted_dirt", "minecraft:stone", "minecraft:granite",
+        "minecraft:diorite", "minecraft:andesite", "minecraft:deepslate", "minecraft:tuff",
+        "minecraft:calcite", "minecraft:sandstone", "minecraft:red_sandstone",
+    }
+
+
+def diggable(ident):
+    return natural_solid(ident) or (ident is not None and ident.startswith("minecraft:") and ident.endswith("_leaves"))
+
+
+def solid_ground(ident):
+    return ident is not None and ident not in (
+        "minecraft:air", "minecraft:water", "minecraft:flowing_water",
+        "minecraft:lava", "minecraft:flowing_lava") and not is_constructed(ident)
+
+
+def dig_candidate(grid, point, dx, dz, drop_limit):
+    """Port of navigation::dig_candidate: mine natural blocks/leaves to open a cardinal step."""
+    x = math.floor(point[0]) + dx
+    z = math.floor(point[2]) + dz
+    breaks = []
+    for dy in (0, 1, 2):
+        cell = [x, math.floor(point[1]) + dy, z]
+        ident = grid.at(cell)
+        if ident is None:
+            return None
+        if not diggable(ident):
+            continue
+        if constructed_near(grid, cell, 2) or first_constructed(grid, cell):
+            return None
+        breaks.append(cell)
+    if not breaks:
+        return None
+    next_pos = standing(grid, x + 0.5, z + 0.5, point[1], drop_limit)
+    if next_pos is None:
+        return None
+    return (next_pos, breaks)
+
+
+def diagonal_pit(grid, frm, dx, dz, lower_y):
+    """Port of navigation::diagonal_pit."""
+    for x, z in [(frm[0] + dx, frm[2]), (frm[0], frm[2] + dz)]:
+        if standing_with_drop(grid, x + 0.5, z + 0.5, lower_y, MAX_DROP) is not None:
+            continue
+        known_air = False
+        for down in range(0, int(MAX_DROP) + 2):
+            ident = grid.at([x, math.floor(lower_y) - down, z])
+            if ident is None or ident in ("minecraft:water", "minecraft:flowing_water"):
+                known_air = False
+                break
+            if ident == "minecraft:air":
+                known_air = True
+            else:
+                known_air = False
+                break
+        if known_air:
+            return True
+    return False
+
+
+def standing_with_drop(grid, x, z, from_y, max_drop):
+    return standing(grid, x, z, from_y, max_drop)
+
+
+def planner_route(grid, feet, goal):
+    """Port of the observer route search: A* over the planner's own standing and passage rules."""
+    import heapq
+    start = standing(grid, feet[0], feet[2], feet[1] + 0.35)
+    if start is None:
+        return (False, 0, 0, 0)
+
+    def key(p):
+        return (math.floor(p[0]), round(p[1] * 16), math.floor(p[2]))
+
+    dirs = [(0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+    nodes = [(start, 0)]
+    seen = {key(start): 0}
+    heap = [(horizontal(start, goal) * 10, 0)]
+    expanded = 0
+    fail_standing = 0
+    fail_passage = 0
+    reached = False
+    while heap and expanded < NAV_MAX_NODES:
+        _, index = heapq.heappop(heap)
+        if seen.get(key(nodes[index][0])) != index:
+            continue
+        point, cost = nodes[index]
+        expanded += 1
+        if horizontal(point, goal) < ARRIVAL_DISTANCE and abs(point[1] - goal[1]) < 0.15:
+            reached = True
+            break
+        base = [math.floor(v) for v in point]
+        for dx, dz in dirs:
+            x, z = base[0] + dx, base[2] + dz
+            if abs(x - math.floor(start[0])) > NAV_RADIUS or abs(z - math.floor(start[2])) > NAV_RADIUS:
+                continue
+            diagonal = dx != 0 and dz != 0
+            nxt = standing_with_drop(grid, x + 0.5, z + 0.5, point[1], PLANNED_DROP)
+            breaks = []
+            if nxt is None:
+                if diagonal:
+                    fail_standing += 1
+                    continue
+                dug = dig_candidate(grid, point, dx, dz, PLANNED_DROP)
+                if dug is None:
+                    fail_standing += 1
+                    continue
+                nxt, breaks = dug
+            jump = passage_with_drop(grid, point, nxt, PLANNED_DROP)
+            if jump is None:
+                fail_passage += 1
+                continue
+            if diagonal and diagonal_pit(grid, base, dx, dz, min(point[1], nxt[1])):
+                fail_passage += 1
+                continue
+            k = key(nxt)
+            step_cost = (14 if diagonal else 10) + (8 if jump else 0) + len(breaks) * 30
+            if k in seen and nodes[seen[k]][1] <= cost + step_cost:
+                continue
+            priority = cost + step_cost + horizontal(nxt, goal) * 10
+            seen[k] = len(nodes)
+            nodes.append((nxt, cost + step_cost))
+            heapq.heappush(heap, (priority, len(nodes) - 1))
+    return (reached, expanded, fail_standing, fail_passage)
 
 
 def constructed_near(grid, p, radius):
@@ -262,7 +408,8 @@ def tree_cells(grid, feet, radius):
     return out
 
 
-def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anchored=False, stand_radius=4):
+def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anchored=False,
+              stand_radius=4, require_route=False, costs_only=False):
     grid = Grid(record["neighbourhood"])
     feet = record["feet"]
     costs = route_costs(grid, feet)
@@ -296,7 +443,7 @@ def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anch
                 total = cost + horizontal(pos, [log[0] + 0.5, log[1], log[2] + 0.5]) * 0.1
                 if best is None or total < best[0]:
                     best = (total, pos, log, exact)
-        if best is None and stand_near_tree:
+        if best is None and stand_near_tree and not costs_only:
             offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)] if not tree_anchored else [
                 (dx, dz) for dx in range(-stand_radius, stand_radius + 1)
                 for dz in range(-stand_radius, stand_radius + 1) if dx or dz]
@@ -320,7 +467,32 @@ def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anch
                     total = horizontal(feet, pos)
                     if best is None or total < best[0]:
                         best = (total, pos, log, exact)
+        if best is None and costs_only:
+            for cell, cost in costs.items():
+                if abs(cell[0] - trunk[0]) > stand_radius or abs(cell[2] - trunk[2]) > stand_radius or abs(cell[1] - trunk[1]) > 4:
+                    continue
+                pos = [cell[0] + 0.5, cell[1], cell[2] + 0.5]
+                if horizontal(feet, pos) > 28.0:
+                    continue
+                for log in logs:
+                    exact, reason, hit = los(grid, pos, log, reach)
+                    reasons[reason] += 1
+                    if reason not in ("exact", "leaf"):
+                        continue
+                    total = cost
+                    if best is None or total < best[0]:
+                        best = (total, pos, log, exact)
         if best is not None:
+            if require_route:
+                reached, expanded, fail_standing, fail_passage = planner_route(grid, feet, best[1])
+                if reached:
+                    return {"result": "ready_routable", "stand": best[1], "log": best[2],
+                            "trunk": trunk, "costs": len(costs), "standing": len(standing_cells),
+                            "reasons": dict(reasons), "guards": dict(guards),
+                            "expanded": expanded, "fail_standing": fail_standing,
+                            "fail_passage": fail_passage}
+                reasons["no_route"] += 1
+                continue
             return {"result": "ready", "stand": best[1], "log": best[2], "trunk": trunk,
                     "costs": len(costs), "standing": len(standing_cells), "reasons": dict(reasons),
                     "guards": dict(guards)}
@@ -328,7 +500,7 @@ def selection(record, reach=6.0, drop_limit=2.0, stand_near_tree=True, tree_anch
             "reasons": dict(reasons), "guards": dict(guards)}
 
 
-def captured_selection(record, fix=False):
+def captured_selection(record, fix=False, require_route=False, costs_only=False):
     grid = Grid(record["neighbourhood"])
     feet = record["feet"]
     standing_cells = [(feet, 0.0)]
@@ -355,7 +527,12 @@ def captured_selection(record, fix=False):
             continue
         best = None
         candidates = list(standing_cells)
-        if fix:
+        if costs_only:
+            for cell, cost in route_costs(grid, feet).items():
+                if abs(cell[0] - trunk[0]) > 4 or abs(cell[2] - trunk[2]) > 4 or abs(cell[1] - trunk[1]) > 4:
+                    continue
+                candidates.append(([cell[0] + 0.5, cell[1], cell[2] + 0.5], cost))
+        if fix and not costs_only:
             for dx in range(-4, 5):
                 for dz in range(-4, 5):
                     if not dx and not dz:
@@ -375,6 +552,16 @@ def captured_selection(record, fix=False):
                 if best is None or total < best[0]:
                     best = (total, pos, log, exact)
         if best is not None:
+            if require_route:
+                reached, expanded, fail_standing, fail_passage = planner_route(grid, feet, best[1])
+                if reached:
+                    return {"result": "ready_routable", "stand": best[1], "log": best[2],
+                            "trunk": trunk, "costs": record["route_costs"],
+                            "standing": len(standing_cells), "reasons": dict(reasons), "guards": {},
+                            "expanded": expanded, "fail_standing": fail_standing,
+                            "fail_passage": fail_passage}
+                reasons["no_route"] += 1
+                continue
             return {"result": "ready", "stand": best[1], "log": best[2], "trunk": trunk,
                     "costs": record["route_costs"], "standing": len(standing_cells),
                     "reasons": dict(reasons), "guards": {}}
@@ -389,13 +576,24 @@ def main():
         payload = outer["line"].split("picker_capture: ", 1)[1]
         captures.append(json.loads(payload))
     mode = sys.argv[2] if len(sys.argv) > 2 else "check"
-    opts = {}
-    if mode == "fix":
-        opts = {"reach": 4.5, "drop_limit": 2.0, "tree_anchored": True, "stand_radius": 4}
-    results = ([captured_selection(c, mode == "captured-fix") for c in captures]
-               if mode.startswith("captured") else [selection(c, **opts) for c in captures])
+    if mode == "before":
+        results = [captured_selection(c, fix=True, require_route=True) for c in captures]
+    elif mode == "after":
+        results = [captured_selection(c, require_route=True, costs_only=True) for c in captures]
+    elif mode == "check":
+        results = [selection(c) for c in captures]
+    elif mode == "fix":
+        results = [selection(c, reach=4.5, drop_limit=2.0, tree_anchored=True, stand_radius=4)
+                   for c in captures]
+    elif mode == "captured":
+        results = [captured_selection(c) for c in captures]
+    elif mode == "captured-fix":
+        results = [captured_selection(c, fix=True) for c in captures]
+    else:
+        raise SystemExit(f"unknown mode {mode}")
     ready = sum(r["result"] == "ready" for r in results)
-    print(f"mode={mode} captures={len(captures)} ready={ready} blocked={len(results) - ready}")
+    routable = sum(r["result"] == "ready_routable" for r in results)
+    print(f"mode={mode} captures={len(captures)} ready={ready} ready_routable={routable} blocked={len(results) - ready - routable}")
     print("route_cost_sizes", collections.Counter(r["costs"] for r in results))
     print("standing_sizes", collections.Counter(r["standing"] for r in results))
     print("reasons", collections.Counter({k: sum(r["reasons"].get(k, 0) for r in results) for k in

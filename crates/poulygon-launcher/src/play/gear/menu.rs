@@ -156,11 +156,37 @@ fn route_costs(
             {
                 continue;
             }
-            let Some(to) = nav::standing(&world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35)
-            else {
+            let Some(to) = nav::standing_with_drop(
+                &world,
+                nx as f32 + 0.5,
+                nz as f32 + 0.5,
+                from[1] + 0.35,
+                super::super::observer::navigation::PLANNED_DROP,
+            ) else {
                 continue;
             };
-            if nav::passage_with_drop(&world, from, to, 2.) != Some(true) {
+            if nav::passage_with_drop(
+                &world,
+                from,
+                to,
+                super::super::observer::navigation::PLANNED_DROP,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            if dx != 0
+                && dz != 0
+                && nav::diagonal_pit(
+                    &world,
+                    stream,
+                    collisions,
+                    from.map(|v| v.floor() as i32),
+                    dx,
+                    dz,
+                    from[1].min(to[1]),
+                )
+            {
                 continue;
             }
             let dy = to[1] - from[1];
@@ -1152,7 +1178,6 @@ impl Gear {
             stream.current_dimension(),
         );
         let costs = route_costs(stream, collisions, feet);
-        use super::super::observer::navigation as nav;
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
         for (cell, &cost) in &costs {
             if (cell[1] as f32 - feet[1]).abs() <= 4. {
@@ -1271,36 +1296,34 @@ impl Gear {
                 }
             }
             if best.is_none() {
-                for dx in -GATHER_STAND_RADIUS..=GATHER_STAND_RADIUS {
-                    for dz in -GATHER_STAND_RADIUS..=GATHER_STAND_RADIUS {
-                        if dx == 0 && dz == 0 {
-                            continue;
-                        }
-                        let x = trunk[0] as f32 + 0.5 + dx as f32;
-                        let z = trunk[2] as f32 + 0.5 + dz as f32;
-                        let Some(pos) = nav::standing(&world, x, z, trunk[1] as f32 + 2.) else {
-                            continue;
-                        };
-                        if (pos[1] - trunk[1] as f32).abs() > 4.
-                            || horizontal(feet, pos) > 28.
-                        {
-                            continue;
-                        }
-                        standing.push((pos, horizontal(feet, pos)));
-                        for &log in &logs {
-                            if let Some((exact, reason, hit)) = los(pos, log) {
-                                if reason != picker_capture::LosReason::Exact
-                                    && reason != picker_capture::LosReason::Leaf
-                                {
-                                    capture.reject(picker_capture::StandRejection {
-                                        trunk, stand: pos, log, reason, hit,
-                                    });
-                                    continue;
-                                }
-                                let total = horizontal(feet, pos);
-                                if best.as_ref().is_none_or(|(b, _, _, _)| total < *b) {
-                                    best = Some((total, pos, log, exact));
-                                }
+                for (&cell, &cost) in &costs {
+                    if (cell[0] - trunk[0]).abs() > GATHER_STAND_RADIUS
+                        || (cell[2] - trunk[2]).abs() > GATHER_STAND_RADIUS
+                        || (cell[1] - trunk[1]).abs() > 4
+                    {
+                        continue;
+                    }
+                    let pos = [
+                        cell[0] as f32 + 0.5,
+                        cell[1] as f32,
+                        cell[2] as f32 + 0.5,
+                    ];
+                    if horizontal(feet, pos) > 28. {
+                        continue;
+                    }
+                    for &log in &logs {
+                        if let Some((exact, reason, hit)) = los(pos, log) {
+                            if reason != picker_capture::LosReason::Exact
+                                && reason != picker_capture::LosReason::Leaf
+                            {
+                                capture.reject(picker_capture::StandRejection {
+                                    trunk, stand: pos, log, reason, hit,
+                                });
+                                continue;
+                            }
+                            let total = cost;
+                            if best.as_ref().is_none_or(|(b, _, _, _)| total < *b) {
+                                best = Some((total, pos, log, exact));
                             }
                         }
                     }
@@ -1322,6 +1345,7 @@ impl Gear {
                 };
                 return GatherStep::Ready;
             }
+            self.mark_unreachable(trunk, now);
         }
         let exit_goal = state
             .tree_cells
@@ -1420,7 +1444,7 @@ impl Gear {
         if self.unreachable_targets.len() >= 32 {
             self.unreachable_targets.remove(0);
         }
-        self.unreachable_targets.push((cell, now + Duration::from_secs(90)));
+        self.unreachable_targets.push((cell, now + Duration::from_secs(20)));
     }
 
     fn reachable_target(

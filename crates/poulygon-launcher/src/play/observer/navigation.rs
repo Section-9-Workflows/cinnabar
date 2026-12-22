@@ -10,7 +10,7 @@ type Cell = [i32; 3];
 pub(super) const RADIUS: i32 = 16;
 pub(super) const MAX_DROP: f32 = 2.;
 /// Largest planned fall: three blocks costs no health in vanilla.
-pub(super) const PLANNED_DROP: f32 = 3.;
+pub(crate) const PLANNED_DROP: f32 = 3.;
 const MAX_NODES: usize = 2048;
 const WIDE_RADIUS: i32 = 48;
 const WIDE_NODES: usize = 16384;
