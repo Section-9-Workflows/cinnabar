@@ -412,6 +412,14 @@ pub fn run(
                 game.gear.undead_burn = game
                     .environment
                     .undead_burn(game.stream.current_dimension());
+                // DamageRecord lives in movement's private retaliation module;
+                // mirror its attribution here so a salvage return can skip a
+                // death caused by a player who may still be waiting at the spot.
+                game.gear.last_damage = game
+                    .movement
+                    .retaliation
+                    .last_damage()
+                    .map(|damage| (damage.source.clone(), damage.at));
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
                 game.gear.finished_search = game.observer.navigation.finished().copied();

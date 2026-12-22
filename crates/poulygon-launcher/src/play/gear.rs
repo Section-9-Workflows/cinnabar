@@ -80,6 +80,9 @@ pub struct Gear {
     pub enabled: bool,
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
+    /// Latest attributed damage mirrored from movement's retaliation record,
+    /// so a salvage return can skip when a player (not a mob) killed us.
+    pub(in crate::play) last_damage: Option<(Option<String>, Duration)>,
     pub eating: bool,
     /// Spider-eye last resort: the pending request, the poison window after
     /// it was really consumed, and the one-off measurement schedule.
@@ -1690,6 +1693,11 @@ impl Gear {
             return;
         }
         self.dark = prefer_refuge;
+        // Give up a committed return walk before any safety branch can take the
+        // tick, so the reason is still reported when cover owns this frame.
+        if let Some(reason) = self.return_give_up(stream, feet) {
+            self.abandon_return(reason, feet);
+        }
         if (self.dusk_near || self.dark)
             && self.hide.is_none()
             && !self.in_closed_refuge
@@ -2125,6 +2133,13 @@ impl Gear {
                     self.record_brain_execution(id, now);
                 }
             }
+        }
+        // One return walk per death: committed in validated legs toward the
+        // death spot, yielding to the immediate-danger branches above. While
+        // it owns the tick the death-nest steering cannot redirect it; its own
+        // give-up rules are the whole interaction with nest safety.
+        if self.salvage_return(stream, collisions, feet, now) {
+            return;
         }
         let brain_relocate = brain.as_deref() == Some("relocate");
         // Death-nest breakout: repeated deaths in one small area mean
