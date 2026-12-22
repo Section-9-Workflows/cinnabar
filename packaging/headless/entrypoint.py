@@ -132,7 +132,8 @@ def seed_auth():
     if not source.exists():
         log("no credential on PVC and none in Secret; cannot sign in yet")
         return False
-    for name in ("auth.json", "device.json", "auth.json.join-auth-v1"):
+    for name in ("auth.json", "device.json", "auth.json.join-auth-v1",
+                 "clientId.txt", "selected-realm.json"):
         src = AUTH_MOUNT / name
         if src.exists():
             dst = STATE_DIR / name
