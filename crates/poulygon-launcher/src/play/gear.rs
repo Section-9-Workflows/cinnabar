@@ -453,6 +453,14 @@ pub struct Gear {
     /// branches below still run the skills and the safety vetoes. The seq
     /// and id identify the observation the decision answered.
     pub brain_choice: Option<(String, Duration, Option<u64>, Option<String>)>,
+    /// An allowed decision handed to the deep executor this tick: choice id,
+    /// optional travel goal, answered seq and decision id. Refreshed by the
+    /// decision-intake step, so an early tick owner never executes a stale
+    /// directive on a later tick.
+    pub(super) brain_directive: Option<(String, Option<[f32; 3]>, Option<u64>, Option<String>)>,
+    /// Last (decision id, seq) whose veto was journalled, so a decision that
+    /// stays live across frames cannot flood the journal with overrides.
+    pub(super) brain_override_at: Option<(Option<String>, Option<u64>)>,
     /// Last action actually carried out for a brain decision, with the
     /// execution time and the decision it answered. Kept on the gear so the
     /// observation stream can report it without changing existing fields.
@@ -1165,6 +1173,205 @@ impl Gear {
         });
     }
 
+    /// Intake a fresh drive decision once per tick, before any tick owner can
+    /// return. The chosen action is recorded immediately so observations stay
+    /// fresh even when the skill itself is never reached; an allowed choice is
+    /// handed to the executor below, a vetoed one is recorded as `continue`
+    /// and cleared so it cannot execute later this tick. No answer, a late
+    /// answer and a dead player all leave the game's own plan in charge.
+    fn take_brain_decision(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+        escaping: bool,
+        fighting: bool,
+    ) {
+        self.brain_directive = None;
+        let Some((id, until, seq, decision_id)) = self.brain_choice.clone() else {
+            return;
+        };
+        if !alive || now > until {
+            return;
+        }
+        let veto = self.brain_veto_reason(
+            stream, collisions, player, feet, now, &id, escaping, fighting,
+        );
+        if let Some(reason) = veto {
+            let key = (decision_id.clone(), seq);
+            if self.brain_override_at.as_ref() != Some(&key) {
+                self.brain_override_at = Some(key);
+                self.events.push(serde_json::json!({
+                    "kind": "brain_override",
+                    "chosen": id,
+                    "applied": "continue",
+                    "reason": reason,
+                    "objective": self.objective.id(),
+                    "seq": seq,
+                    "decision_id": decision_id,
+                    "at": now.as_secs_f64(),
+                }));
+            }
+            self.record_brain_execution("continue", now);
+            self.brain_choice = None;
+            return;
+        }
+        let goal = self.brain_directive_goal(&id, stream, feet);
+        self.brain_directive = Some((id.clone(), goal, seq, decision_id));
+        self.record_brain_execution(&id, now);
+    }
+
+    /// The travel goal for an allowed relocate, reconstructed from the same
+    /// state that offered it. A death-nest relocate is left to the dedicated
+    /// breakout below, so only its `brain_relocate` flag takes effect.
+    fn brain_directive_goal(
+        &self,
+        id: &str,
+        stream: &WorldStream,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        if id != "relocate" || (self.death_nest.is_some() && !self.death_nest_reached) {
+            return None;
+        }
+        self.safe_exit
+            .filter(|(dim, _)| *dim == stream.current_dimension())
+            .map(|(_, goal)| goal)
+            .filter(|goal| (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 3.)
+    }
+
+    /// Why a brain choice must yield to the game's own plan, or `None` when
+    /// the skill may run. Every input is already-computed tick state; the
+    /// structure guard is deliberately not duplicated here, because `hide`
+    /// still routes through `dig_in` and its final swing guard.
+    fn brain_veto_reason(
+        &self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        id: &str,
+        escaping: bool,
+        fighting: bool,
+    ) -> Option<&'static str> {
+        if id == "continue" {
+            return None;
+        }
+        if self.dark && self.shelter.as_ref().is_some_and(|site| site.contains(feet)) {
+            return Some("night_cover");
+        }
+        let stalled = self
+            .still
+            .is_some_and(|(_, since)| now.saturating_sub(since) > Duration::from_secs(20));
+        let mid_fight = || fighting || self.exposed_threat(stream, collisions, feet);
+        let no_route =
+            self.retreat_has_route == Some(false) && !self.recovering() && !self.dig_out_active;
+        let in_shaft = self.hide.is_some();
+        let hurt_in_shaft =
+            in_shaft && (self.health_recovery || self.health_fraction.is_some_and(|h| h <= 0.35));
+        let sealed = self.hide_sealed || self.in_closed_refuge || in_shaft;
+        let food_leg_committed = health::critically_hungry(player)
+            && count(player, health::edible_food) == 0
+            && self.food_relocation.is_some();
+        // `salvage.target` is private to the salvage submodule; this objective
+        // is the same tick's already-computed signal that a trip owns the game.
+        let salvage_in_progress = self.objective == Objective::RecoverItems;
+        match id {
+            "return_home" => {
+                if mid_fight() {
+                    return Some("mid_fight");
+                }
+                if hurt_in_shaft {
+                    return Some("critical_health_in_shaft");
+                }
+                if sealed {
+                    return Some("sealed_cover");
+                }
+                if no_route {
+                    return Some("no_route");
+                }
+                if self.wood_first {
+                    return Some("wood_first");
+                }
+                if stalled {
+                    return Some("stalled");
+                }
+                if self.tunnel_out.is_some() {
+                    return Some("tunnel_out");
+                }
+                if self.recovering() {
+                    return Some("recovering");
+                }
+                if self.heal_first_defers(player) {
+                    return Some("heal_first");
+                }
+                if food_leg_committed {
+                    return Some("food_leg_committed");
+                }
+                if salvage_in_progress {
+                    return Some("salvage_in_progress");
+                }
+                let inside = self.shelter.as_ref().map(|s| s.contains(feet)).unwrap_or(true);
+                if inside {
+                    return Some("already_home");
+                }
+                if self.home_patch_not_due(stream, collisions, now) {
+                    return Some("home_patch_not_due");
+                }
+                None
+            }
+            "relocate" => {
+                if mid_fight() {
+                    return Some("mid_fight");
+                }
+                if hurt_in_shaft {
+                    return Some("critical_health_in_shaft");
+                }
+                if sealed {
+                    return Some("sealed_cover");
+                }
+                if no_route {
+                    return Some("no_route");
+                }
+                if self.home_unfinished() {
+                    return Some("home_unfinished");
+                }
+                if !(self.dark
+                    || self.campaign.kit_done >= 4
+                    || (!escaping && self.progress_age(now) > 120))
+                {
+                    return Some("kit_not_ready");
+                }
+                if stalled {
+                    return Some("stalled");
+                }
+                if self.heal_first_defers(player) {
+                    return Some("heal_first");
+                }
+                if food_leg_committed {
+                    return Some("food_leg_committed");
+                }
+                if salvage_in_progress {
+                    return Some("salvage_in_progress");
+                }
+                None
+            }
+            "hide" => {
+                if in_shaft {
+                    return Some("already_hidden");
+                }
+                if now < self.hide_retry_at {
+                    return Some("tree_route_blocked");
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn stop(&mut self, player: &mut PlayerState, message: &str) {
         self.craft_failure = Some(message.into());
         self.goal = None;
@@ -1586,6 +1793,9 @@ impl Gear {
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
+        self.take_brain_decision(
+            stream, collisions, player, feet, now, alive, escaping, fighting,
+        );
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)
@@ -2027,111 +2237,32 @@ impl Gear {
                 return;
             }
         }
-        // Manders drive choice: the brain picked one of the offered
-        // candidates. Local skills still execute it; an active fight
-        // above and a closed refuge still take precedence, because
-        // hide is itself the critical-health cover skill. Anything
-        // the brain did not or cannot pick leaves the rules untouched.
-        // A dig-in already started is also finished first: a travel choice
-        // two seconds into one walked a hurt bot back into the open.
-        let brain = self
-            .brain_choice
-            .as_ref()
-            .filter(|(_, until, _, _)| now <= *until && self.hide.is_none())
-            .map(|(id, _, _, _)| id.clone())
-            .filter(|id| !(self.wood_first && id == "return_home"))
-            // A trip to an old exit replaced the walk to the nearest tree and
-            // was resumed between retreats until it killed the player. By day,
-            // until the starter kit is made, it is only for a player getting
-            // nowhere.
-            // Nor may it draw the player away from a home still being made.
-            .filter(|id| id != "relocate" || !self.home_unfinished())
-            // Inside its refuge at night the player shuts the door first.
-            .filter(|_| {
-                !(self.dark
-                    && self
-                        .shelter
-                        .as_ref()
-                        .is_some_and(|site| site.contains(feet)))
-            })
-            .filter(|id| {
-                id != "relocate"
-                    || self.dark
-                    || self.campaign.kit_done >= 4
-                    || (!escaping && self.progress_age(now) > 120)
-            });
-        match brain.as_deref() {
-            Some("return_home")
-                if !self.in_closed_refuge
-                    && !self.still.is_some_and(|(_, since)| {
-                        now.saturating_sub(since) > Duration::from_secs(20)
-                    })
-                    && !self.recovering()
-                    && self.tunnel_out.is_none() =>
-            {
-                let inside = self
-                    .shelter
-                    .as_ref()
-                    .map(|site| site.contains(feet))
-                    .unwrap_or(true);
-                // A hurt player with no intact home must reach forage instead:
-                // the brain's recall must follow the same rule as go_home.
-                let hurt_no_home = !self.dark
-                    && self.home_holed_or_last(stream, collisions)
-                    && (self.health_recovery
-                        || self.health_fraction.is_some_and(|h| h <= 0.35));
-                if !hurt_no_home
-                    && !inside
-                    && !self.home_patch_not_due(stream, collisions, now)
-                    && self.build_shelter(stream, collisions, player, feet, now)
-                {
-                    self.securing_refuge = true;
-                    self.pursue(Objective::SecureShelter, "Brain choice: return home");
-                    self.record_brain_execution("return_home", now);
-                    return;
-                }
-            }
-            Some("hide") if self.hide.is_none() => {
-                if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
-                    self.record_brain_execution("hide", now);
-                    return;
-                }
-            }
-            Some("relocate")
-                if (self.death_nest.is_none() || self.death_nest_reached)
-                    && !self.heal_first_defers(player)
-                    // A bot wedged on wall vines never moves, so
-                    // returning here every tick starves the
-                    // stuck-pocket breakout below that can mine
-                    // or step it free. Yield after twenty seconds.
-                    && !self.still.is_some_and(|(_, since)| {
-                        now.saturating_sub(since) > Duration::from_secs(20)
-                    }) =>
-            {
-                if let Some(exit) = self
-                    .safe_exit
-                    .filter(|(d, _)| *d == stream.current_dimension())
-                    .map(|(_, p)| p)
-                {
-                    if (feet[0] - exit[0]).hypot(feet[2] - exit[2]) > 3. {
-                        self.goal = Some(exit);
-                        self.pursue(Objective::Escape, "Brain choice: head for the learned exit");
-                        self.note("Brain choice: head for the learned exit");
-                        self.record_brain_execution("relocate", now);
+        // Manders drive choice: intake has already recorded this decision and
+        // applied every veto, so the directive is a pure executor of an allowed
+        // choice. No further filter here may turn it into a different plan.
+        let brain = self.brain_directive.take();
+        let brain_relocate = brain.as_ref().is_some_and(|(id, _, _, _)| id == "relocate");
+        if let Some((id, goal, _, _)) = brain {
+            match (id.as_str(), goal) {
+                ("return_home", _) => {
+                    if self.build_shelter(stream, collisions, player, feet, now) {
+                        self.securing_refuge = true;
+                        self.pursue(Objective::SecureShelter, "Brain choice: return home");
                         return;
                     }
                 }
-            }
-            _ => {
-                // A drive decision that is not a brain-specific skill (most
-                // notably `continue`) leaves local rules in charge. Record it
-                // as executed here, at the gear's decision point, so the
-                // observation stream reports what the client actually did.
-                if let Some(id) = brain.as_deref()
-                    && !matches!(id, "return_home" | "hide" | "relocate")
-                {
-                    self.record_brain_execution(id, now);
+                ("hide", _) => {
+                    if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
+                        return;
+                    }
                 }
+                ("relocate", Some(goal)) => {
+                    self.goal = Some(goal);
+                    self.pursue(Objective::Escape, "Brain choice: head for the learned exit");
+                    self.note("Brain choice: head for the learned exit");
+                    return;
+                }
+                _ => {}
             }
         }
         // One return walk per death: committed in validated legs toward the
@@ -2141,7 +2272,6 @@ impl Gear {
         if self.salvage_return(stream, collisions, feet, now) {
             return;
         }
-        let brain_relocate = brain.as_deref() == Some("relocate");
         // Death-nest breakout: repeated deaths in one small area mean
         // the local swarm re-converges faster than any shaft or retreat
         // leg can break it, and every respawn lands back inside it.

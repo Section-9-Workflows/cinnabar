@@ -592,6 +592,8 @@ pub fn run(
                         }
                     } else {
                         game.gear.brain_choice = None;
+                        game.gear.brain_directive = None;
+                        game.gear.brain_override_at = None;
                         game.gear.executed_brain = None;
                         game.manders.clear_decision();
                     }
