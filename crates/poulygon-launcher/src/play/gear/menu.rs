@@ -225,12 +225,14 @@ fn choose_reachable(
         let via_local = if via_route.is_none() {
             [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().find_map(|(dx, dz)| {
                 for dy in -1..=1 {
-                    let pos = [
-                        cell[0] as f32 + 0.5 + dx as f32,
-                        (cell[1] + dy) as f32,
-                        cell[2] as f32 + 0.5 + dz as f32,
-                    ];
-                    if nav::standing(&world, pos[0], pos[2], feet[1] + 2.).is_some() {
+                    let x = cell[0] as f32 + 0.5 + dx as f32;
+                    let z = cell[2] as f32 + 0.5 + dz as f32;
+                    let Some(pos) = nav::standing(&world, x, z, cell[1] as f32 + 2.) else {
+                        continue;
+                    };
+                    if (pos[1] - cell[1] as f32).abs() <= 2.
+                        && horizontal(feet, pos) <= 32.
+                    {
                         return Some((pos, horizontal(feet, pos)));
                     }
                 }
@@ -688,7 +690,9 @@ pub(in crate::play) fn offer(
     if wool_three && !gear.camp.bed_registered {
         add("place_bed", "Three matching wool and no registered bed", json!({}), None);
     }
-    if state.resources.get("dropped_items").copied().unwrap_or(0) > 0 {
+    if state.nearest.contains_key("dropped_items")
+        && state.resources.get("dropped_items").copied().unwrap_or(0) > 0
+    {
         add(
             "collect_drops",
             "Dropped items within range",
@@ -941,6 +945,28 @@ impl Gear {
                             self.tree_anchor = feet;
                             self.tree_travel = 0.;
                             self.tree_start_distance = horizontal(feet, pos);
+                            self.tree_near_since = None;
+                        } else if let Some(cell) = super::terrain::tree(
+                            stream,
+                            collisions,
+                            feet,
+                            &self.rejected,
+                            &own_cells,
+                        ) {
+                            self.tree = Some(cell);
+                            self.goal = Some([
+                                cell[0] as f32 + 0.5,
+                                cell[1] as f32,
+                                cell[2] as f32 + 0.5,
+                            ]);
+                            self.tree_since = now;
+                            self.tree_anchor = feet;
+                            self.tree_travel = 0.;
+                            self.tree_start_distance = horizontal(feet, [
+                                cell[0] as f32 + 0.5,
+                                cell[1] as f32,
+                                cell[2] as f32 + 0.5,
+                            ]);
                             self.tree_near_since = None;
                         }
                     }
