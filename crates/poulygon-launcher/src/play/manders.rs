@@ -272,6 +272,18 @@ impl MandersLink {
         }))
     }
 
+    /// Spool and best-effort live-send a behavior-menu outcome record.
+    pub fn outcome_message(&self, mut message: serde_json::Value) {
+        message["v"] = serde_json::json!(PROTOCOL_VERSION);
+        message["kind"] = serde_json::json!("outcome");
+        message["session"] = serde_json::json!(self.session);
+        self.send_live_best_effort(&message);
+        if let Err(err) = self.storage.append_json("observations", message) {
+            self.storage
+                .trigger_stop(&format!("outcome spool failed: {err}"));
+        }
+    }
+
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.
@@ -567,6 +579,23 @@ impl MandersLink {
             (seq != 0).then_some(seq),
             decision_id,
         ))
+    }
+
+    /// Parameters carried by the most recent brain decision frame.
+    pub fn decision_params(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let Ok(Some(text)) = self.last_decision.lock().map(|d| d.clone()) else {
+            return std::collections::BTreeMap::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return std::collections::BTreeMap::new();
+        };
+        match value.get("params") {
+            Some(serde_json::Value::Object(map)) => map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => std::collections::BTreeMap::new(),
+        }
     }
 
     /// Mark the decision that was actually applied at gear execution time and

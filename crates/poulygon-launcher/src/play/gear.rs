@@ -8,6 +8,7 @@ mod gather;
 pub(super) mod health;
 mod hotbar;
 mod memory;
+pub(super) mod menu;
 mod outfit;
 mod prey;
 mod repair;
@@ -463,6 +464,9 @@ pub struct Gear {
     /// execution time and the decision it answered. Kept on the gear so the
     /// observation stream can report it without changing existing fields.
     pub executed_brain: Option<BrainExecution>,
+    pub(super) last_tick: Option<u64>,
+    pub(super) menu_state: menu::MenuState,
+    pub(super) active_decision: Option<menu::ActiveDecision>,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -491,6 +495,7 @@ pub struct Gear {
     waiting_craft: Option<crafting::Craft>,
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
+    pub(super) menu_outcomes: Vec<serde_json::Value>,
     stock: [u32; 9],
 }
 
@@ -1618,7 +1623,22 @@ impl Gear {
         // brain choice may cut or move: a restart must not dig out of its
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
+        self.last_tick = tick;
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive && self.active_decision.is_some() {
+            if let menu::MenuOutcome::Finished(record) = self.execute_brain_choice(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                escaping,
+                route_blocked,
+            ) {
+                self.menu_outcomes.push(record);
+            }
+            return;
+        }
         if self.enabled
             && alive
             && self.resume_sealed_cover(stream, collisions, player, feet, now)

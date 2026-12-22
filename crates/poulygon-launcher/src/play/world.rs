@@ -477,6 +477,9 @@ pub fn run(
                         .prefer_refuge(game.stream.current_dimension()),
                     Some(sequence),
                 );
+                for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
+                    game.manders.outcome_message(outcome);
+                }
                 game.gear.refresh_campaign(
                     &game.stream,
                     &resources.collisions,
@@ -485,17 +488,51 @@ pub fn run(
                     started.elapsed(),
                 );
                 if game.manders.enabled() {
-                    // Shadow observation for the Manders brain: the
-                    // current local objective is offered as the sole
-                    // candidate until candidate generation is
-                    // extracted; local rules keep driving. Inventory
-                    // and campaign fields mirror the progress journal
-                    // so the dashboard shows what the HUD shows.
                     let objective = game.gear.objective.id();
                     let autonomy_active = alive && game.gear.enabled;
+                    let feet = game.movement.feet().unwrap_or(game.position);
+                    let health = game.ui.hud().health().map(|h| {
+                        f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+                    });
+                    let hunger = game.player.facts.hunger().map(|h| {
+                        f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+                    });
+                    let dimension = game.stream.current_dimension();
+                    let time_of_day = game.environment.time_of_day(dimension);
+                    let mut state = super::gear::menu::observe_state(
+                        &game.stream,
+                        &resources.collisions,
+                        &game.player,
+                        feet,
+                        health,
+                        hunger,
+                        game.environment.is_night(dimension),
+                        game.environment.prefer_refuge(dimension)
+                            && !game.environment.is_night(dimension),
+                        game.environment.dusk_near(dimension),
+                        game.environment.after_dawn(dimension),
+                        game.environment.seconds_until_dusk(dimension),
+                        time_of_day,
+                        game.observer.in_melee || game.observer.engaging,
+                        game.gear.in_closed_refuge,
+                    );
+                    state.home = game.gear.home_center();
+                    state.home_distance = state.home.map(|h| horizontal(feet, h));
+                    state.bed = game.gear.camp.bed_cell();
+                    state.bed_distance = state.bed.map(|b| {
+                        horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
+                    });
+                    game.gear.set_menu_state(state.clone());
                     let candidates = if alive {
-                        game.gear
-                            .manders_candidates(game.movement.feet().unwrap_or(game.position))
+                        super::gear::menu::offer(
+                            &game.stream,
+                            &resources.collisions,
+                            &game.player,
+                            &game.gear,
+                            feet,
+                            &state,
+                            started.elapsed(),
+                        )
                     } else {
                         Vec::new()
                     };
@@ -591,6 +628,26 @@ pub fn run(
                             "quarantined_segments": storage_snap.quarantined_segments,
                         },
                     });
+                    for (key, value) in [
+                        ("menu_version", serde_json::json!(super::gear::menu::MENU_VERSION)),
+                        ("time_of_day", serde_json::json!(state.time_of_day)),
+                        ("dusk_near", serde_json::json!(state.dusk_near)),
+                        ("after_dawn", serde_json::json!(state.after_dawn)),
+                        ("seconds_until_dusk", serde_json::json!(state.seconds_until_dusk)),
+                        ("dimension", serde_json::json!(state.dimension)),
+                        ("threats", serde_json::json!(state.threats)),
+                        ("threat_count", serde_json::json!(state.threats.len())),
+                        ("in_combat", serde_json::json!(state.in_combat)),
+                        ("nearby_players", serde_json::json!(state.nearby_players)),
+                        ("nearby_resources", serde_json::json!(state.resources)),
+                        ("nearest_resources", serde_json::json!(state.nearest)),
+                        ("home", serde_json::json!(state.home)),
+                        ("home_distance", serde_json::json!(state.home_distance)),
+                        ("bed", serde_json::json!(state.bed)),
+                        ("bed_distance", serde_json::json!(state.bed_distance)),
+                    ] {
+                        observation[key] = value;
+                    }
                     let sent_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs_f64())
@@ -632,24 +689,63 @@ pub fn run(
                         }
                     }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
+                    game.emit_menu_outcomes(started.elapsed());
                     // Drive-mode brain decisions apply from the next
-                    // tick, only while alive and to a candidate the gear just offered.
+                    // tick, only while alive and to a candidate the menu just offered.
                     if alive {
-                        if let Some((candidate, mode, expires_ms, answered_seq, decision_id)) =
-                            game.manders.decision(Some(sequence))
-                            && mode == "drive"
-                        {
-                            game.gear.brain_choice = Some((
-                                candidate,
-                                started.elapsed() + std::time::Duration::from_millis(expires_ms),
-                                answered_seq,
-                                decision_id,
-                            ));
+                        let decision = game.manders.decision(Some(sequence));
+                        match decision {
+                            Some((candidate, mode, expires_ms, answered_seq, decision_id))
+                                if mode == "drive"
+                                    && candidates.iter().any(|c| c["id"] == candidate) =>
+                            {
+                                let mut params = game.manders.decision_params();
+                                if !params.contains_key("goal") {
+                                    if let Some(goal) = candidates
+                                        .iter()
+                                        .find(|c| c["id"] == candidate)
+                                        .and_then(|c| c.get("goal"))
+                                    {
+                                        params.insert("goal".to_owned(), goal.clone());
+                                    }
+                                }
+                                game.start_menu_decision(
+                                    &candidate,
+                                    params,
+                                    decision_id.clone(),
+                                    answered_seq,
+                                    expires_ms,
+                                    started.elapsed(),
+                                );
+                                game.gear.brain_choice = Some((
+                                    candidate,
+                                    started.elapsed()
+                                        + std::time::Duration::from_millis(expires_ms),
+                                    answered_seq,
+                                    decision_id,
+                                ));
+                            }
+                            Some((candidate, mode, _, _, decision_id)) if mode == "drive" => {
+                                let _ = decision_id;
+                                game.emit_fallback_outcome(
+                                    &format!("unusable:{}", candidate),
+                                    "brain_unusable",
+                                    started.elapsed(),
+                                );
+                            }
+                            _ => {
+                                game.emit_fallback_outcome(
+                                    "continue",
+                                    "brain_unavailable",
+                                    started.elapsed(),
+                                );
+                            }
                         }
                     } else {
                         game.gear.brain_choice = None;
                         game.gear.brain_directive = None;
                         game.gear.executed_brain = None;
+                        game.gear.active_decision = None;
                         game.manders.clear_decision();
                     }
                 }
@@ -1034,7 +1130,104 @@ struct Game {
     text_error: String,
 }
 
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
 impl Game {
+    /// Begin a menu decision: supersede any unfinished one with a failure
+    /// record, then emit `started` with a full before-state snapshot.
+    fn start_menu_decision(
+        &mut self,
+        choice: &str,
+        params: std::collections::BTreeMap<String, serde_json::Value>,
+        decision_id: Option<String>,
+        answered_observation_seq: Option<u64>,
+        expires_ms: u64,
+        now: Duration,
+    ) {
+        if let Some(prev) = self.gear.active_decision.take()
+            && prev.decision_id != decision_id
+        {
+            let record = self.gear.decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
+            self.manders.outcome_message(record);
+        }
+        if choice == "continue" {
+            return;
+        }
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.);
+        let active = super::gear::menu::ActiveDecision {
+            choice: choice.to_owned(),
+            params,
+            decision_id: decision_id.clone(),
+            answered_observation_seq,
+            started_epoch: epoch,
+            started_at: now,
+            before_health: self.gear.health_fraction,
+            before_hunger: self.player.facts.hunger().map(|h| {
+                f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+            }),
+            before_inventory: super::gear::menu::inventory_snapshot(&self.player),
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        };
+        let mut started = self.gear.decision_record(&active, "started", None, &self.player);
+        started["expires_in_ms"] = serde_json::json!(expires_ms);
+        self.manders.outcome_message(started);
+        self.gear.active_decision = Some(active);
+    }
+
+    /// Emit terminal outcome records for completed, failed or expired decisions.
+    fn emit_menu_outcomes(&mut self, now: Duration) {
+        if let Some(active) = self.gear.active_decision.as_ref() {
+            let expired = now.saturating_sub(active.started_at) > Duration::from_secs(30);
+            if expired {
+                let record = self.gear.decision_record(
+                    active,
+                    "failed",
+                    Some("timeout".to_owned()),
+                    &self.player,
+                );
+                self.gear.active_decision = None;
+                self.manders.outcome_message(record);
+            }
+        }
+        let _ = now;
+    }
+
+    /// Emit a mechanical-fallback outcome when no usable brain decision exists.
+    fn emit_fallback_outcome(&self, choice: &str, reason: &str, now: Duration) {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.);
+        let inv = super::gear::menu::inventory_snapshot(&self.player);
+        let health = self
+            .gear
+            .health_fraction;
+        let hunger = self.player.facts.hunger().map(|h| {
+            f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+        });
+        self.manders.outcome_message(serde_json::json!({
+            "kind": "outcome",
+            "choice": choice,
+            "params": {},
+            "status": "fallback",
+            "reason": reason,
+            "started_at": epoch,
+            "ended_at": epoch,
+            "duration_seconds": 0.,
+            "before": {"health": health, "hunger": hunger, "inventory": inv},
+            "after": {"health": health, "hunger": hunger, "inventory": inv},
+            "delta": {"health": 0, "hunger": 0, "inventory": {}},
+        }));
+        let _ = now;
+    }
+
     /// Emits one bounded keyframe from the client's own published world state.
     /// Everything is gated by `POULYGON_KEYFRAMES=1`; without it this is a no-op.
     fn maybe_keyframe(

@@ -1,0 +1,845 @@
+//! Wide behavior menu offered to the authoritative brain.
+//!
+//! The game never substitutes its own choice for a brain decision. Each
+//! executable choice maps onto an existing survival skill, guarded by the
+//! owner's hard rules (no damage or loot of other players' builds; escape-dig
+//! only natural ground with no touching or under placed block).
+use super::{Gear, Objective, items, terrain};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+
+pub(in crate::play) const MENU_VERSION: u32 = 2;
+const SCAN_RADIUS: i32 = 12;
+const THREAT_RADIUS: f32 = 24.;
+const PLAYER_RADIUS: f32 = 32.;
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::play) struct MenuState {
+    pub threats: Vec<Value>,
+    pub nearby_players: Vec<Value>,
+    pub resources: BTreeMap<String, u32>,
+    pub nearest: BTreeMap<String, [f32; 3]>,
+    pub time_of_day: Option<f32>,
+    pub night: bool,
+    pub storm: bool,
+    pub dusk_near: bool,
+    pub after_dawn: bool,
+    pub seconds_until_dusk: Option<f32>,
+    pub dimension: i32,
+    pub in_combat: bool,
+    pub home: Option<[f32; 3]>,
+    pub home_distance: Option<f32>,
+    pub bed: Option<[i32; 3]>,
+    pub bed_distance: Option<f32>,
+    pub shelter_closed: bool,
+    pub health: Option<f32>,
+    pub hunger: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::play) struct ActiveDecision {
+    pub choice: String,
+    pub params: BTreeMap<String, Value>,
+    pub decision_id: Option<String>,
+    pub answered_observation_seq: Option<u64>,
+    pub started_epoch: f64,
+    pub started_at: Duration,
+    pub before_health: Option<f32>,
+    pub before_hunger: Option<f32>,
+    pub before_inventory: BTreeMap<String, u32>,
+    pub started_emitted: bool,
+    pub succeeded: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Snapshot of the state the trainer needs to choose well, built from live
+/// client facts rather than from the local objective.
+pub(in crate::play) fn observe_state(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    player: &PlayerState,
+    feet: [f32; 3],
+    health: Option<f32>,
+    hunger: Option<f32>,
+    night: bool,
+    storm: bool,
+    dusk_near: bool,
+    after_dawn: bool,
+    seconds_until_dusk: Option<f32>,
+    time_of_day: Option<f32>,
+    in_combat: bool,
+    shelter_closed: bool,
+) -> MenuState {
+    let dimension = stream.current_dimension();
+    let authority = stream.authority();
+    let mut threats = Vec::new();
+    let mut nearby_players = Vec::new();
+    for actor in authority.remote_actors() {
+        if actor.life().dead {
+            continue;
+        }
+        let dist = distance(feet, actor.position);
+        let is_player = matches!(actor.kind, protocol::ActorKind::Player { .. })
+            || actor.player_game_mode.is_some();
+        if is_player {
+            if dist <= PLAYER_RADIUS {
+                nearby_players.push(json!({
+                    "name": actor_name(actor),
+                    "distance": dist,
+                    "position": actor.position,
+                }));
+            }
+            continue;
+        }
+        let hostile = matches!(
+            &actor.kind,
+            protocol::ActorKind::Entity { identifier }
+                if matches!(
+                    identifier.as_ref(),
+                    "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+                        | "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
+                        | "minecraft:creeper" | "minecraft:spider" | "minecraft:cave_spider"
+                        | "minecraft:enderman" | "minecraft:witch" | "minecraft:slime"
+                        | "minecraft:magma_cube" | "minecraft:blaze" | "minecraft:pillager"
+                        | "minecraft:vindicator" | "minecraft:ravager" | "minecraft:evoker"
+                )
+        );
+        if hostile && dist <= THREAT_RADIUS {
+            threats.push(json!({
+                "kind": actor_kind(actor),
+                "distance": dist,
+                "position": actor.position,
+                "health_fraction": actor_health(actor),
+                "runtime_id": actor.runtime_id,
+            }));
+        }
+    }
+    threats.sort_by(|a, b| {
+        a["distance"]
+            .as_f64()
+            .unwrap_or(f64::MAX).total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
+    });
+    let mut resources = BTreeMap::<String, u32>::new();
+    let mut nearest = BTreeMap::<String, [f32; 3]>::new();
+    let center = feet.map(|v| v.floor() as i32);
+    for dy in -3..=6 {
+        for dx in -SCAN_RADIUS..=SCAN_RADIUS {
+            for dz in -SCAN_RADIUS..=SCAN_RADIUS {
+                let cell = [center[0] + dx, center[1] + dy, center[2] + dz];
+                let Some(id) = terrain::identifier(stream, collisions, cell) else {
+                    continue;
+                };
+                let cat = resource_category(id);
+                if let Some(cat) = cat {
+                    *resources.entry(cat.to_owned()).or_default() += 1;
+                    let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    nearest.entry(cat.to_owned()).or_insert(pos);
+                }
+            }
+        }
+    }
+    for actor in authority.remote_actors() {
+        if actor.life().dead || actor.is_owned_or_tamed() || actor.is_named() || actor.is_baby() {
+            continue;
+        }
+        if let protocol::ActorKind::Entity { identifier } = &actor.kind {
+            let cat = match identifier.as_ref() {
+                "minecraft:cow" | "minecraft:mooshroom" | "minecraft:pig" | "minecraft:sheep"
+                | "minecraft:rabbit" | "minecraft:chicken" => Some("food_animals"),
+                "minecraft:item" => Some("dropped_items"),
+                _ => None,
+            };
+            if let Some(cat) = cat
+                && distance(feet, actor.position) <= THREAT_RADIUS
+            {
+                *resources.entry(cat.to_owned()).or_default() += 1;
+                let pos = actor.position;
+                nearest.entry(cat.to_owned()).or_insert(pos);
+            }
+        }
+    }
+    MenuState {
+        threats,
+        nearby_players,
+        resources,
+        nearest,
+        time_of_day,
+        night,
+        storm,
+        dusk_near,
+        after_dawn,
+        seconds_until_dusk,
+        dimension,
+        in_combat,
+        home: None,
+        home_distance: None,
+        bed: None,
+        bed_distance: None,
+        shelter_closed,
+        health,
+        hunger,
+    }
+}
+
+fn actor_kind(actor: &client_world::ActorSnapshot) -> String {
+    match &actor.kind {
+        protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+        protocol::ActorKind::Player { .. } => "minecraft:player".to_owned(),
+    }
+}
+
+fn actor_name(actor: &client_world::ActorSnapshot) -> Option<String> {
+    match &actor.kind {
+        protocol::ActorKind::Player { username, .. } => Some(username.to_string()),
+        protocol::ActorKind::Entity { .. } => None,
+    }
+}
+
+fn actor_health(actor: &client_world::ActorSnapshot) -> Option<f32> {
+    actor
+        .attributes
+        .iter()
+        .find(|(k, _)| k.as_ref().contains("health"))
+        .map(|(_, v)| f32::from(v.current))
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+fn resource_category(id: &str) -> Option<&'static str> {
+    if id.contains("_log") || id.contains("_wood") {
+        Some("trees")
+    } else if id.ends_with("_ore") {
+        Some("ore")
+    } else if id == "minecraft:water" || id == "minecraft:flowing_water" {
+        Some("water")
+    } else if id.contains("berries") || id.contains("melon") {
+        Some("berries")
+    } else if id == "minecraft:crafting_table" {
+        Some("crafted_table")
+    } else if id.ends_with("_bed") {
+        Some("bed")
+    } else if id.contains("furnace") {
+        Some("furnace")
+    } else if super::terrain::natural_solid(id) {
+        Some("natural_ground")
+    } else {
+        None
+    }
+}
+
+pub(in crate::play) fn inventory_snapshot(player: &PlayerState) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    for (_, id, n) in items(player) {
+        *out.entry(id.to_owned()).or_default() += n;
+    }
+    out
+}
+
+/// Every choice currently executable, derived from real state. The local
+/// objective never restricts the menu.
+pub(in crate::play) fn offer(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    player: &PlayerState,
+    gear: &Gear,
+    feet: [f32; 3],
+    state: &MenuState,
+    now: Duration,
+) -> Vec<Value> {
+    let inv = inventory_snapshot(player);
+    let food = inv
+        .iter()
+        .find(|(id, _)| super::health::edible_food(id))
+        .map(|(id, _)| id.clone());
+    let has_food = food.is_some();
+    let hunger_low = state.hunger.is_some_and(|h| h < 0.95);
+    let health_low = state.health.is_some_and(|h| h < 0.99);
+    let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
+    let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
+    let has_axe = inv.keys().any(|id| id.ends_with("_axe"));
+    let wool_three = inv
+        .iter()
+        .filter(|(id, _)| id.ends_with("_wool"))
+        .map(|(_, n)| *n)
+        .max()
+        .unwrap_or(0)
+        >= 3;
+    let threat_close = state
+        .threats
+        .iter()
+        .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.);
+    let threat_reach = state
+        .threats
+        .iter()
+        .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5);
+    let has_target = state.threats.first().is_some();
+    let dark = state.night || state.storm;
+    let dimension = stream.current_dimension();
+    let own_cells = gear.own_structure_cells(dimension);
+    let natural_near = has_safe_ground(stream, collisions, feet, &own_cells);
+    let bed_dist = state.bed_distance;
+    let home_dist = state.home_distance;
+    let mut out = Vec::new();
+    let mut add = |id: &str, reason: &str, params: Value, goal: Option<[f32; 3]>| {
+        out.push(json!({"id": id, "reason": reason, "params": params, "goal": goal}));
+    };
+    add("continue", "Keep the current local work step", json!({}), gear.goal);
+    if has_food && hunger_low {
+        add(
+            "eat",
+            "Carried food available while hungry",
+            json!({"item": food}),
+            None,
+        );
+    }
+    if (state.resources.get("berries").copied().unwrap_or(0) > 0
+        || state.resources.get("food_animals").copied().unwrap_or(0) > 0
+        || hunger_low)
+        && !threat_reach
+    {
+        add(
+            "forage_food",
+            "Wild food or animals nearby",
+            json!({}),
+            state.nearest.get("berries").or_else(|| state.nearest.get("food_animals")).copied(),
+        );
+    }
+    if state.resources.get("food_animals").copied().unwrap_or(0) > 0 {
+        add(
+            "hunt_animals",
+            "Wild food animal within range",
+            json!({}),
+            state.nearest.get("food_animals").copied(),
+        );
+    }
+    if health_low && (has_food || !state.in_combat && !dark) {
+        add("heal", "Health below full with recovery means", json!({}), None);
+    }
+    if (health_low || hunger_low) && (state.shelter_closed || gear.in_closed_refuge) {
+        add("rest", "Protected in own refuge", json!({}), None);
+    }
+    if dark && bed_dist.is_some_and(|d| d < 48.) {
+        add(
+            "sleep_in_bed",
+            "Night or storm with registered bed nearby",
+            json!({}),
+            state.bed.map(|b| [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5]),
+        );
+    }
+    let nearest_threat = state.threats.first().and_then(|t| {
+        let p = t["position"].as_array()?;
+        Some([
+            p.first()?.as_f64()? as f32,
+            p.get(1)?.as_f64()? as f32,
+            p.get(2)?.as_f64()? as f32,
+        ])
+    });
+    if has_target || gear.hurt_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(15)) {
+        let away = nearest_threat.map(|threat| {
+            let dx = feet[0] - threat[0];
+            let dz = feet[2] - threat[2];
+            let len = dx.hypot(dz).max(0.01);
+            [
+                feet[0] + dx / len * 12.,
+                feet[1],
+                feet[2] + dz / len * 12.,
+            ]
+        });
+        add("flee", "Threat or recent damage", json!({}), away);
+    }
+    if threat_reach && (has_sword || has_axe) {
+        add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
+    }
+    if natural_near && gear.hide.is_none() {
+        add(
+            "hide",
+            "Natural ground available for a safe dig-in",
+            json!({}),
+            None,
+        );
+    }
+    if home_dist.is_some_and(|d| d > 3.) {
+        add(
+            "go_home",
+            "Remembered refuge away from current position",
+            json!({}),
+            state.home,
+        );
+    }
+    if state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword) {
+        add(
+            "gather_wood",
+            "Tree within scan range",
+            json!({}),
+            state.nearest.get("trees").copied(),
+        );
+    }
+    if has_pickaxe && state.resources.get("ore").copied().unwrap_or(0) > 0 {
+        add(
+            "mine",
+            "Ore within scan range and pickaxe held",
+            json!({}),
+            state.nearest.get("ore").copied(),
+        );
+    }
+    if inv.keys().any(|id| id.ends_with("_log") || id.ends_with("_planks")) {
+        add("craft", "Wood materials available", json!({}), None);
+    }
+    if natural_near && gear.shelter.is_none() {
+        add("build_shelter", "Natural ground and no finished refuge", json!({}), None);
+    }
+    if wool_three && !gear.camp.bed_registered {
+        add("place_bed", "Three matching wool and no registered bed", json!({}), None);
+    }
+    if state.resources.get("dropped_items").copied().unwrap_or(0) > 0 {
+        add(
+            "collect_drops",
+            "Dropped items within range",
+            json!({}),
+            state.nearest.get("dropped_items").copied(),
+        );
+    }
+    if !threat_close && (!dark || state.shelter_closed) {
+        add("explore", "Safe to travel to new ground", json!({}), None);
+    }
+    if let Some(site) = state
+        .home
+        .filter(|_| home_dist.is_some_and(|d| d > 4.) && !dark)
+    {
+        add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
+    }
+    if gear.campaign.monument_total > 0
+        && gear.campaign.monument_placed < gear.campaign.monument_total
+    {
+        add(
+            "work_on_monument",
+            "Monument plan has remaining blocks",
+            json!({}),
+            None,
+        );
+    }
+    out
+}
+
+fn has_safe_ground(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    exempt: &[[i32; 3]],
+) -> bool {
+    let cell = feet.map(|v| v.floor() as i32);
+    (-2..=2).any(|dx| {
+        (-2..=2).any(|dz| {
+            let p = [cell[0] + dx, cell[1] - 1, cell[2] + dz];
+            terrain::identifier(stream, collisions, p).is_some_and(super::terrain::natural_solid)
+                && !exempt.contains(&p)
+                && terrain::first_constructed(stream, collisions, p, exempt).is_none()
+        })
+    })
+}
+
+/// Result of one tick of authoritative choice execution.
+pub(in crate::play) enum MenuOutcome {
+    /// The brain choice owned this tick and a terminal decision record is ready.
+    Finished(Value),
+    /// The brain choice owned this tick and is still in progress.
+    Active,
+    /// No brain choice is active; local rules may run as mechanics or fallback.
+    None,
+}
+
+impl Gear {
+    pub(in crate::play) fn set_menu_state(&mut self, state: MenuState) {
+        self.menu_state = state;
+    }
+
+    pub(in crate::play) fn home_center(&self) -> Option<[f32; 3]> {
+        self.shelter.as_ref().map(|s| s.center())
+    }
+
+    /// Carry out the brain's choice exactly. No branch here may fall through
+    /// to a local rule or swap in another behaviour.
+    pub(in crate::play) fn execute_brain_choice(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        escaping: bool,
+        route_blocked: bool,
+    ) -> MenuOutcome {
+        let Some(active) = self.active_decision.clone() else {
+            return MenuOutcome::None;
+        };
+        let state = self.menu_state.clone();
+        let dark = state.night || state.storm;
+        let dimension = stream.current_dimension();
+        let own_cells = self.own_structure_cells(dimension);
+        let choice = active.choice.as_str();
+        let result = match choice {
+            "eat" => {
+                let wanted = active.params.get("item").and_then(|v| v.as_str());
+                let ate = self.nourish(stream, collisions, player, feet, now, escaping);
+                if ate {
+                    Ok("consumed food")
+                } else if wanted.is_some_and(|w| !inventory_snapshot(player).contains_key(w)) {
+                    Err("no_food")
+                } else {
+                    Err("eat_not_confirmed")
+                }
+            }
+            "forage_food" | "hunt_animals" => {
+                let handled = self.forage(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    true,
+                    false,
+                    !state.threats.is_empty(),
+                    route_blocked,
+                );
+                if handled {
+                    Ok("foraging started")
+                } else {
+                    Err("no_food_source")
+                }
+            }
+            "heal" => {
+                if self.nourish(stream, collisions, player, feet, now, escaping) {
+                    Ok("eating for recovery")
+                } else {
+                    Err("no_means")
+                }
+            }
+            "rest" => {
+                if self.in_closed_refuge || state.shelter_closed {
+                    self.goal = Some(feet);
+                    self.pursue(Objective::Rest, "Brain choice: rest in own refuge");
+                    self.note("Resting in own refuge");
+                    Ok("resting in cover")
+                } else {
+                    Err("no_cover")
+                }
+            }
+            "sleep_in_bed" => {
+                if self.update_sleep(stream, feet, now) {
+                    Ok("sleeping")
+                } else if let Some(bed) = self.camp.bed_cell() {
+                    self.goal = Some([bed[0] as f32 + 0.5, bed[1] as f32, bed[2] as f32 + 0.5]);
+                    self.use_block = Some((bed, false));
+                    self.pursue(Objective::Rest, "Brain choice: sleep in registered bed");
+                    self.note("Going to registered bed");
+                    Ok("bed approach started")
+                } else {
+                    Err("bed_unavailable")
+                }
+            }
+            "flee" => {
+                if !state.threats.is_empty() || escaping {
+                    if let Some(away) = active.params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
+                        Some([
+                            a.first()?.as_f64()? as f32,
+                            a.get(1)?.as_f64()? as f32,
+                            a.get(2)?.as_f64()? as f32,
+                        ])
+                    }) {
+                        self.goal = Some(away);
+                    }
+                    self.pursue(Objective::Escape, "Brain choice: flee");
+                    self.note("Brain choice: fleeing");
+                    Ok("fleeing")
+                } else {
+                    Err("no_threat")
+                }
+            }
+            "fight" => {
+                if let Some(threat) = state.threats.first().and_then(|t| t["position"].as_array()).and_then(|a| {
+                    Some([
+                        a.first()?.as_f64()? as f32,
+                        a.get(1)?.as_f64()? as f32,
+                        a.get(2)?.as_f64()? as f32,
+                    ])
+                }) {
+                    self.goal = Some(threat);
+                    self.pursue(Objective::Defend, "Brain choice: fight");
+                    self.note("Brain choice: fighting");
+                    Ok("engaging hostile")
+                } else {
+                    Err("no_target")
+                }
+            }
+            "hide" => {
+                if self.dig_in(stream, collisions, player, feet, now, true, false, true) {
+                    Ok("dig-in started")
+                } else if let Some(reason) = self.dig_refusal {
+                    Err(reason)
+                } else {
+                    Err("no_ground")
+                }
+            }
+            "go_home" => {
+                if self.build_shelter(stream, collisions, player, feet, now) {
+                    self.securing_refuge = true;
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home");
+                    Ok("heading home")
+                } else {
+                    Err("no_route")
+                }
+            }
+            "gather_wood" => {
+                self.gather(stream, collisions, feet, now);
+                self.pursue(Objective::EquipWeapon, "Brain choice: gather wood");
+                Ok("gathering wood")
+            }
+            "mine" => {
+                let target = active
+                    .params
+                    .get("target")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| {
+                        Some([
+                            a.first()?.as_i64()? as i32,
+                            a.get(1)?.as_i64()? as i32,
+                            a.get(2)?.as_i64()? as i32,
+                        ])
+                    })
+                    .or_else(|| state.nearest.get("ore").map(|p| p.map(|v| v.floor() as i32)));
+                if let Some(cell) = target {
+                    if terrain::identifier(stream, collisions, cell)
+                        .is_some_and(super::terrain::natural_solid)
+                        && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
+                    {
+                        self.mine = Some(cell);
+                        self.mine_exact = true;
+                        self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+                        self.pursue(Objective::ImproveTools, "Brain choice: mine ore");
+                        self.note("Mining natural ore");
+                        Ok("mining")
+                    } else {
+                        Err("structure_guard")
+                    }
+                } else {
+                    Err("no_target")
+                }
+            }
+            "craft" => {
+                let wanted = active
+                    .params
+                    .get("item")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("minecraft:wooden_sword")
+                    .to_owned();
+                self.craft(player, &wanted, now);
+                Ok("craft requested")
+            }
+            "build_shelter" => {
+                if self.build_shelter(stream, collisions, player, feet, now) {
+                    self.pursue(Objective::BuildHome, "Brain choice: build shelter");
+                    Ok("building shelter")
+                } else {
+                    Err("no_ground")
+                }
+            }
+            "place_bed" => {
+                if self.camp_work(stream, collisions, player, feet, now) {
+                    Ok("camp work toward bed")
+                } else {
+                    Err("missing_wool")
+                }
+            }
+            "collect_drops" => {
+                if let Some(pos) = state.nearest.get("dropped_items") {
+                    self.goal = Some(*pos);
+                    self.pursue(Objective::RecoverItems, "Brain choice: collect dropped items");
+                    self.note("Collecting dropped items");
+                    Ok("walking to drops")
+                } else {
+                    Err("no_drops")
+                }
+            }
+            "explore" => {
+                if let Some(goal) = self.exploration_goal(feet, stream, collisions, &own_cells) {
+                    self.goal = Some(goal);
+                    self.pursue(Objective::Escape, "Brain choice: explore");
+                    self.note("Exploring");
+                    Ok("exploring")
+                } else {
+                    Err("no_route")
+                }
+            }
+            "follow_route" => {
+                let site = active.params.get("site").and_then(|v| v.as_str());
+                let goal = match site {
+                    Some("home") => state.home,
+                    Some("spawn") => None,
+                    Some("exit") => None,
+                    _ => None,
+                };
+                if let Some(goal) = goal {
+                    self.goal = Some(goal);
+                    self.pursue(Objective::Escape, "Brain choice: follow route");
+                    self.note("Following route");
+                    Ok("route started")
+                } else {
+                    Err("unknown_site")
+                }
+            }
+            "work_on_monument" => {
+                if self.camp_work(stream, collisions, player, feet, now) {
+                    self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+                    Ok("working on monument")
+                } else {
+                    Err("no_plan")
+                }
+            }
+            "continue" => {
+                self.record_brain_execution(choice, now, self.last_tick);
+                return MenuOutcome::None;
+            }
+            _ => Err("unsupported_choice"),
+        };
+        let _ = dark;
+        match result {
+            Ok(_) => {
+                self.record_brain_execution(choice, now, self.last_tick);
+                let inv_changed = inventory_snapshot(player) != active.before_inventory;
+                let hunger_up = active
+                    .before_hunger
+                    .zip(state.hunger)
+                    .is_some_and(|(before, now)| now > before + 0.001);
+                let health_up = active
+                    .before_health
+                    .zip(self.health_fraction)
+                    .is_some_and(|(before, now)| now > before + 0.001);
+                let completed = match choice {
+                    "eat" => inv_changed || hunger_up,
+                    "heal" => health_up || hunger_up || inv_changed,
+                    "craft" | "mine" => inv_changed,
+                    "sleep_in_bed" => self.sleep.confirmed,
+                    "hide" => self.hide.is_some(),
+                    "rest" | "flee" | "fight" | "explore" | "follow_route" | "collect_drops" => true,
+                    _ => inv_changed,
+                };
+                if completed {
+                    let mut done = active.clone();
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.active_decision = None;
+                    MenuOutcome::Finished(record)
+                } else {
+                    MenuOutcome::Active
+                }
+            }
+            Err(reason) => {
+                self.record_brain_execution(choice, now, self.last_tick);
+                self.finish_decision(reason, now, stream, player, feet)
+            }
+        }
+    }
+
+    fn exploration_goal(
+        &self,
+        feet: [f32; 3],
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        exempt: &[[i32; 3]],
+    ) -> Option<[f32; 3]> {
+        let cell = feet.map(|v| v.floor() as i32);
+        let candidates = [
+            (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1),
+        ];
+        candidates.into_iter().find_map(|(dx, dz)| {
+            let p = [cell[0] + dx * 8, cell[1], cell[2] + dz * 8];
+            terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
+                .filter(|id| super::terrain::natural_solid(id))
+                .filter(|_| terrain::first_constructed(stream, collisions, p, exempt).is_none())
+                .map(|_| [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5])
+        })
+    }
+
+    pub(in crate::play) fn finish_decision(
+        &mut self,
+        reason: &str,
+        _now: Duration,
+        _stream: &WorldStream,
+        player: &PlayerState,
+        _feet: [f32; 3],
+    ) -> MenuOutcome {
+        let Some(mut active) = self.active_decision.take() else {
+            return MenuOutcome::None;
+        };
+        active.succeeded = false;
+        active.failure_reason = Some(reason.to_owned());
+        MenuOutcome::Finished(self.decision_record(&active, "failed", Some(reason.to_owned()), player))
+    }
+
+    pub(in crate::play) fn decision_record(
+        &self,
+        active: &ActiveDecision,
+        status: &str,
+        reason: Option<String>,
+        player: &PlayerState,
+    ) -> Value {
+        let after_inventory = inventory_snapshot(player);
+        let mut delta = BTreeMap::<String, i64>::new();
+        for (id, n) in &after_inventory {
+            let before = active.before_inventory.get(id).copied().unwrap_or(0);
+            let d = i64::from(*n) - i64::from(before);
+            if d != 0 {
+                delta.insert(id.clone(), d);
+            }
+        }
+        for (id, n) in &active.before_inventory {
+            if !after_inventory.contains_key(id) {
+                delta.insert(id.clone(), -i64::from(*n));
+            }
+        }
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.);
+        let health_after = self.health_fraction;
+        let hunger_after = player.facts.hunger().map(|h| {
+            f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+        });
+        json!({
+            "kind": "outcome",
+            "decision_id": active.decision_id,
+            "answered_observation_seq": active.answered_observation_seq,
+            "choice": active.choice,
+            "params": active.params,
+            "status": status,
+            "reason": reason,
+            "started_at": active.started_epoch,
+            "ended_at": now_epoch,
+            "duration_seconds": (now_epoch - active.started_epoch).max(0.),
+            "before": {
+                "health": active.before_health,
+                "hunger": active.before_hunger,
+                "inventory": active.before_inventory,
+            },
+            "after": {
+                "health": health_after,
+                "hunger": hunger_after,
+                "inventory": after_inventory,
+            },
+            "delta": {
+                "health": health_after.zip(active.before_health).map(|(a, b)| a - b),
+                "hunger": hunger_after.zip(active.before_hunger).map(|(a, b)| a - b),
+                "inventory": delta,
+            },
+        })
+    }
+}
