@@ -206,6 +206,12 @@ fn choose_reachable(
     now: Duration,
 ) -> Option<([f32; 3], [i32; 3], f32)> {
     let mut best: Option<(f32, [f32; 3], [i32; 3])> = None;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    use super::super::observer::navigation as nav;
     for &cell in cells {
         if rejected.iter().any(|(c, until)| *until > now && *c == cell) {
             continue;
@@ -215,7 +221,25 @@ fn choose_reachable(
         {
             continue;
         }
-        if let Some((pos, cost)) = approach_cost(costs, cell) {
+        let via_route = approach_cost(costs, cell);
+        let via_local = if via_route.is_none() {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().find_map(|(dx, dz)| {
+                for dy in -1..=1 {
+                    let pos = [
+                        cell[0] as f32 + 0.5 + dx as f32,
+                        (cell[1] + dy) as f32,
+                        cell[2] as f32 + 0.5 + dz as f32,
+                    ];
+                    if nav::standing(&world, pos[0], pos[2], feet[1] + 2.).is_some() {
+                        return Some((pos, horizontal(feet, pos)));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+        if let Some((pos, cost)) = via_route.or(via_local) {
             let total = cost + horizontal(feet, pos) * 0.02;
             if best.as_ref().is_none_or(|(b, _, _)| total < *b) {
                 best = Some((total, pos, cell));
