@@ -95,6 +95,8 @@ def encode_step(row: dict, prev: dict | None) -> list[float]:
         "bed_distance": (bed_dist or 0.0) / 100.0,
         "bed_occupied": 1.0 if row.get("bed_occupied") else 0.0,
         "menu_v2": 1.0 if row.get("menu_version") == 2 else 0.0,
+        "active_choice_elapsed": math.log1p(_num(row.get("active_choice_elapsed")) or 0.0),
+        "active_choice_progress": _num(row.get("active_choice_progress")) or 0.0,
     }
     for key in ("trees", "ore", "natural_ground", "food_animals", "berries",
                 "dropped_items", "crafted_table", "bed", "water"):

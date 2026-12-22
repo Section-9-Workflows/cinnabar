@@ -103,6 +103,7 @@ PARQUET_COLUMNS = (
     "time_of_day", "dusk_near", "after_dawn", "seconds_until_dusk",
     "threats_json", "nearby_players_count", "in_combat",
     "nearby_resources_json", "bed_distance", "bed_occupied", "menu_version",
+    "active_choice_elapsed", "active_choice_progress",
 )
 
 

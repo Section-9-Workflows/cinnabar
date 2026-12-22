@@ -61,9 +61,51 @@ def read_lines(tok, bucket: str, name: str) -> list[dict]:
     return raw
 
 
+def _follow_delta(obs_list: list[dict], idx: int, outcome: dict) -> dict:
+    """Real deltas that followed a choice when its terminal delta is empty."""
+    ended = _num(outcome.get("ended_at"))
+    started = _num(outcome.get("started_at"))
+    before = outcome.get("before") if isinstance(outcome.get("before"), dict) else {}
+    h0, f0 = _num(before.get("health")), _num(before.get("hunger"))
+    inv0 = before.get("inventory") if isinstance(before.get("inventory"), dict) else {}
+    pos0 = (obs_list[idx].get("position") or [None, None, None])
+    gained = {}
+    moved = 0.0
+    for nxt in obs_list[idx + 1:idx + 31]:
+        ts = _ts(nxt)
+        if ended is not None and ts is not None and ts > ended + 5.0:
+            break
+        if started is not None and ts is not None and ts < started:
+            continue
+        h1, f1 = _num(nxt.get("health")), _num(nxt.get("hunger"))
+        if h1 is not None and h0 is not None and h1 > h0:
+            h0 = h1
+        if f1 is not None and f0 is not None and f1 > f0:
+            f0 = f1
+        inv1 = nxt.get("inventory") or {}
+        for k, v in inv1.items():
+            if isinstance(v, (int, float)) and v > int(inv0.get(k) or 0):
+                gained[k] = int(v) - int(inv0.get(k) or 0)
+        p = nxt.get("position") or []
+        if len(p) >= 3 and len(pos0) >= 3 and _num(p[0]) is not None and _num(pos0[0]) is not None:
+            moved = max(moved, math.hypot(p[0] - pos0[0], p[2] - pos0[2]))
+    return {"health": (h0 - _num(before.get("health"))) if h0 is not None and _num(before.get("health")) is not None else 0.0,
+            "hunger": (f0 - _num(before.get("hunger"))) if f0 is not None and _num(before.get("hunger")) is not None else 0.0,
+            "inventory": gained, "moved": moved}
+
+
 def _outcome_row(obs: dict, prev: dict | None, outcome: dict,
-                 episode_id: str, step: int) -> dict:
+                 episode_id: str, step: int, follow: dict | None = None) -> dict:
     delta = outcome.get("delta") if isinstance(outcome.get("delta"), dict) else {}
+    follow = follow if isinstance(follow, dict) else {}
+    if not any(delta.values()) and (follow.get("inventory") or follow.get("moved", 0) >= 4.0
+                                    or follow.get("health", 0) > 0 or follow.get("hunger", 0) > 0):
+        delta = {
+            "health": delta.get("health") or follow.get("health", 0.0),
+            "hunger": delta.get("hunger") or follow.get("hunger", 0.0),
+            "inventory": follow.get("inventory", {}),
+        }
+    active = obs.get("active_choice") if isinstance(obs.get("active_choice"), dict) else {}
     before = outcome.get("before") if isinstance(outcome.get("before"), dict) else {}
     after = outcome.get("after") if isinstance(outcome.get("after"), dict) else {}
     health0 = _num(before.get("health"))
@@ -113,6 +155,10 @@ def _outcome_row(obs: dict, prev: dict | None, outcome: dict,
         "dist_spawn": dist_spawn, "dist_home": dist_home,
         "candidates_json": json.dumps(choices),
         "menu_version": obs.get("menu_version"),
+        "active_choice_elapsed": _num(active.get("elapsed_seconds")),
+        "active_choice_progress": _num(active.get("progress"))
+        if isinstance(active.get("progress"), (int, float)) else (
+            1.0 if active.get("progress") else 0.0),
         "time_of_day": _num(obs.get("time_of_day")),
         "dusk_near": bool(obs.get("dusk_near")), "after_dawn": bool(obs.get("after_dawn")),
         "seconds_until_dusk": _num(obs.get("seconds_until_dusk")),
@@ -188,7 +234,8 @@ def extract_outcome_epoch(tok, epoch_prefix: str, items: list[dict]) -> list[dic
             choices = [str(c.get("id")) for c in (obs.get("candidates") or []) if isinstance(c, dict)]
             if choices and cid not in choices and cid != "fallback":
                 continue
-            row = _outcome_row(obs, prev, out, f"{session}:{epoch_prefix}", idx)
+            follow = _follow_delta(obs_list, idx, out)
+            row = _outcome_row(obs, prev, out, f"{session}:{epoch_prefix}", idx, follow)
             row["brain_epoch"] = epoch_prefix
             rows.append(row)
     return rows

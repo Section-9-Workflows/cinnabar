@@ -49,7 +49,7 @@ NUMERIC_FEATURES = [
     "nearby_players_count", "home_distance", "bed_distance", "bed_occupied",
     "res_trees", "res_ore", "res_natural_ground", "res_food_animals",
     "res_berries", "res_dropped_items", "res_crafted_table", "res_bed", "res_water",
-    "menu_v2",
+    "menu_v2", "active_choice_elapsed", "active_choice_progress",
 ]
 
 FUTURE_COLUMNS = [
@@ -69,6 +69,7 @@ VALUE_WEIGHTS = {
     "health_gained_per_point": 0.8, "hunger_gained_per_point": 0.35,
     "useful_item_gained": 0.6, "failed_penalty": -0.5,
     "no_progress_penalty": -1.2, "success_bonus": 0.3,
+    "local_rules_penalty": -1.5,
 }
 IGNORED_PLAYERS = frozenset({"Buttetsu9466", "MobileCreepers"})
 USEFUL_ITEM_TOKENS = (
@@ -123,6 +124,8 @@ def outcome_reward(delta: dict | None, status: str | None, reason: str | None = 
     progressed = gained > 0 or health_val > 0 or hunger_val > 0
     if choice == "continue" and not progressed:
         reward += w["no_progress_penalty"]
+    if status == "fallback" and str(reason or "") == "local_rules":
+        reward += w["local_rules_penalty"]
     if status == "succeeded":
         reward += w["success_bonus"]
         if not progressed and choice != "continue":
