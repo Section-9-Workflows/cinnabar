@@ -528,9 +528,14 @@ pub fn tree(
                     // structure guard below is what protects other players'
                     // builds, so ground material must never veto a trunk.
                     let _ = foot;
+                    // Stand cells within a 2-block ring, matching the ~4.5
+                    // block mining reach and the 1-block step/jump allowance.
+                    // Cardinal-only footing vetoed the decoded rim stands two
+                    // blocks from the trunk on the crater edge.
                     let reachable_footing =
-                        [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                            .into_iter()
+                        (-2_i32..=2)
+                            .flat_map(|dx| (-2_i32..=2).map(move |dz| (dx, dz)))
+                            .filter(|&(dx, dz)| dx.abs().max(dz.abs()) <= 2 && (dx != 0 || dz != 0))
                             .any(|(dx, dz)| {
                                 (-1..=0).any(|dy| {
                                     let stand = [p[0] + dx, foot + dy, p[2] + dz];
