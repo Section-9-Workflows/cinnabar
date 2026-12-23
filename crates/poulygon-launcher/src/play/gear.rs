@@ -174,6 +174,8 @@ pub struct Gear {
     bed_state: bed::BedState,
     /// Latest server-confirmed block placement `(cell, item_id)` for Contract v3 confirmation frames.
     pub(in crate::play) last_placed_block: Option<([i32; 3], &'static str)>,
+    /// Latest craft `ItemStackResponse` acknowledgement `(request_id, output, status, accepted)`.
+    pub(in crate::play) last_craft_ack: Option<(i32, String, String, bool)>,
     /// Latest server bed HUD/chat notice `(fifo_sequence, text)`.
     last_bed_notice: Option<(u64, String)>,
     /// Wake request consumed by the movement layer's network path.
@@ -554,6 +556,8 @@ pub struct Gear {
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,
+    /// Contract v3 safety-rule intervention frames emitted by structure/home guards.
+    pub(super) menu_interventions: Vec<serde_json::Value>,
     /// Ownership claims handed off to the home logic, with their trigger source.
     pub pending_home_claims: Vec<super::home_claim::HomeClaim>,
     stock: [u32; 9],

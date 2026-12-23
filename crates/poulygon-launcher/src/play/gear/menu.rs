@@ -2421,6 +2421,9 @@ impl Gear {
         } else {
             active.choice.clone()
         };
+        let (held_item, selected_hotbar_slot, window_kind) =
+            super::contract_v3::hand_and_window(player);
+        let craft_ack = super::contract_v3::craft_ack_json(self.last_craft_ack.as_ref());
         json!({
             "kind": "outcome",
             "decision_id": active.decision_id,
@@ -2437,6 +2440,10 @@ impl Gear {
             },
             "executed_skill": executed_skill,
             "server_confirmed_items": server_confirmed_items,
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": craft_ack,
             "started_at": active.started_epoch,
             "ended_at": now_epoch,
             "duration_seconds": (now_epoch - active.started_epoch).max(0.),

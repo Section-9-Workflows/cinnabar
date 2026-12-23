@@ -262,6 +262,9 @@ impl Gear {
                     };
                     let reason = verdict.as_ref().and_then(|v| v.reason.clone());
                     super::record_structure_refusal(&self.dig_out_refusals, &id, cell, reason.clone());
+                    let reason_text = reason
+                        .clone()
+                        .unwrap_or_else(|| "constructed_block_protected".to_owned());
                     let mut event = serde_json::json!({
                         "kind": "structure_guard_veto",
                         "position": target, "identifier": id, "block_cell": cell,
@@ -270,6 +273,16 @@ impl Gear {
                         event["reason"] = serde_json::json!(reason);
                     }
                     self.events.push(event);
+                    self.menu_interventions.push(super::contract_v3::intervention_frame(
+                        self.active_decision.as_ref(),
+                        "structure_guard",
+                        &reason_text,
+                        serde_json::json!({
+                            "position": target,
+                            "identifier": id,
+                            "block_cell": cell,
+                        }),
+                    ));
                 }
                 self.mine = None;
                 self.mine_exact = false;

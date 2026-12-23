@@ -118,6 +118,7 @@ impl Gear {
     }
 
     /// A remembered workbench is useful only while its local approach remains practical.
+    /// Never adopts another player's crafting table: refreshes only our own placed tables.
     pub(super) fn local_table(
         &mut self,
         stream: &WorldStream,
@@ -125,78 +126,6 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
-        if let Some(table) = self.table {
-            let nearby = (table[0] as f32 + 0.5 - feet[0]).hypot(table[2] as f32 + 0.5 - feet[2])
-                <= 28.
-                && (table[1] as f32 - feet[1]).abs() <= 10.;
-            // A newly placed table still needs its server terrain update;
-            // keep the candidate through the whole unverified window so a
-            // single stale read cannot discard a workbench that is really
-            // standing there (the bot then crafted a second one and died
-            // travelling between them).
-            if nearby && now < self.table_unverified_until {
-                return;
-            }
-            let verified = self.table_dimension == Some(stream.current_dimension())
-                && nearby
-                && terrain::identifier(stream, collisions, table)
-                    == Some("minecraft:crafting_table");
-            if verified {
-                self.table_misses = 0;
-            } else {
-                self.table_misses = self.table_misses.saturating_add(1);
-            }
-            if !verified && self.table_misses >= 10 {
-                self.events.push(
-                    serde_json::json!({"kind":"workbench_reconsidered", "position":table,
-                    "reason":"Workbench is not verified within the local work area",
-                    "dimension_ok":self.table_dimension == Some(stream.current_dimension()),
-                    "nearby":nearby,
-                    "identifier":terrain::identifier(stream, collisions, table)}),
-                );
-                self.table = None;
-                self.table_dimension = None;
-                self.table_misses = 0;
-                // Do not rescan on the next tick: a table just outside the
-                // retention range was rediscovered and discarded every tick.
-                self.next_search = now + Duration::from_secs(5);
-            }
-        }
-        // Rediscover a verified workbench in the local work area. Placed
-        // tables used to be lost forever after one stale read; the nearest
-        // confirmed table within walking range is adopted instead.
-        if self.table.is_none() && now >= self.next_search {
-            let base = feet.map(|v| v.floor() as i32);
-            let mut best: Option<([i32; 3], f32)> = None;
-            for x in base[0] - 16..=base[0] + 16 {
-                for y in base[1] - 4..=base[1] + 4 {
-                    for z in base[2] - 16..=base[2] + 16 {
-                        let p = [x, y, z];
-                        if terrain::identifier(stream, collisions, p)
-                            == Some("minecraft:crafting_table")
-                        {
-                            let d = (x as f32 + 0.5 - feet[0]).hypot(z as f32 + 0.5 - feet[2]);
-                            // Adopt only inside the retention range above,
-                            // or the table is discarded again next tick.
-                            if d <= 20.
-                                && (y as f32 - feet[1]).abs() <= 8.
-                                && best.is_none_or(|(_, bd)| d < bd)
-                            {
-                                best = Some((p, d));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some((table, _)) = best {
-                tracing::info!(?table, "Rediscovered verified crafting table nearby");
-                self.table = Some(table);
-                self.table_dimension = Some(stream.current_dimension());
-                self.table_misses = 0;
-                self.table_use_attempts = 0;
-                self.events
-                    .push(serde_json::json!({"kind":"workbench_rediscovered", "position":table}));
-            }
-        }
+        self.refresh_own_table(stream, collisions, feet, now);
     }
 }

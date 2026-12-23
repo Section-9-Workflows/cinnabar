@@ -866,12 +866,16 @@ impl Gear {
                     .iter()
                     .filter(|r| r.request_id == craft.request)
                 {
-                    craft.accepted = Some(reply.status == protocol::StackResponseStatus::Accepted);
+                    let accepted = reply.status == protocol::StackResponseStatus::Accepted;
+                    let status_text = format!("{:?}", reply.status);
+                    craft.accepted = Some(accepted);
+                    self.last_craft_ack =
+                        Some((craft.request, craft.output.clone(), status_text.clone(), accepted));
                     self.events.push(json!({
                         "kind": "craft_response",
                         "request": craft.request,
                         "output": craft.output,
-                        "status": format!("{:?}", reply.status),
+                        "status": status_text,
                     }));
                 }
             }

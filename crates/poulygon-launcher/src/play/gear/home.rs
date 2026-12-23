@@ -483,6 +483,20 @@ impl Gear {
             "session_seconds": now.as_secs_f64(),
         });
         self.events.push(record.clone());
+        self.menu_interventions.push(super::contract_v3::intervention_frame(
+            self.active_decision.as_ref(),
+            "rule",
+            "home_revoked",
+            serde_json::json!({
+                "sender": claim.sender,
+                "source": match claim.source {
+                    HomeClaimSource::Chat => "chat",
+                    HomeClaimSource::Attack => "attack",
+                },
+                "claim_id": claim.claim_id,
+                "position": feet,
+            }),
+        ));
         record
     }
 

@@ -148,6 +148,14 @@ pub(in crate::play) fn missing_mask(observation: &Value) -> Value {
     let threats_missing = observation.get("threats").is_none_or(|v| !v.is_array());
     let hunger_missing = observation.get("hunger").is_none_or(Value::is_null);
     let health_missing = observation.get("health").is_none_or(Value::is_null);
+    let executed_action_missing = observation
+        .get("executed_action")
+        .is_none_or(Value::is_null)
+        && observation.get("active_choice").is_none_or(Value::is_null);
+    let confirmed_outcome_missing = true;
+    let demo_fields_missing = observation.get("demo_session_id").is_none_or(Value::is_null)
+        || observation.get("controller_mode").is_none_or(Value::is_null)
+        || observation.get("stage").is_none_or(Value::is_null);
     json!({
         "voxel": u8::from(voxel_missing),
         "item_counts": u8::from(item_counts_missing),
@@ -159,16 +167,61 @@ pub(in crate::play) fn missing_mask(observation: &Value) -> Value {
         "threats": u8::from(threats_missing),
         "hunger": u8::from(hunger_missing),
         "health": u8::from(health_missing),
+        "executed_action": u8::from(executed_action_missing),
+        "confirmed_outcome": u8::from(confirmed_outcome_missing),
+        "demo_fields": u8::from(demo_fields_missing),
     })
 }
 
+/// Reads server-confirmed held item identifier, selected hotbar slot (`0..9`),
+/// and open inventory/container window kind.
+pub(in crate::play) fn hand_and_window(
+    player: &PlayerState,
+) -> (Option<String>, Option<u8>, Option<String>) {
+    let mode = player.facts.player_game_mode();
+    let slot = player.inventory.selected_hotbar_slot(mode);
+    let ledger = player.inventory.ledger();
+    let held_item = slot
+        .and_then(|s| ledger.backing_stack(s))
+        .and_then(|stack| ledger.negotiated_item_entry(stack.network_id))
+        .map(|entry| entry.identifier.to_string());
+    let window_kind = ledger
+        .window_kind()
+        .map(|k| format!("{k:?}"))
+        .or_else(|| ledger.screen_accepts_gestures().then(|| "Personal".to_owned()));
+    (held_item, slot, window_kind)
+}
+
+/// Formats the latest server `ItemStackResponse` acknowledgement for crafting.
+pub(in crate::play) fn craft_ack_json(
+    ack: Option<&(i32, String, String, bool)>,
+) -> Value {
+    match ack {
+        Some((request_id, output, status, accepted)) => json!({
+            "request_id": request_id,
+            "output": output,
+            "status": status,
+            "accepted": accepted,
+        }),
+        None => Value::Null,
+    }
+}
+
 /// Builds a Contract v3 `skill_started` confirmation frame.
-pub(in crate::play) fn skill_started_frame(active: &ActiveDecision) -> Value {
+pub(in crate::play) fn skill_started_frame(
+    active: &ActiveDecision,
+    player: &PlayerState,
+) -> Value {
+    let (held_item, selected_hotbar_slot, window_kind) = hand_and_window(player);
     json!({
         "kind": "skill_started",
         "decision_id": active.decision_id,
         "skill": active.choice,
         "params": active.params,
+        "held_item": held_item,
+        "selected_hotbar_slot": selected_hotbar_slot,
+        "window_kind": window_kind,
+        "craft_ack": Value::Null,
         "at": active.started_epoch,
     })
 }
@@ -177,12 +230,17 @@ pub(in crate::play) fn skill_started_frame(active: &ActiveDecision) -> Value {
 /// terminal decision `outcome` record.
 pub(in crate::play) fn skill_terminal_frame(
     record: &Value,
+    player: &PlayerState,
     placed_block: Option<([i32; 3], &'static str)>,
+    craft_ack: Option<&(i32, String, String, bool)>,
+    inventory_before_death: Option<&BTreeMap<String, u32>>,
 ) -> Value {
     let status = record["status"].as_str().unwrap_or("failed");
     let skill = record["choice"].as_str().unwrap_or("");
     let decision_id = &record["decision_id"];
     let at = record["ended_at"].as_f64().unwrap_or(0.);
+    let (held_item, selected_hotbar_slot, window_kind) = hand_and_window(player);
+    let ack = craft_ack_json(craft_ack);
     if status == "succeeded" {
         let best_gain = record["delta"]["inventory"]
             .as_object()
@@ -211,17 +269,60 @@ pub(in crate::play) fn skill_terminal_frame(
             "placed_block": placed,
             "hunger": record["after"]["hunger"],
             "health": record["after"]["health"],
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": ack,
             "at": at,
         })
     } else {
-        json!({
+        let reason = record["reason"].as_str().unwrap_or("failed");
+        let mut frame = json!({
             "kind": "skill_blocked",
             "decision_id": decision_id,
             "skill": skill,
-            "reason": record["reason"].as_str().unwrap_or("failed"),
+            "reason": reason,
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": ack,
             "at": at,
-        })
+        });
+        if reason == "died"
+            && let Some(pre_death) = inventory_before_death
+        {
+            frame["inventory_before_death"] = json!(pre_death);
+            frame["after_inventory"] = record["after"]["inventory"].clone();
+        }
+        frame
     }
+}
+
+/// Builds a Contract v3 `intervention` frame following Section 4.3/4.4 without
+/// colliding with the top-level `"kind": "intervention"` envelope.
+pub(in crate::play) fn intervention_frame(
+    active: Option<&ActiveDecision>,
+    intervention_kind: &str,
+    reason: &str,
+    mut detail: Value,
+) -> Value {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.);
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("kind".to_owned(), json!(intervention_kind));
+    }
+    json!({
+        "kind": "intervention",
+        "action_source": "rule_intervention",
+        "intervention_kind": intervention_kind,
+        "decision_id": active.and_then(|a| a.decision_id.as_deref()),
+        "skill": active.map(|a| a.choice.as_str()),
+        "reason": reason,
+        "detail": detail,
+        "at": at,
+    })
 }
 
 impl Gear {

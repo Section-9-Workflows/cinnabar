@@ -7,6 +7,7 @@
 //! segments are uploaded separately via `spool-v1` and deleted locally ONLY after
 //! the brain confirms durable cloud archive acknowledgement with matching SHA-256.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -109,6 +110,8 @@ pub struct MandersLink {
     last_state_sig: Option<u64>,
     /// Contract v3 life-episode boundary tracker (steps advance 1 per emitted observation).
     episode: super::gear::contract_v3::EpisodeTracker,
+    /// Last server-confirmed inventory observed while alive, attached to death outcomes.
+    last_alive_inventory: BTreeMap<String, u64>,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -132,6 +135,17 @@ fn load_config() -> Option<(String, String)> {
 
 fn client_build_id() -> &'static str {
     option_env!("POULYGON_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+const CONTRACT_VERSION: &str = "3.0-draft";
+const ACTION_SOURCE_NEURAL: &str = "neural";
+
+fn stamp_provenance(message: &mut serde_json::Value) {
+    if message.get("action_source").is_none_or(serde_json::Value::is_null) {
+        message["action_source"] = serde_json::json!(ACTION_SOURCE_NEURAL);
+    }
+    message["client_build"] = serde_json::json!(client_build_id());
+    message["contract_version"] = serde_json::json!(CONTRACT_VERSION);
 }
 
 impl MandersLink {
@@ -162,6 +176,7 @@ impl MandersLink {
                 obs_since_sites_snap: 0,
                 last_state_sig: None,
                 episode: Default::default(),
+                last_alive_inventory: BTreeMap::new(),
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
@@ -212,6 +227,7 @@ impl MandersLink {
             obs_since_sites_snap: 0,
             last_state_sig: None,
             episode: Default::default(),
+            last_alive_inventory: BTreeMap::new(),
         }
     }
 
@@ -267,13 +283,15 @@ impl MandersLink {
     }
 
     fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
-        self.record_and_send(serde_json::json!({
+        let mut msg = serde_json::json!({
             "v": PROTOCOL_VERSION,
             "kind": "outcome",
             "session": self.session,
             "t": t,
             "detail": {"label": label, "data": detail},
-        }))
+        });
+        stamp_provenance(&mut msg);
+        self.record_and_send(msg)
     }
 
     /// Spool and best-effort live-send a behavior-menu outcome record.
@@ -281,6 +299,7 @@ impl MandersLink {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("outcome");
         message["session"] = serde_json::json!(self.session);
+        stamp_provenance(&mut message);
         self.send_live_best_effort(&message);
         if let Err(err) = self.storage.append_json("observations", message) {
             self.storage
@@ -294,6 +313,7 @@ impl MandersLink {
     pub fn telemetry_frame(&self, mut message: serde_json::Value) {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["session"] = serde_json::json!(self.session);
+        stamp_provenance(&mut message);
         self.send_live_best_effort(&message);
         if let Err(err) = self.storage.append_json("observations", message) {
             self.storage
@@ -354,6 +374,7 @@ impl MandersLink {
         observation["step_index"] = serde_json::json!(step_index);
         observation["episode_boundary"] = serde_json::json!(episode_boundary);
         observation["gru_state_id"] = serde_json::json!(gru_state_id);
+        stamp_provenance(&mut observation);
         observation["missing_mask"] =
             super::gear::contract_v3::missing_mask(&observation);
 
@@ -447,9 +468,33 @@ impl MandersLink {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         };
+        if raw_alive == Some(true) && raw_server_alive == Some(true) {
+            self.last_alive_inventory = current.inventory.clone();
+        }
         if let Some(prev) = &self.prev {
-            if died_now && !self.outcome(t, "death", serde_json::json!({})) {
-                return;
+            if died_now {
+                let pre_death = if !self.last_alive_inventory.is_empty() {
+                    &self.last_alive_inventory
+                } else {
+                    &prev.inventory
+                };
+                let mut death_msg = serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "kind": "outcome",
+                    "session": self.session,
+                    "t": t,
+                    "detail": {
+                        "label": "death",
+                        "data": { "inventory_before_death": pre_death },
+                    },
+                    "before": { "inventory": pre_death },
+                    "after": { "inventory": current.inventory },
+                    "inventory_before_death": pre_death,
+                });
+                stamp_provenance(&mut death_msg);
+                if !self.record_and_send(death_msg) {
+                    return;
+                }
             }
             if respawned_now && !self.outcome(t, "respawned", serde_json::json!({})) {
                 return;

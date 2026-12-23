@@ -200,6 +200,7 @@ pub fn run(
                         observer,
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
+                        last_alive_inventory: std::collections::BTreeMap::new(),
                         keyframer: super::keyframe::Keyframer::default(),
                         voxel_view: Default::default(),
                         storage: Arc::clone(&storage),
@@ -599,10 +600,20 @@ pub fn run(
                     Some(sequence),
                     &game.progress.map_sites(),
                 );
+                if alive {
+                    game.last_alive_inventory =
+                        super::gear::menu::inventory_snapshot(&game.player);
+                }
+                for frame in std::mem::take(&mut game.gear.menu_interventions) {
+                    game.manders.telemetry_frame(frame);
+                }
                 for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
                     let v3_frame = super::gear::contract_v3::skill_terminal_frame(
                         &outcome,
+                        &game.player,
                         game.gear.last_placed_block,
+                        game.gear.last_craft_ack.as_ref(),
+                        None,
                     );
                     game.manders.telemetry_frame(v3_frame);
                     game.manders.outcome_message(outcome);
@@ -1322,6 +1333,8 @@ struct Game {
     gear: super::gear::Gear,
     /// Remote Manders brain link; inert unless MANDERS_URL is set.
     manders: super::manders::MandersLink,
+    /// Last server-confirmed inventory while alive, attached to death outcomes.
+    last_alive_inventory: std::collections::BTreeMap<String, u32>,
     /// CPU-only, flag-gated keyframe capture of the client's own world state.
     keyframer: super::keyframe::Keyframer,
     voxel_view: super::voxel::VoxelView,
@@ -1378,7 +1391,13 @@ impl Game {
                 self.gear
                     .decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
             self.manders.telemetry_frame(
-                super::gear::contract_v3::skill_terminal_frame(&record, None),
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    None,
+                ),
             );
             self.manders.outcome_message(record);
         }
@@ -1414,10 +1433,12 @@ impl Game {
             failure_reason: None,
         };
         self.gear.last_placed_block = None;
+        self.gear.last_craft_ack = None;
         let mut started = self.gear.decision_record(&active, "started", None, &self.player);
         started["expires_in_ms"] = serde_json::json!(expires_ms);
-        self.manders
-            .telemetry_frame(super::gear::contract_v3::skill_started_frame(&active));
+        self.manders.telemetry_frame(
+            super::gear::contract_v3::skill_started_frame(&active, &self.player),
+        );
         self.manders.outcome_message(started);
         self.gear.active_decision = Some(active);
     }
@@ -1446,7 +1467,13 @@ impl Game {
                 .gear
                 .decision_record(&failed, "failed", Some("timeout".to_owned()), &self.player);
             self.manders.telemetry_frame(
-                super::gear::contract_v3::skill_terminal_frame(&record, None),
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    None,
+                ),
             );
             self.manders.outcome_message(record);
         }
@@ -1457,14 +1484,27 @@ impl Game {
             let mut failed = active.clone();
             failed.succeeded = false;
             failed.failure_reason = Some(reason.to_owned());
-            let record = self.gear.decision_record(
+            let mut record = self.gear.decision_record(
                 &failed,
                 "failed",
                 Some(reason.to_owned()),
                 &self.player,
             );
+            let pre_death = (reason == "died").then_some(&self.last_alive_inventory);
+            if let Some(inv) = pre_death {
+                record["inventory_before_death"] = serde_json::json!(inv);
+                if let Some(before) = record.get_mut("before").and_then(|v| v.as_object_mut()) {
+                    before.insert("inventory".to_owned(), serde_json::json!(inv));
+                }
+            }
             self.manders.telemetry_frame(
-                super::gear::contract_v3::skill_terminal_frame(&record, None),
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    pre_death,
+                ),
             );
             self.manders.outcome_message(record);
         }
