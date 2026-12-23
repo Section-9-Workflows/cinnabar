@@ -30,7 +30,7 @@ const PROTOCOL_VERSION: u32 = 1;
 const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
+const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Enable state-change-triggered observations in addition to the 1 s timer.
 fn state_change_observations() -> bool {
