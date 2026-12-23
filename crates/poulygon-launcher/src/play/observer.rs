@@ -18,6 +18,9 @@ pub struct Observer {
     /// A brain gather_wood trip is active; its work goal outranks the
     /// survival retreat goal so the trip can leave the house for wood.
     pub wood_trip: bool,
+    /// A brain hunt_animals or forage_food trip is active; keeps pursuit
+    /// goals from being dropped on every small prey step or distant threat.
+    pub hunt_trip: bool,
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
@@ -91,6 +94,7 @@ impl Observer {
             enabled,
             work_goal: None,
             wood_trip: false,
+            hunt_trip: false,
             ledge_step: None,
             pit_swim_exclude: None,
             wading_shallow: false,
@@ -239,11 +243,16 @@ impl Observer {
                 "Observer terrain recovery priority changed"
             );
         }
+        let change_limit = if self.hunt_trip { 2.2 } else { 1.0 };
         let changed = match (self.work_goal, goal) {
-            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[2] - b[2]) > 1. || (a[1] - b[1]).abs() > 1.,
+            (Some(a), Some(b)) => {
+                (a[0] - b[0]).hypot(a[2] - b[2]) > change_limit
+                    || (a[1] - b[1]).abs() > 1.5
+            }
             (a, b) => a != b,
         };
-        let work_controls_route = !self.escaping || recovery_action || self.wood_trip;
+        let work_controls_route =
+            !self.escaping || recovery_action || self.wood_trip || self.hunt_trip;
         if self.crossing.is_none()
             && ((work_controls_route && (changed || self.work_target != target))
                 || (self.escaping && prev_recovery_action != recovery_action)
@@ -800,7 +809,7 @@ impl Observer {
             });
         let goal = crossing_launch
             .or_else(|| {
-                if self.wood_trip && self.work_goal.is_some() {
+                if (self.wood_trip || self.hunt_trip) && self.work_goal.is_some() {
                     self.work_goal
                 } else if run_home {
                     self.work_goal
@@ -810,6 +819,56 @@ impl Observer {
             })
             .or(self.work_goal)
             .or_else(|| target.map(|a| a.position));
+        // Close-range direct pursuit during a hunt avoids stalling on A*
+        // replanning every time a panicked sheep hops two blocks after a hit.
+        if self.hunt_trip
+            && self.work_target.is_none()
+            && crossing_launch.is_none()
+            && escape.as_ref().is_none_or(|e| e.engage.is_none())
+            && let Some(target_pos) = self.work_goal
+        {
+            let dx = target_pos[0] - feet[0];
+            let dz = target_pos[2] - feet[2];
+            let hdist = dx.hypot(dz);
+            if (1.6..=4.5).contains(&hdist) && (target_pos[1] - feet[1]).abs() <= 1.5 {
+                let step = 0.85_f32.min(hdist) / hdist.max(0.01);
+                let sx = feet[0] + dx * step;
+                let sz = feet[2] + dz * step;
+                if let Some(next_stand) = navigation::standing(&world, sx, sz, feet[1])
+                    && (next_stand[1] - feet[1]).abs() <= 1.05
+                    && let Some(need_jump) = navigation::passage_with_drop(
+                        &world,
+                        feet,
+                        next_stand,
+                        self.navigation.drop_limit(),
+                    )
+                {
+                    steer(input, rotation, eye, [target_pos[0], eye[1], target_pos[2]], delta);
+                    let yaw = (-dx).atan2(dz).to_degrees();
+                    let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+                    input.movement = [sin, cos];
+                    input.buttons = MovementButtons {
+                        right: sin > 0.1,
+                        left: sin < -0.1,
+                        forward: cos > 0.1,
+                        backward: cos < -0.1,
+                    };
+                    input.sprint.held = hdist > 2.6;
+                    if need_jump && elapsed >= self.jump_again {
+                        self.jump_until = elapsed + Duration::from_millis(650);
+                        self.jump_again = elapsed + Duration::from_millis(950);
+                    }
+                    self.jumping = elapsed < self.jump_until;
+                    input.jump = ActionPhase {
+                        pressed: self.jumping && !was_jumping,
+                        held: self.jumping,
+                        released: !self.jumping && was_jumping,
+                    };
+                    self.status = "Hunting: closing on prey | O manual".into();
+                    return;
+                }
+            }
+        }
         let name = target
             .and_then(|a| stream.authority().actor_display_name(a.unique_id))
             .map(|n| crate::app::terminal(&n))

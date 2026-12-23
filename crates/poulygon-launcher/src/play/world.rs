@@ -776,6 +776,7 @@ pub fn run(
                         ("dimension", serde_json::json!(state.dimension)),
                         ("threats", serde_json::json!(state.threats)),
                         ("threat_count", serde_json::json!(state.threats.len())),
+                        ("nearby_animals", serde_json::json!(state.animals)),
                         ("in_combat", serde_json::json!(state.in_combat)),
                         ("nearby_players", serde_json::json!(state.nearby_players)),
                         ("nearby_resources", serde_json::json!(state.resources)),
@@ -960,6 +961,7 @@ pub fn run(
                 game.observer.ledge_walk_step = game.gear.ledge_walk_step();
                 game.observer.wood_trip = game.gear.active_decision.as_ref()
                     .is_some_and(|active| active.choice == "gather_wood");
+                game.observer.hunt_trip = game.gear.hunting_active();
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,

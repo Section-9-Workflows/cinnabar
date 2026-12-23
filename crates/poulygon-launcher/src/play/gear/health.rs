@@ -75,7 +75,7 @@ pub(crate) fn reserve_food(id: &str) -> bool {
 }
 
 /// Approximate hunger restoration (half-shanks, 0..=20) for choosing the best item to eat.
-fn nutrition(id: &str) -> u32 {
+pub(super) fn nutrition(id: &str) -> u32 {
     match id {
         "minecraft:rabbit_stew" => 10,
         "minecraft:cooked_beef" | "minecraft:cooked_porkchop" | "minecraft:pumpkin_pie" => 8,
@@ -121,6 +121,7 @@ pub(crate) fn prey(actor: &client_world::ActorSnapshot) -> bool {
                     identifier.as_ref(),
                     "minecraft:sheep"
                         | "minecraft:cow"
+                        | "minecraft:mooshroom"
                         | "minecraft:pig"
                         | "minecraft:chicken"
                         | "minecraft:rabbit"
@@ -205,6 +206,15 @@ pub(super) fn relocation_standing_cell(
 }
 
 /// Natural wild food blocks: returns `Some(use_right_click)` (true = right-click berries, false = mine melon).
+pub(super) fn wild_food_block(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+) -> Option<bool> {
+    source(stream, collisions, p)
+}
+
+/// Natural wild food blocks: returns `Some(use_right_click)` (true = right-click berries, false = mine melon).
 fn source(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -229,7 +239,7 @@ fn source(
 /// this player already learned. `open_ground` applies the same
 /// non-constructed neighbour test as harvesting, so a food trip never cuts
 /// into or forages beside another player's build.
-fn food_relocation_goal(
+pub(super) fn food_relocation_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     feet: [f32; 3],

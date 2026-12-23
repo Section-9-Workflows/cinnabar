@@ -1,5 +1,5 @@
 //! Where food animals were last seen, so a hungry player has somewhere to go.
-use super::{Gear, close, health, health::prey, select_tool, strategy::Objective};
+use super::{Gear, close, health, select_tool, strategy::Objective};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -62,11 +62,40 @@ impl Sightings {
         }
         true
     }
+
+    /// Nearest fresh sighting on natural open ground in the current dimension.
+    pub(super) fn nearest_sighting(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<[f32; 3]> {
+        let dimension = stream.current_dimension();
+        self.seen
+            .iter()
+            .filter(|s| {
+                s.dimension == dimension
+                    && now.saturating_sub(s.at) < FRESH
+                    && flat(s.position, feet) < VISIT_RANGE
+                    && flat(s.position, feet) > ARRIVED
+                    && self.allowed(s.animal, now)
+                    && health::open_ground(stream, collisions, s.position)
+            })
+            .min_by(|a, b| flat(a.position, feet).total_cmp(&flat(b.position, feet)))
+            .map(|s| s.position)
+    }
 }
 
 impl Gear {
-    /// Remember the food animals in view. Cheap enough for every update.
-    pub(super) fn watch_prey(&mut self, stream: &WorldStream, feet: [f32; 3], now: Duration) {
+    /// Remember the wild food and wool animals in view. Cheap enough for every update.
+    pub(super) fn watch_prey(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
         if now < self.sightings.next_look {
             return;
         }
@@ -78,12 +107,7 @@ impl Gear {
                 && (s.dimension != dimension || flat(s.position, feet) > ARRIVED)
         });
         for actor in stream.authority().remote_actors() {
-            let raw_chicken = matches!(
-                &actor.kind,
-                protocol::ActorKind::Entity { identifier }
-                    if identifier.as_ref() == "minecraft:chicken"
-            );
-            if raw_chicken || !prey(actor) || !actor.position.iter().all(|v| v.is_finite()) {
+            if !super::hunt::wild_animal_allowed(stream, collisions, actor) {
                 continue;
             }
             let sighting = Sighting {

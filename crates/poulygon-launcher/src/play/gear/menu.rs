@@ -19,6 +19,7 @@ const PLAYER_RADIUS: f32 = 32.;
 #[derive(Clone, Debug, Default)]
 pub(in crate::play) struct MenuState {
     pub threats: Vec<Value>,
+    pub animals: Vec<Value>,
     pub nearby_players: Vec<Value>,
     pub resources: BTreeMap<String, u32>,
     pub nearest: BTreeMap<String, [f32; 3]>,
@@ -573,6 +574,12 @@ pub(in crate::play) fn observe_state(
                 };
                 let cat = resource_category(id);
                 if let Some(cat) = cat {
+                    if cat == "berries"
+                        && (super::health::wild_food_block(stream, collisions, cell).is_none()
+                            || terrain::constructed_near(stream, collisions, cell, 3))
+                    {
+                        continue;
+                    }
                     *resources.entry(cat.to_owned()).or_default() += 1;
                     match cat {
                         "trees" => tree_cells.push(cell),
@@ -585,26 +592,25 @@ pub(in crate::play) fn observe_state(
         }
     }
     for actor in authority.remote_actors() {
-        if actor.life().dead || actor.is_owned_or_tamed() || actor.is_named() || actor.is_baby() {
+        if actor.life().dead {
             continue;
         }
-        if let protocol::ActorKind::Entity { identifier } = &actor.kind {
-            let cat = match identifier.as_ref() {
-                "minecraft:cow" | "minecraft:mooshroom" | "minecraft:pig" | "minecraft:sheep"
-                | "minecraft:rabbit" | "minecraft:chicken" => Some("food_animals"),
-                "minecraft:item" => Some("dropped_items"),
-                _ => None,
-            };
-            if let Some(cat) = cat
-                && distance(feet, actor.position) <= THREAT_RADIUS
-            {
-                *resources.entry(cat.to_owned()).or_default() += 1;
-                if cat == "dropped_items" {
-                    drop_cells.push(actor.position.map(|v| v.floor() as i32));
-                }
-            }
+        if let protocol::ActorKind::Entity { identifier } = &actor.kind
+            && identifier.as_ref() == "minecraft:item"
+            && distance(feet, actor.position) <= THREAT_RADIUS
+        {
+            *resources.entry("dropped_items".to_owned()).or_default() += 1;
+            drop_cells.push(actor.position.map(|v| v.floor() as i32));
         }
     }
+    let animals = super::hunt::observe_animals(
+        stream,
+        collisions,
+        player,
+        feet,
+        &mut resources,
+        &mut nearest,
+    );
     let costs = route_costs(stream, collisions, feet);
     let own: &[[i32; 3]] = &[];
     let mut rank = |cells: &[[i32; 3]], cat: &str| {
@@ -618,6 +624,7 @@ pub(in crate::play) fn observe_state(
     rank(&drop_cells, "dropped_items");
     MenuState {
         threats,
+        animals,
         nearby_players,
         resources,
         nearest,
@@ -737,11 +744,17 @@ pub(in crate::play) fn timeout_for(
         "work_on_monument" => 120,
         "mine" => walk(distance_to(state.nearest.get("ore").copied()))
             + if has_pickaxe { 60 } else { 90 },
-        "forage_food" | "hunt_animals" | "collect_drops" => {
-            walk(distance_to(state.nearest.get("berries").or_else(|| {
-                state.nearest.get("food_animals").or_else(|| state.nearest.get("dropped_items"))
-            }).copied())) + 60
+        "forage_food" | "hunt_animals" => {
+            let target = goal.or_else(|| {
+                state
+                    .nearest
+                    .get("food_animals")
+                    .or_else(|| state.nearest.get("berries"))
+                    .copied()
+            });
+            walk(distance_to(target)) + 150
         }
+        "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
         "flee" | "fight" => 90,
         "dig_out" => 300,
         "eat" | "heal" | "rest" | "sleep_in_bed" | "craft" => 60,
@@ -762,11 +775,7 @@ pub(in crate::play) fn offer(
     now: Duration,
 ) -> Vec<Value> {
     let inv = inventory_snapshot(player);
-    let food = inv
-        .iter()
-        .find(|(id, _)| super::health::edible_food(id))
-        .map(|(id, _)| id.clone());
-    let has_food = food.is_some();
+    let has_food = inv.keys().any(|id| super::health::edible_food(id));
     let hunger_low = state.hunger.is_some_and(|h| h < 0.999);
     let health_low = state.health.is_some_and(|h| h < 0.99);
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
@@ -806,33 +815,7 @@ pub(in crate::play) fn offer(
         }));
     };
     add("continue", "Keep the current local work step", json!({}), gear.goal);
-    if has_food && hunger_low {
-        add(
-            "eat",
-            "Carried food available while hungry",
-            json!({"item": food}),
-            None,
-        );
-    }
-    if state.resources.get("berries").copied().unwrap_or(0) > 0
-        || state.resources.get("food_animals").copied().unwrap_or(0) > 0
-        || hunger_low
-    {
-        add(
-            "forage_food",
-            "Wild food or animals nearby",
-            json!({}),
-            state.nearest.get("berries").or_else(|| state.nearest.get("food_animals")).copied(),
-        );
-    }
-    if state.resources.get("food_animals").copied().unwrap_or(0) > 0 {
-        add(
-            "hunt_animals",
-            "Wild food animal within range",
-            json!({}),
-            state.nearest.get("food_animals").copied(),
-        );
-    }
+    super::hunt::offer_food_choices(stream, collisions, player, gear, feet, state, now, &mut add);
     if health_low && (has_food || !state.in_combat && !dark) {
         add("heal", "Health below full with recovery means", json!({}), None);
     }
@@ -1067,36 +1050,32 @@ impl Gear {
                 }),
             );
         }
+        if matches!(choice, "eat" | "forage_food" | "hunt_animals") {
+            let step = self.execute_food_choice(
+                &active,
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                route_blocked,
+            );
+            self.record_brain_execution(choice, now, self.last_tick);
+            return match step {
+                super::hunt::FoodChoiceStep::Succeeded => {
+                    let mut done = active.clone();
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.active_decision = None;
+                    MenuOutcome::Finished(record)
+                }
+                super::hunt::FoodChoiceStep::Active => MenuOutcome::Active,
+                super::hunt::FoodChoiceStep::Failed(reason) => {
+                    self.finish_decision(reason, now, stream, player, feet)
+                }
+            };
+        }
         let result = match choice {
-            "eat" => {
-                let wanted = active.params.get("item").and_then(|v| v.as_str());
-                let ate = self.nourish(stream, collisions, player, feet, now, escaping);
-                if ate {
-                    Ok("consumed food")
-                } else if wanted.is_some_and(|w| !inventory_snapshot(player).contains_key(w)) {
-                    Err("no_food")
-                } else {
-                    Err("eat_not_confirmed")
-                }
-            }
-            "forage_food" | "hunt_animals" => {
-                let handled = self.forage(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    now,
-                    true,
-                    false,
-                    !state.threats.is_empty(),
-                    route_blocked,
-                );
-                if handled {
-                    Ok("foraging started")
-                } else {
-                    Err("no_food_source")
-                }
-            }
             "heal" => {
                 if self.nourish(stream, collisions, player, feet, now, escaping) {
                     Ok("eating for recovery")
@@ -1374,12 +1353,9 @@ impl Gear {
             .is_some_and(|(before, now)| now > before + 0.001);
         let moved = horizontal(active.started_feet, feet);
         let completing: Result<bool, String> = match result {
-            Ok(reason) => Ok(match choice {
-                "eat" => inv_changed || hunger_up,
+            Ok(_) => Ok(match choice {
                 "heal" => health_up || hunger_up,
-                "forage_food" | "hunt_animals" | "collect_drops" => {
-                    inv_changed || (choice == "hunt_animals" && reason == "foraging started")
-                }
+                "collect_drops" => inv_changed,
                 "gather_wood" => inv.keys().any(|id| id.contains("_log")),
                 "dig_out" => self.surface_reached(now),
                 "mine" => inv_changed,
