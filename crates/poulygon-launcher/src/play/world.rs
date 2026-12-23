@@ -313,8 +313,9 @@ pub fn run(
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.);
             let chat_feet = game.movement.feet().unwrap_or(game.position);
+            let sites = game.progress.map_sites();
             let chat_home = game.gear.home_center().or_else(|| {
-                let pos = game.progress.map_sites()["home"]["position"].as_array()?;
+                let pos = sites["home"]["position"].as_array()?;
                 Some([
                     pos.first()?.as_f64()? as f32,
                     pos.get(1)?.as_f64()? as f32,

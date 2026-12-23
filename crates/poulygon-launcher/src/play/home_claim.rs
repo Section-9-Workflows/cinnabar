@@ -23,11 +23,12 @@ pub struct HomeClaim {
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Intent {
     OwnershipClaim,
     Hostile,
     Friendly,
+    #[default]
     Other,
 }
 
@@ -114,7 +115,7 @@ impl ChatCapture {
                     }
                 }
             }
-            let (sender_distance, home_distance) = match_info.unwrap_or((0., None));
+            let home_distance = match_info.and_then(|(_, home_distance)| home_distance);
             let known_sender = match_info.is_some()
                 || context
                     .known_names
