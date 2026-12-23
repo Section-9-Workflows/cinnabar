@@ -13,8 +13,6 @@ import os
 import subprocess
 import sys
 
-from . import extract
-
 
 def voxel_row_count(data_dir: str) -> dict:
     import pyarrow.parquet as pq
@@ -45,6 +43,7 @@ def main() -> int:
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.extract:
+        from . import extract
         sys.argv = ["neural_brain.extract", "--out", args.data]
         extract.main()
     counts = voxel_row_count(args.data)
