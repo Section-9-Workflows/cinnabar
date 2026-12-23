@@ -48,6 +48,59 @@ TOOL_TOKENS = ("wooden_sword", "wooden_pickaxe", "wooden_axe", "wooden_shovel", 
 
 REQUIRED_FOR_BC = ("executed_action", "candidates_json", "voxel_json", "value", "died_60s")
 
+# Event kinds that record something the old controller actually did, with a
+# server acknowledgement. These are skill-level executed-action fragments,
+# never low-level movement or target parameters.
+SKILL_ACTION_EVENTS = (
+    "craft_requested", "craft_response", "craft_output_observed",
+    "hide_started", "hide_sealed", "hide_ended", "hide_seal_attempt",
+    "hide_seal_gave_up", "safe_exit_learned", "recovery_destination_selected",
+    "recovery_destination_reached", "recovery_destination_rejected",
+    "starter_stage_changed", "dig_out_started", "dig_out_ended",
+    "way_out_planned", "way_out_ended", "structure_repaired",
+    "shelter_repair_started", "ledge_exit", "pit_swim_out",
+    "burrow_away_started", "burrow_away_ended", "ate_last_resort",
+    "construction_confirmed", "bed_search_selected", "bed_search_deferred",
+)
+# Event kinds that record observed state or a decision input, not an executed
+# skill. They provide context for skill-level cloning and success detection.
+STATE_EVENTS = (
+    "session_started", "alive", "death", "inventory", "shelter",
+    "objective_changed", "strategy_changed", "shelter_invalidated",
+    "home_site_learned", "workbench_rediscovered", "workbench_reconsidered",
+    "clearance_observed", "night_dig_refused", "structure_guard_veto",
+    "death_nest_detected", "food_relocation_selected", "food_relocation_abandoned",
+    "food_relocation_suspended", "food_relocation_resumed", "activity_abandoned",
+    "player_online", "player_offline", "player_seen", "player_gone",
+    "hide_surface_hold", "hide_cap_shallow", "hide_cap_mine", "hide_hold_reason",
+    "spool_epoch_open", "spool_epoch_close",
+)
+
+FRAGMENT_KINDS = (
+    "starter_stage_changed", "craft_requested", "craft_response",
+    "craft_output_observed", "hide_started", "hide_sealed", "hide_ended",
+    "shelter", "death",
+    "recovery_destination_selected", "recovery_destination_reached",
+    "safe_exit_learned", "construction_confirmed", "bed_search_selected",
+)
+
+
+def _skill_fragment(r: dict) -> dict:
+    """Serialize one real event as a skill-level fragment without adding fields."""
+    out = {"at_epoch": _ts(r), "at_utc": _utc(_ts(r)), "at_est": _est(_ts(r)),
+           "seq": r.get("seq"), "kind": r.get("kind"),
+           "class": "skill_action" if r.get("kind") in SKILL_ACTION_EVENTS else "state_change"}
+    for k in ("from", "stage", "output", "request", "status", "accepted", "increase",
+              "reason", "destination", "origin", "position", "escaped_origin",
+              "items", "inventory_before", "site", "objective"):
+        if k in r:
+            val = r[k]
+            if k == "site" and isinstance(val, dict):
+                val = {kk: vv for kk, vv in val.items()
+                       if kk in ("complete", "door_present", "door_open", "rooms_planned", "key")}
+            out[k] = val
+    return out
+
 
 def _lines(tok: str, bucket: str, name: str) -> list[dict]:
     try:
@@ -165,22 +218,46 @@ def classify_irix_run(tok: str, run: str, files: dict[str, list[str]]) -> dict:
         classification = "verified_successful"
     else:
         classification = "known_failure"
+    fragments = [_skill_fragment(r) for r in ev if r.get("kind") in FRAGMENT_KINDS]
+    # Order the fragments that make up the confirmed craft chain and milestone
+    # context. No low-level movement or target is synthesized between them.
+    skill_sequence = [f for f in fragments
+                      if f["kind"] in SKILL_ACTION_EVENTS
+                      or (f["kind"] == "shelter" and (f.get("site") or {}).get("complete"))
+                      or f["kind"] in ("death", "inventory")]
     return {
         "episode_id": run, "era": "irix", "bucket": TRAIN_BUCKET,
         "paths": {"observations": files.get("observations", []),
                   "decisions": files.get("decisions", []), "events": files.get("events", [])},
         "install_id": "irix-e9d3bf16765e", "client_build": builds,
-        "epoch": run, "start_utc": _utc(t0), "end_utc": _utc(t1),
+        "epoch": run, "domain_tag": "irix-world-distinct-from-headless",
+        "start_utc": _utc(t0), "end_utc": _utc(t1),
         "start_est": _est(t0), "end_est": _est(t1),
         "counts": {"observations": len(obs), "decisions": len(dec), "events": len(ev),
                    "deaths": len(deaths), "sessions": sum(1 for r in ev if r.get("kind") == "session_started")},
         "fields_present": sorted(present), "fields_missing_for_bc": missing,
         "executed_action_field": None,
+        "executed_action_skill_level": "events/ skill_action kinds with server acknowledgement",
         "suggestion_fields": ["observation.candidates", "decisions.candidate"],
         "server_confirmed_outcomes": confirmed,
         "evidence_classification": classification,
+        "verified_successful_skill_level": bool(milestone_success or strict_success or any(
+            confirmed[k] for k in ("planks", "table", "tool"))),
         "usable_for_bc": not bool(missing),
         "strict_sequence_confirmed": strict_success,
+        "event_taxonomy": {"skill_action_events": list(SKILL_ACTION_EVENTS),
+                           "state_change_events": list(STATE_EVENTS)},
+        "skill_fragments": fragments,
+        "ordered_skill_sequence": skill_sequence,
+        "supported_objectives": [
+            "skill_sequence_or_goal_level_cloning",
+            "success_detector_calibration",
+            "value_and_outcome_heads",
+            "craft_chain_prerequisites_from_real_play",
+        ] if (milestone_success or any(confirmed[k] for k in ("planks", "table", "tool"))) else [],
+        "unsupported_objectives": [
+            "low_level_movement", "typed_targets", "voxel_branch",
+        ],
     }
 
 
@@ -303,6 +380,11 @@ def main() -> int:
         "counts": {
             "all": dict(collections.Counter(e["evidence_classification"] for e in all_eps)),
             "usable_for_bc": dict(collections.Counter(e["evidence_classification"] for e in all_eps if e["usable_for_bc"])),
+            "verified_successful_at_skill_level_event_labelled": sum(
+                1 for e in all_eps if e.get("verified_successful_skill_level")),
+            "irix_skill_level_by_milestone": {
+                k: sum(1 for e in irix_eps if e["server_confirmed_outcomes"][k])
+                for k in ("log", "planks", "table", "tool", "kit_ok", "home_closed")},
         },
     }
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
