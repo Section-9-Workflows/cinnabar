@@ -428,6 +428,13 @@ impl Gear {
             recovery.new_ground_at = now;
             return false;
         }
+        // A route that just reached a new cell is making progress: do not
+        // let recovery take the tick back and start an escape dig.
+        if recovery.active.is_none()
+            && now.saturating_sub(recovery.new_ground_at) < Duration::from_secs(5)
+        {
+            return false;
+        }
         let cell = feet.map(|v| v.floor() as i32);
         if recovery.visited.insert(cell) {
             recovery.new_ground_at = now;

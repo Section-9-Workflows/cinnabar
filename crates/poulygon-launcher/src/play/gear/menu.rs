@@ -1034,7 +1034,7 @@ impl Gear {
         if matches!(
             choice,
             "go_home" | "explore" | "follow_route" | "gather_wood" | "build_shelter" | "collect_drops"
-        ) && !(choice == "gather_wood" && self.wood_trip.is_some())
+        ) && choice != "gather_wood"
         {
             self.ensure_escape_route(
                 stream,
@@ -1609,9 +1609,18 @@ impl Gear {
                 costs.len(), standing.len(), &capture,
             );
         }
+        // No tree in reach: walk out past the guarded build toward the
+        // recorded open-ground exit and look again from there. Legs and
+        // re-planning are handled by the wood_trip state below.
+        let outward_exit = self
+            .safe_exit
+            .filter(|(dim, _)| *dim == stream.current_dimension())
+            .map(|(_, p)| p)
+            .filter(|p| horizontal(feet, *p) > 16.);
         let destination = far
             .first()
             .map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5])
+            .or(outward_exit)
             .or_else(|| natural_ground_goal(stream, collisions, feet, &self.rejected, now));
         if let Some(goal) = destination {
             if self.home_adopted
