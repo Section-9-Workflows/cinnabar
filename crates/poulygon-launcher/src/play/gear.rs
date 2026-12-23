@@ -7,6 +7,7 @@ mod escape;
 mod gather;
 pub(super) mod health;
 mod hotbar;
+mod home;
 mod memory;
 pub(super) mod menu;
 mod outfit;
@@ -393,6 +394,12 @@ pub struct Gear {
     /// A gather_wood trip to a legal tree or natural ground beyond the
     /// planner radius: final destination, current short leg and start time.
     wood_trip: Option<([f32; 3], [f32; 3], Duration)>,
+    /// The built structure we adopted as our home, and the session flag that
+    /// a claim revoked it for good.
+    home_adopted: bool,
+    home_revoked: bool,
+    home_entrance: Option<[f32; 3]>,
+    home_blocks_broken: u32,
     /// Threat interruptions of the current tree trip; a guarded trunk is
     /// abandoned for another after repeated interruptions.
     tree_interruptions: u8,

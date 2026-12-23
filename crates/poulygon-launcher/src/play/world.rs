@@ -201,11 +201,13 @@ pub fn run(
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
                         keyframer: super::keyframe::Keyframer::default(),
+                        voxel_view: Default::default(),
                         storage: Arc::clone(&storage),
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
                         player_log: Default::default(),
                         chat: super::home_claim::ChatCapture::default(),
+                        last_attack_damage: None,
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
@@ -313,8 +315,9 @@ pub fn run(
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.);
             let chat_feet = game.movement.feet().unwrap_or(game.position);
+            let chat_sites = game.progress.map_sites();
             let chat_home = game.gear.home_center().or_else(|| {
-                let pos = game.progress.map_sites()["home"]["position"].as_array()?;
+                let pos = chat_sites["home"]["position"].as_array()?;
                 Some([
                     pos.first()?.as_f64()? as f32,
                     pos.get(1)?.as_f64()? as f32,
@@ -355,6 +358,53 @@ pub fn run(
             );
             if !new_chat.is_empty() {
                 game.gear.events.extend(new_chat.clone());
+            }
+            // Ownership claims from chat and from a player attack share one
+            // give-up-home path. Persist the revocation before adopting again.
+            let mut claims = game.chat.drain_home_claims();
+            claims.extend(game.gear.drain_home_claims());
+            if game.gear.home_revoked_now() {
+                claims.clear();
+            }
+            if let Some(damage) = game.movement.retaliation.last_damage() {
+                let stamp = damage.at.as_secs();
+                if game.last_attack_damage != Some(stamp) {
+                    game.last_attack_damage = Some(stamp);
+                    if let Some(name) = damage.source.clone() {
+                        let player = !name.starts_with("minecraft:")
+                            && game.stream.authority().player_list_usernames().iter().any(|n| n.as_ref() == name.as_str());
+                        if player && game.gear.at_home(game.movement.feet().unwrap_or(game.position)) {
+                            claims.push(super::home_claim::HomeClaim {
+                                sender: name,
+                                at: chat_epoch,
+                                source: super::home_claim::HomeClaimSource::Attack,
+                                text: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            for claim in &claims {
+                let record = game.gear.home_revoked(
+                    claim,
+                    &game.stream,
+                    &resources.collisions,
+                    game.movement.feet().unwrap_or(game.position),
+                    started.elapsed(),
+                );
+                game.progress.mark_home_not_ours(&record);
+                game.manders.outcome_message(serde_json::json!({
+                    "kind": "outcome",
+                    "detail": {"label": "home_revoked", "data": record},
+                }));
+            }
+            if claims.is_empty() && !game.progress.home_not_ours() {
+                game.gear.adopt_home(
+                    &game.stream,
+                    &resources.collisions,
+                    game.movement.feet().unwrap_or(game.position),
+                    started.elapsed(),
+                );
             }
             if let Some(input) = &mut game.input {
                 input.poll(delta, game.ui.chat_focused())?;
@@ -743,7 +793,7 @@ pub fn run(
                     observation["action_applied_monotonic_ms"] =
                         serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
                     let voxel_started = std::time::Instant::now();
-                    let (voxel, voxel_bytes) = super::voxel::voxel(
+                    let (voxel, voxel_bytes) = game.voxel_view.build(
                         &game.stream,
                         &resources.collisions,
                         feet,
@@ -1174,6 +1224,7 @@ struct Game {
     players: super::players::Players,
     player_log: super::player_log::PlayerLog,
     chat: super::home_claim::ChatCapture,
+    last_attack_damage: Option<u64>,
     props: super::props::Props,
     hand_palette: super::held::HandPalette,
     position: [f32; 3],
@@ -1190,6 +1241,7 @@ struct Game {
     manders: super::manders::MandersLink,
     /// CPU-only, flag-gated keyframe capture of the client's own world state.
     keyframer: super::keyframe::Keyframer,
+    voxel_view: super::voxel::VoxelView,
     storage: Arc<crate::storage::StorageManager>,
     /// One keep-inventory command attempt per session, and whether the
     /// server's answer (rule broadcast or silence) has been journaled.

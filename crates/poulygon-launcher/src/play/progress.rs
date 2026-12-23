@@ -168,6 +168,10 @@ impl Progress {
         if let Ok(camp) = serde_json::from_value(self.data["camp"].clone()) {
             gear.camp = camp;
         }
+        if self.home_not_ours() {
+            gear.set_home_revoked();
+            return;
+        }
         // A shelter the bot has actually closed itself inside is its
         // learned home; planned candidates in the shelters map are not.
         if self.data["home_site"].is_object() {
@@ -231,6 +235,25 @@ impl Progress {
         {
             gear.remember_wood(site);
         }
+    }
+
+    /// Whether a revoked home claim marked the built structure as not ours.
+    pub fn home_not_ours(&self) -> bool {
+        self.data["home_not_ours"] == true
+    }
+
+    /// Persist that the adopted home was given up, so later sessions do not
+    /// restore it from the learned home site.
+    pub fn mark_home_not_ours(&mut self, claim: &serde_json::Value) {
+        if self.home_not_ours() {
+            return;
+        }
+        self.data["home_not_ours"] = json!(true);
+        self.data["home_site"] = serde_json::Value::Null;
+        self.dirty_save = true;
+        let mut event = claim.clone();
+        event["kind"] = json!("home_revoked");
+        let _ = self.event(event);
     }
 
     /// Compact world knowledge for the Manders dashboard map:

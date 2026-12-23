@@ -1597,6 +1597,17 @@ impl Gear {
             .map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5])
             .or_else(|| natural_ground_goal(stream, collisions, feet, &self.rejected, now));
         if let Some(goal) = destination {
+            if self.home_adopted
+                && !self.home_revoked
+                && self.shelter.as_ref().is_some_and(|site| site.contains(feet))
+                && let Some(entrance) = self.home_entrance
+                && horizontal(feet, entrance) > 1.
+            {
+                self.wood_trip = Some((entrance, entrance, now));
+                self.goal = Some(entrance);
+                self.note("Gathering: leaving home through the entrance");
+                return GatherStep::Travelling;
+            }
             let held = self.wood_trip.filter(|(target, leg, at)| {
                 horizontal(*target, goal) <= 2.
                     && now.saturating_sub(*at) < WOOD_TRIP_TIMEOUT

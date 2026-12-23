@@ -754,6 +754,47 @@ def stage_check(record, fixed):
     }
 
 
+
+def home_check(record):
+    """Port of the home adoption and non-destructive exit rules on one capture."""
+    grid = Grid(record["neighbourhood"])
+    feet = record["feet"]
+    base = [math.floor(v) for v in feet]
+    built = 0
+    for y in range(base[1]-2, base[1]+5):
+        for x in range(base[0]-8, base[0]+9):
+            for z in range(base[2]-8, base[2]+9):
+                if is_constructed(grid.at([x,y,z])): built += 1
+    interior = None
+    for y in range(base[1]-2, base[1]+3):
+        for x in range(base[0]-6, base[0]+7):
+            for z in range(base[2]-6, base[2]+7):
+                cell=[x,y,z]
+                if grid.at(cell)!="minecraft:air" or grid.at([x,y+1,z])!="minecraft:air": continue
+                walls=sum(1 for dx in range(-2,3) for dz in range(-2,3) if (dx or dz) and (is_constructed(grid.at([x+dx,y,z+dz])) or is_constructed(grid.at([x+dx,y+1,z+dz]))))
+                if walls>=3:
+                    d=horizontal(feet,[x+.5,y,z+.5])
+                    if interior is None or d<interior[0]: interior=(d,[x+.5,y,z+.5])
+    # BFS over non-destructive cells (air or water), 32-block radius, unguarded natural ground target
+    import collections as C
+    start=(base[0],base[1],base[2])
+    q=C.deque([start]); seen={start}; exit_cell=None; steps=0
+    while q and steps<4000:
+        p=q.popleft(); steps+=1
+        x,y,z=p
+        if abs(x-base[0])>32 or abs(z-base[2])>32: continue
+        support=grid.at([x,y-1,z])
+        near_built=any(is_constructed(grid.at([x+dx,y,z+dz])) for dx in range(-2,3) for dz in range(-2,3))
+        if natural_solid(support) and not near_built and grid.at(p)=="minecraft:air":
+            exit_cell=[x+.5,y,z+.5]; break
+        for dx,dy,dz in [(1,0,0),(-1,0,0),(0,0,1),(0,0,-1),(0,1,0),(0,-1,0)]:
+            n=(x+dx,y+dy,z+dz)
+            if n in seen: continue
+            ident=grid.at(n)
+            if ident not in ("minecraft:air","minecraft:water","minecraft:flowing_water"): continue
+            seen.add(n); q.append(n)
+    return {"built":built,"home_cell":interior[1] if interior else None,"exit":exit_cell,"expanded":steps}
+
 def main():
     captures = []
     for line in open(sys.argv[1]):
@@ -770,6 +811,14 @@ def main():
     elif mode == "fix":
         results = [selection(c, reach=4.5, drop_limit=2.0, tree_anchored=True, stand_radius=4)
                    for c in captures]
+    elif mode == "home":
+        hs = [home_check(c) for c in captures]
+        print(f"mode={mode} captures={len(captures)}")
+        print("built_structures", sum(h["built"] >= 12 for h in hs))
+        print("home_cells", sum(h["home_cell"] is not None for h in hs))
+        print("exits", sum(h["exit"] is not None for h in hs))
+        print("placed_blocks_needed", 0)
+        return
     elif mode in ("stage-before", "stage-after"):
         fixed = mode == "stage-after"
         stages = [stage_check(c, fixed) for c in captures]

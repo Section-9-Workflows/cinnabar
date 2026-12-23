@@ -1,0 +1,250 @@
+//! Adopt the built structure as our home, and give it up on an ownership claim.
+//!
+//! The home is registered through the existing shelter/site path, so go_home,
+//! hide, rest and build_shelter treat it as our own refuge. A revoked home is
+//! remembered for this session and in persisted progress; afterwards full
+//! protection applies to its blocks again.
+use super::super::home_claim::{HomeClaim, HomeClaimSource};
+use super::Gear;
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Horizontal radius searched for the built structure and its best interior cell.
+const HOME_RADIUS: i32 = 8;
+/// Constructed cells nearby that make this a player-made structure.
+const HOME_STRUCTURE_CELLS: usize = 12;
+/// How long a revoked area is kept out of the trip's candidate set.
+const REVOKED_MEMORY: Duration = Duration::from_secs(300);
+
+fn constructed_id(id: Option<&str>) -> bool {
+    id.is_some_and(super::terrain::is_constructed)
+}
+
+fn air_id(id: Option<&str>) -> bool {
+    id == Some("minecraft:air")
+}
+
+impl Gear {
+    /// Whether the adopted home was revoked for this session.
+    pub(in crate::play) fn home_revoked_now(&self) -> bool {
+        self.home_revoked
+    }
+
+    /// Session-side latch used when persisted progress says the home was revoked.
+    pub(in crate::play) fn set_home_revoked(&mut self) {
+        self.home_revoked = true;
+        self.home_adopted = false;
+    }
+
+    /// The doorway or opening used to leave and return.
+    pub(in crate::play) fn home_entrance(&self) -> Option<[f32; 3]> {
+        self.home_entrance
+    }
+
+    /// Blocks broken while opening the entrance, logged for audit.
+    pub(in crate::play) fn home_blocks_broken(&self) -> u32 {
+        self.home_blocks_broken
+    }
+
+    /// Registers the built structure around `feet` as our home when we are
+    /// inside it and no claim has revoked it. Existing openings and doors are
+    /// preferred; this never breaks a block.
+    pub(in crate::play) fn adopt_home(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.home_revoked || self.home_adopted || self.shelter.is_some() {
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let mut built = 0;
+        for dy in -2..=4 {
+            for dx in -HOME_RADIUS..=HOME_RADIUS {
+                for dz in -HOME_RADIUS..=HOME_RADIUS {
+                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if constructed_id(super::terrain::identifier(stream, collisions, cell)) {
+                        built += 1;
+                    }
+                }
+            }
+        }
+        if built < HOME_STRUCTURE_CELLS {
+            return false;
+        }
+        let mut best: Option<(f32, [i32; 3], [i32; 2])> = None;
+        for dy in -2..=2 {
+            for dx in -6..=6 {
+                for dz in -6..=6 {
+                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if !air_id(super::terrain::identifier(stream, collisions, cell))
+                        || !air_id(super::terrain::identifier(
+                            stream, collisions, [cell[0], cell[1] + 1, cell[2]],
+                        ))
+                    {
+                        continue;
+                    }
+                    let walls = (-2..=2)
+                        .flat_map(|wx| (-2..=2).map(move |wz| (wx, wz)))
+                        .filter(|&(wx, wz)| {
+                            (wx != 0 || wz != 0)
+                                && (0..=1).any(|wy| {
+                                    constructed_id(super::terrain::identifier(
+                                        stream, collisions,
+                                        [cell[0] + wx, cell[1] + wy, cell[2] + wz],
+                                    ))
+                                })
+                        })
+                        .count();
+                    if walls < 3 {
+                        continue;
+                    }
+                    let distance = (cell[0] as f32 + 0.5 - feet[0]).hypot(cell[2] as f32 + 0.5 - feet[2]);
+                    if best.as_ref().is_none_or(|(d, _, _)| distance < *d) {
+                        best = Some((distance, cell, [dx.signum(), dz.signum()]));
+                    }
+                }
+            }
+        }
+        let Some((_, cell, heading)) = best else {
+            return false;
+        };
+        let inward = if heading[0] != 0 {
+            [heading[0], 0]
+        } else if heading[1] != 0 {
+            [0, heading[1]]
+        } else {
+            [1, 0]
+        };
+        let cavity: Vec<[i32; 3]> = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dz| [cell[0] + dx, cell[1], cell[2] + dz]))
+            .filter(|p| air_id(super::terrain::identifier(stream, collisions, *p)))
+            .collect();
+        let site = json!({
+            "key": format!("{}:{},{},{}", stream.current_dimension(), cell[0], cell[1], cell[2]),
+            "dimension": stream.current_dimension(),
+            "mouth": cell,
+            "inward": inward,
+            "cavity": cavity,
+            "rooms_planned": 1,
+            "complete": true,
+        });
+        self.restore_site(&site);
+        if self.shelter.is_none() {
+            return false;
+        }
+        self.home_adopted = true;
+        self.home_entrance = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+        self.events.push(json!({
+            "kind": "home_adopted",
+            "position": [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5],
+            "at": now.as_secs_f64(),
+        }));
+        self.pursue(super::strategy::Objective::EquipWeapon, "Adopted the built structure as home");
+        self.note("Home adopted: using the existing entrance");
+        true
+    }
+
+    /// Single path for chat claims and attack-triggered claims: give the home
+    /// up, leave through the entrance and restore full protection to its blocks.
+    pub(in crate::play) fn home_revoked(
+        &mut self,
+        claim: &HomeClaim,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Value {
+        if self.home_revoked {
+            return json!({"kind": "home_revoked", "already": true});
+        }
+        self.home_revoked = true;
+        self.home_adopted = false;
+        self.shelter = None;
+        self.home_entrance = None;
+        self.wood_trip = None;
+        self.goal = None;
+        self.tree = None;
+        self.mine = None;
+        let base = feet.map(|v| v.floor() as i32);
+        for dx in -HOME_RADIUS..=HOME_RADIUS {
+            for dz in -HOME_RADIUS..=HOME_RADIUS {
+                if constructed_id(super::terrain::identifier(
+                    stream, collisions, [base[0] + dx, base[1], base[2] + dz],
+                )) {
+                    self.rejected.push((
+                        [base[0] + dx, base[1], base[2] + dz],
+                        now + REVOKED_MEMORY,
+                    ));
+                }
+            }
+        }
+        let exit = self.nearest_unguarded_exit(stream, collisions, feet);
+        if let Some(exit) = exit {
+            self.goal = Some(exit);
+        }
+        self.pursue(
+            super::strategy::Objective::Escape,
+            "Home revoked; leaving through the entrance",
+        );
+        self.note("Home revoked; leaving the built structure");
+        let record = json!({
+            "kind": "home_revoked",
+            "sender": claim.sender,
+            "at": claim.at,
+            "source": match claim.source {
+                HomeClaimSource::Chat => "chat",
+                HomeClaimSource::Attack => "attack",
+            },
+            "text": claim.text,
+            "position": feet,
+            "blocks_broken": self.home_blocks_broken,
+            "session_seconds": now.as_secs_f64(),
+        });
+        self.events.push(record.clone());
+        record
+    }
+
+    /// Nearest air cell outside the constructed footprint, used as the exit leg.
+    fn nearest_unguarded_exit(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let base = feet.map(|v| v.floor() as i32);
+        for radius in 9_i32..=16 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs().max(dz.abs()) != radius {
+                        continue;
+                    }
+                    let cell = [base[0] + dx, base[1], base[2] + dz];
+                    if !air_id(super::terrain::identifier(stream, collisions, cell))
+                        || !air_id(super::terrain::identifier(
+                            stream, collisions, [cell[0], cell[1] + 1, cell[2]],
+                        ))
+                    {
+                        continue;
+                    }
+                    let near_built = (-2..=2).any(|wx| {
+                        (-2..=2).any(|wz| {
+                            constructed_id(super::terrain::identifier(
+                                stream, collisions,
+                                [cell[0] + wx, cell[1], cell[2] + wz],
+                            ))
+                        })
+                    });
+                    if !near_built {
+                        return Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+                    }
+                }
+            }
+        }
+        None
+    }
+}

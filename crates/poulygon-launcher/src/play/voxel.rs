@@ -144,92 +144,138 @@ fn bitset(bits: &[bool]) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
 }
 
-/// Builds the `voxel` field for one observation, plus its serialized size.
-pub fn voxel(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    feet: [f32; 3],
-    yaw: f32,
-    pitch: f32,
-) -> (Value, usize) {
-    use base64::Engine as _;
-    let center = feet.map(|v| v.floor() as i32);
-    let origin = [
-        center[0] - OFFSET[0],
-        center[1] - OFFSET[1],
-        center[2] - OFFSET[2],
-    ];
-    let count = (DIMS[0] * DIMS[1] * DIMS[2]) as usize;
-    let mut classes = vec![class::UNLOADED; count];
-    let mut guard = vec![false; count];
-    let mut solid = vec![false; count];
-    let mut unloaded = 0_u32;
-    let mode = stream.network_id_mode();
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(mode),
-        stream.current_dimension(),
-    );
-    for y in 0..DIMS[1] {
-        for z in 0..DIMS[2] {
-            for x in 0..DIMS[0] {
-                let i = ((y * DIMS[2] + z) * DIMS[0] + x) as usize;
-                let cell = [origin[0] + x, origin[1] + y, origin[2] + z];
-                let Some(runtime_id) = super::gear::terrain::runtime_id(stream, cell) else {
-                    unloaded += 1;
-                    continue;
-                };
-                let Some(id) = collisions.block_identifier(mode, runtime_id) else {
-                    unloaded += 1;
-                    continue;
-                };
-                classes[i] = class_of(id);
-                guard[i] = constructed(id);
-                let probe = Aabb::new(
-                    Vec3::new(cell[0] as f64 + 0.001, cell[1] as f64 + 0.001, cell[2] as f64 + 0.001),
-                    Vec3::new(cell[0] as f64 + 0.999, cell[1] as f64 + 0.999, cell[2] as f64 + 0.999),
-                );
-                solid[i] = world
-                    .collision_boxes(probe)
-                    .is_ok_and(|q| !q.value.is_empty());
+/// Reusable view: the grid is rebuilt only when the feet cell or the loaded
+/// chunk generation changes; the class lookup and collision-shape verdict are
+/// cached per runtime id.
+#[derive(Default)]
+pub struct VoxelView {
+    classes: Vec<u8>,
+    guard: Vec<bool>,
+    solid: Vec<bool>,
+    origin: Option<[i32; 3]>,
+    generation: Option<u64>,
+    unloaded: u32,
+    ids: std::collections::BTreeMap<u32, (u8, bool, bool)>,
+}
+
+impl VoxelView {
+    fn rebuild(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        origin: [i32; 3],
+    ) {
+        let count = (DIMS[0] * DIMS[1] * DIMS[2]) as usize;
+        self.classes.clear();
+        self.classes.resize(count, class::UNLOADED);
+        self.guard.clear();
+        self.guard.resize(count, false);
+        self.solid.clear();
+        self.solid.resize(count, false);
+        self.unloaded = 0;
+        self.ids.clear();
+        let mode = stream.network_id_mode();
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(mode),
+            stream.current_dimension(),
+        );
+        for y in 0..DIMS[1] {
+            for z in 0..DIMS[2] {
+                for x in 0..DIMS[0] {
+                    let i = ((y * DIMS[2] + z) * DIMS[0] + x) as usize;
+                    let cell = [origin[0] + x, origin[1] + y, origin[2] + z];
+                    let Some(runtime_id) = super::gear::terrain::runtime_id(stream, cell) else {
+                        self.unloaded += 1;
+                        continue;
+                    };
+                    let facts = match self.ids.get(&runtime_id) {
+                        Some(facts) => *facts,
+                        None => {
+                            let Some(id) = collisions.block_identifier(mode, runtime_id) else {
+                                self.unloaded += 1;
+                                continue;
+                            };
+                            let probe = Aabb::new(
+                                Vec3::new(cell[0] as f64 + 0.001, cell[1] as f64 + 0.001, cell[2] as f64 + 0.001),
+                                Vec3::new(cell[0] as f64 + 0.999, cell[1] as f64 + 0.999, cell[2] as f64 + 0.999),
+                            );
+                            let solid = world
+                                .collision_boxes(probe)
+                                .is_ok_and(|q| !q.value.is_empty());
+                            let facts = (class_of(id), constructed(id), solid);
+                            self.ids.insert(runtime_id, facts);
+                            facts
+                        }
+                    };
+                    self.classes[i] = facts.0;
+                    self.guard[i] = facts.1;
+                    self.solid[i] = facts.2;
+                }
             }
         }
-    }
-    // A cell touching or under a placed block is guarded too.
-    let placed: Vec<usize> = (0..count).filter(|&i| guard[i]).collect();
-    let x_len = DIMS[0] as usize;
-    let z_len = DIMS[2] as usize;
-    let y_len = DIMS[1] as usize;
-    for i in placed {
-        let y = i / (z_len * x_len);
-        let z = (i / x_len) % z_len;
-        let x = i % x_len;
-        for (dy, dz, dx) in [
-            (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
-        ] {
-            let ny = y as i32 + dy;
-            let nz = z as i32 + dz;
-            let nx = x as i32 + dx;
-            if ny >= 0 && ny < y_len as i32 && nz >= 0 && nz < z_len as i32 && nx >= 0 && nx < x_len as i32 {
-                guard[((ny * z_len as i32 + nz) * x_len as i32 + nx) as usize] = true;
+        // A cell touching or under a placed block is guarded too.
+        let placed: Vec<usize> = (0..count).filter(|&i| self.guard[i]).collect();
+        let x_len = DIMS[0] as usize;
+        let z_len = DIMS[2] as usize;
+        let y_len = DIMS[1] as usize;
+        for i in placed {
+            let y = i / (z_len * x_len);
+            let z = (i / x_len) % z_len;
+            let x = i % x_len;
+            for (dy, dz, dx) in [
+                (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+            ] {
+                let ny = y as i32 + dy;
+                let nz = z as i32 + dz;
+                let nx = x as i32 + dx;
+                if ny >= 0 && ny < y_len as i32 && nz >= 0 && nz < z_len as i32 && nx >= 0 && nx < x_len as i32 {
+                    self.guard[((ny * z_len as i32 + nz) * x_len as i32 + nx) as usize] = true;
+                }
+            }
+            // Everything below in the same column sits under the placed block.
+            for ny in 0..y {
+                self.guard[(ny * z_len + z) * x_len + x] = true;
             }
         }
-        // Everything below in the same column sits under the placed block.
-        for ny in 0..y {
-            guard[(ny * z_len + z) * x_len + x] = true;
-        }
+        self.origin = Some(origin);
+        self.generation = Some(stream.committed_sequence());
     }
-    let value = json!({
-        "v": 1,
-        "dims": DIMS,
-        "origin": origin,
-        "yaw": yaw,
-        "pitch": pitch,
-        "classes": base64::engine::general_purpose::STANDARD.encode(&classes),
-        "guard": bitset(&guard),
-        "solid": bitset(&solid),
-        "unloaded": unloaded,
-    });
-    let bytes = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
-    (value, bytes)
+
+    /// Builds the `voxel` field for one observation, plus its serialized size.
+    pub fn build(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        yaw: f32,
+        pitch: f32,
+    ) -> (Value, usize) {
+        use base64::Engine as _;
+        let center = feet.map(|v| v.floor() as i32);
+        let origin = [
+            center[0] - OFFSET[0],
+            center[1] - OFFSET[1],
+            center[2] - OFFSET[2],
+        ];
+        if self.origin != Some(origin)
+            || self.generation != Some(stream.committed_sequence())
+            || self.classes.is_empty()
+        {
+            self.rebuild(stream, collisions, origin);
+        }
+        let value = json!({
+            "v": 1,
+            "dims": DIMS,
+            "origin": origin,
+            "yaw": yaw,
+            "pitch": pitch,
+            "classes": base64::engine::general_purpose::STANDARD.encode(&self.classes),
+            "guard": bitset(&self.guard),
+            "solid": bitset(&self.solid),
+            "unloaded": self.unloaded,
+        });
+        let bytes = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
+        (value, bytes)
+    }
 }
