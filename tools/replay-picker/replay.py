@@ -908,6 +908,27 @@ def crater_routes(path):
     print("walkable_trees_ready", ok, "/", len(data["ranked_walkable_trees"]))
 
 
+
+def southledge_check(captures):
+    """Replay the south-ledge leg on real captures: the ledge is a planned
+    goal, while one step past the edge and the 6-block landing are a fall."""
+    ledge = [-104.5, 62.0, 6.5]
+    edge = [-104.5, 62.0, 7.5]
+    landing = [-104.5, 56.0, 7.5]
+    checked = 0
+    for c in captures:
+        g = Grid.from_capture(c["neighbourhood"])
+        f = c["feet"]
+        if horizontal(f, ledge) >= 6.:
+            continue
+        checked += 1
+        print("feet", [round(v, 1) for v in f],
+              "ledge", planner_route(g, f, ledge)[0],
+              "edge_step", planner_route(g, f, edge)[0],
+              "landing", planner_route(g, f, landing)[0])
+    print("near_ledge_captures", checked)
+
+
 def main():
     captures = []
     for line in open(sys.argv[1]):
@@ -917,6 +938,9 @@ def main():
     mode = sys.argv[2] if len(sys.argv) > 2 else "check"
     if mode == "crater":
         crater_routes(sys.argv[3])
+        return
+    if mode == "southledge":
+        southledge_check(captures)
         return
     if mode == "before":
         results = [captured_selection(c, fix=True, require_route=True) for c in captures]

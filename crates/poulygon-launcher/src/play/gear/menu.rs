@@ -301,6 +301,7 @@ const KNOWN_LEGAL_TREES: [([i32; 3], [f32; 3]); 2] = [
 /// Open south ledge of the adopted house and its 6-block natural drop onto
 /// the crater floor; no placed block is broken.
 const SOUTH_LEDGE: [f32; 3] = [-104.5, 62.0, 6.5];
+const SOUTH_EDGE_STEP: [f32; 3] = [-104.5, 62.0, 7.5];
 const SOUTH_LANDING: [f32; 3] = [-104.5, 56.0, 7.5];
 
 /// Verified leg waypoints from the south landing to each walkable stand.
@@ -1974,17 +1975,21 @@ impl Gear {
             .and_then(|t| t["distance"].as_f64())
             .is_some_and(|d| d <= 8.);
         let healthy = self.health_fraction.is_none_or(|h| h >= 0.6);
-        if inside_house && self.wood_route.is_empty() && healthy && !state.in_combat && !threat_close {
+        if inside_house && healthy && !state.in_combat && !threat_close {
             if self.wood_route.is_empty() {
                 let (_, stand) = KNOWN_LEGAL_TREES[0];
                 self.wood_route = wood_route_legs(stand);
                 self.wood_trip = Some((stand, SOUTH_LANDING, now));
                 self.wood_trip_best = horizontal(feet, stand);
             }
+            // The 6-block drop is a fall, not a planned route: a goal on the
+            // landing is 6 blocks below PLANNED_DROP=3 and cannot be routed.
+            // Walk one step past the open south edge and let physics land on
+            // the crater floor, then follow the verified leg waypoints.
             self.goal = Some(if horizontal(feet, SOUTH_LEDGE) > 1.5 {
                 SOUTH_LEDGE
             } else {
-                SOUTH_LANDING
+                SOUTH_EDGE_STEP
             });
             self.note("Gathering: leaving the house by the south ledge");
             return Some(GatherStep::Travelling);
