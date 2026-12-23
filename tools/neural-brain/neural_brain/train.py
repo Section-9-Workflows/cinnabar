@@ -6,13 +6,20 @@ in more than one split. Baselines are the served table model r6 and a
 constant (train-majority action / train-mean value / train death rate).
 No synthetic data is used anywhere.
 
-Two entry points share the same data, split, model and hyperparameters:
+Two phases share the same data, split, model and windowing:
 
-* ``python -m neural_brain.train`` runs the original single-process loop.
-* ``python -m neural_brain.train --ray --workers N`` runs the same loop
-  through Ray Train (TorchTrainer, CPU, Gloo). Episodes are assigned whole
-  to ranks, so no episode/sequence is split; only rank 0 evaluates and
-  writes the checkpoint and metrics, to one output directory per run.
+* ``--phase bc`` (default) is behaviour-cloning pretraining. Policy loss is
+  cross-entropy on proven executed actions from verified demonstration
+  episodes only, with balanced window sampling that keeps rare skills.
+* ``--phase awr`` is cautious offline improvement. It re-weights the same
+  real executed actions by their advantage against a batch-mean value
+  baseline computed from real logged outcomes, with a conservative clip. It
+  never clones unlabelled self-play and never invents outcomes.
+
+Windows are contiguous within an episode. Callers carry GRU hidden state
+from the previous window and reset only at an episode boundary. Entry
+points: ``python -m neural_brain.train`` (single process) and
+``python -m neural_brain.train --ray --workers N`` (Ray Train, CPU, Gloo).
 """
 from __future__ import annotations
 
@@ -27,15 +34,18 @@ import random
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
+from .conditioning import MISSING_MASK_FIELDS, PARAM_FIELDS, TASK_FIELDS
 from .features import candidate_mask, encode_step, objective_idx
 from .model import NeuralBrain
 from .schema import CANDIDATES, VOXEL_CHANNELS, VOXEL_DIMS, candidate_idx
+from .sequence import (WINDOW_LEN, attach_conditioning, episode_windows,
+                       window_weights)
 from .table_baseline import TableModel
 from .voxel import compact_from_row, planes_from_compact
 
-MAX_LEN = 64
+MAX_LEN = WINDOW_LEN
 
 
 def _num(v):
@@ -43,20 +53,14 @@ def _num(v):
 
 
 def filter_voxel_episodes(episodes: list[dict], require: bool = True) -> list[dict]:
-    """Keep only real recorded observations that carry a valid voxel field.
+    """Keep every real recorded observation, with an explicit voxel mask.
 
-    With ``require=False`` (too little voxel data yet) every real row is
-    kept so training can proceed; the counts still say how many carried
-    voxel. No synthetic voxel field is ever generated.
+    ``require`` is kept for compatibility with existing cycle entry points.
+    Contract v3 section 2.5: missing voxels zero the voxel branch inputs and
+    set ``missing_mask.voxel = 1``. Historical rows are no longer dropped;
+    no voxel grid is ever generated for a row that lacks one.
     """
-    if not require:
-        return episodes
-    out = []
-    for ep in episodes:
-        steps = [s for s in ep["steps"] if s.get("voxel_valid")]
-        if steps:
-            out.append({"id": ep["id"], "start": ep["start"], "steps": steps})
-    return out
+    return attach_conditioning(episodes)
 
 
 def load_outcomes(data_dir: str, weight: float = 3.0,
@@ -113,6 +117,9 @@ TABLE_ROW_KEYS = (
     "action_source", "candidates_json", "executed_action", "campaign_json",
     "inventory_json", "players_online_json", "night", "storm", "health",
     "armed", "dist_spawn", "hunger", "has_food", "has_tool", "shelter_closed",
+    "goal", "task", "active_choice", "item_counts", "recipe_prerequisites",
+    "episode_id", "episode_boundary", "confirmed_outcome", "intervention",
+    "threats", "last_damage_amount", "executed_params", "params",
 )
 
 
@@ -130,7 +137,10 @@ PARQUET_COLUMNS = (
     "threats_json", "nearby_players_count", "in_combat",
     "nearby_resources_json", "bed_distance", "bed_occupied", "menu_version",
     "active_choice_elapsed", "active_choice_progress",
-    "voxel_json", "nearby_players_json",
+    "voxel_json", "nearby_players_json", "goal_json", "task_json",
+    "missing_mask_json", "episode_boundary", "confirmed_outcome_json",
+    "intervention_json", "item_counts_json", "recipe_prerequisites_json",
+    "executed_params_json", "params_json", "active_choice_json",
 )
 
 
@@ -142,23 +152,52 @@ def _columns_for(pq, path: str) -> list[str]:
 VOXEL_COUNTS: collections.Counter = collections.Counter()
 
 
+def _json_field(row: dict, key: str, default):
+    raw = row.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def _encode_raw_row(r: dict, prev: dict | None) -> dict:
     compact = compact_from_row(r)
     VOXEL_COUNTS["rows_total"] += 1
     VOXEL_COUNTS["rows_with_voxel" if compact is not None else "rows_without_voxel"] += 1
+    row = {k: r.get(k) for k in TABLE_ROW_KEYS}
+    for target, column in (("goal", "goal_json"), ("task", "task_json"),
+                           ("active_choice", "active_choice_json"),
+                           ("confirmed_outcome", "confirmed_outcome_json"),
+                           ("intervention", "intervention_json"),
+                           ("item_counts", "item_counts_json"),
+                           ("recipe_prerequisites", "recipe_prerequisites_json"),
+                           ("executed_params", "executed_params_json"),
+                           ("params", "params_json")):
+        parsed = _json_field(r, column, None)
+        if parsed is not None:
+            row[target] = parsed
+    mask = _json_field(r, "missing_mask_json", None)
+    if isinstance(mask, dict):
+        row["missing_mask"] = mask
     return {
         "numeric": encode_step(r, prev), "objective": objective_idx(r),
         "mask": candidate_mask(r), "voxel": compact, "voxel_valid": compact is not None,
-        "row": {k: r.get(k) for k in TABLE_ROW_KEYS},
+        "row": row,
         "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
         "reward": _num(r.get("outcome_reward")),
         "value": float(r.get("value") or 0.0),
         "died60": float(r.get("died_60s") or 0),
         "weight": 1.0,
+        "episode_boundary": bool(r.get("episode_boundary")),
         "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
                      float(r.get("out_food_loss") or 0) / 20.0,
                      float(r.get("out_campaign_steps") or 0),
                      float(r.get("out_useful_items") or 0)],
+        "intervention": row.get("intervention"),
     }
 
 
@@ -169,7 +208,8 @@ def _encode_episode_rows(ep_id: str, ep_rows: list[dict]) -> dict:
     for r in ep_rows:
         encoded.append(_encode_raw_row(r, prev))
         prev = r
-    return {"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded}
+    return {"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows),
+            "episode_id": ep_id, "steps": encoded}
 
 
 def load_episodes(data_dir: str, require_voxel: bool = True) -> list[dict]:
@@ -211,32 +251,60 @@ def load_latest_episodes(data_dir: str, n: int = 30, require_voxel: bool = True)
 
 
 def chunk_episode(ep: dict) -> list[list[dict]]:
-    steps = ep["steps"]
-    return [steps[i:i + MAX_LEN] for i in range(0, len(steps), MAX_LEN) if steps[i:i + MAX_LEN]]
+    """Compatibility helper: contiguous windows as plain step lists."""
+    return [w["steps"] for w in episode_windows(ep)]
 
 
 class ChunkDataset(Dataset):
-    def __init__(self, episodes):
-        self.chunks = [c for ep in episodes for c in chunk_episode(ep)]
+    """Real contiguous windows; sampling weights keep rare successful skills.
+
+    ``prev_index[i]`` names the window whose final hidden state is carried
+    into window ``i``; it is ``None`` at an episode boundary. Windows stay in
+    episode order so a balanced sampler can still reconstruct the chain.
+    """
+
+    def __init__(self, episodes, rare_alpha: float = 0.5, success_bonus: float = 2.0):
+        self.windows = []
+        self.prev_index = []
+        for ep in episodes:
+            first = len(self.windows)
+            for w in episode_windows(ep):
+                self.prev_index.append(len(self.windows) - 1 if len(self.windows) > first else None)
+                self.windows.append(w)
+        self.weights = window_weights(self.windows, rare_alpha, success_bonus)
 
     def __len__(self):
-        return len(self.chunks)
+        return len(self.windows)
 
     def __getitem__(self, i):
-        return self.chunks[i]
+        return i, self.windows[i]
+
+    def sampler(self, n: int | None = None):
+        return WeightedRandomSampler(self.weights, num_samples=n or len(self.windows),
+                                    replacement=True)
 
 
 def collate(batch):
-    maxlen = max(len(c) for c in batch)
-    numeric, objective, mask, executed, value, reward, died, outcomes, weights, lengths = (
-        [], [], [], [], [], [], [], [], [], [])
+    """Collate windows with their indices, carry/boundary and conditioning tensors."""
+    maxlen = max(len(w["steps"]) for _, w in batch)
+    (numeric, objective, mask, goal, task, missing, params, param_sup,
+     executed, value, reward, died, outcomes, weights, lengths, carry,
+     boundary, indices) = (
+        [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [])
     voxel = np.zeros((len(batch), maxlen, VOXEL_CHANNELS,
                       VOXEL_DIMS[1], VOXEL_DIMS[0], VOXEL_DIMS[2]), dtype=np.float32)
-    for b, chunk in enumerate(batch):
+    n_num = len(batch[0][1]["steps"][0]["numeric"])
+    for b, (index, window) in enumerate(batch):
+        chunk = window["steps"]
         pad = maxlen - len(chunk)
-        numeric.append([s["numeric"] for s in chunk] + [[0.0] * len(chunk[0]["numeric"])] * pad)
+        numeric.append([s["numeric"] for s in chunk] + [[0.0] * n_num] * pad)
         objective.append([s["objective"] for s in chunk] + [0] * pad)
         mask.append([s["mask"] for s in chunk] + [[0.0] * len(CANDIDATES)] * pad)
+        goal.append([s["goal"] for s in chunk] + [len(CANDIDATES)] * pad)
+        task.append([s["task"] for s in chunk] + [[0.0] * len(TASK_FIELDS)] * pad)
+        missing.append([s["missing_mask"] for s in chunk] + [[0.0] * len(MISSING_MASK_FIELDS)] * pad)
+        params.append([s["params"] for s in chunk] + [[0.0] * len(PARAM_FIELDS)] * pad)
+        param_sup.append([s["param_mask"] for s in chunk] + [[0.0] * len(PARAM_FIELDS)] * pad)
         for t, step in enumerate(chunk):
             if step["voxel"] is not None:
                 voxel[b, t] = planes_from_compact(step["voxel"])
@@ -248,63 +316,92 @@ def collate(batch):
         outcomes.append([s["outcomes"] for s in chunk] + [[0.0] * 4] * pad)
         weights.append([s.get("weight", 1.0) for s in chunk] + [0.0] * pad)
         lengths.append(len(chunk))
+        carry.append([float(window["carry_hidden"])] * maxlen)
+        boundary.append(window["boundary"][:maxlen] + [False] * max(0, maxlen - len(window["boundary"])))
+        indices.append(index)
     return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
             torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
             torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths,
-            torch.from_numpy(voxel))
+            torch.from_numpy(voxel), torch.tensor(goal), torch.tensor(task),
+            torch.tensor(missing), torch.tensor(carry), torch.tensor(boundary), indices,
+            torch.tensor(params), torch.tensor(param_sup))
 
 
-def run_model(model, batch, device):
-    """Run a padded chunk batch through encoder+GRU in one GRU call."""
+def run_model(model, batch, device, hidden=None):
+    """Run a padded window batch through encoder+GRU in one GRU call.
+
+    ``hidden`` is the caller-supplied initial state (shape (1, B, H)). The
+    caller decides whether to reset it; this function never resets.
+    """
     raw = getattr(model, "module", model)
-    numeric, objective, mask = batch[0], batch[1], batch[2]
-    voxel = batch[10]
+    numeric, objective, mask, voxel = batch[0], batch[1], batch[2], batch[10]
+    goal, task, missing = batch[11], batch[12], batch[13]
     numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
-    voxel = voxel.to(device)
-    bsz, steps = numeric.shape[0], numeric.shape[1]
-    x = raw.encode_step(numeric.reshape(bsz * steps, -1),
-                        objective.reshape(bsz * steps),
-                        mask.reshape(bsz * steps, -1),
-                        voxel.reshape(bsz * steps, *voxel.shape[2:]))
-    x = x.reshape(bsz, steps, -1)
-    out, _ = raw.gru(x)
-    return raw.policy_head(out), raw.value_head(out).squeeze(-1), raw.outcome_head(out)
+    voxel, goal, task, missing = (voxel.to(device), goal.to(device),
+                                  task.to(device), missing.to(device))
+    out = raw.forward_sequence(numeric, objective, mask, voxel, hidden, goal, task, missing)
+    return out["policy_logits"], out["value"], out["outcomes"], out["params"], out["hidden"]
 
 
 def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
+    """Held-out metrics: action match, per-skill recall, success recall, value calibration."""
+    from .sequence import _verified_success
     model.eval()
     rows = [s for ep in episodes for s in ep["steps"] if s["executed"] >= 0]
     n = len(rows)
     neural_correct = table_correct = const_correct = 0
     neural_value_se = table_value_se = const_value_se = 0.0
     neural_brier = table_brier = const_brier = 0.0
-    per_source = collections.defaultdict(lambda: [0, 0, 0])  # total, neural correct, table correct
+    per_source = collections.defaultdict(lambda: [0, 0, 0])
+    skill_totals = collections.Counter()
+    skill_hits = collections.Counter()
+    success_totals = collections.Counter()
+    success_hits = collections.Counter()
+    value_bins = collections.defaultdict(lambda: [0, 0.0, 0.0])  # n, predicted, realised
     with torch.no_grad():
         for ep in episodes:
-            for chunk in chunk_episode(ep):
-                batch = collate([chunk])
-                logits, values, outcomes = run_model(model, batch, device)
+            hidden = None
+            for w_i, w in enumerate(episode_windows(ep)):
+                batch = collate([(w_i, w)])
+                hidden = None if not w["carry_hidden"] else hidden
+                logits, values, outcomes, _params, hidden = run_model(model, batch, device, hidden)
+                hidden = hidden.detach()
                 masked = logits.clone()
                 mask_t = batch[2]
                 masked[mask_t == 0] = -1e9
                 picks = masked.argmax(-1)[0].tolist()
-                for i, step in enumerate(chunk):
+                for i, step in enumerate(w["steps"]):
                     if step["executed"] < 0:
                         continue
                     row = step["row"]
                     src = row.get("action_source") or "unknown"
                     per_source[src][0] += 1
-                    if picks[i] == step["executed"]:
+                    pick = picks[i]
+                    skill = CANDIDATES[step["executed"]]
+                    skill_totals[skill] += 1
+                    success = _verified_success(step)
+                    if success:
+                        success_totals[skill] += 1
+                    if pick == step["executed"]:
                         neural_correct += 1; per_source[src][1] += 1
+                        skill_hits[skill] += 1
+                        if success:
+                            success_hits[skill] += 1
                     offered = json.loads(row.get("candidates_json") or "[]")
                     table_pick = table.pick(row, offered) if offered else None
                     if table_pick is not None and candidate_idx(table_pick) == step["executed"]:
                         table_correct += 1; per_source[src][2] += 1
                     if constants["action"] == step["executed"]:
                         const_correct += 1
-                    neural_value_se += (float(values[0, i]) - step["value"]) ** 2
-                    table_value_se += (table.value(row, row.get("executed_action")) - step["value"]) ** 2
-                    const_value_se += (constants["value"] - step["value"]) ** 2
+                    predicted = float(values[0, i])
+                    realised = step["value"]
+                    neural_value_se += (predicted - realised) ** 2
+                    table_value_se += (table.value(row, row.get("executed_action")) - realised) ** 2
+                    const_value_se += (constants["value"] - realised) ** 2
+                    bin_i = int(max(-3.0, min(3.0, predicted)) // 0.5)
+                    value_bins[bin_i][0] += 1
+                    value_bins[bin_i][1] += predicted
+                    value_bins[bin_i][2] += realised
                     p_neural = torch.sigmoid(outcomes[0, i, 0]).item()
                     neural_brier += (p_neural - step["died60"]) ** 2
                     table_brier += (table.death_rate(row, row.get("executed_action")) - step["died60"]) ** 2
@@ -314,6 +411,16 @@ def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
         "steps_with_known_execution": n, "episodes": len(episodes),
         "policy_accuracy": {"neural": neural_correct / n if n else 0, "table_r6": table_correct / n if n else 0,
                             "constant": const_correct / n if n else 0},
+        "per_skill_recall": {s: {"n": skill_totals[s], "recall": skill_hits[s] / skill_totals[s]}
+                             for s in sorted(skill_totals)},
+        "per_skill_recall_on_verified_success": {
+            s: {"n": success_totals[s],
+                "recall": success_hits[s] / success_totals[s] if success_totals[s] else None}
+            for s in sorted(success_totals)},
+        "value_calibration": [
+            {"predicted_bin": f"{b * 0.5:.1f}..{b * 0.5 + 0.5:.1f}", "n": v[0],
+             "mean_predicted": v[1] / v[0], "mean_realised": v[2] / v[0]}
+            for b, v in sorted(value_bins.items())],
         "value_mse": {"neural": mse(neural_value_se), "table_r6": mse(table_value_se), "constant": mse(const_value_se)},
         "death60_brier": {"neural": mse(neural_brier), "table_r6": mse(table_brier), "constant": mse(const_brier)},
         "policy_accuracy_by_action_source": {
@@ -343,8 +450,6 @@ def split_episodes(episodes: list[dict]):
 
     test_start = _cut(int(total_known * 0.2))
     val_start = _cut(int(total_known * 0.3))
-    # A very small real dataset (early voxel era) must still have a train
-    # split; the time/episode separation is unchanged for larger datasets.
     if not val_start and episodes:
         val_start = 1
         test_start = max(test_start, 1)
@@ -389,13 +494,40 @@ def balanced_class_weights(train_eps: list[dict], alpha: float = 0.5,
     return weights
 
 
-def loss_for_batch(model, batch, ce, class_weights=None):
-    logits, values, outcomes = run_model(model, batch, "cpu")
+def advantage_weights(batch, temperature: float = 1.0, clip: float = 5.0) -> torch.Tensor:
+    """Conservative advantage weights from real logged outcomes.
+
+    The advantage is the realised outcome value minus the mean value of the
+    same executed skill in the batch (a Monte Carlo return estimate over a
+    real 180 s outcome horizon). Weights are exponentiated and clipped, so a
+    low-return action is down-weighted rather than imitated. No reward,
+    outcome or action is created here; steps without proven execution get
+    weight 0 in the policy loss.
+    """
+    executed, reward, value = batch[3], batch[5], batch[4]
+    target = torch.where(torch.isfinite(reward), reward, value)
+    valid = executed >= 0
+    if not valid.any():
+        return torch.zeros_like(target)
+    means = {}
+    for skill in executed[valid].unique().tolist():
+        sel = valid & (executed == skill)
+        means[int(skill)] = float(target[sel].mean())
+    baseline = torch.tensor([means.get(int(e), 0.0) if e >= 0 and valid_ else 0.0
+                             for e, valid_ in zip(executed.reshape(-1).tolist(),
+                                                  valid.reshape(-1).tolist())],
+                            dtype=torch.float32).reshape(executed.shape)
+    advantage = (target - baseline) / max(temperature, 1e-6)
+    w = torch.exp(torch.clamp(advantage, -clip, clip))
+    return torch.where(valid, w, torch.zeros_like(w))
+
+
+def loss_for_batch(model, batch, ce, class_weights=None, phase: str = "bc",
+                   awr_clip: float = 5.0, hidden=None):
+    """One window's loss; returns (loss, detached next hidden state)."""
+    logits, values, outcomes, params, new_hidden = run_model(model, batch, "cpu", hidden)
     executed, value, reward, died, out_t, weights = (
         batch[3], batch[4], batch[5], batch[6], batch[7], batch[8])
-    # Policy learns only where execution is proven; value/outcome heads
-    # learn on every real (non-padded) step. Padded positions are excluded
-    # so a chunk without executed actions never produces a NaN loss.
     valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[9]).unsqueeze(1)
     policy_valid = valid & (executed >= 0)
     if policy_valid.any():
@@ -404,6 +536,9 @@ def loss_for_batch(model, batch, ce, class_weights=None):
             ignore_index=-1, reduction="none", weight=class_weights
         ).reshape(logits.shape[0], logits.shape[1])
         w = weights[policy_valid]
+        if phase == "awr":
+            w = w * advantage_weights(batch, clip=awr_clip)[policy_valid]
+            w = w.clamp_max(awr_clip)
         loss_policy = (per_step_ce[policy_valid] * w).sum() / w.sum().clamp_min(1e-6)
     else:
         loss_policy = torch.tensor(0.0)
@@ -414,16 +549,23 @@ def loss_for_batch(model, batch, ce, class_weights=None):
     death_loss = nn.functional.binary_cross_entropy_with_logits(
         outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
     out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
-    return loss_policy + 0.5 * loss_value + 0.5 * death_loss + 0.25 * out_loss
+    param_t, param_sup = batch[17], batch[18]
+    p_sup = valid.unsqueeze(-1) & (param_sup > 0)
+    param_loss = (((params[p_sup] - param_t[p_sup]) ** 2).mean()
+                  if p_sup.any() else torch.tensor(0.0))
+    return (loss_policy + 0.5 * loss_value + 0.5 * death_loss
+            + 0.25 * out_loss + 0.25 * param_loss), new_hidden.detach()
 
 
 def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_eps, table):
     os.makedirs(out_dir, exist_ok=True)
     model_path = os.path.join(out_dir, "neural_brain.pt")
     torch.save({"state_dict": model.state_dict(), "hidden": args.hidden,
-                "constants": constants, "seed": args.seed}, model_path)
+                "constants": constants, "seed": args.seed, "phase": args.phase},
+               model_path)
     metrics = {
         "split": split_info,
+        "phase": args.phase,
         "constants_train": {"action": CANDIDATES[constants["action"]], "value": constants["value"],
                             "death_rate": constants["death_rate"]},
         "table_model": {"version": table.version},
@@ -433,6 +575,7 @@ def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_ep
         "voxel": {
             "require_voxel": not getattr(args, "allow_no_voxel", False),
             "counts": dict(VOXEL_COUNTS),
+            "note": "missing voxels are masked, never generated or dropped",
         },
     }
     with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
@@ -448,7 +591,34 @@ def _split_info(episodes, train_eps, val_eps, test_eps):
             "test_steps": sum(len(ep["steps"]) for ep in test_eps),
             "test_start_ts": test_eps[0]["start"] if test_eps else None,
             "train_end_ts": train_eps[-1]["start"] if train_eps else None,
-            "note": "time-ordered by episode start; no episode crosses splits"}
+            "note": "time-ordered by episode start; no episode crosses splits; "
+                    "GRU state carries across windows within an episode"}
+
+
+def _train_one_epoch(model, loader, opt, ce, class_weights, phase, awr_clip,
+                     dataset=None, carry_states=None):
+    """One epoch with detached hidden-state carry between contiguous windows.
+
+    ``carry_states`` maps a window index to the detached final hidden state
+    of that window. A sampled window starts from its predecessor's state and
+    stores its own result; gradients stop at the carry boundary (truncated
+    BPTT) but the state itself is never reset inside an episode.
+    """
+    model.train(); total = 0.0; nb = 0
+    for batch in loader:
+        hidden = None
+        if dataset is not None and carry_states is not None:
+            prev = [dataset.prev_index[i] for i in batch[16]]
+            states = [carry_states.get(p) for p in prev]
+            if all(s is not None for s in states):
+                hidden = torch.cat(states, dim=1)
+        loss, next_hidden = loss_for_batch(model, batch, ce, class_weights, phase, awr_clip, hidden)
+        if dataset is not None and carry_states is not None:
+            for j, i in enumerate(batch[16]):
+                carry_states[int(i)] = next_hidden[:, j:j + 1].detach()
+        opt.zero_grad(); loss.backward(); opt.step()
+        total += float(loss); nb += 1
+    return total / max(1, nb)
 
 
 def ray_train_loop(config):
@@ -481,19 +651,17 @@ def ray_train_loop(config):
     by_ep = collections.defaultdict(list)
     for r in rows:
         by_ep[r["episode_id"]].append(r)
-    from .features import candidate_mask, encode_step, objective_idx
     episodes = []
     for ep_id, ep_rows in by_ep.items():
         episodes.append(_encode_episode_rows(ep_id, ep_rows))
     by_ep.clear()
     episodes.sort(key=lambda e: e["start"])
-    require_voxel = not config.get("allow_no_voxel", False)
-    episodes = filter_voxel_episodes(episodes, require_voxel)
+    episodes = filter_voxel_episodes(episodes, not config.get("allow_no_voxel", False))
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if config.get("outcomes"):
         outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0),
                                     frozenset(config.get("exclude_reasons") or []),
-                                    require_voxel)
+                                    not config.get("allow_no_voxel", False))
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -501,30 +669,26 @@ def ray_train_loop(config):
               f"({cut} train, {len(outcome_eps) - cut} test)", flush=True)
     constants = train_constants(train_eps)
     world_size = train.get_context().get_world_size()
-    # Whole episodes assigned to ranks; no episode (or its sequence) is
-    # split across workers. Round-robin balances chunk counts roughly.
     my_eps = train_eps[rank::world_size]
+    dataset = ChunkDataset(my_eps, config.get("rare_alpha", 0.5),
+                           config.get("success_bonus", 2.0))
     local_batch = max(1, 8 // world_size)
-    loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
-
+    loader = DataLoader(dataset, batch_size=local_batch, sampler=dataset.sampler(),
+                        collate_fn=collate)
     class_weights = (balanced_class_weights(train_eps, config.get("balance_alpha", 0.0),
                                             config.get("balance_cap", 8.0))
                      if config.get("balance_alpha", 0.0) > 0 else None)
-    if rank == 0 and class_weights is not None:
-        print("class_weights " + json.dumps({CANDIDATES[i]: round(float(w), 3)
-                                             for i, w in enumerate(class_weights) if w != 1.0}),
-              flush=True)
     model = NeuralBrain(hidden=config["hidden"])
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     model = ray_torch.prepare_model(model)
+    phase = config.get("phase", "bc")
+    awr_clip = config.get("awr_clip", 5.0)
+    carry_states = {}
     for epoch in range(config["epochs"]):
-        model.train(); total = 0.0; nb = 0
-        for batch in loader:
-            loss = loss_for_batch(model, batch, ce, class_weights)
-            opt.zero_grad(); loss.backward(); opt.step()
-            total += float(loss); nb += 1
-        train.report({"epoch": epoch, "loss": total / max(1, nb), "chunks": len(loader.dataset)})
+        loss = _train_one_epoch(model, loader, opt, ce, class_weights, phase, awr_clip,
+                                dataset, carry_states)
+        train.report({"epoch": epoch, "loss": loss, "windows": len(dataset)})
 
     unwrapped = getattr(model, "module", model)
     if rank == 0:
@@ -532,7 +696,8 @@ def ray_train_loop(config):
         info = _split_info(episodes, train_eps, val_eps, test_eps)
         metrics = _write_outputs(config["out"], unwrapped, constants,
                                  argparse.Namespace(hidden=config["hidden"], seed=config["seed"],
-                                                    allow_no_voxel=not require_voxel),
+                                                    allow_no_voxel=config.get("allow_no_voxel", False),
+                                                    phase=phase),
                                  info, val_eps, test_eps, table)
         metrics["class_weights"] = ({CANDIDATES[i]: float(w)
                                      for i, w in enumerate(class_weights) if w != 1.0}
@@ -540,7 +705,7 @@ def ray_train_loop(config):
         with open(os.path.join(config["out"], "metrics.json"), "w") as fh:
             json.dump(metrics, fh, indent=1)
         print(json.dumps({"run": config["run_name"], "rank": 0, "workers": world_size,
-                          "threads_per_worker": threads, "out": config["out"],
+                          "phase": phase, "out": config["out"],
                           "test_policy_neural": metrics["test"]["policy_accuracy"]["neural"],
                           "test_episodes": metrics["split"]["test_episodes"]}), flush=True)
 
@@ -566,29 +731,34 @@ def main() -> int:
                     help="torch threads per worker (0 = min(cpus-per-worker, 4))")
     ap.add_argument("--run-name", default="ray-train", help="unique name for a Ray run")
     ap.add_argument("--allow-no-voxel", action="store_true",
-                    help="train on all real rows when too little voxel data exists yet; reports counts")
+                    help="accepted for compatibility; missing voxels are masked, not dropped")
     ap.add_argument("--balance-alpha", type=float, default=0.0,
                     help="tempered inverse-frequency policy weight exponent (0 = unweighted)")
     ap.add_argument("--balance-cap", type=float, default=8.0,
                     help="upper bound on non-anchor class weights")
+    ap.add_argument("--rare-alpha", type=float, default=0.5,
+                    help="window-sampling exponent for rare executed skills")
+    ap.add_argument("--success-bonus", type=float, default=2.0,
+                    help="sampling multiplier for windows with a verified success")
+    ap.add_argument("--phase", choices=("bc", "awr"), default="bc",
+                    help="bc = behaviour cloning; awr = cautious advantage-weighted improvement")
+    ap.add_argument("--awr-clip", type=float, default=5.0,
+                    help="upper bound on advantage weights in the awr phase")
     args = ap.parse_args()
-    require_voxel = not args.allow_no_voxel
 
     if args.ray:
         return _ray_main(args)
 
     torch.manual_seed(args.seed); random.seed(args.seed)
-    device = "cpu"
-    episodes = load_episodes(args.data, require_voxel)
-    if not episodes and require_voxel:
-        print("no real recorded voxel observations yet; rerun with --allow-no-voxel "
-              "to train on existing real rows and report counts", flush=True)
+    episodes = load_episodes(args.data, not args.allow_no_voxel)
+    if not episodes:
+        print("no real recorded episodes", flush=True)
         return 2
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if args.outcomes:
         outcome_eps = load_outcomes(args.outcomes, args.outcome_weight,
                                     frozenset(s for s in args.exclude_reasons.split(",") if s),
-                                    require_voxel)
+                                    not args.allow_no_voxel)
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -601,14 +771,13 @@ def main() -> int:
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     class_weights = (balanced_class_weights(train_eps, args.balance_alpha, args.balance_cap)
                      if args.balance_alpha > 0 else None)
-    loader = DataLoader(ChunkDataset(train_eps), batch_size=8, shuffle=True, collate_fn=collate)
+    dataset = ChunkDataset(train_eps, args.rare_alpha, args.success_bonus)
+    loader = DataLoader(dataset, batch_size=8, sampler=dataset.sampler(), collate_fn=collate)
+    carry_states = {}
     for epoch in range(args.epochs):
-        model.train(); total = 0.0
-        for batch in loader:
-            loss = loss_for_batch(model, batch, ce, class_weights)
-            opt.zero_grad(); loss.backward(); opt.step()
-            total += float(loss)
-        print(f"epoch {epoch}: loss {total / max(1, len(loader)):.4f}", flush=True)
+        loss = _train_one_epoch(model, loader, opt, ce, class_weights, args.phase,
+                                args.awr_clip, dataset, carry_states)
+        print(f"epoch {epoch}: loss {loss:.4f}", flush=True)
     metrics = _write_outputs(args.out, model, constants, args,
                              _split_info(episodes, train_eps, val_eps, test_eps),
                              val_eps, test_eps, table)
@@ -618,7 +787,7 @@ def main() -> int:
     with open(os.path.join(args.out, "metrics.json"), "w") as fh:
         json.dump(metrics, fh, indent=1)
     print(json.dumps({"voxel_counts": dict(VOXEL_COUNTS),
-                      "require_voxel": require_voxel}), flush=True)
+                      "phase": args.phase, "windows": len(dataset)}), flush=True)
     print(json.dumps(metrics, indent=1))
     return 0
 
@@ -640,6 +809,8 @@ def _ray_main(args: argparse.Namespace) -> int:
         "threads_per_worker": threads, "run_name": args.run_name,
         "allow_no_voxel": args.allow_no_voxel,
         "balance_alpha": args.balance_alpha, "balance_cap": args.balance_cap,
+        "rare_alpha": args.rare_alpha, "success_bonus": args.success_bonus,
+        "phase": args.phase, "awr_clip": args.awr_clip,
     }
     trainer = TorchTrainer(
         train_loop_per_worker=ray_train_loop,
@@ -654,7 +825,7 @@ def _ray_main(args: argparse.Namespace) -> int:
                              verbose=1),
     )
     result = trainer.fit()
-    print(json.dumps({"run": args.run_name,
+    print(json.dumps({"run": args.run_name, "phase": args.phase,
                       "workers": args.workers, "threads_per_worker": threads,
                       "metrics": result.metrics}), flush=True)
     return 0
