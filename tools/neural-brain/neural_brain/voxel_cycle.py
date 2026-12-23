@@ -40,6 +40,8 @@ def _trainer_commit() -> str:
                       "/home/agent/orca/workspaces/Manders/cycle-voxel-0030"):
         if not candidate or not os.path.exists(os.path.join(candidate, ".git")):
             continue
+        if candidate.startswith("/home/agent/orca/workspaces/Manders/cycle-voxel-0030"):
+            continue
         try:
             return subprocess.check_output(["git", "-C", candidate, "rev-parse", "--short", "HEAD"],
                                            stderr=subprocess.DEVNULL, text=True).strip()
@@ -57,6 +59,8 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--min-voxel-rows", type=int, default=1000)
     ap.add_argument("--exclude-reasons", default="no_plan,slow_bare_handed,no_hand_plug_heading,day_limit")
+    ap.add_argument("--balance-alpha", type=float, default=0.0)
+    ap.add_argument("--balance-cap", type=float, default=8.0)
     ap.add_argument("--extract", action="store_true",
                     help="re-extract the GCS archive into --data first")
     args = ap.parse_args()
@@ -72,7 +76,9 @@ def main() -> int:
                       "note": ("next cycle picks up the same entry point"
                                if require else "too little voxel data yet")}), flush=True)
     train_args = ["--data", args.data, "--served-model", args.served_model,
-                  "--out", args.out, "--epochs", str(args.epochs)]
+                  "--out", args.out, "--epochs", str(args.epochs),
+                  "--balance-alpha", str(args.balance_alpha),
+                  "--balance-cap", str(args.balance_cap)]
     if args.outcomes:
         train_args += ["--outcomes", args.outcomes, "--outcome-weight", "12.0"]
         if args.exclude_reasons:

@@ -361,7 +361,35 @@ def train_constants(train_eps: list[dict]) -> dict:
     }
 
 
-def loss_for_batch(model, batch, ce):
+def balanced_class_weights(train_eps: list[dict], alpha: float = 0.5,
+                           cap: float = 8.0, anchor: str = "continue") -> torch.Tensor:
+    """Inverse-frequency policy weights tempered toward the majority anchor.
+
+    ``alpha=0`` is plain frequency, ``alpha=1`` is full inverse-frequency
+    balance. The ``cap`` keeps rare labels from dominating the loss, and the
+    anchor weight stays at least 1.0 so the majority choice is never pushed
+    below uniform. Weights come from real executed choices in the train split.
+    """
+    counts = collections.Counter(s["executed"] for ep in train_eps
+                                 for s in ep["steps"] if s["executed"] >= 0)
+    total = sum(counts.values())
+    n_cls = len(CANDIDATES)
+    weights = torch.ones(n_cls, dtype=torch.float32)
+    anchor_i = candidate_idx(anchor)
+    if not total:
+        return weights
+    for i in range(n_cls):
+        if i == anchor_i:
+            continue
+        freq = counts.get(i, 0) / total
+        if freq <= 0:
+            weights[i] = cap
+        else:
+            weights[i] = min(cap, max(1.0, (1.0 / (n_cls * freq)) ** alpha))
+    return weights
+
+
+def loss_for_batch(model, batch, ce, class_weights=None):
     logits, values, outcomes = run_model(model, batch, "cpu")
     executed, value, reward, died, out_t, weights = (
         batch[3], batch[4], batch[5], batch[6], batch[7], batch[8])
@@ -373,7 +401,7 @@ def loss_for_batch(model, batch, ce):
     if policy_valid.any():
         per_step_ce = torch.nn.functional.cross_entropy(
             logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1),
-            ignore_index=-1, reduction="none"
+            ignore_index=-1, reduction="none", weight=class_weights
         ).reshape(logits.shape[0], logits.shape[1])
         w = weights[policy_valid]
         loss_policy = (per_step_ce[policy_valid] * w).sum() / w.sum().clamp_min(1e-6)
@@ -479,6 +507,13 @@ def ray_train_loop(config):
     local_batch = max(1, 8 // world_size)
     loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
 
+    class_weights = (balanced_class_weights(train_eps, config.get("balance_alpha", 0.0),
+                                            config.get("balance_cap", 8.0))
+                     if config.get("balance_alpha", 0.0) > 0 else None)
+    if rank == 0 and class_weights is not None:
+        print("class_weights " + json.dumps({CANDIDATES[i]: round(float(w), 3)
+                                             for i, w in enumerate(class_weights) if w != 1.0}),
+              flush=True)
     model = NeuralBrain(hidden=config["hidden"])
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
@@ -486,7 +521,7 @@ def ray_train_loop(config):
     for epoch in range(config["epochs"]):
         model.train(); total = 0.0; nb = 0
         for batch in loader:
-            loss = loss_for_batch(model, batch, ce)
+            loss = loss_for_batch(model, batch, ce, class_weights)
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss); nb += 1
         train.report({"epoch": epoch, "loss": total / max(1, nb), "chunks": len(loader.dataset)})
@@ -499,6 +534,11 @@ def ray_train_loop(config):
                                  argparse.Namespace(hidden=config["hidden"], seed=config["seed"],
                                                     allow_no_voxel=not require_voxel),
                                  info, val_eps, test_eps, table)
+        metrics["class_weights"] = ({CANDIDATES[i]: float(w)
+                                     for i, w in enumerate(class_weights) if w != 1.0}
+                                    if class_weights is not None else None)
+        with open(os.path.join(config["out"], "metrics.json"), "w") as fh:
+            json.dump(metrics, fh, indent=1)
         print(json.dumps({"run": config["run_name"], "rank": 0, "workers": world_size,
                           "threads_per_worker": threads, "out": config["out"],
                           "test_policy_neural": metrics["test"]["policy_accuracy"]["neural"],
@@ -527,6 +567,10 @@ def main() -> int:
     ap.add_argument("--run-name", default="ray-train", help="unique name for a Ray run")
     ap.add_argument("--allow-no-voxel", action="store_true",
                     help="train on all real rows when too little voxel data exists yet; reports counts")
+    ap.add_argument("--balance-alpha", type=float, default=0.0,
+                    help="tempered inverse-frequency policy weight exponent (0 = unweighted)")
+    ap.add_argument("--balance-cap", type=float, default=8.0,
+                    help="upper bound on non-anchor class weights")
     args = ap.parse_args()
     require_voxel = not args.allow_no_voxel
 
@@ -555,17 +599,24 @@ def main() -> int:
     model = NeuralBrain(hidden=args.hidden)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
+    class_weights = (balanced_class_weights(train_eps, args.balance_alpha, args.balance_cap)
+                     if args.balance_alpha > 0 else None)
     loader = DataLoader(ChunkDataset(train_eps), batch_size=8, shuffle=True, collate_fn=collate)
     for epoch in range(args.epochs):
         model.train(); total = 0.0
         for batch in loader:
-            loss = loss_for_batch(model, batch, ce)
+            loss = loss_for_batch(model, batch, ce, class_weights)
             opt.zero_grad(); loss.backward(); opt.step()
             total += float(loss)
         print(f"epoch {epoch}: loss {total / max(1, len(loader)):.4f}", flush=True)
     metrics = _write_outputs(args.out, model, constants, args,
                              _split_info(episodes, train_eps, val_eps, test_eps),
                              val_eps, test_eps, table)
+    metrics["class_weights"] = ({CANDIDATES[i]: float(w)
+                                 for i, w in enumerate(class_weights) if w != 1.0}
+                                if class_weights is not None else None)
+    with open(os.path.join(args.out, "metrics.json"), "w") as fh:
+        json.dump(metrics, fh, indent=1)
     print(json.dumps({"voxel_counts": dict(VOXEL_COUNTS),
                       "require_voxel": require_voxel}), flush=True)
     print(json.dumps(metrics, indent=1))
@@ -588,6 +639,7 @@ def _ray_main(args: argparse.Namespace) -> int:
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
         "threads_per_worker": threads, "run_name": args.run_name,
         "allow_no_voxel": args.allow_no_voxel,
+        "balance_alpha": args.balance_alpha, "balance_cap": args.balance_cap,
     }
     trainer = TorchTrainer(
         train_loop_per_worker=ray_train_loop,
