@@ -946,6 +946,13 @@ pub fn run(
                     }
                 }
                 if alive {
+                    game.gear.seal_home_opening(
+                        &game.stream,
+                        &resources.collisions,
+                        &mut game.player,
+                        game.movement.feet().unwrap_or(game.position),
+                        started.elapsed(),
+                    );
                     game.gear.access_doors(
                         &game.stream,
                         &resources.collisions,

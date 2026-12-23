@@ -5,9 +5,10 @@
 //! remembered for this session and in persisted progress; afterwards full
 //! protection applies to its blocks again.
 use super::super::home_claim::{HomeClaim, HomeClaimSource};
-use super::Gear;
+use super::{Gear, equip, items};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -60,6 +61,103 @@ impl Gear {
     /// The doorway or opening used to leave and return.
     pub(in crate::play) fn home_entrance(&self) -> Option<[f32; 3]> {
         self.home_entrance
+    }
+
+    /// Finds the wall opening (doorway) between the interior and the outside:
+    /// an air cell with constructed blocks on two opposite sides.
+    fn home_opening(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<[i32; 3]> {
+        let base = feet.map(|v| v.floor() as i32);
+        for radius in 2..=7_i32 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs().max(dz.abs()) != radius {
+                        continue;
+                    }
+                    let cell = [base[0] + dx, base[1], base[2] + dz];
+                    if !air_id(super::terrain::identifier(stream, collisions, cell))
+                        || !air_id(super::terrain::identifier(
+                            stream, collisions, [cell[0], cell[1] + 1, cell[2]],
+                        ))
+                    {
+                        continue;
+                    }
+                    let built = |p: [i32; 3]| {
+                        super::terrain::identifier(stream, collisions, p)
+                            .is_some_and(super::terrain::is_constructed)
+                    };
+                    if (built([cell[0] + 1, cell[1], cell[2]])
+                        && built([cell[0] - 1, cell[1], cell[2]]))
+                        || (built([cell[0], cell[1], cell[2] + 1])
+                            && built([cell[0], cell[1], cell[2] - 1]))
+                    {
+                        return Some(cell);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Closes the adopted house doorway at night with a cobblestone from our
+    /// pack (never breaking placed blocks), and reopens our own plug by day.
+    /// Only acts while the player is inside the house and has no other owned
+    /// placement or mining job.
+    pub(in crate::play) fn seal_home_opening(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.home_revoked
+            || self.mine.is_some()
+            || self.use_block.is_some()
+            || self.tunnel_out.is_some()
+            || !self.shelter.as_ref().is_some_and(|site| site.contains(feet))
+        {
+            return;
+        }
+        let Some(opening) = self.home_opening(stream, collisions, feet) else {
+            return;
+        };
+        let id = super::terrain::identifier(stream, collisions, opening);
+        let own_plug = self
+            .own_plugs
+            .iter()
+            .any(|(dim, cell)| *dim == stream.current_dimension() && *cell == opening);
+        if !self.dark {
+            if own_plug {
+                self.mine = Some(opening);
+                self.mine_exact = true;
+                self.note("Reopening the house doorway in daylight");
+            }
+            return;
+        }
+        if !id.is_some_and(|v| v == "minecraft:air") {
+            return;
+        }
+        let slot = items(player)
+            .find(|(_, name, count)| *name == "minecraft:cobblestone" && *count > 0)
+            .map(|(slot, _, _)| slot);
+        let Some(slot) = slot else {
+            return;
+        };
+        if equip(player, slot, stream.local_player_runtime_id()) {
+            self.use_block = Some((opening, true));
+            self.own_plugs.retain(|(_, p)| *p != opening);
+            self.own_plugs.push((stream.current_dimension(), opening));
+            self.events.push(json!({
+                "kind": "home_opening_sealed", "position": opening,
+                "at": now.as_secs_f64(),
+            }));
+            self.note("Closing the house doorway for the night");
+        }
     }
 
     /// Nearest outside air cell reachable from `feet` through a straight

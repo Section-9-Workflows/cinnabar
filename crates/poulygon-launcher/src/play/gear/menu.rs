@@ -589,7 +589,13 @@ pub(in crate::play) fn observe_state(
                     }
                     *resources.entry(cat.to_owned()).or_default() += 1;
                     match cat {
-                        "trees" => tree_cells.push(cell),
+                        "trees" => {
+                            if !terrain::constructed_near(stream, collisions, cell, 3)
+                                && !terrain::threatens_structure(stream, collisions, cell, &[])
+                            {
+                                tree_cells.push(cell);
+                            }
+                        }
                         "ore" => ore_cells.push(cell),
                         "berries" => berry_cells.push(cell),
                         _ => {}
@@ -888,7 +894,21 @@ pub(in crate::play) fn offer(
             state.home,
         );
     }
-    let tree_goal = state.nearest.get("trees").copied();
+    let nearest_legal = KNOWN_LEGAL_TREES
+        .iter()
+        .map(|(_, stand)| *stand)
+        .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
+    // Guarded build cells surround the house; a nearest-tree stand inside
+    // that box points at logs the structure guard will never let us cut.
+    let in_guarded_house = |p: [f32; 3]| {
+        (-113.0..=-90.0).contains(&p[0]) && (-13.0..=7.0).contains(&p[2])
+    };
+    let tree_goal = state
+        .nearest
+        .get("trees")
+        .copied()
+        .filter(|p| !in_guarded_house(*p))
+        .or(nearest_legal);
     if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
         || gear.surface_reached(now)
     {
