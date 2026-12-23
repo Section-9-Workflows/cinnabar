@@ -312,6 +312,24 @@ fn wood_route_legs(stand: [f32; 3]) -> Vec<[f32; 3]> {
     }
 }
 
+/// Bounded descent waypoints down the carved natural staircase toward the
+/// crater floor, verified against the live collision store before use.
+fn wood_descent_waypoints(feet: [f32; 3]) -> Vec<[f32; 3]> {
+    let crater_start = [-102.5, 51.0, -13.5];
+    let mut out = Vec::new();
+    let mut y = feet[1] - 3.;
+    while y >= 51. {
+        let t = (feet[1] - y) / (feet[1] - 51.).max(1.);
+        out.push([
+            feet[0] + (crater_start[0] - feet[0]) * t,
+            y,
+            feet[2] + (crater_start[2] - feet[2]) * t,
+        ]);
+        y -= 3.;
+    }
+    out
+}
+
 /// Legal trunks beyond the planner radius, nearest first. Structure-guarded
 /// and recently unreachable trunks are excluded.
 fn far_legal_trunks(
@@ -1914,32 +1932,38 @@ impl Gear {
         // planner cannot descend to it in one route. Walk the staircase
         // back down in bounded 3-block steps before arming the drop.
         if feet[1] > 66. && self.wood_trip_active() {
-            let house = [-101.5, 63.0, 4.5];
-            let dx = house[0] - feet[0];
-            let dz = house[2] - feet[2];
-            let distance = dx.hypot(dz).max(0.1);
-            let step = 3. / distance;
-            let probe = [
-                feet[0] + dx * step,
-                feet[1] - 3.,
-                feet[2] + dz * step,
-            ];
-            let world = sim::PaletteWorld::for_movement(
-                stream.collision_store(),
-                collisions.registry(stream.network_id_mode()),
-                stream.current_dimension(),
-            );
-            let goal = super::super::observer::navigation::standing_with_drop(
-                &world,
-                probe[0],
-                probe[2],
-                probe[1],
-                super::super::observer::navigation::PLANNED_DROP,
-            )
-            .unwrap_or(probe);
-            self.goal = Some(goal);
-            self.note("Gathering: descending the carved stair to the house platform");
-            return Some(GatherStep::Travelling);
+            if self.wood_route.is_empty() {
+                self.wood_route = wood_descent_waypoints(feet);
+                let (_, stand) = KNOWN_LEGAL_TREES[0];
+                self.wood_route.extend(wood_route_legs(stand));
+                self.wood_trip = Some((stand, stand, now));
+                self.wood_trip_best = horizontal(feet, stand);
+            }
+            while self
+                .wood_route
+                .first()
+                .is_some_and(|wp| horizontal(feet, *wp) <= 2.5)
+            {
+                self.wood_route.remove(0);
+            }
+            if let Some(&wp) = self.wood_route.first() {
+                let world = sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                );
+                let goal = super::super::observer::navigation::standing_with_drop(
+                    &world,
+                    wp[0],
+                    wp[2],
+                    wp[1],
+                    super::super::observer::navigation::PLANNED_DROP,
+                )
+                .unwrap_or(wp);
+                self.goal = Some(goal);
+                self.note("Gathering: descending the carved stair to the crater");
+                return Some(GatherStep::Travelling);
+            }
         }
         let inside_house = (62.0..=66.0).contains(&feet[1])
             && (-113.0..=-90.0).contains(&feet[0])
@@ -1950,7 +1974,7 @@ impl Gear {
             .and_then(|t| t["distance"].as_f64())
             .is_some_and(|d| d <= 8.);
         let healthy = self.health_fraction.is_none_or(|h| h >= 0.6);
-        if inside_house && healthy && !state.in_combat && !threat_close {
+        if inside_house && self.wood_route.is_empty() && healthy && !state.in_combat && !threat_close {
             if self.wood_route.is_empty() {
                 let (_, stand) = KNOWN_LEGAL_TREES[0];
                 self.wood_route = wood_route_legs(stand);
