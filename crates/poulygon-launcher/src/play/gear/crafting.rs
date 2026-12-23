@@ -5,7 +5,7 @@
 //! success or failure.
 mod table;
 use super::menu::{ActiveDecision, MenuState};
-use super::{Gear, Objective, close, count, door, log, planks, terrain};
+use super::{Gear, Objective, close, count, door, equip, items, log, planks, sword, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -14,15 +14,20 @@ use std::{collections::BTreeMap, time::Duration};
 use table::{can_interact_block, cell_center, horizontal_dist, stand_near_table};
 
 const CRAFT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(8);
+const CRAFT_EQUIP_TIMEOUT: Duration = Duration::from_secs(6);
 const WINDOW_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const RECIPE_MISSING_TIMEOUT: Duration = Duration::from_secs(2);
 const TABLE_PLACE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+const TABLE_AIM_TIMEOUT: Duration = Duration::from_secs(4);
+const POSITION_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const ROUTE_BLOCKED_TIMEOUT: Duration = Duration::from_secs(20);
 const STALE_WAITING_CRAFT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_TABLE_OPEN_ATTEMPTS: u8 = 8;
 const MAX_TABLE_PLACE_ATTEMPTS: u8 = 3;
-const HOME_TABLE_APPROACH_DIST: f32 = 10.;
+const HOME_TABLE_APPROACH_DIST: f32 = 14.;
 const HOME_TABLE_APPROACH_DY: f32 = 4.;
+const LOCAL_TABLE_MAX_DIST: f32 = 14.;
+const LOCAL_TABLE_MAX_DY: f32 = 4.;
 
 pub(super) const PLACE_TABLE_ITEM: &str = "place_crafting_table";
 
@@ -51,10 +56,21 @@ impl Craft {
 #[derive(Default)]
 pub(super) struct CraftState {
     decision_id: Option<String>,
+    /// Resolved step item pinned on the first tick of a decision so a stale
+    /// item param from the previous observation advances cleanly without
+    /// drifting mid-craft.
+    resolved_item: Option<String>,
     phase_started: Option<Duration>,
     window_open_since: Option<Duration>,
     recipe_missing_since: Option<Duration>,
     route_blocked_since: Option<Duration>,
+    position_wait_since: Option<Duration>,
+    aim_wait_since: Option<Duration>,
+    /// Newly crafted tool or weapon being moved into the hotbar and selected.
+    equip_output: Option<(String, Duration)>,
+    /// True while closing the last 0.85 m onto a table stand or placement cell
+    /// inside the observer's 0.7 m arrival radius.
+    stepping_to_stand: bool,
     /// Planned `(destination, ground, stand)` for crafting-table placement.
     place_target: Option<([i32; 3], [i32; 3], [f32; 3])>,
     place_sent_at: Option<Duration>,
@@ -76,7 +92,9 @@ enum CraftStep<'a> {
     PlaceCraftingTable,
     Bed,
     WoodenPickaxe,
+    WoodenSword,
     StonePickaxe,
+    StoneSword,
     Custom(&'a str),
 }
 
@@ -89,7 +107,9 @@ impl<'a> CraftStep<'a> {
             PLACE_TABLE_ITEM => Self::PlaceCraftingTable,
             "bed" | "minecraft:bed" => Self::Bed,
             "minecraft:wooden_pickaxe" => Self::WoodenPickaxe,
+            "minecraft:wooden_sword" => Self::WoodenSword,
             "minecraft:stone_pickaxe" => Self::StonePickaxe,
+            "minecraft:stone_sword" => Self::StoneSword,
             other => Self::Custom(other),
         }
     }
@@ -102,7 +122,9 @@ impl<'a> CraftStep<'a> {
             Self::PlaceCraftingTable => PLACE_TABLE_ITEM,
             Self::Bed => "minecraft:bed",
             Self::WoodenPickaxe => "minecraft:wooden_pickaxe",
+            Self::WoodenSword => "minecraft:wooden_sword",
             Self::StonePickaxe => "minecraft:stone_pickaxe",
+            Self::StoneSword => "minecraft:stone_sword",
             Self::Custom(other) => other,
         }
     }
@@ -112,16 +134,25 @@ impl<'a> CraftStep<'a> {
             Self::Planks => "Craft planks from carried logs",
             Self::Sticks => "Craft sticks from carried planks",
             Self::CraftingTable => "Craft a crafting table from carried planks",
-            Self::PlaceCraftingTable => "Place crafting table at the adopted house",
+            Self::PlaceCraftingTable => "Place crafting table on clear ground",
             Self::Bed => "Craft a bed from matching wool and planks at the crafting table",
             Self::WoodenPickaxe => "Craft a wooden pickaxe at the crafting table",
+            Self::WoodenSword => "Craft a wooden sword at the crafting table",
             Self::StonePickaxe => "Craft a stone pickaxe from cobblestone at the crafting table",
+            Self::StoneSword => "Craft a stone sword from cobblestone at the crafting table",
             Self::Custom(_) => "Craft requested item from carried materials",
         }
     }
 
     fn needs_workbench(self) -> bool {
-        matches!(self, Self::Bed | Self::WoodenPickaxe | Self::StonePickaxe)
+        matches!(
+            self,
+            Self::Bed
+                | Self::WoodenPickaxe
+                | Self::WoodenSword
+                | Self::StonePickaxe
+                | Self::StoneSword
+        )
     }
 }
 
@@ -145,6 +176,20 @@ fn is_stone_or_better_pickaxe(id: &str) -> bool {
             | "minecraft:diamond_pickaxe"
             | "minecraft:netherite_pickaxe"
     )
+}
+
+fn is_stone_or_better_sword(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:stone_sword"
+            | "minecraft:iron_sword"
+            | "minecraft:diamond_sword"
+            | "minecraft:netherite_sword"
+    )
+}
+
+fn should_equip_crafted(id: &str) -> bool {
+    id.ends_with("_sword") || id.ends_with("_pickaxe")
 }
 
 /// Largest count of one wool colour currently carried, distinguishing both
@@ -180,10 +225,11 @@ fn find_craftable_recipe(player: &PlayerState, wanted: &str) -> Option<inventory
     let ledger = player.inventory.ledger();
     player
         .inventory
-        .book_recipes(false, true, 0, usize::MAX)
+        .book_recipes(false, false, 0, usize::MAX)
         .into_iter()
         .filter(|entry| {
             entry.craftable
+                && player.inventory.book_recipe_selectable(&entry.recipe)
                 && ledger
                     .negotiated_item_entry(entry.recipe.recipe().output().network_id)
                     .is_some_and(|item| matches_wanted(&item.identifier, wanted))
@@ -208,15 +254,36 @@ fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
         CraftStep::WoodenPickaxe => {
             count(player, planks) >= 3 && count(player, |id| id == "minecraft:stick") >= 2
         }
+        CraftStep::WoodenSword => {
+            count(player, planks) >= 2 && count(player, |id| id == "minecraft:stick") >= 1
+        }
         CraftStep::StonePickaxe => {
             count(player, |id| id == "minecraft:cobblestone") >= 3
                 && count(player, |id| id == "minecraft:stick") >= 2
+        }
+        CraftStep::StoneSword => {
+            count(player, |id| id == "minecraft:cobblestone") >= 2
+                && count(player, |id| id == "minecraft:stick") >= 1
         }
         CraftStep::Custom(_) => true,
     }
 }
 
 impl Gear {
+    /// True while a brain `craft` decision needs `Gear::drive` to aim a
+    /// block click or finish a sub-0.85 m step onto a crafting stand, even
+    /// if a distant or remembered hostile has `observer.escaping` latched.
+    pub fn crafting_use_active(&self) -> bool {
+        self.active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "craft")
+            && (self.use_block.is_some() || self.craft_state.stepping_to_stand)
+    }
+
+    pub(super) fn craft_stepping(&self) -> bool {
+        self.craft_state.stepping_to_stand
+    }
+
     /// True when unarmed and already carrying enough materials to craft a sword immediately.
     pub(super) fn ready_to_craft_weapon(&self, player: &PlayerState) -> bool {
         if count(player, super::sword) > 0 {
@@ -257,22 +324,37 @@ impl Gear {
         let wool = matching_wool_count(player);
         let has_bed = count(player, is_bed) > 0 || self.camp.bed_registered;
         let has_any_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
+        let has_any_sword = count(player, sword) > 0;
         let has_stone_or_better_pick = count(player, is_stone_or_better_pickaxe) > 0;
+        let has_stone_or_better_sword = count(player, is_stone_or_better_sword) > 0;
         let placed_table = self.known_crafting_table(stream, collisions, feet, menu_home, now);
 
         let need_table = placed_table.is_none() && tables_carried == 0;
         let need_place_table = placed_table.is_none() && tables_carried > 0;
         let need_bed = !has_bed && wool >= 3;
         let need_wooden_pick = !has_any_pick;
+        let need_wooden_sword = !has_any_sword;
         let need_stone_pick = !has_stone_or_better_pick && cobble >= 3;
-        let need_sticks = (need_wooden_pick || need_stone_pick) && sticks < 2;
+        let need_stone_sword = !has_stone_or_better_sword && cobble >= 2;
+
+        let total_sticks_needed = u32::from(need_wooden_pick) * 2
+            + u32::from(need_wooden_sword)
+            + u32::from(need_stone_pick) * 2
+            + u32::from(need_stone_sword);
+        let stick_crafts_needed = total_sticks_needed.saturating_sub(sticks).div_ceil(4);
+        let need_sticks_now = ((need_wooden_pick || need_stone_pick) && sticks < 2)
+            || ((need_wooden_sword || need_stone_sword) && sticks < 1);
 
         let planks_needed = u32::from(need_table) * 4
-            + u32::from(need_sticks) * 2
+            + stick_crafts_needed * 2
             + u32::from(need_bed) * 3
-            + u32::from(need_wooden_pick) * 3;
+            + u32::from(need_wooden_pick) * 3
+            + u32::from(need_wooden_sword) * 2;
 
-        let home_goal = self.craft_home_anchor(menu_home);
+        let place_goal = self.craft_home_anchor(menu_home).filter(|home| {
+            horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
+                && (feet[1] - home[1]).abs() <= HOME_TABLE_APPROACH_DY
+        });
         let table_goal = placed_table.map(cell_center);
 
         // 1. Logs -> planks as soon as logs arrive and any chain step needs planks.
@@ -282,46 +364,39 @@ impl Gear {
         {
             return Some((CraftStep::Planks, None));
         }
-        // 2. Planks -> sticks for wooden / stone pickaxes.
-        if need_sticks
-            && boards >= 2
-            && find_craftable_recipe(player, "minecraft:stick").is_some()
-        {
-            return Some((CraftStep::Sticks, None));
-        }
-        // 3. Planks -> crafting table.
+        // 2. Planks -> crafting table before sticks so even a single log builds a table.
         if need_table
             && boards >= 4
             && find_craftable_recipe(player, "minecraft:crafting_table").is_some()
         {
             return Some((CraftStep::CraftingTable, None));
         }
-        // 4. Place carried crafting table inside or right next to the adopted house.
+        // 3. Planks -> sticks for wooden / stone tools once the table is covered.
+        if need_sticks_now
+            && boards >= 2
+            && find_craftable_recipe(player, "minecraft:stick").is_some()
+        {
+            return Some((CraftStep::Sticks, None));
+        }
+        // 4. Place carried crafting table inside the adopted house when nearby,
+        // or on clear local ground when away across the crater.
         if need_place_table {
-            return Some((CraftStep::PlaceCraftingTable, home_goal));
+            return Some((CraftStep::PlaceCraftingTable, place_goal));
         }
-        // 5. Bed as soon as 3 matching wool and 3 planks exist (at placed table).
-        if need_bed && boards >= 3 && placed_table.is_some() {
-            if player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
-                || find_craftable_recipe(player, "minecraft:bed").is_some()
-            {
-                return Some((CraftStep::Bed, table_goal));
-            }
-        }
-        // 6. Wooden pickaxe (at placed table).
-        if need_wooden_pick && boards >= 3 && sticks >= 2 && placed_table.is_some() {
-            if player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
-                || find_craftable_recipe(player, "minecraft:wooden_pickaxe").is_some()
-            {
-                return Some((CraftStep::WoodenPickaxe, table_goal));
-            }
-        }
-        // 7. Stone pickaxe from cobblestone (at placed table).
-        if need_stone_pick && cobble >= 3 && sticks >= 2 && placed_table.is_some() {
-            if player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
-                || find_craftable_recipe(player, "minecraft:stone_pickaxe").is_some()
-            {
-                return Some((CraftStep::StonePickaxe, table_goal));
+        let workbench_recipe_ready = |wanted: &str| {
+            player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
+                || find_craftable_recipe(player, wanted).is_some()
+        };
+        // 5-9. Workbench recipes (bed, wooden tools, stone tools).
+        for (ready, step) in [
+            (need_bed && boards >= 3, CraftStep::Bed),
+            (need_wooden_pick && boards >= 3 && sticks >= 2, CraftStep::WoodenPickaxe),
+            (need_wooden_sword && boards >= 2 && sticks >= 1, CraftStep::WoodenSword),
+            (need_stone_pick && cobble >= 3 && sticks >= 2, CraftStep::StonePickaxe),
+            (need_stone_sword && cobble >= 2 && sticks >= 1, CraftStep::StoneSword),
+        ] {
+            if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
+                return Some((step, table_goal));
             }
         }
         None
@@ -393,6 +468,7 @@ impl Gear {
         route_blocked: bool,
         now: Duration,
     ) -> Result<bool, &'static str> {
+        self.craft_state.stepping_to_stand = false;
         if self.craft_state.decision_id != active.decision_id
             || self.craft_state.phase_started.is_none()
         {
@@ -407,24 +483,49 @@ impl Gear {
                 self.waiting_craft = None;
             }
         }
-        let step = match active.params.get("item").and_then(|v| v.as_str()) {
-            Some(item) => CraftStep::from_item(item),
-            None => match self.next_craft_step(
-                stream,
-                collisions,
-                player,
-                feet,
-                self.menu_state.home,
-                now,
-            ) {
-                Some((step, _)) => step,
-                None => {
-                    close(player);
-                    self.craft_state = CraftState::default();
-                    return Err("no_craftable_step");
-                }
-            },
-        };
+        if self.craft_state.resolved_item.is_none() {
+            let requested = active.params.get("item").and_then(|v| v.as_str());
+            let requested_ready = requested.is_some_and(|item| {
+                let step = CraftStep::from_item(item);
+                has_materials(player, step)
+                    && (!step.needs_workbench()
+                        || self
+                            .known_crafting_table(
+                                stream,
+                                collisions,
+                                feet,
+                                self.menu_state.home,
+                                now,
+                            )
+                            .is_some())
+            });
+            let resolved = if requested_ready {
+                requested.map(str::to_owned)
+            } else {
+                self.next_craft_step(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    self.menu_state.home,
+                    now,
+                )
+                .map(|(step, _)| step.item_id().to_owned())
+                .or_else(|| requested.map(str::to_owned))
+            };
+            let Some(item) = resolved else {
+                close(player);
+                self.craft_state = CraftState::default();
+                return Err("no_craftable_step");
+            };
+            self.craft_state.resolved_item = Some(item);
+        }
+        let item_owned = self
+            .craft_state
+            .resolved_item
+            .clone()
+            .unwrap_or_default();
+        let step = CraftStep::from_item(&item_owned);
         self.pursue(Objective::ImproveTools, step.reason());
         match step {
             CraftStep::PlaceCraftingTable => {
@@ -452,6 +553,32 @@ impl Gear {
         route_blocked: bool,
         now: Duration,
     ) -> Result<bool, &'static str> {
+        if let Some((item_id, started)) = self.craft_state.equip_output.clone() {
+            let slot = items(player)
+                .find(|(_, id, _)| *id == item_id)
+                .map(|(s, _, _)| s);
+            if let Some(slot) = slot
+                && equip(player, slot, stream.local_player_runtime_id())
+            {
+                self.events.push(json!({
+                    "kind": "craft_equipped",
+                    "item": item_id,
+                    "slot": slot,
+                }));
+                self.craft_state = CraftState::default();
+                self.note("Equipped newly crafted tool");
+                return Ok(true);
+            }
+            if slot.is_none() || now.saturating_sub(started) >= CRAFT_EQUIP_TIMEOUT {
+                close(player);
+                self.craft_state = CraftState::default();
+                return Ok(true);
+            }
+            self.goal = None;
+            self.note("Equipping newly crafted tool");
+            return Ok(false);
+        }
+
         if let Some(craft) = &self.waiting_craft {
             let after = count(player, |name| name == craft.output);
             if craft.accepted == Some(false) {
@@ -468,15 +595,22 @@ impl Gear {
                 return Err("craft_rejected");
             }
             if after > craft.before && !player.inventory.ledger().resync_required() {
+                let output = craft.output.clone();
                 self.events.push(json!({
                     "kind": "craft_output_observed",
                     "request": craft.request,
-                    "output": craft.output,
+                    "output": output,
                     "increase": after - craft.before,
                     "accepted": craft.accepted,
                 }));
                 self.waiting_craft = None;
                 close(player);
+                if should_equip_crafted(&output) {
+                    self.craft_state.equip_output = Some((output, now));
+                    self.goal = None;
+                    self.note("Equipping newly crafted tool");
+                    return Ok(false);
+                }
                 self.craft_state = CraftState::default();
                 self.note("Craft confirmed by server inventory");
                 return Ok(true);
@@ -539,6 +673,8 @@ impl Gear {
             if player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench) {
                 self.table_use_attempts = 0;
                 self.craft_state.route_blocked_since = None;
+                self.craft_state.position_wait_since = None;
+                self.craft_state.aim_wait_since = None;
                 if !player.inventory.ledger().screen_accepts_gestures() {
                     let opened = *self.craft_state.window_open_since.get_or_insert(now);
                     if now.saturating_sub(opened) >= WINDOW_OPEN_TIMEOUT {
@@ -551,7 +687,15 @@ impl Gear {
                     return Ok(false);
                 }
             } else {
+                let closing_other = player.inventory.ledger().personal_inventory_desired_open()
+                    || player.inventory.ledger().window_kind().is_some();
                 close(player);
+                if closing_other {
+                    // Let ContainerClose flush before clicking the workbench on the next tick.
+                    self.goal = None;
+                    self.note("Closing inventory before opening crafting table");
+                    return Ok(false);
+                }
                 if let Some(id) = terrain::identifier(stream, collisions, table)
                     && id != "minecraft:crafting_table"
                     && now >= self.table_unverified_until
@@ -565,32 +709,61 @@ impl Gear {
                     return Err("crafting_table_missing");
                 }
                 if self.table_use_attempts >= MAX_TABLE_OPEN_ATTEMPTS {
+                    self.rejected.push((table, now + Duration::from_secs(180)));
+                    if self.table == Some(table) {
+                        self.table = None;
+                        self.table_dimension = None;
+                    }
                     self.table_use_attempts = 0;
                     self.craft_state = CraftState::default();
                     return Err("workbench_open_failed");
                 }
                 if can_interact_block(stream, collisions, feet, table) {
                     self.craft_state.route_blocked_since = None;
+                    self.craft_state.position_wait_since = None;
                     self.goal = None;
                     if now >= self.next_action {
+                        let aim_since = *self.craft_state.aim_wait_since.get_or_insert(now);
+                        if now.saturating_sub(aim_since) >= TABLE_AIM_TIMEOUT {
+                            self.craft_state.aim_wait_since = None;
+                            self.table_use_attempts = self.table_use_attempts.saturating_add(1);
+                            return Ok(false);
+                        }
                         self.use_block = Some((table, false));
                         self.note("Opening crafting table");
                     }
                     return Ok(false);
                 }
-                if route_blocked {
+                self.craft_state.aim_wait_since = None;
+                let stand = stand_near_table(stream, collisions, table, feet)
+                    .unwrap_or_else(|| cell_center(table));
+                let close_to_stand = horizontal_dist(feet, stand) <= 0.85
+                    && (feet[1] - stand[1]).abs() <= 0.6;
+                if route_blocked || close_to_stand {
                     let blocked_at = *self.craft_state.route_blocked_since.get_or_insert(now);
-                    if now.saturating_sub(blocked_at) >= ROUTE_BLOCKED_TIMEOUT {
+                    let limit = if close_to_stand && !route_blocked {
+                        POSITION_STALL_TIMEOUT
+                    } else {
+                        ROUTE_BLOCKED_TIMEOUT
+                    };
+                    if now.saturating_sub(blocked_at) >= limit {
+                        self.rejected.push((table, now + Duration::from_secs(180)));
+                        if self.table == Some(table) {
+                            self.table = None;
+                            self.table_dimension = None;
+                        }
                         self.craft_state = CraftState::default();
                         return Err("table_unreachable");
                     }
                 } else {
                     self.craft_state.route_blocked_since = None;
                 }
-                let stand = stand_near_table(stream, collisions, table, feet)
-                    .unwrap_or_else(|| cell_center(table));
                 self.goal = Some(stand);
-                if now >= self.next_action && horizontal_dist(feet, cell_center(table)) <= 3.5 {
+                self.craft_state.stepping_to_stand = close_to_stand;
+                if !close_to_stand
+                    && now >= self.next_action
+                    && horizontal_dist(feet, cell_center(table)) <= 3.5
+                {
                     self.use_block = Some((table, false));
                 }
                 self.note("Walking to crafting table");
@@ -797,6 +970,7 @@ impl Gear {
 
     pub fn used(&mut self, target: [i32; 3], placement: bool, dimension: i32, now: Duration) {
         self.next_action = now + Duration::from_secs(1);
+        self.craft_state.aim_wait_since = None;
         if placement && self.placing_table {
             self.table = Some([target[0], target[1] + 1, target[2]]);
             self.table_dimension = Some(dimension);

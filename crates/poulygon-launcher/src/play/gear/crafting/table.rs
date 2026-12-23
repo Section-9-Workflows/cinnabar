@@ -4,8 +4,9 @@
 //! it never breaks placed blocks and never clicks chests, barrels, or doors.
 use super::super::{Gear, INTERACTION_DISTANCE, close, door, equip, items, terrain};
 use super::{
-    CraftState, HOME_TABLE_APPROACH_DIST, HOME_TABLE_APPROACH_DY, MAX_TABLE_PLACE_ATTEMPTS,
-    ROUTE_BLOCKED_TIMEOUT, TABLE_PLACE_CONFIRM_TIMEOUT, is_bed,
+    CraftState, HOME_TABLE_APPROACH_DIST, HOME_TABLE_APPROACH_DY, LOCAL_TABLE_MAX_DIST,
+    LOCAL_TABLE_MAX_DY, MAX_TABLE_PLACE_ATTEMPTS, POSITION_STALL_TIMEOUT, TABLE_AIM_TIMEOUT,
+    TABLE_PLACE_CONFIRM_TIMEOUT, is_bed,
 };
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -191,66 +192,54 @@ impl Gear {
         self.home_center().or(menu_home)
     }
 
-    /// Returns a known or nearby placed crafting table in the current dimension.
-    /// Keeps persisted tables whose chunk is not yet loaded so an excursion for
-    /// wood does not craft duplicate tables; drops a table only once loaded
-    /// terrain confirms it is gone.
+    /// Returns one of our own placed crafting tables within local walking reach
+    /// in the current dimension. Never adopts another player's table, and skips
+    /// tables that are rejected or far across an unwalkable crater drop so a
+    /// distant home or field table cannot trap crafting in `table_unreachable`.
     pub(super) fn known_crafting_table(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
-        menu_home: Option<[f32; 3]>,
+        _menu_home: Option<[f32; 3]>,
         now: Duration,
     ) -> Option<[i32; 3]> {
         let dim = stream.current_dimension();
+        let usable = |cell: [i32; 3], allow_unverified: bool| -> bool {
+            if self.rejected.iter().any(|(c, until)| *c == cell && *until > now) {
+                return false;
+            }
+            if horizontal_dist(feet, cell_center(cell)) > LOCAL_TABLE_MAX_DIST
+                || (cell[1] as f32 - feet[1]).abs() > LOCAL_TABLE_MAX_DY
+            {
+                return false;
+            }
+            match terrain::identifier(stream, collisions, cell) {
+                Some("minecraft:crafting_table") | None => true,
+                Some(_) if allow_unverified && now < self.table_unverified_until => true,
+                Some(_) => false,
+            }
+        };
         if let Some(table) = self.table
             && self.table_dimension == Some(dim)
+            && usable(table, true)
         {
-            match terrain::identifier(stream, collisions, table) {
-                Some("minecraft:crafting_table") | None => return Some(table),
-                Some(_) if now < self.table_unverified_until => return Some(table),
-                Some(_) => {}
-            }
+            return Some(table);
         }
-        for &(cell, ref kind) in &self.camp.owned {
-            if kind == "minecraft:crafting_table" {
-                match terrain::identifier(stream, collisions, cell) {
-                    Some("minecraft:crafting_table") | None => return Some(cell),
-                    Some(_) => {}
-                }
-            }
-        }
-        let scan_around = |anchor: [f32; 3], radius: i32, y_min: i32, y_max: i32| {
-            let base = anchor.map(|v| v.floor() as i32);
-            let mut best: Option<([i32; 3], f32)> = None;
-            for dx in -radius..=radius {
-                for dy in y_min..=y_max {
-                    for dz in -radius..=radius {
-                        let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
-                        if terrain::identifier(stream, collisions, cell)
-                            == Some("minecraft:crafting_table")
-                        {
-                            let d = horizontal_dist(feet, cell_center(cell));
-                            if best.is_none_or(|(_, bd)| d < bd) {
-                                best = Some((cell, d));
-                            }
-                        }
-                    }
-                }
-            }
-            best.map(|(p, _)| p)
-        };
-        if let Some(home) = self.craft_home_anchor(menu_home)
-            && let Some(found) = scan_around(home, 8, -2, 3)
-        {
-            return Some(found);
-        }
-        scan_around(feet, 12, -4, 4)
+        self.camp
+            .owned
+            .iter()
+            .filter(|(cell, kind)| kind == "minecraft:crafting_table" && usable(*cell, false))
+            .map(|(cell, _)| *cell)
+            .min_by(|a, b| {
+                horizontal_dist(feet, cell_center(*a))
+                    .total_cmp(&horizontal_dist(feet, cell_center(*b)))
+            })
     }
 
-    /// Places a carried crafting table inside or right next to the adopted house
-    /// without breaking any placed blocks or clicking interactive containers.
+    /// Places a carried crafting table inside the adopted house when nearby, or
+    /// on clear non-interactive local ground when away across the crater,
+    /// without breaking any block or clicking interactive containers.
     pub(super) fn execute_place_table(
         &mut self,
         stream: &WorldStream,
@@ -267,7 +256,7 @@ impl Gear {
             self.record_placed_table(dest, dim);
             close(player);
             self.craft_state = CraftState::default();
-            self.note("Crafting table placed at the adopted house");
+            self.note("Crafting table placed");
             return Ok(true);
         }
         if let Some(table) = self.known_crafting_table(
@@ -301,6 +290,7 @@ impl Gear {
             }
             self.craft_state.place_target = None;
             self.craft_state.place_sent_at = None;
+            self.craft_state.aim_wait_since = None;
             if self.craft_state.place_attempts >= MAX_TABLE_PLACE_ATTEMPTS {
                 close(player);
                 self.craft_state = CraftState::default();
@@ -317,26 +307,14 @@ impl Gear {
             return Err("missing_crafting_table");
         };
 
-        let home_anchor = self.craft_home_anchor(self.menu_state.home);
-        if let Some(home) = home_anchor
-            && (horizontal_dist(feet, home) > HOME_TABLE_APPROACH_DIST
-                || (feet[1] - home[1]).abs() > HOME_TABLE_APPROACH_DY)
-        {
-            if route_blocked {
-                let blocked_at = *self.craft_state.route_blocked_since.get_or_insert(now);
-                if now.saturating_sub(blocked_at) >= ROUTE_BLOCKED_TIMEOUT {
-                    close(player);
-                    self.craft_state = CraftState::default();
-                    return Err("home_unreachable");
-                }
-            } else {
-                self.craft_state.route_blocked_since = None;
-            }
-            close(player);
-            self.goal = Some(home);
-            self.note("Walking to the adopted house to place crafting table");
-            return Ok(false);
-        }
+        // Prefer the adopted house when already at or beside it; when away across
+        // an unwalkable crater drop (such as at a legal tree stand), place on clear
+        // non-interactive local ground instead of stalling on an unreachable home.
+        let nearby_home = self.craft_home_anchor(self.menu_state.home).filter(|home| {
+            self.at_home(feet)
+                || (horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
+                    && (feet[1] - home[1]).abs() <= HOME_TABLE_APPROACH_DY)
+        });
 
         let target = self
             .craft_state
@@ -344,7 +322,7 @@ impl Gear {
             .filter(|(dest, ground, _)| {
                 self.table_spot_still_valid(stream, collisions, *dest, *ground, now)
             })
-            .or_else(|| self.find_table_placement(stream, collisions, feet, home_anchor, now));
+            .or_else(|| self.find_table_placement(stream, collisions, feet, nearby_home, now));
         let Some((dest, ground, stand)) = target else {
             close(player);
             self.craft_state = CraftState::default();
@@ -355,42 +333,70 @@ impl Gear {
         let in_position =
             !overlaps_player(feet, dest) && Self::sees_top(stream, collisions, ground, feet).0;
         if !in_position {
-            if route_blocked {
+            self.craft_state.aim_wait_since = None;
+            let close_to_stand = horizontal_dist(feet, stand) <= 0.85
+                && (feet[1] - stand[1]).abs() <= 0.6;
+            let stall_since = *self.craft_state.position_wait_since.get_or_insert(now);
+            let timed_out = if route_blocked {
                 let blocked_at = *self.craft_state.route_blocked_since.get_or_insert(now);
-                if now.saturating_sub(blocked_at) >= Duration::from_secs(10) {
-                    self.rejected.push((dest, now + Duration::from_secs(60)));
-                    self.craft_state.place_target = None;
-                    self.craft_state.route_blocked_since = None;
-                    self.craft_state.place_attempts =
-                        self.craft_state.place_attempts.saturating_add(1);
-                    if self.craft_state.place_attempts >= MAX_TABLE_PLACE_ATTEMPTS {
-                        close(player);
-                        self.craft_state = CraftState::default();
-                        return Err("table_placement_unreachable");
-                    }
-                    return Ok(false);
-                }
+                now.saturating_sub(blocked_at) >= POSITION_STALL_TIMEOUT
             } else {
                 self.craft_state.route_blocked_since = None;
+                now.saturating_sub(stall_since) >= Duration::from_secs(12)
+            };
+            if timed_out {
+                self.rejected.push((dest, now + Duration::from_secs(60)));
+                self.craft_state.place_target = None;
+                self.craft_state.route_blocked_since = None;
+                self.craft_state.position_wait_since = None;
+                self.craft_state.place_attempts =
+                    self.craft_state.place_attempts.saturating_add(1);
+                if self.craft_state.place_attempts >= MAX_TABLE_PLACE_ATTEMPTS {
+                    close(player);
+                    self.craft_state = CraftState::default();
+                    return Err("table_placement_unreachable");
+                }
+                return Ok(false);
             }
             close(player);
             self.goal = Some(stand);
+            self.craft_state.stepping_to_stand = close_to_stand;
             self.note("Stepping into position to place crafting table");
             return Ok(false);
         }
 
         self.craft_state.route_blocked_since = None;
+        self.craft_state.position_wait_since = None;
         if !equip(player, slot, stream.local_player_runtime_id()) {
+            self.craft_state.aim_wait_since = None;
             self.goal = None;
             self.note("Moving crafting table into the hotbar");
             return Ok(false);
         }
         self.goal = None;
         if now >= self.next_action {
+            let aim_since = *self.craft_state.aim_wait_since.get_or_insert(now);
+            if now.saturating_sub(aim_since) >= TABLE_AIM_TIMEOUT {
+                self.rejected.push((dest, now + Duration::from_secs(60)));
+                self.craft_state.place_target = None;
+                self.craft_state.aim_wait_since = None;
+                self.craft_state.place_attempts =
+                    self.craft_state.place_attempts.saturating_add(1);
+                if self.craft_state.place_attempts >= MAX_TABLE_PLACE_ATTEMPTS {
+                    close(player);
+                    self.craft_state = CraftState::default();
+                    return Err("table_placement_failed");
+                }
+                return Ok(false);
+            }
             self.use_block = Some((ground, true));
             self.use_face = None;
             self.placing_table = true;
-            self.note("Placing crafting table at the adopted house");
+            self.note(if nearby_home.is_some() {
+                "Placing crafting table at the adopted house"
+            } else {
+                "Placing crafting table on clear ground"
+            });
         }
         Ok(false)
     }
@@ -450,28 +456,25 @@ impl Gear {
             && terrain::top_face(&world, ground).is_some()
     }
 
-    /// Finds an already-empty placement cell inside or right next to the adopted
-    /// house without breaking any block or clicking interactive containers.
+    /// Finds an already-empty placement cell near `feet` (preferring interior
+    /// floor cells when inside or beside the adopted house) without breaking
+    /// any block or clicking interactive containers.
     fn find_table_placement(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
-        home_anchor: Option<[f32; 3]>,
+        nearby_home: Option<[f32; 3]>,
         now: Duration,
     ) -> Option<([i32; 3], [i32; 3], [f32; 3])> {
-        let Some(home) = home_anchor else {
-            return terrain::placement(stream, collisions, feet)
-                .map(|(ground, dest)| (dest, ground, feet));
-        };
-        let home_cell = home.map(|v| v.floor() as i32);
+        let base_cell = feet.map(|v| v.floor() as i32);
         let shelter_mouth = self.shelter.as_ref().map(|s| s.mouth);
         let mut best: Option<((u8, i32), [i32; 3], [i32; 3], [f32; 3])> = None;
 
-        for dy in -2_i32..=2 {
+        for dy in -1_i32..=1 {
             for dx in -6_i32..=6 {
                 for dz in -6_i32..=6 {
-                    let dest = [home_cell[0] + dx, home_cell[1] + dy, home_cell[2] + dz];
+                    let dest = [base_cell[0] + dx, base_cell[1] + dy, base_cell[2] + dz];
                     if shelter_mouth == Some(dest) {
                         continue;
                     }
@@ -516,18 +519,18 @@ impl Gear {
                             .is_some_and(terrain::is_constructed)
                         })
                         .count();
-                    let home_d = horizontal_dist(home, cell_center(dest));
-                    let tier = if in_cavity || (home_d <= 4. && walls >= 2) {
+                    let tier = if dy == 0 && (in_cavity || (nearby_home.is_some() && walls >= 1)) {
                         0
-                    } else if home_d <= 4. {
+                    } else if dy == 0 {
                         1
                     } else {
                         2
                     };
                     let feet_d = horizontal_dist(feet, stand);
+                    let dest_d = horizontal_dist(feet, cell_center(dest));
                     let score = (
                         tier,
-                        (home_d * 10.) as i32 + dy.abs() * 15 + (feet_d * 2.) as i32,
+                        (feet_d * 10.) as i32 + (dest_d * 4.) as i32 + dy.abs() * 40,
                     );
                     if best.is_none_or(|(b, _, _, _)| score < b) {
                         best = Some((score, dest, ground, stand));
@@ -536,9 +539,5 @@ impl Gear {
             }
         }
         best.map(|(_, dest, ground, stand)| (dest, ground, stand))
-            .or_else(|| {
-                terrain::placement(stream, collisions, feet)
-                    .map(|(ground, dest)| (dest, ground, feet))
-            })
     }
 }

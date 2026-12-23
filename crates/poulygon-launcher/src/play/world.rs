@@ -1009,7 +1009,10 @@ pub fn run(
             if game.playing
                 && alive
                 && !game.ui.chat_focused()
-                && (!game.observer.escaping || game.gear.emergency_work() || dig_pending)
+                && (!game.observer.escaping
+                    || game.gear.emergency_work()
+                    || game.gear.crafting_use_active()
+                    || dig_pending)
                 && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
             {
