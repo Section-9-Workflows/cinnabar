@@ -526,6 +526,7 @@ pub struct Gear {
     next_search: Duration,
     next_action: Duration,
     waiting_craft: Option<crafting::Craft>,
+    craft_state: crafting::CraftState,
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,

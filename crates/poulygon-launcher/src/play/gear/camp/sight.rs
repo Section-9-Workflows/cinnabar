@@ -59,7 +59,7 @@ impl Gear {
     /// Whether the eye of a player standing at `feet` sees the top face of
     /// `ground` within reach. When it does not, also returns the first block
     /// the aim ray meets instead.
-    pub(super) fn sees_top(
+    pub(in crate::play::gear) fn sees_top(
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         ground: [i32; 3],
