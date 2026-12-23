@@ -823,6 +823,15 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
+        // Never treat an adopted built house as a carved hillside dugout:
+        // running shell-hole repair or shelter_invalidated here broke and
+        // wiped the adopted house whenever go_home ran.
+        if self.home_adopted_now() && self.shelter.is_some() {
+            super::close(player);
+            self.goal = self.home_center();
+            self.note("Heading to the adopted house");
+            return;
+        }
         if self.shelter.is_none() && now >= self.shelter_search {
             self.shelter_search = now + Duration::from_secs(5);
             self.shelter = Shelter::find(stream, collisions, feet, now, &self.rejected);

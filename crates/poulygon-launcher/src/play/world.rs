@@ -1385,6 +1385,7 @@ impl Game {
             }),
             before_inventory: super::gear::menu::inventory_snapshot(&self.player),
             before_monument_placed: self.gear.campaign.monument_placed,
+            pinned_target: None,
             started_emitted: true,
             succeeded: false,
             failure_reason: None,

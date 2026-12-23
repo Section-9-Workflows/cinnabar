@@ -1788,6 +1788,54 @@ impl Gear {
             .as_ref()
             .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
         self.refresh_own_table(stream, collisions, feet, now);
+        // Passive execution state upkeep (no choice override): keep stillness,
+        // escape patience timestamps, flooded-shaft cleanup, and stock logs
+        // accurate while neural choices execute.
+        match self.still {
+            Some((at, _))
+                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
+                    || (feet[1] - at[1]).abs() > 0.4 =>
+            {
+                self.still = Some((feet, now));
+            }
+            None => self.still = Some((feet, now)),
+            _ => {}
+        }
+        let escaping_edge = escaping && !self.was_escaping;
+        self.was_escaping = escaping;
+        if escaping_edge {
+            self.escape_since = Some(now);
+        } else if !escaping {
+            self.escape_since = None;
+        }
+        self.recovery.check_swim_escape(feet, now);
+        self.leave_flooded_shaft(in_water, feet, now);
+        let stock = [
+            count(player, log),
+            count(player, planks),
+            count(player, |id| id == "minecraft:stick"),
+            count(player, sword),
+            count(player, |id| id.ends_with("_axe")),
+            count(player, |id| id.ends_with("_shovel")),
+            count(player, |id| id.ends_with("_pickaxe")),
+            count(player, door),
+            count(player, health::safe_food),
+        ];
+        if self.stock != stock {
+            self.stock = stock;
+            tracing::info!(
+                logs = stock[0],
+                planks = stock[1],
+                sticks = stock[2],
+                swords = stock[3],
+                axes = stock[4],
+                shovels = stock[5],
+                picks = stock[6],
+                doors = stock[7],
+                food = stock[8],
+                "Confirmed survival supplies"
+            );
+        }
         // Sleep owns the tick before any plug, cover, recovery, defence,
         // brain or camp work can act on the player.
         if self.update_sleep(stream, feet, now) {
@@ -1810,6 +1858,7 @@ impl Gear {
                 feet,
                 now,
                 escaping,
+                retreat_goal,
                 route_blocked,
                 sites,
             ) {
@@ -1976,7 +2025,6 @@ impl Gear {
                 self.pit_swim_exclude = None;
             }
         }
-        self.leave_flooded_shaft(in_water, feet, now);
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
             return;
         }
@@ -2063,28 +2111,6 @@ impl Gear {
             return;
         }
         self.was_in_water = false;
-        // Keep the stillness tracker current every tick (the dig-in
-        // breakout also maintains it): entry and work branches use
-        // it to notice a walking route that plans forever and never
-        // moves the bot.
-        match self.still {
-            Some((at, _))
-                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
-                    || (feet[1] - at[1]).abs() > 0.4 =>
-            {
-                self.still = Some((feet, now));
-            }
-            None => self.still = Some((feet, now)),
-            _ => {}
-        }
-        let escaping_edge = escaping && !self.was_escaping;
-        self.was_escaping = escaping;
-        if escaping_edge {
-            self.escape_since = Some(now);
-        } else if !escaping {
-            self.escape_since = None;
-        }
-        self.recovery.check_swim_escape(feet, now);
         if fighting {
             self.last_melee = now;
         }
@@ -3067,32 +3093,6 @@ impl Gear {
             }
         }
         self.local_table(stream, collisions, feet, now);
-        let stock = [
-            count(player, log),
-            count(player, planks),
-            count(player, |id| id == "minecraft:stick"),
-            count(player, sword),
-            count(player, |id| id.ends_with("_axe")),
-            count(player, |id| id.ends_with("_shovel")),
-            count(player, |id| id.ends_with("_pickaxe")),
-            count(player, door),
-            count(player, health::safe_food),
-        ];
-        if self.stock != stock {
-            self.stock = stock;
-            tracing::info!(
-                logs = stock[0],
-                planks = stock[1],
-                sticks = stock[2],
-                swords = stock[3],
-                axes = stock[4],
-                shovels = stock[5],
-                picks = stock[6],
-                doors = stock[7],
-                food = stock[8],
-                "Confirmed survival supplies"
-            );
-        }
         if self.equip_outfit(stream, player, now) {
             return;
         }

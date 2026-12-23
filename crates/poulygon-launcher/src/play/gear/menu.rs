@@ -58,6 +58,7 @@ pub(in crate::play) struct ActiveDecision {
     pub before_hunger: Option<f32>,
     pub before_inventory: BTreeMap<String, u32>,
     pub before_monument_placed: usize,
+    pub pinned_target: Option<[i32; 3]>,
     pub started_emitted: bool,
     pub succeeded: bool,
     pub failure_reason: Option<String>,
@@ -1104,6 +1105,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         escaping: bool,
+        retreat_goal: Option<[f32; 3]>,
         route_blocked: bool,
         sites: &Value,
     ) -> MenuOutcome {
@@ -1199,13 +1201,20 @@ impl Gear {
             },
             "flee" => {
                 if !state.threats.is_empty() || escaping {
-                    if let Some(away) = active.params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
-                        Some([
-                            a.first()?.as_f64()? as f32,
-                            a.get(1)?.as_f64()? as f32,
-                            a.get(2)?.as_f64()? as f32,
-                        ])
-                    }) {
+                    super::close(player);
+                    let away = active
+                        .params
+                        .get("goal")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| {
+                            Some([
+                                a.first()?.as_f64()? as f32,
+                                a.get(1)?.as_f64()? as f32,
+                                a.get(2)?.as_f64()? as f32,
+                            ])
+                        })
+                        .or(retreat_goal);
+                    if let Some(away) = away {
                         self.goal = Some(away);
                     }
                     self.pursue(Objective::Escape, "Brain choice: flee");
@@ -1223,6 +1232,11 @@ impl Gear {
                         a.get(2)?.as_f64()? as f32,
                     ])
                 }) {
+                    super::close(player);
+                    let has_hotbar_sword = items(player).any(|(s, id, _)| {
+                        s < protocol::HOTBAR_SLOT_COUNT && super::sword(id)
+                    });
+                    super::select_tool(player, if has_hotbar_sword { "_sword" } else { "_axe" });
                     self.goal = Some(threat);
                     self.pursue(Objective::Defend, "Brain choice: fight");
                     self.note("Brain choice: fighting");
@@ -1246,6 +1260,15 @@ impl Gear {
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);
                     self.pursue(Objective::SecureShelter, "Brain choice: go home via a surface dig-out");
                     Ok("digging out to reach home")
+                } else if self.home_adopted_now()
+                    && let Some(home) = state.home.or_else(|| self.home_center())
+                {
+                    super::close(player);
+                    self.goal = Some(home);
+                    self.securing_refuge = true;
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home to adopted house");
+                    self.note("Returning to the adopted house");
+                    Ok("heading home")
                 } else if self.build_shelter(stream, collisions, player, feet, now) {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
@@ -1274,6 +1297,8 @@ impl Gear {
                     self.pursue(Objective::EquipWeapon, "Brain choice: exit shaft before wood");
                     Ok("digging out before wood trip")
                 } else {
+                super::close(player);
+                super::select_tool(player, "_axe");
                 match self.gather_wood_step(
                     stream,
                     collisions,
@@ -1318,6 +1343,12 @@ impl Gear {
                             a.get(1)?.as_i64()? as i32,
                             a.get(2)?.as_i64()? as i32,
                         ])
+                    })
+                    .or_else(|| {
+                        active.pinned_target.filter(|&cell| {
+                            terrain::identifier(stream, collisions, cell)
+                                .is_some_and(super::terrain::natural_solid)
+                        })
                     });
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
@@ -1325,15 +1356,35 @@ impl Gear {
                 } else if let Some((pos, cell, _)) =
                     self.reachable_target(stream, collisions, feet, now, &state.ore_cells)
                 {
+                    if let Some(curr) = self.active_decision.as_mut() {
+                        curr.pinned_target = Some(cell);
+                    }
                     (pos, cell)
                 } else {
                     return self.finish_decision("no_reachable_target", now, stream, player, feet);
                 };
                 {
-                    if terrain::identifier(stream, collisions, cell)
-                        .is_some_and(super::terrain::natural_solid)
+                    let block_id = terrain::identifier(stream, collisions, cell);
+                    if block_id.is_some_and(super::terrain::natural_solid)
                         && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
                     {
+                        super::close(player);
+                        let is_soil = block_id.is_some_and(|id| {
+                            matches!(
+                                id,
+                                "minecraft:dirt"
+                                    | "minecraft:grass_block"
+                                    | "minecraft:coarse_dirt"
+                                    | "minecraft:podzol"
+                                    | "minecraft:sand"
+                                    | "minecraft:red_sand"
+                                    | "minecraft:gravel"
+                                    | "minecraft:clay"
+                                    | "minecraft:soul_sand"
+                                    | "minecraft:soul_soil"
+                            )
+                        });
+                        super::select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
                         self.mine = Some(cell);
                         self.mine_exact = true;
                         self.goal = Some(pos);
@@ -1341,6 +1392,9 @@ impl Gear {
                         self.note("Mining natural ore");
                         Ok("mining")
                     } else {
+                        if let Some(curr) = self.active_decision.as_mut() {
+                            curr.pinned_target = None;
+                        }
                         Err("structure_guard")
                     }
                 }
@@ -1411,13 +1465,24 @@ impl Gear {
             }
             "follow_route" => {
                 let site = active.params.get("site").and_then(|v| v.as_str());
+                let site_vec = |key: &str| {
+                    sites.get(key).and_then(|v| {
+                        let a = v.as_array()?;
+                        Some([
+                            a.first()?.as_f64()? as f32,
+                            a.get(1)?.as_f64()? as f32,
+                            a.get(2)?.as_f64()? as f32,
+                        ])
+                    })
+                };
                 let goal = match site {
                     Some("home") => state.home,
-                    Some("spawn") => None,
-                    Some("exit") => None,
+                    Some("spawn") => site_vec("spawn"),
+                    Some("exit") => site_vec("exit"),
                     _ => None,
                 };
                 if let Some(goal) = goal {
+                    super::close(player);
                     self.goal = Some(goal);
                     self.pursue(Objective::Escape, "Brain choice: follow route");
                     self.note("Following route");
@@ -2346,6 +2411,23 @@ impl Gear {
         let hunger_after = player.facts.hunger().map(|h| {
             f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
         });
+        let server_confirmed_items: Vec<Value> = delta
+            .iter()
+            .map(|(item, d)| {
+                json!({
+                    "item": item,
+                    "delta": d,
+                    "count": after_inventory.get(item).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        let executed_skill = if active.choice == "craft"
+            && let Some(item) = active.params.get("item").and_then(|v| v.as_str())
+        {
+            format!("craft:{item}")
+        } else {
+            active.choice.clone()
+        };
         json!({
             "kind": "outcome",
             "decision_id": active.decision_id,
@@ -2354,6 +2436,14 @@ impl Gear {
             "params": active.params,
             "status": status,
             "reason": reason,
+            "model_proposal": {
+                "choice": active.choice,
+                "params": active.params,
+                "decision_id": active.decision_id,
+                "answered_observation_seq": active.answered_observation_seq,
+            },
+            "executed_skill": executed_skill,
+            "server_confirmed_items": server_confirmed_items,
             "started_at": active.started_epoch,
             "ended_at": now_epoch,
             "duration_seconds": (now_epoch - active.started_epoch).max(0.),
