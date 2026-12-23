@@ -14,7 +14,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .conditioning import MISSING_MASK_FIELDS, PARAM_FIELDS, TASK_FIELDS, GOAL_NO_GOAL
+from .conditioning import (DOMAIN_TAGS, MISSING_MASK_FIELDS, PARAM_FIELDS,
+                           TASK_FIELDS, GOAL_NO_GOAL)
 from .schema import CANDIDATES, NUMERIC_FEATURES, OBJECTIVES, VOXEL_CHANNELS
 
 
@@ -37,6 +38,7 @@ class NeuralBrain(nn.Module):
         self.voxel_embed = voxel_embed
         self.objective_emb = nn.Embedding(len(OBJECTIVES), 8)
         self.goal_emb = nn.Embedding(len(CANDIDATES) + 1, goal_embed)
+        self.domain_emb = nn.Embedding(len(DOMAIN_TAGS), 4)
         self.voxel_cnn = nn.Sequential(
             nn.Conv3d(voxel_channels, 8, kernel_size=3, stride=2, padding=1),
             nn.ReLU(),
@@ -45,7 +47,7 @@ class NeuralBrain(nn.Module):
         )
         self.voxel_head = nn.Linear(12 * 3 * 5 * 5, voxel_embed)
         self.encoder = nn.Sequential(
-            nn.Linear(numeric_dim + 8 + len(CANDIDATES) + voxel_embed + goal_embed
+            nn.Linear(numeric_dim + 8 + len(CANDIDATES) + voxel_embed + goal_embed + 4
                       + len(TASK_FIELDS) + len(MISSING_MASK_FIELDS), hidden),
             nn.ReLU(),
             nn.Linear(hidden, hidden),
@@ -62,7 +64,7 @@ class NeuralBrain(nn.Module):
         self.param_head = nn.Linear(hidden, len(PARAM_FIELDS))
 
     def encode_step(self, numeric, objective, candidate_mask, voxel,
-                    goal=None, task=None, missing_mask=None):
+                    goal=None, task=None, missing_mask=None, domain=None):
         """Fuse all inputs for one step (or a whole flattened window).
 
         ``goal`` is the index of the active goal behaviour (or
@@ -78,14 +80,18 @@ class NeuralBrain(nn.Module):
             task = torch.zeros((bsz, len(TASK_FIELDS)), device=numeric.device)
         if missing_mask is None:
             missing_mask = torch.zeros((bsz, len(MISSING_MASK_FIELDS)), device=numeric.device)
+        if domain is None:
+            domain = torch.zeros(bsz, dtype=torch.long, device=numeric.device)
         emb = self.objective_emb(objective)
         v = self.voxel_cnn(voxel)
         v = self.voxel_head(v.flatten(1))
         return self.encoder(torch.cat([numeric, emb, candidate_mask, v,
-                                       self.goal_emb(goal), task, missing_mask], dim=-1))
+                                       self.goal_emb(goal), self.domain_emb(domain),
+                                       task, missing_mask], dim=-1))
 
     def forward_sequence(self, numeric, objective, candidate_mask, voxel,
-                         hidden=None, goal=None, task=None, missing_mask=None):
+                         hidden=None, goal=None, task=None, missing_mask=None,
+                         domain=None):
         """Run one padded window; the caller owns hidden-state continuity."""
         bsz, steps = numeric.shape[0], numeric.shape[1]
         flat = lambda t: t.reshape(bsz * steps, *t.shape[2:]) if t is not None else None
@@ -94,6 +100,7 @@ class NeuralBrain(nn.Module):
             flat(candidate_mask), flat(voxel),
             flat(goal).reshape(bsz * steps) if goal is not None else None,
             flat(task), flat(missing_mask),
+            flat(domain).reshape(bsz * steps) if domain is not None else None,
         ).reshape(bsz, steps, -1)
         out, new_hidden = self.gru(x, hidden)
         return {
@@ -105,12 +112,13 @@ class NeuralBrain(nn.Module):
         }
 
     def forward(self, numeric, objective, candidate_mask, voxel, hidden=None,
-                goal=None, task=None, missing_mask=None):
+                goal=None, task=None, missing_mask=None, domain=None):
         out = self.forward_sequence(numeric.unsqueeze(1), objective.unsqueeze(1),
                                     candidate_mask.unsqueeze(1), voxel.unsqueeze(1),
                                     hidden, goal.unsqueeze(1) if goal is not None else None,
                                     task.unsqueeze(1) if task is not None else None,
-                                    missing_mask.unsqueeze(1) if missing_mask is not None else None)
+                                    missing_mask.unsqueeze(1) if missing_mask is not None else None,
+                                    domain.unsqueeze(1) if domain is not None else None)
         return {
             "policy_logits": out["policy_logits"][:, 0],
             "value": out["value"][:, 0],

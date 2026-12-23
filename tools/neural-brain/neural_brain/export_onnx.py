@@ -32,9 +32,9 @@ class OnnxWrapper(torch.nn.Module):
         self.model = model
 
     def forward(self, numeric, objective, candidate_mask, hidden, voxel,
-                goal, task, missing_mask):
+                goal, task, missing_mask, domain):
         out = self.model.forward(numeric, objective, candidate_mask, voxel, hidden,
-                                 goal, task, missing_mask)
+                                 goal, task, missing_mask, domain)
         return (out["policy_logits"], out["value"], out["outcomes"],
                 out["params"], out["hidden"])
 
@@ -63,9 +63,10 @@ def main() -> int:
              torch.zeros(1, 1, hidden), torch.zeros(voxel_shape),
              torch.full((1,), len(CANDIDATES), dtype=torch.long),
              torch.zeros(1, len(TASK_FIELDS)),
-             torch.zeros(1, len(MISSING_MASK_FIELDS)))
+             torch.zeros(1, len(MISSING_MASK_FIELDS)),
+             torch.zeros(1, dtype=torch.long))
     input_names = ["numeric", "objective", "candidate_mask", "hidden", "voxel",
-                   "goal", "task", "missing_mask"]
+                   "goal", "task", "missing_mask", "domain"]
     onnx_path = os.path.join(args.out, "neural_brain.onnx")
     torch.onnx.export(OnnxWrapper(model), dummy, onnx_path,
                       input_names=input_names,
@@ -103,7 +104,8 @@ def main() -> int:
                             "candidate_mask": batch[2][:, t].numpy(), "hidden": ort_hidden,
                             "voxel": batch[10][:, t].numpy(), "goal": batch[11][:, t].numpy(),
                             "task": batch[12][:, t].numpy().astype(np.float32),
-                            "missing_mask": batch[13][:, t].numpy().astype(np.float32)}
+                            "missing_mask": batch[13][:, t].numpy().astype(np.float32),
+                            "domain": batch[19][:, t].numpy()}
                     start = time.perf_counter()
                     logits_o, value_o, _outcomes_o, _params_o, ort_hidden = sess.run(None, feed)
                     latencies.append(time.perf_counter() - start)

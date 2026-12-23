@@ -28,6 +28,11 @@ MISSING_MASK_FIELDS = (
 
 GOAL_FIELDS = ("goal_behaviour",)
 
+# Domain tags separate the irix teacher world from the headless world.
+DOMAIN_TAGS = ("irix-world-distinct-from-headless", "headless")
+DOMAIN_IRIX = 0
+DOMAIN_HEADLESS = 1
+
 # Bounded parameter head slots (contract v3 section 3). The client owns
 # parameter validation; the model emits a candidate parameter vector only
 # where real recorded params exist to supervise it.

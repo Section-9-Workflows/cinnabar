@@ -204,14 +204,16 @@ def _verified_success(step: dict) -> bool:
 
 
 def window_weights(windows: list[dict], rare_alpha: float = 0.5,
-                   success_bonus: float = 2.0, cap: float = 8.0) -> list[float]:
+                   success_bonus: float = 2.0, cap: float = 8.0,
+                   skill_balance: bool = False) -> list[float]:
     """Sample weights that keep rare skills and verified successful windows.
 
     Class frequencies come from real executed choices; a window's weight is
     the maximum tempered inverse-frequency weight among its executed skills,
     multiplied by a bonus when it contains a verified server-confirmed
-    success. ``continue``-only windows keep weight 1.0. No label, voxel or
-    outcome is created here.
+    success. With ``skill_balance`` the inverse-frequency anchor is removed,
+    so a ``continue``-only window falls below 1.0 and rare skills rise. No
+    label, voxel or outcome is created here.
     """
     counts = collections.Counter(s["executed"] for w in windows for s in w["steps"]
                                  if s["executed"] >= 0)
@@ -221,7 +223,8 @@ def window_weights(windows: list[dict], rare_alpha: float = 0.5,
     if total:
         for i in range(n_cls):
             freq = counts.get(i, 0) / total
-            inv[i] = min(cap, max(1.0, (1.0 / (n_cls * freq)) ** rare_alpha)) if freq > 0 else cap
+            raw = (1.0 / (n_cls * freq)) ** rare_alpha if freq > 0 else float(cap)
+            inv[i] = min(cap, raw if skill_balance else max(1.0, raw))
     weights = []
     for w in windows:
         skills = {s["executed"] for s in w["steps"] if s["executed"] >= 0}

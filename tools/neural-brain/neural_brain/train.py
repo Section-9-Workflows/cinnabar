@@ -36,7 +36,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from .conditioning import MISSING_MASK_FIELDS, PARAM_FIELDS, TASK_FIELDS
+from .conditioning import (DOMAIN_HEADLESS, MISSING_MASK_FIELDS, PARAM_FIELDS,
+                           TASK_FIELDS)
 from .features import candidate_mask, encode_step, objective_idx
 from .model import NeuralBrain
 from .schema import CANDIDATES, VOXEL_CHANNELS, VOXEL_DIMS, candidate_idx
@@ -263,7 +264,8 @@ class ChunkDataset(Dataset):
     episode order so a balanced sampler can still reconstruct the chain.
     """
 
-    def __init__(self, episodes, rare_alpha: float = 0.5, success_bonus: float = 2.0):
+    def __init__(self, episodes, rare_alpha: float = 0.5, success_bonus: float = 2.0,
+                 skill_balance: bool = False):
         self.windows = []
         self.prev_index = []
         for ep in episodes:
@@ -271,7 +273,8 @@ class ChunkDataset(Dataset):
             for w in episode_windows(ep):
                 self.prev_index.append(len(self.windows) - 1 if len(self.windows) > first else None)
                 self.windows.append(w)
-        self.weights = window_weights(self.windows, rare_alpha, success_bonus)
+        self.weights = window_weights(self.windows, rare_alpha, success_bonus,
+                                     skill_balance=skill_balance)
 
     def __len__(self):
         return len(self.windows)
@@ -289,8 +292,8 @@ def collate(batch):
     maxlen = max(len(w["steps"]) for _, w in batch)
     (numeric, objective, mask, goal, task, missing, params, param_sup,
      executed, value, reward, died, outcomes, weights, lengths, carry,
-     boundary, indices) = (
-        [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [])
+     boundary, indices, domains) = (
+        [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [])
     voxel = np.zeros((len(batch), maxlen, VOXEL_CHANNELS,
                       VOXEL_DIMS[1], VOXEL_DIMS[0], VOXEL_DIMS[2]), dtype=np.float32)
     n_num = len(batch[0][1]["steps"][0]["numeric"])
@@ -319,12 +322,13 @@ def collate(batch):
         carry.append([float(window["carry_hidden"])] * maxlen)
         boundary.append(window["boundary"][:maxlen] + [False] * max(0, maxlen - len(window["boundary"])))
         indices.append(index)
+        domains.append([int(s.get("domain", DOMAIN_HEADLESS)) for s in chunk] + [0] * pad)
     return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
             torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
             torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths,
             torch.from_numpy(voxel), torch.tensor(goal), torch.tensor(task),
             torch.tensor(missing), torch.tensor(carry), torch.tensor(boundary), indices,
-            torch.tensor(params), torch.tensor(param_sup))
+            torch.tensor(params), torch.tensor(param_sup), torch.tensor(domains))
 
 
 def run_model(model, batch, device, hidden=None):
@@ -339,7 +343,9 @@ def run_model(model, batch, device, hidden=None):
     numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
     voxel, goal, task, missing = (voxel.to(device), goal.to(device),
                                   task.to(device), missing.to(device))
-    out = raw.forward_sequence(numeric, objective, mask, voxel, hidden, goal, task, missing)
+    domain = batch[19].to(device) if len(batch) > 19 else None
+    out = raw.forward_sequence(numeric, objective, mask, voxel, hidden, goal, task,
+                               missing, domain)
     return out["policy_logits"], out["value"], out["outcomes"], out["params"], out["hidden"]
 
 
@@ -488,9 +494,8 @@ def balanced_class_weights(train_eps: list[dict], alpha: float = 0.5,
             continue
         freq = counts.get(i, 0) / total
         if freq <= 0:
-            weights[i] = cap
-        else:
-            weights[i] = min(cap, max(1.0, (1.0 / (n_cls * freq)) ** alpha))
+            continue
+        weights[i] = min(cap, max(1.0, (1.0 / (n_cls * freq)) ** alpha))
     return weights
 
 
