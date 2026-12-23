@@ -6,8 +6,9 @@ mod drive;
 mod escape;
 mod gather;
 pub(super) mod health;
-mod hotbar;
 mod home;
+mod hotbar;
+mod hunt;
 mod memory;
 pub(super) mod menu;
 mod outfit;
@@ -107,6 +108,7 @@ pub struct Gear {
     pub retreat_has_route: Option<bool>,
     pub hunt_target: Option<u64>,
     food_animal: Option<u64>,
+    hunt: hunt::HuntState,
     sightings: prey::Sightings,
     food_target: Option<[i32; 3]>,
     food_search: Duration,
@@ -1742,6 +1744,9 @@ impl Gear {
         // own closed shaft while the player is still inside it.
         self.check_pending_plug(stream, collisions, now);
         self.last_tick = tick;
+        if alive {
+            self.watch_prey(stream, collisions, feet, now);
+        }
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive && self.active_decision.is_some() {
             if let menu::MenuOutcome::Finished(record) = self.execute_brain_choice(
@@ -1917,7 +1922,6 @@ impl Gear {
                 self.pit_swim_exclude = None;
             }
         }
-        self.watch_prey(stream, feet, now);
         self.leave_flooded_shaft(in_water, feet, now);
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
             return;

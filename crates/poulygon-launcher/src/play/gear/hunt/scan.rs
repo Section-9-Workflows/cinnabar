@@ -1,0 +1,500 @@
+//! Scanning, guarded-build checks, and target selection for wild animals, drops,
+//! wild berries/melons, and edible inventory food.
+use super::super::{Gear, health, items, terrain};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+
+/// Maximum horizontal distance to scan loaded wild food and wool animals.
+pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
+/// Length of one committed travel leg toward a far animal or search goal,
+/// kept inside the 16-block route planner radius.
+pub(super) const HUNT_TRIP_LEG: f32 = 14.;
+/// Radius for checking whether cardinal directions are walled by a pen.
+const PEN_RAY_RADIUS: i32 = 8;
+
+pub(super) fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+pub(super) fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
+/// True when at least three cardinal directions around `cell` hit a constructed
+/// block (fences, walls, planks, doors, etc.) within `PEN_RAY_RADIUS`, which
+/// catches larger fenced animal pens where the animal stands near the middle.
+fn enclosed_by_constructed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+) -> bool {
+    let mut walled = 0u8;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let mut hit_wall = false;
+        for step in 1..=PEN_RAY_RADIUS {
+            for dy in 0..=1 {
+                let probe = [cell[0] + dx * step, cell[1] + dy, cell[2] + dz * step];
+                if terrain::identifier(stream, collisions, probe)
+                    .is_some_and(terrain::is_constructed)
+                {
+                    hit_wall = true;
+                    break;
+                }
+            }
+            if hit_wall {
+                break;
+            }
+        }
+        if hit_wall {
+            walled += 1;
+        }
+    }
+    walled >= 3
+}
+
+/// True when `actor` is an eligible wild adult food or wool animal outside any
+/// player build, guarded cell, or fenced pen. Players, babies, named, and tamed
+/// actors are always rejected.
+pub(in super::super) fn wild_animal_allowed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    actor: &client_world::ActorSnapshot,
+) -> bool {
+    if !health::prey(actor) || !actor.position.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if !health::open_ground(stream, collisions, actor.position) {
+        return false;
+    }
+    let cell = actor.position.map(|v| v.floor() as i32);
+    if terrain::constructed_near(stream, collisions, cell, 3)
+        || terrain::threatens_structure(stream, collisions, cell, &[])
+        || enclosed_by_constructed(stream, collisions, cell)
+    {
+        return false;
+    }
+    true
+}
+
+/// True when a dropped item lies on natural unguarded ground outside player builds.
+pub(super) fn wild_drop_allowed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    pos: [f32; 3],
+) -> bool {
+    if !pos.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let cell = pos.map(|v| v.floor() as i32);
+    health::open_ground(stream, collisions, pos)
+        && !terrain::constructed_near(stream, collisions, cell, 2)
+}
+
+pub(super) fn actor_kind_str(actor: &client_world::ActorSnapshot) -> &str {
+    match &actor.kind {
+        protocol::ActorKind::Entity { identifier } => identifier.as_ref(),
+        protocol::ActorKind::Player { .. } => "minecraft:player",
+    }
+}
+
+fn actor_health(actor: &client_world::ActorSnapshot) -> Option<f32> {
+    actor
+        .attributes
+        .iter()
+        .find(|(k, _)| k.as_ref().contains("health"))
+        .map(|(_, v)| f32::from(v.current))
+}
+
+pub(super) fn needs_bed_wool(player: &PlayerState, bed_registered: bool) -> bool {
+    !bed_registered
+        && health::wool_of_one_colour(player) < 3
+        && super::super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") == 0
+}
+
+pub(super) fn is_underground(home: Option<[f32; 3]>, feet: [f32; 3]) -> bool {
+    home.is_some_and(|h| feet[1] < h[1] - 4.)
+}
+
+pub(super) fn animal_vertical_limit(home: Option<[f32; 3]>, feet: [f32; 3]) -> f32 {
+    if is_underground(home, feet) {
+        6.
+    } else {
+        20.
+    }
+}
+
+/// Scan loaded wild food and wool animals for `MenuState`, populating
+/// `nearby_animals`, `resources["food_animals"]`, and `nearest["food_animals"]`.
+pub(in super::super) fn observe_animals(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    player: &PlayerState,
+    feet: [f32; 3],
+    resources: &mut BTreeMap<String, u32>,
+    nearest: &mut BTreeMap<String, [f32; 3]>,
+) -> Vec<Value> {
+    let mut entries: Vec<(f32, bool, [f32; 3], Value)> = Vec::new();
+    for actor in stream.authority().remote_actors() {
+        if !wild_animal_allowed(stream, collisions, actor) {
+            continue;
+        }
+        let hdist = horizontal(feet, actor.position);
+        if hdist > HUNT_SCAN_RADIUS {
+            continue;
+        }
+        let dist = distance3(feet, actor.position);
+        let kind = actor_kind_str(actor);
+        let is_sheep = kind == "minecraft:sheep";
+        entries.push((
+            dist,
+            is_sheep,
+            actor.position,
+            json!({
+                "kind": kind,
+                "distance": dist,
+                "position": actor.position,
+                "health_fraction": actor_health(actor),
+                "runtime_id": actor.runtime_id,
+                "wool_source": is_sheep,
+            }),
+        ));
+    }
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !entries.is_empty() {
+        *resources.entry("food_animals".to_owned()).or_default() = entries.len() as u32;
+        let want_wool = health::wool_of_one_colour(player) < 3
+            && super::super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") == 0;
+        let best_pos = if want_wool {
+            entries
+                .iter()
+                .find(|(_, sheep, _, _)| *sheep)
+                .or_else(|| entries.first())
+                .map(|(_, _, pos, _)| *pos)
+        } else {
+            entries.first().map(|(_, _, pos, _)| *pos)
+        };
+        if let Some(pos) = best_pos {
+            nearest.insert("food_animals".to_owned(), pos);
+        }
+    }
+    entries.into_iter().take(16).map(|(_, _, _, v)| v).collect()
+}
+
+/// Find the best edible food item in inventory that the Bedrock item-use
+/// profile actually accepts for eating right now.
+pub(super) fn best_edible_food(
+    stream: &WorldStream,
+    player: &PlayerState,
+    hunger: Option<f32>,
+    health_fraction: Option<f32>,
+    preferred_item: Option<&str>,
+) -> Option<(u8, String)> {
+    let h = hunger.unwrap_or(1.0);
+    let hp = health_fraction.unwrap_or(1.0);
+    let deficit = (((1.0 - h).clamp(0.0, 1.0)) * 20.0).round() as u32;
+    let usable_profile = |slot: u8| {
+        player
+            .inventory
+            .ledger()
+            .backing_stack(slot)
+            .is_some_and(|stack| {
+                let profile = stream.authority().item_use_profile(stack.network_id);
+                profile.consumption == assets::item_use::ItemConsumption::Eat
+                    && gameplay::item_use::classify(profile, false, 0).is_some()
+            })
+    };
+    if let Some(wanted) = preferred_item {
+        if (health::safe_food(wanted) || health::emergency_food(wanted))
+            && let Some((slot, id, _)) =
+                items(player).find(|(slot, id, _)| *id == wanted && usable_profile(*slot))
+        {
+            return Some((slot, id.to_owned()));
+        }
+    }
+    let pick = |predicate: fn(&str) -> bool| {
+        items(player)
+            .filter(|(slot, id, _)| predicate(id) && usable_profile(*slot))
+            .min_by_key(|(_, id, _)| {
+                let golden = matches!(
+                    *id,
+                    "minecraft:golden_apple" | "minecraft:enchanted_golden_apple"
+                );
+                if golden {
+                    return if hp <= 0.4 { (0, 0) } else { (4, 0) };
+                }
+                let val = health::nutrition(id);
+                let raw_penalty = u32::from(!health::reserve_food(id));
+                if deficit >= 6 {
+                    (1 + raw_penalty, 20u32.saturating_sub(val))
+                } else {
+                    let waste = val.saturating_sub(deficit);
+                    (1 + raw_penalty, waste * 2 + deficit.saturating_sub(val))
+                }
+            })
+            .map(|(slot, id, _)| (slot, id.to_owned()))
+    };
+    pick(health::safe_food).or_else(|| {
+        (h <= 0.6 || hp <= 0.5)
+            .then(|| pick(health::emergency_food))
+            .flatten()
+    })
+}
+
+pub(super) fn has_walkable_surface(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+) -> bool {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    super::super::super::observer::navigation::standing_with_drop(
+        &world,
+        feet[0],
+        feet[2],
+        feet[1],
+        super::super::super::observer::navigation::PLANNED_DROP,
+    )
+    .is_some_and(|p| (p[1] - feet[1]).abs() <= 0.4)
+}
+
+/// Snaps one short travel leg toward `goal` onto a verified standing cell
+/// within the route planner's 16-block radius.
+pub(super) fn trip_leg(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    use super::super::super::observer::navigation as nav;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let dx = goal[0] - feet[0];
+    let dz = goal[2] - feet[2];
+    let dist = dx.hypot(dz).max(0.1);
+    for fraction in [1.0_f32, 0.75, 0.5, 0.25] {
+        let len = HUNT_TRIP_LEG.min(dist) * fraction;
+        let rx = feet[0] + dx / dist * len;
+        let rz = feet[2] + dz / dist * len;
+        let ix = rx.floor() as i32;
+        let iz = rz.floor() as i32;
+        for y in (feet[1].floor() as i32 - 3..=feet[1].floor() as i32 + 3).rev() {
+            if rejected
+                .iter()
+                .any(|(p, until)| *p == [ix, y, iz] && *until > now)
+            {
+                continue;
+            }
+            if let Some(pos) =
+                nav::standing(&world, ix as f32 + 0.5, iz as f32 + 0.5, y as f32 + 0.35)
+                && (pos[1] - y as f32).abs() < 1.1
+            {
+                return Some([ix as f32 + 0.5, pos[1], iz as f32 + 0.5]);
+            }
+        }
+    }
+    let step = HUNT_TRIP_LEG.min(dist) / dist;
+    let raw = [feet[0] + dx * step, goal[1], feet[2] + dz * step];
+    health::relocation_standing_cell(stream, collisions, raw)
+}
+
+/// Natural open-ground destination for roaming outward to locate wild sheep
+/// or wild food when none is currently loaded near the player.
+pub(super) fn outward_search_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    gear: &Gear,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let dim = stream.current_dimension();
+    let recorded_exit = gear
+        .recorded_exit
+        .filter(|_| dim == 0)
+        .filter(|p| horizontal(feet, *p) > 16.);
+    let safe_exit = gear
+        .safe_exit
+        .filter(|(d, _)| *d == dim)
+        .map(|(_, p)| p)
+        .filter(|p| horizontal(feet, *p) > 16.);
+    let wood_site = gear
+        .wood_site
+        .filter(|(d, _)| *d == dim)
+        .map(|(_, p)| p)
+        .filter(|p| horizontal(feet, *p) > 16.);
+    if let Some(exit) = recorded_exit.or(safe_exit) {
+        return Some(exit);
+    }
+    health::food_relocation_goal(stream, collisions, feet, [safe_exit, wood_site], &gear.rejected)
+}
+
+/// Select the best wild animal currently loaded and eligible for hunting.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_live_animal<'a>(
+    stream: &'a WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    gear: &Gear,
+    player: &PlayerState,
+    feet: [f32; 3],
+    home: Option<[f32; 3]>,
+    now: Duration,
+    prioritize_wool: bool,
+) -> Option<&'a client_world::ActorSnapshot> {
+    let dy_limit = animal_vertical_limit(home, feet);
+    let want_wool = prioritize_wool && needs_bed_wool(player, gear.camp.bed_registered);
+    let want_leather = super::super::outfit::needs_leather(player);
+    let mut best: Option<(f32, &'a client_world::ActorSnapshot)> = None;
+    for actor in stream.authority().remote_actors() {
+        if !wild_animal_allowed(stream, collisions, actor)
+            || gear.hunt.is_avoided(actor.runtime_id, now)
+        {
+            continue;
+        }
+        let hdist = horizontal(feet, actor.position);
+        let dy = (actor.position[1] - feet[1]).abs();
+        if hdist > HUNT_SCAN_RADIUS || dy > dy_limit {
+            continue;
+        }
+        let kind = actor_kind_str(actor);
+        let sheep_bonus = if want_wool && kind == "minecraft:sheep" {
+            -24.0
+        } else {
+            0.0
+        };
+        let cow_bonus = if want_leather && kind == "minecraft:cow" {
+            -6.0
+        } else {
+            0.0
+        };
+        let species_cost = match kind {
+            "minecraft:sheep" | "minecraft:cow" | "minecraft:mooshroom" | "minecraft:pig" => 0.0,
+            "minecraft:chicken" | "minecraft:rabbit" => 6.0,
+            _ => 12.0,
+        };
+        let score = hdist + dy * 2.5 + species_cost + sheep_bonus + cow_bonus;
+        if best.is_none_or(|(b, _)| score < b) {
+            best = Some((score, actor));
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn nearest_wild_drop(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+    predicate: fn(&str) -> bool,
+) -> Option<[f32; 3]> {
+    let mut drops = Vec::new();
+    stream.authority().dropped_items_into(0., &mut drops);
+    drops
+        .iter()
+        .filter(|d| {
+            d.item.identifier.as_deref().is_some_and(predicate)
+                && (d.position[1] - feet[1]).abs() < 6.
+                && horizontal(center, d.position) <= radius
+                && wild_drop_allowed(stream, collisions, d.position)
+                && !rejected.iter().any(|(pt, until)| {
+                    *until > now && *pt == d.position.map(|v| v.floor() as i32)
+                })
+        })
+        .min_by(|a, b| horizontal(feet, a.position).total_cmp(&horizontal(feet, b.position)))
+        .map(|d| d.position)
+}
+
+/// Find the closest harvestable ripe wild sweet berry bush or melon block
+/// outside guarded builds.
+pub(super) fn nearest_wild_food_block(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    rejected: &[([i32; 3], Duration)],
+    now: Duration,
+) -> Option<([i32; 3], bool)> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<(i32, [i32; 3], bool)> = None;
+    for x in -16i32..=16 {
+        for z in -16i32..=16 {
+            for y in -2i32..=3 {
+                let p = [base[0] + x, base[1] + y, base[2] + z];
+                let Some(berries) = health::wild_food_block(stream, collisions, p) else {
+                    continue;
+                };
+                if rejected.iter().any(|(pt, until)| *until > now && *pt == p) {
+                    continue;
+                }
+                if terrain::constructed_near(stream, collisions, p, 3)
+                    || terrain::threatens_structure(stream, collisions, p, &[])
+                {
+                    continue;
+                }
+                let cost = x * x + z * z + 4 * y * y + if berries { 0 } else { 16 };
+                if best.is_none_or(|(b, _, _)| cost < b) {
+                    best = Some((cost, p, berries));
+                }
+            }
+        }
+    }
+    best.map(|(_, p, b)| (p, b))
+}
+
+/// Standing position beside a sweet berry bush so harvesting does not step into
+/// the thorns when an adjacent dry cell is available.
+pub(super) fn berry_stand_position(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    feet: [f32; 3],
+) -> [f32; 3] {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let mut best: Option<(f32, [f32; 3])> = None;
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let cx = target[0] as f32 + dx as f32 + 0.5;
+            let cz = target[2] as f32 + dz as f32 + 0.5;
+            let Some(stand) = super::super::super::observer::navigation::standing(
+                &world,
+                cx,
+                cz,
+                target[1] as f32 + 0.35,
+            ) else {
+                continue;
+            };
+            if (stand[1] - target[1] as f32).abs() > 1.2 {
+                continue;
+            }
+            let gap = (stand[0] - (target[0] as f32 + 0.5))
+                .hypot(stand[2] - (target[2] as f32 + 0.5));
+            if !(1.1..=2.8).contains(&gap) {
+                continue;
+            }
+            let cost = horizontal(feet, stand);
+            if best.is_none_or(|(b, _)| cost < b) {
+                best = Some((cost, stand));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+        .unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5])
+}

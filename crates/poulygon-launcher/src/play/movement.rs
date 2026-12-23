@@ -308,7 +308,10 @@ impl Movement {
             playing,
             gear.last_resort_poison(elapsed),
         );
-        self.hunt_target = (automatic && playing && !fleeing && gear.enabled)
+        self.hunt_target = (automatic
+            && playing
+            && (!fleeing || gear.hunting_active())
+            && gear.enabled)
             .then_some(gear.hunt_target)
             .flatten();
         let weapon = Self::weapon_slot(stream, player);
@@ -316,7 +319,7 @@ impl Movement {
             .then(|| self.nearby_threat(stream, &world, player, elapsed))
             .flatten()
             .filter(|(id, _)| {
-                if !(automatic && fleeing) || weapon.is_some() {
+                if Some(*id) == self.hunt_target || !(automatic && fleeing) || weapon.is_some() {
                     return true;
                 }
                 // Even when unarmed and fleeing, shove back a non-creeper attacker blocking us up close.
@@ -471,7 +474,6 @@ impl Movement {
             playing
                 && input.is_some()
                 && assist.is_none()
-                && !fleeing
                 && gear.enabled
                 && !gear.sleeping()
                 && gear.eating,
