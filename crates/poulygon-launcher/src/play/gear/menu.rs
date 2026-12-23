@@ -1617,12 +1617,12 @@ impl Gear {
             if self.home_adopted
                 && !self.home_revoked
                 && self.shelter.as_ref().is_some_and(|site| site.contains(feet))
-                && let Some(entrance) = self.home_entrance
-                && horizontal(feet, entrance) > 1.
+                && let Some(exit) = self.home_exit(stream, collisions, feet)
+                && horizontal(feet, exit) > 1.
             {
-                self.wood_trip = Some((entrance, entrance, now));
-                self.goal = Some(entrance);
-                self.note("Gathering: leaving home through the entrance");
+                self.wood_trip = Some((exit, exit, now));
+                self.goal = Some(exit);
+                self.note("Gathering: leaving home through the opening");
                 return GatherStep::Travelling;
             }
             let held = self.wood_trip.filter(|(target, leg, at)| {

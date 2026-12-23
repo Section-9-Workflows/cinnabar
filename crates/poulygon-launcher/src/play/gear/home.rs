@@ -48,6 +48,66 @@ impl Gear {
         self.home_entrance
     }
 
+    /// Nearest outside air cell reachable from `feet` through a straight
+    /// line of air cells: the existing opening, not a new doorway.
+    pub(in crate::play) fn home_exit(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let base = feet.map(|v| v.floor() as i32);
+        let mut best: Option<(f32, [f32; 3])> = None;
+        for dx in -12_i32..=12 {
+            for dz in -12_i32..=12 {
+                if dx.abs().max(dz.abs()) < 4 {
+                    continue;
+                }
+                let x = base[0] + dx;
+                let z = base[2] + dz;
+                let cell = [x, base[1], z];
+                if !air_id(super::terrain::identifier(stream, collisions, cell))
+                    || !air_id(super::terrain::identifier(
+                        stream, collisions, [x, base[1] + 1, z],
+                    ))
+                    || !super::terrain::natural_solid(
+                        super::terrain::identifier(stream, collisions, [x, base[1] - 1, z])
+                            .unwrap_or(""),
+                    )
+                {
+                    continue;
+                }
+                let near_built = (-2..=2).any(|wx| {
+                    (-2..=2).any(|wz| {
+                        constructed_id(super::terrain::identifier(
+                            stream, collisions, [x + wx, base[1], z + wz],
+                        ))
+                    })
+                });
+                if near_built {
+                    continue;
+                }
+                let steps = dx.abs().max(dz.abs());
+                let clear = (1..=steps).all(|s| {
+                    let px = base[0] + dx * s / steps;
+                    let pz = base[2] + dz * s / steps;
+                    air_id(super::terrain::identifier(stream, collisions, [px, base[1], pz]))
+                        && air_id(super::terrain::identifier(
+                            stream, collisions, [px, base[1] + 1, pz],
+                        ))
+                });
+                if !clear {
+                    continue;
+                }
+                let distance = (dx as f32).hypot(dz as f32);
+                if best.as_ref().is_none_or(|(d, _)| distance < *d) {
+                    best = Some((distance, [x as f32 + 0.5, base[1] as f32, z as f32 + 0.5]));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
     /// Blocks broken while opening the entrance, logged for audit.
     pub(in crate::play) fn home_blocks_broken(&self) -> u32 {
         self.home_blocks_broken
