@@ -115,7 +115,7 @@ impl ChatCapture {
                     }
                 }
             }
-            let (sender_distance, home_distance) = match_info.unwrap_or((0., None));
+            let home_distance = match_info.and_then(|(_, home_distance)| home_distance);
             let known_sender = match_info.is_some()
                 || context
                     .known_names

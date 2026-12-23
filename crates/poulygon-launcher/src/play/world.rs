@@ -361,11 +361,6 @@ pub fn run(
             }
             // Ownership claims from chat and from a player attack share one
             // give-up-home path. Persist the revocation before adopting again.
-            let mut claims = game.chat.drain_home_claims();
-            claims.extend(game.gear.drain_home_claims());
-            if game.gear.home_revoked_now() {
-                claims.clear();
-            }
             if let Some(damage) = game.movement.retaliation.last_damage() {
                 let stamp = damage.at.as_secs();
                 if game.last_attack_damage != Some(stamp) {
@@ -374,7 +369,7 @@ pub fn run(
                         let player = !name.starts_with("minecraft:")
                             && game.stream.authority().player_list_usernames().iter().any(|n| n.as_ref() == name.as_str());
                         if player && game.gear.at_home(game.movement.feet().unwrap_or(game.position)) {
-                            claims.push(super::home_claim::HomeClaim {
+                            game.gear.pending_home_claims.push(super::home_claim::HomeClaim {
                                 sender: name,
                                 at: chat_epoch,
                                 source: super::home_claim::HomeClaimSource::Attack,
@@ -383,6 +378,11 @@ pub fn run(
                         }
                     }
                 }
+            }
+            let mut claims = game.chat.drain_home_claims();
+            claims.extend(game.gear.drain_home_claims());
+            if game.gear.home_revoked_now() {
+                claims.clear();
             }
             for claim in &claims {
                 let record = game.gear.home_revoked(
