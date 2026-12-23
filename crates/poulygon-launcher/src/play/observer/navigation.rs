@@ -678,6 +678,8 @@ pub struct Navigator {
     previous: Option<[f32; 3]>,
     next_report: Duration,
     last_wait: Option<String>,
+    /// Consecutive corner-recovery steps without a real route search.
+    corner_steps: u8,
 }
 impl Navigator {
     /// Deepest fall a route may plan right now.
@@ -940,98 +942,117 @@ impl Navigator {
             // the highest collision top. Accepting only surfaces
             // within 0.15 rejected every start on such ground and
             // the corner fallback looped without ever searching.
-            let Some(start) = standing(world, feet[0], feet[2], feet[1])
+            let start = match standing(world, feet[0], feet[2], feet[1])
                 .filter(|s| {
                     (s[1] - feet[1]).abs() <= 0.15
                         || (feet[1] - s[1] > 0. && feet[1] - s[1] <= 0.3)
                 })
-            else {
-                // When perched on a corner or overhang edge where `feet` itself fails clearance,
-                // step directly onto the nearest adjacent verified floor so the player never freezes.
-                let bx = feet[0].floor() as i32;
-                let bz = feet[2].floor() as i32;
-                let escape_step = [
-                    (0, 0),
-                    (1, 0),
-                    (-1, 0),
-                    (0, 1),
-                    (0, -1),
-                    (1, 1),
-                    (1, -1),
-                    (-1, 1),
-                    (-1, -1),
-                ]
-                .into_iter()
-                .filter_map(|(dx, dz)| {
-                    standing(
-                        world,
-                        (bx + dx) as f32 + 0.5,
-                        (bz + dz) as f32 + 0.5,
-                        feet[1],
-                    )
-                    .filter(|p| {
-                        // The bot's own cell centre is within the
-                        // route-follow arrival radius, so a step
-                        // there is consumed without any movement
-                        // and re-chosen forever: on a crater knob
-                        // the bot looped on one corner for hours.
-                        // A corner step must actually move the bot.
-                        (p[1] - feet[1]).abs() <= 1.05
-                            && horizontal(*p, feet) > super::ARRIVAL_DISTANCE * 2.
-                            && !self.blocked.contains_key(&cell(*p))
-                            && !(dx != 0
-                                && dz != 0
-                                && diagonal_pit(
-                                    world,
-                                    stream,
-                                    collisions,
-                                    [bx, feet[1].floor() as i32, bz],
-                                    dx,
-                                    dz,
-                                    feet[1].min(p[1]),
-                                ))
+            {
+                Some(start) => {
+                    self.corner_steps = 0;
+                    start
+                }
+                None if self.corner_steps >= 3 => {
+                    // The corner step has been chosen repeatedly with no
+                    // progress. A verified floor a bounded drop below is a
+                    // usable search start; let `plan` route from it instead
+                    // of looping on the same corner escape step forever.
+                    match standing_with_drop(world, feet[0], feet[2], feet[1], self.drop_limit())
+                        .filter(|s| feet[1] - s[1] <= self.drop_limit() + 0.15)
+                    {
+                        Some(start) => start,
+                        None => {
+                            self.corner_steps = 0;
+                            self.retry_at = now + Duration::from_secs(3);
+                            self.no_route = true;
+                            self.last_reached = false;
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    // When perched on a corner or overhang edge where `feet` itself fails clearance,
+                    // step directly onto the nearest adjacent verified floor so the player never freezes.
+                    let bx = feet[0].floor() as i32;
+                    let bz = feet[2].floor() as i32;
+                    let escape_step = [
+                        (0, 0),
+                        (1, 0),
+                        (-1, 0),
+                        (0, 1),
+                        (0, -1),
+                        (1, 1),
+                        (1, -1),
+                        (-1, 1),
+                        (-1, -1),
+                    ]
+                    .into_iter()
+                    .filter_map(|(dx, dz)| {
+                        standing(
+                            world,
+                            (bx + dx) as f32 + 0.5,
+                            (bz + dz) as f32 + 0.5,
+                            feet[1],
+                        )
+                        .filter(|p| {
+                            (p[1] - feet[1]).abs() <= 1.05
+                                && horizontal(*p, feet) > super::ARRIVAL_DISTANCE * 2.
+                                && !self.blocked.contains_key(&cell(*p))
+                                && !(dx != 0
+                                    && dz != 0
+                                    && diagonal_pit(
+                                        world,
+                                        stream,
+                                        collisions,
+                                        [bx, feet[1].floor() as i32, bz],
+                                        dx,
+                                        dz,
+                                        feet[1].min(p[1]),
+                                    ))
+                        })
                     })
-                })
-                .min_by(|a, b| {
-                    let a_step = (a[1] - feet[1]).abs() > 0.2;
-                    let b_step = (b[1] - feet[1]).abs() > 0.2;
-                    a_step
-                        .cmp(&b_step)
-                        .then_with(|| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
-                });
-                if let Some(step) = escape_step {
-                    self.last_wait = None;
-                    self.no_route = false;
-                    self.route.push_back(step);
-                    self.route_breaks.push_back(Vec::new());
-                    tracing::info!(
-                        position = ?feet,
-                        step = ?step,
-                        "Observer stepping off corner/overhang onto nearest verified floor"
-                    );
+                    .min_by(|a, b| {
+                        let a_step = (a[1] - feet[1]).abs() > 0.2;
+                        let b_step = (b[1] - feet[1]).abs() > 0.2;
+                        a_step
+                            .cmp(&b_step)
+                            .then_with(|| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
+                    });
+                    if let Some(step) = escape_step {
+                        self.last_wait = None;
+                        self.no_route = false;
+                        self.corner_steps += 1;
+                        self.route.push_back(step);
+                        self.route_breaks.push_back(Vec::new());
+                        tracing::info!(
+                            position = ?feet,
+                            step = ?step,
+                            "Observer stepping off corner/overhang onto nearest verified floor"
+                        );
+                        return;
+                    }
+                    let floor = [
+                        feet[0].floor() as i32,
+                        (feet[1] - 0.05).floor() as i32,
+                        feet[2].floor() as i32,
+                    ];
+                    let support = world.block_physics(floor).map(|sample| sample.layers);
+                    let mut contact = body(feet, 1.8);
+                    contact.min.y = f64::from(feet[1]) - 0.1;
+                    contact.max.y = f64::from(feet[1]) + 0.05;
+                    let contact = world.collision_boxes(contact).map(|q| q.value);
+                    let clearance = world.collision_boxes(body(feet, 1.8)).map(|q| q.value);
+                    let reason =
+                        format!("support={support:?} contact={contact:?} clearance={clearance:?}");
+                    if self.last_wait.as_ref() != Some(&reason) {
+                        tracing::warn!(position = ?feet, %reason, "Observer cannot establish standing surface");
+                        self.last_wait = Some(reason);
+                    }
+                    self.retry_at = now + Duration::from_secs(3);
+                    self.no_route = true;
+                    self.last_reached = false;
                     return;
                 }
-                let floor = [
-                    feet[0].floor() as i32,
-                    (feet[1] - 0.05).floor() as i32,
-                    feet[2].floor() as i32,
-                ];
-                let support = world.block_physics(floor).map(|sample| sample.layers);
-                let mut contact = body(feet, 1.8);
-                contact.min.y = f64::from(feet[1]) - 0.1;
-                contact.max.y = f64::from(feet[1]) + 0.05;
-                let contact = world.collision_boxes(contact).map(|q| q.value);
-                let clearance = world.collision_boxes(body(feet, 1.8)).map(|q| q.value);
-                let reason =
-                    format!("support={support:?} contact={contact:?} clearance={clearance:?}");
-                if self.last_wait.as_ref() != Some(&reason) {
-                    tracing::warn!(position = ?feet, %reason, "Observer cannot establish standing surface");
-                    self.last_wait = Some(reason);
-                }
-                self.retry_at = now + Duration::from_secs(3);
-                self.no_route = true;
-                self.last_reached = false;
-                return;
             };
             self.last_wait = None;
             self.destination = goal;
