@@ -1352,7 +1352,7 @@ impl Gear {
             .is_some_and(|(before, now)| now > before + 0.001);
         let moved = horizontal(active.started_feet, feet);
         let completing: Result<bool, String> = match result {
-            Ok(_) => Ok(match choice {
+            Ok(reason) => Ok(match choice {
                 "heal" => health_up || hunger_up,
                 "collect_drops" => inv_changed,
                 "gather_wood" => inv.keys().any(|id| id.contains("_log")),
