@@ -81,12 +81,18 @@ impl Gear {
         self.tree.is_some()
     }
 
-    /// A brain-owned gather_wood choice is running. Its trip owns movement:
-    /// local death-nest and work-site relocations must not redirect it.
+    /// A brain-owned gather_wood choice is running, or its trip is still
+    /// committed. The trip owns movement: local death-nest and work-site
+    /// relocations must not redirect it. The trip flag survives the tick in
+    /// which a decision is being applied, so both are checked.
     pub fn wood_trip_active(&self) -> bool {
-        self.active_decision
-            .as_ref()
-            .is_some_and(|active| active.choice == "gather_wood")
+        let choice = self.active_decision.as_ref().map(|active| active.choice.as_str());
+        choice == Some("gather_wood")
+            || (self.wood_trip.is_some()
+                && !matches!(
+                    choice,
+                    Some("hunt_animals" | "forage_food" | "go_home" | "rest" | "flee" | "explore")
+                ))
     }
 
     pub fn shelter_work(&self) -> bool {
