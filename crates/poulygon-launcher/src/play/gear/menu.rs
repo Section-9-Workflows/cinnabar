@@ -1717,6 +1717,7 @@ impl Gear {
             if let Some((_, pos, log, exact)) = best {
                 self.wood_trip = None;
                 self.wood_route.clear();
+                self.wood_leg_anchor = None;
                 self.tree = Some(trunk);
                 self.tree_since = now;
                 self.tree_anchor = feet;
@@ -1930,12 +1931,30 @@ impl Gear {
         state: &MenuState,
         route_blocked: bool,
     ) -> Option<GatherStep> {
+        // A rim waypoint with no real descent can hold the trip forever:
+        // route searches still return one pacing step, so route_blocked
+        // never fires. Release the chain after 30 s on the same waypoint
+        // and let the picker choose another move.
+        if let Some(&wp) = self.wood_route.first() {
+            match self.wood_leg_anchor {
+                Some((anchored, since)) if horizontal(anchored, wp) <= 0.1 => {
+                    if now.saturating_sub(since) > Duration::from_secs(30) {
+                        self.wood_route.clear();
+                        self.wood_trip = None;
+                        self.wood_leg_anchor = None;
+                        return None;
+                    }
+                }
+                _ => self.wood_leg_anchor = Some((wp, now)),
+            }
+        }
         // A waypoint with no route is a dead end, not a reason to pin the
         // trip to the same rim cell. Drop the committed chain and let the
         // picker or its natural-stair fallback choose the next move.
         if route_blocked && !self.wood_route.is_empty() {
             self.wood_route.clear();
             self.wood_trip = None;
+            self.wood_leg_anchor = None;
             return None;
         }
         // A carved natural staircase can leave the player above the house
@@ -2081,6 +2100,7 @@ impl Gear {
     ) -> GatherStep {
         self.wood_trip = None;
         self.wood_route.clear();
+        self.wood_leg_anchor = None;
         let key = self
             .active_decision
             .as_ref()
@@ -2161,6 +2181,7 @@ impl Gear {
         }
         self.wood_trip = None;
         self.wood_route.clear();
+        self.wood_leg_anchor = None;
     }
 
     /// Whether a legal-tree stand is currently on route-failure cooldown.

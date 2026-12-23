@@ -402,6 +402,9 @@ pub struct Gear {
     /// another player's structure cannot be reached by walking or digging,
     /// so the next trip must try the other decoded tree instead.
     wood_stand_cooldowns: Vec<([f32; 3], Duration)>,
+    /// Anchor and time for the current crater waypoint leg, so a waypoint
+    /// that cannot be reached releases the wood trip instead of pinning it.
+    wood_leg_anchor: Option<([f32; 3], Duration)>,
     /// Remaining leg waypoints of a crater-floor wood trip, from the
     /// south-ledge drop down to a decoded walkable tree stand.
     wood_route: Vec<[f32; 3]>,
