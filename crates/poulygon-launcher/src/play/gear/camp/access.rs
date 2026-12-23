@@ -12,6 +12,16 @@ impl Gear {
         if !self.enabled || self.eating {
             return;
         }
+        // A gather_wood trip owns the work goal; the doorstep substitution
+        // below kept pulling it back to the house entrance on every tick and
+        // cleared the observer's route before the trip could reach a tree.
+        if self
+            .active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "gather_wood")
+        {
+            return;
+        }
         let owned_job = self.mine.is_some()
             || self.use_block.is_some()
             || self.tunnel_out.is_some()
