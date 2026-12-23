@@ -970,25 +970,25 @@ impl Observer {
             } else {
                 format!("Explorer: {action} | O manual")
             };
-            if escape.is_some()
+            let threats: Vec<_> = stream
+                .authority()
+                .remote_actors()
+                .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
+                .filter(|a| (a.position[1] - feet[1]).abs() <= 6.)
+                .collect();
+            let clearance = |p: [f32; 3]| {
+                threats
+                    .iter()
+                    .map(|a| (p[0] - a.position[0]).hypot(p[2] - a.position[2]))
+                    .min_by(f32::total_cmp)
+                    .unwrap_or(24.)
+            };
+            let nearest = clearance(feet);
+            if (escape.is_some() || nearest < 6.)
                 && !self.engaging
                 && !self.hide_active
                 && self.dig_request.is_none()
             {
-                let threats: Vec<_> = stream
-                    .authority()
-                    .remote_actors()
-                    .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
-                    .filter(|a| (a.position[1] - feet[1]).abs() <= 6.)
-                    .collect();
-                let clearance = |p: [f32; 3]| {
-                    threats
-                        .iter()
-                        .map(|a| (p[0] - a.position[0]).hypot(p[2] - a.position[2]))
-                        .min_by(f32::total_cmp)
-                        .unwrap_or(24.)
-                };
-                let nearest = clearance(feet);
                 if nearest < 12. {
                     let base = feet.map(|v| v.floor() as i32);
                     let mut best: Option<([f32; 3], f32)> = None;
