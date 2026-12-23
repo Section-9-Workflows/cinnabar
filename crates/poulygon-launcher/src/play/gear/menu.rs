@@ -1763,6 +1763,15 @@ impl Gear {
             return GatherStep::Travelling;
         }
         if let Some(since) = self.wood_landing_hold.filter(|_| self.tree.is_none()) {
+            // A committed rim chain must not be re-armed every tick: that
+            // reset the waypoints to the doorway and the player paced there.
+            if self.wood_rim_route
+                && let Some(&wp) = self.wood_route.first()
+            {
+                self.goal = Some(wp);
+                self.note("Gathering: taking a rim route to a legal tree");
+                return GatherStep::Travelling;
+            }
             // The leg planner's own reachable standing cells are the honest
             // rim-height route: a single passage check across a 14 m leg
             // always failed on swept terrain between the ends. Find a
@@ -1865,7 +1874,7 @@ impl Gear {
             // into the crater. Walk a verified multi-leg chain on the rim
             // toward the nearest rim-height trunk; the navigator plans each
             // leg on natural ground with the structure guard unchanged.
-            if now.saturating_sub(since) < Duration::from_secs(10) {
+            if now.saturating_sub(since) < Duration::from_secs(10) && !self.wood_rim_route {
                 let rim_trunks = state
                     .tree_cells
                     .iter()
