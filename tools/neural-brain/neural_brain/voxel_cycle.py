@@ -30,6 +30,15 @@ def voxel_row_count(data_dir: str) -> dict:
     return {"rows": total, "rows_with_voxel": with_voxel}
 
 
+def _trainer_commit() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    try:
+        return subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"],
+                                       stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", required=True, help="extracted parquet directory")
@@ -38,6 +47,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--min-voxel-rows", type=int, default=1000)
+    ap.add_argument("--exclude-reasons", default="no_plan,slow_bare_handed,no_hand_plug_heading,day_limit")
     ap.add_argument("--extract", action="store_true",
                     help="re-extract the GCS archive into --data first")
     args = ap.parse_args()
@@ -56,16 +66,20 @@ def main() -> int:
                   "--out", args.out, "--epochs", str(args.epochs)]
     if args.outcomes:
         train_args += ["--outcomes", args.outcomes, "--outcome-weight", "12.0"]
+        if args.exclude_reasons:
+            train_args += ["--exclude-reasons", args.exclude_reasons]
     if not require:
         train_args.append("--allow-no-voxel")
-    code = subprocess.call([sys.executable, "-m", "neural_brain.train", *train_args])
+    env = os.environ.copy()
+    env["VOXEL_TRAINER_COMMIT"] = env.get("VOXEL_TRAINER_COMMIT") or _trainer_commit()
+    code = subprocess.call([sys.executable, "-m", "neural_brain.train", *train_args], env=env)
     if code:
         return code
     code = subprocess.call([sys.executable, "-m", "neural_brain.export_onnx",
                             "--data", args.data, "--model",
                             os.path.join(args.out, "neural_brain.pt"),
                             "--out", args.out, "--tail-episodes", "30"]
-                           + ([] if require else ["--allow-no-voxel"]))
+                           + ([] if require else ["--allow-no-voxel"]), env=env)
     if code:
         return code
     report = {"voxel_cycle_counts": counts, "require_voxel": require,
