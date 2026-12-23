@@ -790,6 +790,7 @@ pub(in crate::play) fn offer(
 ) -> Vec<Value> {
     let inv = inventory_snapshot(player);
     let has_food = inv.keys().any(|id| super::health::edible_food(id));
+    let has_potion = inv.keys().any(|id| id.contains("potion") || id.contains("splash_potion"));
     let hunger_low = state.hunger.is_some_and(|h| h < 0.999);
     let health_low = state.health.is_some_and(|h| h < 0.99);
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
@@ -830,11 +831,14 @@ pub(in crate::play) fn offer(
     };
     add("continue", "Keep the current local work step", json!({}), gear.goal);
     super::hunt::offer_food_choices(stream, collisions, player, gear, feet, state, now, &mut add);
-    if health_low && (has_food || !state.in_combat && !dark) {
+    let heal_means = has_food || has_potion;
+    if health_low && heal_means {
         add("heal", "Health below full with recovery means", json!({}), None);
     }
-    if (health_low || hunger_low) && (state.shelter_closed || gear.in_closed_refuge) {
-        add("rest", "Protected in own refuge", json!({}), None);
+    if (health_low || hunger_low)
+        && (state.shelter_closed || gear.in_closed_refuge || (health_low && !heal_means))
+    {
+        add("rest", "Protected in own refuge or resting to recover", json!({}), None);
     }
     if dark && gear.camp.bed_registered && bed_dist.is_some_and(|d| d < 48.) {
         add(
@@ -1112,6 +1116,11 @@ impl Gear {
                     self.pursue(Objective::Rest, "Brain choice: rest in own refuge");
                     self.note("Resting in own refuge");
                     Ok("resting in cover")
+                } else if self.health_fraction.is_some_and(|h| h < 1.0) {
+                    self.goal = Some(feet);
+                    self.pursue(Objective::Rest, "Brain choice: rest to recover");
+                    self.note("Resting to recover health");
+                    Ok("resting to recover")
                 } else {
                     Err("no_cover")
                 }
@@ -1413,7 +1422,7 @@ impl Gear {
                         .first()
                         .and_then(|t| t["distance"].as_f64())
                         .is_some_and(|d| d > 16.),
-                "rest" => self.in_closed_refuge || state.shelter_closed,
+                "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
                 "place_bed" => self.camp.bed_registered,
