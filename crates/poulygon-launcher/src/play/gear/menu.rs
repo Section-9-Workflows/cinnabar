@@ -1942,7 +1942,7 @@ impl Gear {
             while self
                 .wood_route
                 .first()
-                .is_some_and(|wp| horizontal(feet, *wp) <= 2.5)
+                .is_some_and(|wp| horizontal(feet, *wp) <= 2.5 && (feet[1] - wp[1]).abs() <= 1.5)
             {
                 self.wood_route.remove(0);
             }
@@ -1992,7 +1992,7 @@ impl Gear {
         while self
             .wood_route
             .first()
-            .is_some_and(|wp| horizontal(feet, *wp) <= 2.5)
+            .is_some_and(|wp| horizontal(feet, *wp) <= 2.5 && (feet[1] - wp[1]).abs() <= 1.5)
         {
             self.wood_route.remove(0);
         }
