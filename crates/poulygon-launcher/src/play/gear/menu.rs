@@ -1592,6 +1592,23 @@ impl Gear {
             .first()
             .map(|c| [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5])
             .or(state.nearest.get("trees").copied());
+        // A trip leg is only useful from a surface the movement planner can
+        // start on. In a hide or a dug shaft the leg stays "planning route"
+        // for the whole choice, so dig out first using the escape rules.
+        let standing_here = super::super::observer::navigation::standing_with_drop(
+            &world,
+            feet[0],
+            feet[2],
+            feet[1],
+            super::super::observer::navigation::PLANNED_DROP,
+        );
+        if !standing_here.is_some_and(|p| (p[1] - feet[1]).abs() <= 0.3) {
+            self.wood_trip = None;
+            return self.trip_failure(
+                stream, collisions, player, feet, now, exit_goal,
+                costs.len(), standing.len(), &capture,
+            );
+        }
         let destination = far
             .first()
             .map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5])
