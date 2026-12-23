@@ -819,6 +819,34 @@ impl Survival {
         let stalled = self
             .progress
             .is_some_and(|(_, at)| now.saturating_sub(at) > Duration::from_secs(3));
+        // A sustained retreat that has not moved the feet for five seconds
+        // owns no terrain it can escape through. End it with a logged reason
+        // and hand the tick back to the chosen executor; a retreat that is
+        // making progress resets `progress` and is never cut here.
+        if !self.engaging
+            && self.retreat_origin.is_some()
+            && self
+                .progress
+                .is_some_and(|(_, at)| now.saturating_sub(at) >= Duration::from_secs(5))
+        {
+            tracing::info!(
+                actor = actor.runtime_id,
+                kind = ?actor.kind,
+                distance,
+                "Observer retreat_no_progress; releasing movement to the executor"
+            );
+            self.ignored_threats
+                .push((actor.runtime_id, now + Duration::from_secs(10)));
+            self.threat = None;
+            self.threat_memory = None;
+            self.set_goal(None, now);
+            self.engaging = false;
+            self.retreat_origin = None;
+            self.retreat_started = None;
+            self.clear_since = None;
+            self.progress = None;
+            return None;
+        }
         // Hold one retreat commitment until it is reached: rebuilding the
         // goal every two seconds cleared the route each time, so the bot
         // shuffled in place within the mob's reach instead of sprinting

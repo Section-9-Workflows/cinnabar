@@ -1688,6 +1688,8 @@ pub(in crate::play) fn plan_rim_route(
     best.insert(start_cell, (0, 0));
     heap.push(std::cmp::Reverse((0_u32, 0_u32, start_cell)));
     let mut expanded = 0;
+    let mut depth: std::collections::HashMap<[i32; 3], u32> = std::collections::HashMap::new();
+    depth.insert(start_cell, 0);
     let dirs = [
         (1, 0), (-1, 0), (0, 1), (0, -1),
         (1, 1), (1, -1), (-1, 1), (-1, -1),
@@ -1705,6 +1707,7 @@ pub(in crate::play) fn plan_rim_route(
         if (cost, digs) != *best.get(&cell)? {
             continue;
         }
+        let steps = depth.get(&cell).copied().unwrap_or(u32::MAX);
         for (dx, dz) in dirs {
             let nx = cell[0] + dx;
             let nz = cell[2] + dz;
@@ -1722,7 +1725,10 @@ pub(in crate::play) fn plan_rim_route(
             };
             let rise = next[1] - from[1];
             let drop = from[1] - next[1];
-            if rise > 1.05 || drop > PLANNED_DROP + 0.01 || in_pit(next) {
+            // Pit cells are allowed only for the first leg, so a start
+            // below y 60 can climb out but the route never descends back
+            // into the crater or the landing pit afterwards.
+            if drop > PLANNED_DROP + 0.01 || (steps >= 1 && in_pit(next)) {
                 continue;
             }
             let next_cell = [nx, next[1].floor() as i32, nz];
@@ -1733,7 +1739,8 @@ pub(in crate::play) fn plan_rim_route(
             let cut = if walk {
                 None
             } else {
-                // A natural column blocking a one-block climb can be cut.
+                // Natural-only cut steps through a blocking column; they
+                // also permit a climb of up to two blocks out of the pit.
                 let mut breaks = Vec::new();
                 let mut ok = true;
                 for cy in [next_cell[1], next_cell[1] + 1, next_cell[1] + 2] {
@@ -1754,7 +1761,10 @@ pub(in crate::play) fn plan_rim_route(
             };
             let add_digs = cut.as_ref().map_or(0, |b| b.len() as u32);
             let new_digs = digs + add_digs;
-            if new_digs > MAX_DIGS || (!walk && cut.is_none()) {
+            if new_digs > MAX_DIGS
+                || (!walk && cut.is_none())
+                || rise > if cut.is_some() { 2.05 } else { 1.05 }
+            {
                 continue;
             }
             let step_cost = (1 + add_digs * 12) as u32;
@@ -1765,6 +1775,7 @@ pub(in crate::play) fn plan_rim_route(
             }
             best.insert(key, (new_cost, new_digs));
             parents.insert(key, (cell, next));
+            depth.insert(key, steps + 1);
             heap.push(std::cmp::Reverse((new_cost, new_digs, key)));
             if reached(next) {
                 let mut chain = vec![next];
@@ -1774,6 +1785,12 @@ pub(in crate::play) fn plan_rim_route(
                     cur = parent;
                 }
                 chain.reverse();
+                tracing::info!(
+                    start_y = start[1],
+                    legs = chain.len(),
+                    digs = new_digs,
+                    "Gathering rim route planned"
+                );
                 return Some((chain, new_digs as usize));
             }
         }

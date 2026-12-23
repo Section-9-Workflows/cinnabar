@@ -1206,7 +1206,15 @@ impl Gear {
                 Err(reason) => Err(reason),
             },
             "flee" => {
-                if !state.threats.is_empty() || escaping {
+                if route_blocked
+                    && feet[1] < 60.
+                    && let Some(away) = super::contract_v3::param_position(&active.params)
+                        .or(retreat_goal)
+                    && self.try_floor_climb(stream, collisions, feet, now, away)
+                {
+                    self.pursue(Objective::Escape, "Brain choice: climb out of the crater");
+                    Ok("climbing out of the crater")
+                } else if !state.threats.is_empty() || escaping {
                     super::close(player);
                     let away = super::contract_v3::param_position(&active.params)
                         .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 12.))
@@ -1256,7 +1264,14 @@ impl Gear {
                 }
             }
             "go_home" => {
-                if self.needs_surface_digout(feet, now) {
+                if route_blocked
+                    && feet[1] < 60.
+                    && let Some(home) = state.home.or_else(|| self.home_center())
+                    && self.try_floor_climb(stream, collisions, feet, now, home)
+                {
+                    self.pursue(Objective::SecureShelter, "Brain choice: climb out toward home");
+                    Ok("climbing out toward home")
+                } else if self.needs_surface_digout(feet, now) {
                     self.dig_out_to_surface(feet, now);
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);
                     self.pursue(Objective::SecureShelter, "Brain choice: go home via a surface dig-out");
@@ -1749,6 +1764,64 @@ impl Gear {
             self.wood_landing_hold.get_or_insert(now);
         } else {
             self.wood_landing_hold = None;
+        }
+        // Starting below the rim: plan a climb-out to rim height and then
+        // on to a rim-height trunk over the live loaded chunks, with the
+        // same natural-only cut budget and structure guard as the rim
+        // planner. Pit cells are avoided after the first leg.
+        if feet[1] < 60. && !self.wood_rim_route {
+            let mut trunks = state
+                .tree_cells
+                .iter()
+                .copied()
+                .chain(KNOWN_LEGAL_TREES.iter().map(|(base, _)| *base))
+                .filter(|cell| {
+                    cell[1] >= 66
+                        && !terrain::constructed_near(stream, collisions, *cell, 3)
+                        && !terrain::threatens_structure(stream, collisions, *cell, own_cells)
+                })
+                .collect::<Vec<_>>();
+            trunks.sort_by(|a, b| {
+                let effort = |cell: &[i32; 3]| {
+                    horizontal(feet, [
+                        cell[0] as f32 + 0.5,
+                        cell[1] as f32,
+                        cell[2] as f32 + 0.5,
+                    ])
+                };
+                effort(a).total_cmp(&effort(b))
+            });
+            trunks.dedup();
+            for trunk in trunks.into_iter().take(6) {
+                let aim = [trunk[0] as f32 + 0.5, trunk[1] as f32, trunk[2] as f32 + 0.5];
+                let reached = |pos: [f32; 3]| {
+                    pos[1] >= 62.
+                        && horizontal(pos, aim) <= 4.
+                        && (pos[1] - aim[1]).abs() <= 4.
+                };
+                let Some((chain, _)) =
+                    super::super::observer::navigation::plan_rim_route(
+                        stream, collisions, feet, reached,
+                    )
+                else {
+                    continue;
+                };
+                if chain.len() >= 2 {
+                    self.wood_route = chain;
+                    self.wood_rim_route = true;
+                    self.wood_leg_anchor = None;
+                    self.wood_trip = Some((
+                        aim,
+                        self.wood_route.last().copied().unwrap_or(aim),
+                        now,
+                    ));
+                    self.tree = None;
+                    self.mine = None;
+                    self.goal = self.wood_route.first().copied();
+                    self.note("Gathering: climbing out to a rim tree");
+                    return GatherStep::Travelling;
+                }
+            }
         }
         // An already armed rim tree must keep its work goal on every tick:
         // set_work_goal receives None whenever the hold block is skipped,
@@ -2434,6 +2507,41 @@ impl Gear {
             return Some(GatherStep::Travelling);
         }
         None
+    }
+
+    /// From the crater floor, plan a natural-ground climb to rim height
+    /// toward a hint goal when the current retreat target is unreachable.
+    /// Owns no strategy: the brain's choice stays active while the chain
+    /// is walked, and the same structure guard and dig cap apply.
+    fn try_floor_climb(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+        hint: [f32; 3],
+    ) -> bool {
+        if feet[1] >= 60. || self.wood_rim_route {
+            return false;
+        }
+        let reached = |pos: [f32; 3]| pos[1] >= 62. && horizontal(pos, hint) <= 12.;
+        let Some((chain, _)) =
+            super::super::observer::navigation::plan_rim_route(stream, collisions, feet, reached)
+        else {
+            return false;
+        };
+        if chain.len() < 2 {
+            return false;
+        }
+        self.wood_route = chain;
+        self.wood_rim_route = true;
+        self.wood_leg_anchor = None;
+        self.wood_trip = Some((hint, self.wood_route.last().copied().unwrap_or(hint), now));
+        self.tree = None;
+        self.mine = None;
+        self.goal = self.wood_route.first().copied();
+        self.note("Gathering: climbing out to a rim tree");
+        true
     }
 
     /// Starts a committed walk toward the recorded open-ground exit after
