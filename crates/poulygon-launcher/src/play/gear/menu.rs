@@ -432,29 +432,30 @@ fn known_surface_leg(
     if distance <= 2. {
         return Some(stand);
     }
-    let length = WOOD_TRIP_LEG.min(distance);
-    let x = (feet[0] + dx / distance * length).floor() as i32;
-    let z = (feet[2] + dz / distance * length).floor() as i32;
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
-    for y in (stand[1].floor() as i32 + 2..=stand[1].floor() as i32 + 3).rev() {
-        let pos = super::super::observer::navigation::standing_with_drop(
-            &world,
-            x as f32 + 0.5,
-            z as f32 + 0.5,
-            y as f32 + 0.35,
-            super::super::observer::navigation::PLANNED_DROP,
-        );
-        if let Some(pos) = pos
+    for fraction in [1., 0.75, 0.5, 0.25] {
+        let length = WOOD_TRIP_LEG.min(distance) * fraction;
+        let x = (feet[0] + dx / distance * length).floor() as i32;
+        let z = (feet[2] + dz / distance * length).floor() as i32;
+        for y in (stand[1].floor() as i32 + 2..=stand[1].floor() as i32 + 3).rev() {
+            if let Some(pos) = super::super::observer::navigation::standing_with_drop(
+                &world,
+                x as f32 + 0.5,
+                z as f32 + 0.5,
+                y as f32 + 0.35,
+                super::super::observer::navigation::PLANNED_DROP,
+            )
             && pos[1] >= 62.
-        {
-            return Some(pos);
+            {
+                return Some([pos[0], pos[1], pos[2]]);
+            }
         }
     }
-    Some([x as f32 + 0.5, stand[1].max(62.), z as f32 + 0.5])
+    None
 }
 
 /// Snaps a leg toward `goal` onto a verified standing cell.
@@ -2042,6 +2043,14 @@ impl Gear {
         // trip to the same rim cell. Drop the committed chain and let the
         // picker or its natural-stair fallback choose the next move.
         if route_blocked && !self.wood_route.is_empty() {
+            // On the house platform the blocked leg is the crater route
+            // below the 6-block south drop. Take that drop first: the
+            // checked edge step is driven directly, not route-planned.
+            if (62.0..=66.0).contains(&feet[1])
+                && self.commit_wood_ledge_exit(feet, now, SOUTH_EDGE_STEP, SOUTH_LANDING)
+            {
+                return Some(GatherStep::Travelling);
+            }
             self.wood_route.clear();
             self.wood_trip = None;
             self.wood_leg_anchor = None;
@@ -2180,16 +2189,24 @@ impl Gear {
             return false;
         };
         let target = known.unwrap_or(exit);
-        let dx = target[0] - feet[0];
-        let dz = target[2] - feet[2];
-        let distance = dx.hypot(dz).max(0.1);
-        let raw = [
-            feet[0] + dx / distance * WOOD_TRIP_LEG.min(distance),
-            target[1].max(62.),
-            feet[2] + dz / distance * WOOD_TRIP_LEG.min(distance),
-        ];
-        let leg = wood_trip_leg(stream, collisions, feet, target, &self.rejected, now)
-            .unwrap_or(raw);
+        let Some(leg) = wood_trip_leg(stream, collisions, feet, target, &self.rejected, now)
+        else {
+            // No verified standing cell toward the tree or exit: use the
+            // decoded south-ledge drop and crater leg route rather than a
+            // raw cell the navigator cannot reach. The neural choice keeps
+            // ownership; only the executor's leg changes.
+            let (_, stand) = KNOWN_LEGAL_TREES[0];
+            self.wood_route = wood_route_legs(stand);
+            self.wood_leg_anchor = None;
+            self.wood_trip = Some((stand, SOUTH_LANDING, now));
+            self.wood_trip_best = horizontal(feet, stand);
+            if self.commit_wood_ledge_exit(feet, now, SOUTH_EDGE_STEP, SOUTH_LANDING) {
+                return true;
+            }
+            self.goal = Some(SOUTH_LEDGE);
+            self.note("Gathering: leaving the house by the south ledge");
+            return true;
+        };
         self.wood_trip = Some((target, leg, now));
         self.wood_trip_best = horizontal(feet, target);
         self.tree = None;
