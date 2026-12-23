@@ -456,7 +456,8 @@ impl Gear {
             // last-resort items to restart regeneration instead of leaving
             // the shaft into the mobs waiting above it.
             let cover_recovery = self.covered() && self.health_recovery && !regenerating;
-            let starving = cur * 10 <= max * 3 || (hp <= 0.35 && !regenerating) || cover_recovery;
+            let starving =
+                cur * 10 <= max * 6 || (hp <= 0.5 && !regenerating) || cover_recovery;
             let pick = |predicate: fn(&str) -> bool| {
                 items(player)
                     .filter(|(slot, id, _)| {

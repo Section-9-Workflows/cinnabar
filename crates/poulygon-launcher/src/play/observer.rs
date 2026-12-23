@@ -243,7 +243,7 @@ impl Observer {
                 "Observer terrain recovery priority changed"
             );
         }
-        let change_limit = if self.hunt_trip { 2.2 } else { 1.0 };
+        let change_limit = if self.wood_trip { 2.2 } else { 1.0 };
         let changed = match (self.work_goal, goal) {
             (Some(a), Some(b)) => {
                 (a[0] - b[0]).hypot(a[2] - b[2]) > change_limit
@@ -830,7 +830,7 @@ impl Observer {
             let dx = target_pos[0] - feet[0];
             let dz = target_pos[2] - feet[2];
             let hdist = dx.hypot(dz);
-            if (1.6..=4.5).contains(&hdist) && (target_pos[1] - feet[1]).abs() <= 1.5 {
+            if (1.1..=4.5).contains(&hdist) && (target_pos[1] - feet[1]).abs() <= 1.5 {
                 let step = 0.85_f32.min(hdist) / hdist.max(0.01);
                 let sx = feet[0] + dx * step;
                 let sz = feet[2] + dz * step;

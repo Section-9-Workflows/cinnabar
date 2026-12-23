@@ -61,6 +61,8 @@ struct KillSite {
 #[derive(Default)]
 pub(super) struct HuntState {
     target: Option<TrackedPrey>,
+    /// Committed short travel leg toward a far live animal: (runtime_id, leg, started_at).
+    approach_leg: Option<(u64, [f32; 3], Duration)>,
     kill_site: Option<KillSite>,
     search_trip: Option<([f32; 3], [f32; 3], Duration)>,
     unreachable_animals: Vec<(u64, Duration)>,
@@ -501,6 +503,7 @@ impl Gear {
             }
             self.hunt.kill_site = None;
             self.hunt.target = None;
+            self.hunt.approach_leg = None;
             return FoodChoiceStep::Succeeded;
         }
 
@@ -613,6 +616,7 @@ impl Gear {
             match stream.authority().actor(tracked.runtime_id) {
                 None => {
                     self.hunt.target = None;
+                    self.hunt.approach_leg = None;
                     self.hunt.approach = None;
                     self.hunt.route_blocked_since = None;
                     if tracked.was_close {
@@ -632,6 +636,7 @@ impl Gear {
                 Some(actor) if actor.life().dead => {
                     let pos = actor.position;
                     self.hunt.target = None;
+                    self.hunt.approach_leg = None;
                     self.hunt.approach = None;
                     self.hunt.route_blocked_since = None;
                     self.hunt.kill_site = Some(KillSite { pos, at: now });
@@ -651,7 +656,9 @@ impl Gear {
                         && dy <= animal_vertical_limit(home, feet) + 4.;
                     if !still_allowed {
                         self.hunt.avoid(tracked.runtime_id, now);
+                        self.sightings.avoid(tracked.runtime_id, now);
                         self.hunt.target = None;
+                        self.hunt.approach_leg = None;
                         self.hunt.approach = None;
                         self.hunt.route_blocked_since = None;
                     } else {
@@ -672,14 +679,16 @@ impl Gear {
                         };
                         let blocked_long = if route_blocked && hdist > 4.5 {
                             let since = *self.hunt.route_blocked_since.get_or_insert(now);
-                            now.saturating_sub(since) >= Duration::from_secs(10)
+                            now.saturating_sub(since) >= APPROACH_GIVEUP
                         } else {
                             self.hunt.route_blocked_since = None;
                             false
                         };
                         if stalled || blocked_long {
                             self.hunt.avoid(actor.runtime_id, now);
+                            self.sightings.avoid(actor.runtime_id, now);
                             self.hunt.target = None;
+                            self.hunt.approach_leg = None;
                             self.hunt.approach = None;
                             self.hunt.route_blocked_since = None;
                         } else if let Some(t) = self.hunt.target.as_mut() {
@@ -756,20 +765,41 @@ impl Gear {
 
             self.hunt_target = Some(actor.runtime_id);
             let approach_goal = if hdist > HUNT_TRIP_LEG {
-                match trip_leg(stream, collisions, feet, actor.position, &self.rejected, now) {
-                    Some(leg) => leg,
-                    None => {
-                        self.hunt.avoid(actor.runtime_id, now);
-                        self.hunt.target = None;
-                        self.hunt_target = None;
-                        return FoodChoiceStep::Failed(if hunt_mode {
-                            "no_reachable_target"
-                        } else {
-                            "no_food_source"
-                        });
-                    }
+                let held_leg = self.hunt.approach_leg.filter(|(id, leg, at)| {
+                    *id == actor.runtime_id
+                        && now.saturating_sub(*at) < Duration::from_secs(15)
+                        && horizontal(feet, *leg) > 2.5
+                        && horizontal(*leg, actor.position) <= hdist + 4.
+                        && !route_blocked
+                });
+                match held_leg {
+                    Some((_, leg, _)) => leg,
+                    None => match trip_leg(stream, collisions, feet, actor.position, &self.rejected, now) {
+                        Some(leg) => {
+                            self.hunt.approach_leg = Some((actor.runtime_id, leg, now));
+                            leg
+                        }
+                        None => {
+                            let dx = actor.position[0] - feet[0];
+                            let dz = actor.position[2] - feet[2];
+                            let len = dx.hypot(dz).max(0.1);
+                            let step = HUNT_TRIP_LEG.min(len) / len;
+                            let raw = [
+                                feet[0] + dx * step,
+                                actor.position[1],
+                                feet[2] + dz * step,
+                            ];
+                            let fallback = health::relocation_standing_cell(
+                                stream, collisions, raw,
+                            )
+                            .unwrap_or(raw);
+                            self.hunt.approach_leg = Some((actor.runtime_id, fallback, now));
+                            fallback
+                        }
+                    },
                 }
             } else {
+                self.hunt.approach_leg = None;
                 actor.position
             };
             self.goal = Some(approach_goal);
@@ -790,13 +820,7 @@ impl Gear {
             return FoodChoiceStep::Active;
         }
 
-        let inside_home_with_exit = self.home_adopted
-            && !self.home_revoked
-            && self.shelter.as_ref().is_some_and(|site| site.contains(feet))
-            && self.home_exit(stream, collisions, feet).is_some();
-        if is_underground(home, feet)
-            || (!inside_home_with_exit && !has_walkable_surface(stream, collisions, feet))
-        {
+        if is_underground(home, feet) {
             return FoodChoiceStep::Failed(if hunt_mode {
                 "no_target"
             } else {
@@ -855,7 +879,7 @@ impl Gear {
 
         if route_blocked {
             let since = *self.hunt.route_blocked_since.get_or_insert(now);
-            if now.saturating_sub(since) >= Duration::from_secs(10) {
+            if now.saturating_sub(since) >= APPROACH_GIVEUP {
                 self.rejected.push((
                     goal.map(|v| v.floor() as i32),
                     now + Duration::from_secs(120),
@@ -879,12 +903,16 @@ impl Gear {
             None => match trip_leg(stream, collisions, feet, goal, &self.rejected, now) {
                 Some(leg) => leg,
                 None => {
-                    self.rejected.push((
-                        goal.map(|v| v.floor() as i32),
-                        now + Duration::from_secs(120),
-                    ));
-                    self.hunt.search_trip = None;
-                    return FoodChoiceStep::Failed("no_route");
+                    // Transient mid-jump or pond-edge frame: keep previous leg
+                    // or step toward the goal instead of failing in 0.1 s.
+                    let dx = goal[0] - feet[0];
+                    let dz = goal[2] - feet[2];
+                    let len = dx.hypot(dz).max(0.1);
+                    let step = HUNT_TRIP_LEG.min(len) / len;
+                    self.hunt
+                        .search_trip
+                        .map(|(_, prev_leg, _)| prev_leg)
+                        .unwrap_or([feet[0] + dx * step, goal[1], feet[2] + dz * step])
                 }
             },
         };
