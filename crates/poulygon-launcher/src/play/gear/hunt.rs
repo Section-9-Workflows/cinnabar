@@ -465,6 +465,25 @@ impl Gear {
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
         let drop_pred: fn(&str) -> bool = if hunt_mode { is_hunt_drop } else { is_forage_drop };
         let gained = gained_matching(&inv, &active.before_inventory, gain_pred);
+        // A food gain must be eaten before the choice ends: with hunger
+        // falling to starvation the brain's next choice may never be "eat".
+        // Consuming the carried food here is the server-confirmed hunger
+        // rise the food trip exists to produce.
+        if edible_count(&inv) < edible_count(&active.before_inventory) {
+            self.hunt.kill_site = None;
+            self.hunt.target = None;
+            self.hunt.approach_leg = None;
+            return FoodChoiceStep::Succeeded;
+        }
+        if gained
+            && player.facts.hunger().is_some_and(|h| {
+                u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
+            })
+            && super::count(player, health::safe_food) > 0
+            && self.nourish(stream, collisions, player, feet, now, false)
+        {
+            return FoodChoiceStep::Active;
+        }
 
         if gained {
             let sibling_center = self.hunt.kill_site.map(|k| k.pos).unwrap_or(feet);
