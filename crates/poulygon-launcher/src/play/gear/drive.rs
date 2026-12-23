@@ -182,6 +182,33 @@ impl Gear {
             }
             return;
         }
+        // Close the final 0.85 m onto a crafting-table stand or placement
+        // cell: the observer marks goals within 0.7 m as reached without
+        // moving, which can leave the player overlapping the placement cell
+        // or behind a wall corner.
+        if self.craft_stepping()
+            && self.mine.is_none()
+            && self.use_block.is_none()
+            && let Some(goal) = self.goal
+        {
+            let feet_y = eye[1] - 1.62;
+            if (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
+                && (goal[1] - feet_y).abs() <= 0.6
+            {
+                let target = [goal[0], eye[1], goal[2]];
+                crate::play::observer::steer(input, rotation, eye, target, delta);
+                let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();
+                if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 35. {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    input.buttons.right = false;
+                    input.buttons.left = false;
+                    input.buttons.backward = false;
+                }
+                input.jump = Default::default();
+                return;
+            }
+        }
         let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
             return;
         };
