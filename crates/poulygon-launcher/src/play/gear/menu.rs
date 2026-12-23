@@ -1872,11 +1872,11 @@ impl Gear {
                 cost_count, standing_count, capture,
             );
         }
-        if self.surface_exit(stream, collisions, player, feet, now, exit_goal) {
-            GatherStep::DiggingOut
-        } else {
-            GatherStep::Blocked
-        }
+        // Recovery must not own this tick: its destination overwrote the wood
+        // trip leg on every attempt. Cave dig-out is handled earlier by
+        // needs_surface_digout; here the choice fails back to the outward trip.
+        let _ = (player, feet, now, exit_goal);
+        GatherStep::Blocked
     }
 
     /// Dig a natural-ground staircase out of an enclosure when a surface
