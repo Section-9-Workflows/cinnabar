@@ -1651,76 +1651,6 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        // While the crater landing is occupied the south drop is held, so a
-        // wood trip must either take a rim-height route to a legal tree or
-        // end quickly with a real blocked reason. Flipping between the
-        // ledge and picker phases for five minutes is neither.
-        let threat_positions = |point: [f32; 3], radius: f32, vertical: f32| -> usize {
-            state
-                .threats
-                .iter()
-                .filter_map(|t| {
-                    let pos = t["position"].as_array()?;
-                    Some([
-                        pos.first()?.as_f64()? as f32,
-                        pos.get(1)?.as_f64()? as f32,
-                        pos.get(2)?.as_f64()? as f32,
-                    ])
-                })
-                .filter(|p| {
-                    (p[1] - point[1]).abs() <= vertical
-                        && (p[0] - point[0]).hypot(p[2] - point[2]) <= radius
-                })
-                .count()
-        };
-        let rim_held = feet[1] >= 61.
-            && (threat_positions(SOUTH_LANDING, WOOD_LEDGE_CLEARANCE, 6.) > 0
-                || threat_positions(feet, THREAT_HOLD_RADIUS, 6.) >= 3
-                || state
-                    .threats
-                    .first()
-                    .and_then(|t| t["distance"].as_f64())
-                    .is_some_and(|d| d <= 8.));
-        if rim_held && self.wood_trip_active() {
-            self.wood_landing_hold.get_or_insert(now);
-        } else {
-            self.wood_landing_hold = None;
-        }
-        if let Some(since) = self.wood_landing_hold {
-            let targets = KNOWN_LEGAL_TREES
-                .iter()
-                .map(|(_, stand)| *stand)
-                .filter(|stand| stand[1] >= 62.)
-                .collect::<Vec<_>>();
-            let rim_leg = targets.iter().find_map(|stand| {
-                let leg = known_surface_leg(stream, collisions, feet, *stand)?;
-                (horizontal(feet, leg) > 2.
-                    && leg[1] >= 62.
-                    && super::super::observer::navigation::passage_with_drop(
-                        &world,
-                        feet,
-                        leg,
-                        super::super::observer::navigation::PLANNED_DROP,
-                    )
-                    .is_some())
-                .then_some((*stand, leg))
-            });
-            if now.saturating_sub(since) < Duration::from_secs(10)
-                && let Some((stand, leg)) = rim_leg
-            {
-                self.wood_route.clear();
-                self.wood_leg_anchor = None;
-                self.wood_trip = Some((stand, leg, now));
-                self.goal = Some(leg);
-                self.note("Gathering: taking a rim route to a legal tree");
-                return GatherStep::Travelling;
-            }
-            self.wood_landing_hold = None;
-            self.wood_route.clear();
-            self.wood_leg_anchor = None;
-            self.wood_trip = None;
-            return GatherStep::BlockedReason("landing_occupied");
-        }
         let costs = route_costs(stream, collisions, feet);
         if let Some(step) =
             self.wood_route_step(stream, collisions, feet, now, state, route_blocked)
@@ -1785,6 +1715,149 @@ impl Gear {
                 Some((false, picker_capture::LosReason::HitOther, Some(hit.block_pos)))
             }
         };
+        // While the crater landing is occupied the south drop is held, so a
+        // wood trip must either take a rim-height route to a legal tree or
+        // end quickly with a real blocked reason. Flipping between the
+        // ledge and picker phases for five minutes is neither.
+        let threat_positions = |point: [f32; 3], radius: f32, vertical: f32| -> usize {
+            state
+                .threats
+                .iter()
+                .filter_map(|t| {
+                    let pos = t["position"].as_array()?;
+                    Some([
+                        pos.first()?.as_f64()? as f32,
+                        pos.get(1)?.as_f64()? as f32,
+                        pos.get(2)?.as_f64()? as f32,
+                    ])
+                })
+                .filter(|p| {
+                    (p[1] - point[1]).abs() <= vertical
+                        && (p[0] - point[0]).hypot(p[2] - point[2]) <= radius
+                })
+                .count()
+        };
+        let rim_held = feet[1] >= 61.
+            && (threat_positions(SOUTH_LANDING, WOOD_LEDGE_CLEARANCE, 6.) > 0
+                || threat_positions(feet, THREAT_HOLD_RADIUS, 6.) >= 3
+                || state
+                    .threats
+                    .first()
+                    .and_then(|t| t["distance"].as_f64())
+                    .is_some_and(|d| d <= 8.));
+        if rim_held && self.wood_trip_active() {
+            self.wood_landing_hold.get_or_insert(now);
+        } else {
+            self.wood_landing_hold = None;
+        }
+        if let Some(since) = self.wood_landing_hold {
+            // The leg planner's own reachable standing cells are the honest
+            // rim-height route: a single passage check across a 14 m leg
+            // always failed on swept terrain between the ends. Find a
+            // reachable cell with real line of sight to one of the reported
+            // trees, so the trip can walk and cut without the crater drop.
+            let reachable: Vec<([f32; 3], f32)> = costs
+                .iter()
+                .map(|(cell, &cost)| {
+                    (
+                        [
+                            cell[0] as f32 + 0.5,
+                            cell[1] as f32,
+                            cell[2] as f32 + 0.5,
+                        ],
+                        cost,
+                    )
+                })
+                .collect();
+            let trees = state
+                .tree_cells
+                .iter()
+                .copied()
+                .chain(KNOWN_LEGAL_TREES.iter().map(|(base, _)| *base))
+                .collect::<Vec<_>>();
+            let mut best: Option<(f32, [f32; 3], [i32; 3], bool, [i32; 3])> = None;
+            let mut rejections = Vec::new();
+            for trunk in trees {
+                if super::terrain::constructed_near(stream, collisions, trunk, 3)
+                    || super::terrain::threatens_structure(stream, collisions, trunk, own_cells)
+                {
+                    rejections.push((trunk, "structure_guard"));
+                    continue;
+                }
+                let logs = (-1..=5)
+                    .map(|dy| [trunk[0], trunk[1] + dy, trunk[2]])
+                    .filter(|cell| {
+                        super::terrain::identifier(stream, collisions, *cell)
+                            .is_some_and(super::log)
+                            && !super::terrain::constructed_near(stream, collisions, *cell, 3)
+                    })
+                    .collect::<Vec<_>>();
+                if logs.is_empty() {
+                    rejections.push((trunk, "no_logs"));
+                    continue;
+                }
+                let mut closest: Option<(f32, [f32; 3], [i32; 3], bool)> = None;
+                for &(pos, cost) in &reachable {
+                    for &log in &logs {
+                        if let Some((exact, reason, _)) = los(pos, log)
+                            && (reason == picker_capture::LosReason::Exact
+                                || reason == picker_capture::LosReason::Leaf)
+                        {
+                            let total = cost
+                                + horizontal(pos, [
+                                    log[0] as f32 + 0.5,
+                                    log[1] as f32,
+                                    log[2] as f32 + 0.5,
+                                ]) * 0.1;
+                            if closest.is_none_or(|(c, _, _, _)| total < c) {
+                                closest = Some((total, pos, log, exact));
+                            }
+                        }
+                    }
+                }
+                match closest {
+                    Some((total, pos, log, exact))
+                        if best.is_none_or(|(b, _, _, _, _)| total < b) =>
+                    {
+                        best = Some((total, pos, log, exact, trunk));
+                    }
+                    _ => rejections.push((trunk, "no_los_from_reachable")),
+                }
+            }
+            if now.saturating_sub(since) < Duration::from_secs(10)
+                && let Some((_, pos, log, exact, trunk)) = best
+            {
+                self.wood_route.clear();
+                self.wood_leg_anchor = None;
+                self.wood_trip = Some((
+                    [trunk[0] as f32, trunk[1] as f32, trunk[2] as f32],
+                    pos,
+                    now,
+                ));
+                self.tree = Some(trunk);
+                self.tree_since = now;
+                self.tree_anchor = feet;
+                self.tree_travel = 0.;
+                self.tree_start_distance = horizontal(feet, pos);
+                self.tree_near_since = None;
+                self.mine = Some(log);
+                self.mine_exact = exact;
+                self.goal = Some(pos);
+                self.note("Gathering: taking a rim route to a legal tree");
+                return GatherStep::Travelling;
+            }
+            tracing::info!(
+                ?rejections,
+                reachable = reachable.len(),
+                trees = state.tree_cells.len(),
+                "Gathering rim trees rejected"
+            );
+            self.wood_landing_hold = None;
+            self.wood_route.clear();
+            self.wood_leg_anchor = None;
+            self.wood_trip = None;
+            return GatherStep::BlockedReason("landing_occupied");
+        }
         let mut trunks = state.tree_cells.clone();
         if trunks.is_empty() {
             trunks = super::terrain::tree_cells(stream, collisions, feet, &self.rejected, 32);
