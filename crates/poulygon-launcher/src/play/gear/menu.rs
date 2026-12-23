@@ -1750,7 +1750,7 @@ impl Gear {
         } else {
             self.wood_landing_hold = None;
         }
-        if let Some(since) = self.wood_landing_hold {
+        if let Some(since) = self.wood_landing_hold.filter(|_| self.tree.is_none()) {
             // The leg planner's own reachable standing cells are the honest
             // rim-height route: a single passage check across a 14 m leg
             // always failed on swept terrain between the ends. Find a
@@ -1844,6 +1844,7 @@ impl Gear {
                 self.mine_exact = exact;
                 self.goal = Some(pos);
                 self.note("Gathering: taking a rim route to a legal tree");
+                tracing::info!(?trunk, ?log, ?pos, "Gathering rim tree route");
                 return GatherStep::Travelling;
             }
             tracing::info!(
