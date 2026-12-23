@@ -23,6 +23,7 @@ mod starter;
 pub(super) mod strategy;
 use strategy::Objective;
 mod shelter;
+mod teacher;
 pub(super) mod terrain;
 use chunk_pipeline::WorldStream;
 use player_state::PlayerState;
@@ -73,6 +74,7 @@ struct SleepState {
 #[derive(Clone, Debug)]
 pub struct BrainExecution {
     pub action: String,
+    pub params: serde_json::Value,
     pub at: Duration,
     pub answered_observation_seq: Option<u64>,
     pub decision_id: Option<String>,
@@ -558,6 +560,8 @@ pub struct Gear {
     pub(super) menu_outcomes: Vec<serde_json::Value>,
     /// Contract v3 safety-rule intervention frames emitted by structure/home guards.
     pub(super) menu_interventions: Vec<serde_json::Value>,
+    /// Runtime-controlled teacher demonstration capture (default OFF).
+    pub(super) teacher: teacher::TeacherCapture,
     /// Ownership claims handed off to the home logic, with their trigger source.
     pub pending_home_claims: Vec<super::home_claim::HomeClaim>,
     stock: [u32; 9],
@@ -1265,8 +1269,14 @@ impl Gear {
         {
             return;
         }
+        let params = self
+            .active_decision
+            .as_ref()
+            .map(|active| serde_json::json!(active.params))
+            .unwrap_or_else(|| serde_json::json!({}));
         self.executed_brain = Some(BrainExecution {
             action: action.to_string(),
+            params,
             at: now,
             answered_observation_seq: seq,
             decision_id: id,
@@ -2889,7 +2899,7 @@ impl Gear {
                     self.next_search = now;
                 }
                 close(player);
-                self.gather(stream, collisions, feet, now);
+                self.gather(stream, collisions, player, feet, now);
                 self.pursue(
                     Objective::EquipWeapon,
                     "Gather enough wood for a weapon before further exposure",
@@ -3212,6 +3222,36 @@ impl Gear {
         if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;
         }
+        // Stage 1 teacher window (`log_acquired_retained`, default OFF): gather
+        // via the crater legal-tree route until a log is confirmed, then retain
+        // the acquired log for the 5-minute checkpoint instead of crafting it
+        // into planks/table/sword during Stage 1.
+        if self.teacher_needs_log_for_stage1(player) {
+            self.pursue(
+                Objective::EquipWeapon,
+                "Stage 1 teacher capture: gather a log",
+            );
+            close(player);
+            select_tool(player, "_axe");
+            self.gather(stream, collisions, player, feet, now);
+            return;
+        }
+        if self.hold_log_for_stage1(player) {
+            close(player);
+            if self.in_closed_refuge {
+                self.pursue(Objective::Rest, "Retaining acquired log inside refuge");
+                self.note("Stage 1: holding acquired log inside refuge");
+            } else {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Returning to refuge to retain acquired log",
+                );
+                if now >= self.next_action {
+                    self.build_shelter(stream, collisions, player, feet, now);
+                }
+            }
+            return;
+        }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
         let tool = starter::starter_tool(
@@ -3266,7 +3306,7 @@ impl Gear {
             if patch_waiting && count(player, log) < 16 {
                 self.pursue(Objective::ImproveTools, "Gather wood while the refuge patch waits");
                 close(player);
-                self.gather(stream, collisions, feet, now);
+                self.gather(stream, collisions, player, feet, now);
                 return;
             }
             if patch_waiting {
@@ -3352,7 +3392,7 @@ impl Gear {
         if logs == 0 && boards < need_boards {
             close(player);
             select_tool(player, "_axe");
-            self.gather(stream, collisions, feet, now);
+            self.gather(stream, collisions, player, feet, now);
             return;
         }
         if boards < need_boards || sticks < need_sticks || (tables == 0 && self.table.is_none()) {

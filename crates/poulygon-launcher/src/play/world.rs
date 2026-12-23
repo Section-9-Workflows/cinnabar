@@ -575,6 +575,27 @@ pub fn run(
                     started.elapsed(),
                 );
                 game.observer.wading_shallow = game.gear.wading_shallow;
+                if game.manders.enabled() {
+                    let directive = game.manders.teacher_directive();
+                    let (session, _, _) = game.manders.identity();
+                    let feet = game.movement.feet().unwrap_or(game.position);
+                    let entering_teacher = game.gear.sync_teacher_mode(
+                        directive,
+                        &session,
+                        &game.player,
+                        started.elapsed(),
+                    );
+                    if entering_teacher && game.gear.active_decision.is_some() {
+                        game.abort_menu_decision("superseded", feet);
+                        game.gear.brain_choice = None;
+                        game.gear.brain_directive = None;
+                    }
+                    for frame in std::mem::take(&mut game.gear.menu_interventions) {
+                        game.manders.telemetry_frame(frame);
+                    }
+                    game.manders
+                        .set_teacher_provenance(game.gear.teacher_provenance());
+                }
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
@@ -603,6 +624,16 @@ pub fn run(
                 if alive {
                     game.last_alive_inventory =
                         super::gear::menu::inventory_snapshot(&game.player);
+                }
+                if game.gear.active_decision.is_none() {
+                    game.gear.observe_legacy_tick(
+                        &game.stream,
+                        &game.player,
+                        alive,
+                        started.elapsed(),
+                        Some(sequence),
+                        &game.last_alive_inventory,
+                    );
                 }
                 for frame in std::mem::take(&mut game.gear.menu_interventions) {
                     game.manders.telemetry_frame(frame);
@@ -766,6 +797,11 @@ pub fn run(
                             .executed_brain
                             .as_ref()
                             .map(|exec| exec.action.clone()),
+                        "executed_params": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .map(|exec| exec.params.clone()),
                         "executed_at": game
                             .gear
                             .executed_brain
@@ -875,6 +911,14 @@ pub fn run(
                     observation["goal"] = v3_goal;
                     observation["task"] = v3_task;
                     observation["continue_semantics"] = serde_json::json!(continue_semantics);
+                    if let Some(demo) = game.gear.teacher_observation_fields()
+                        && let (Some(dst), Some(src)) =
+                            (observation.as_object_mut(), demo.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
                     game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
@@ -1007,8 +1051,7 @@ pub fn run(
                 game.observer.ledge_exit_marked = game.gear.ledge_exit_while_escaping();
                 game.observer.ledge_walk_marked = game.gear.ledge_walk_while_escaping();
                 game.observer.ledge_walk_step = game.gear.ledge_walk_step();
-                game.observer.wood_trip = game.gear.active_decision.as_ref()
-                    .is_some_and(|active| active.choice == "gather_wood");
+                game.observer.wood_trip = game.gear.wood_trip_active();
                 game.observer.hunt_trip = game.gear.hunting_active();
                 game.observer.set_work_goal(
                     game.gear.enabled,

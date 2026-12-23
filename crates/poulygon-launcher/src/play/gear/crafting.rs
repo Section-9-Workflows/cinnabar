@@ -40,6 +40,10 @@ pub(super) struct Craft {
 }
 
 impl Craft {
+    pub(super) fn output(&self) -> &str {
+        &self.output
+    }
+
     pub fn new(request: i32, output: String, before: u32, submitted_at: Duration) -> Self {
         Self {
             request,

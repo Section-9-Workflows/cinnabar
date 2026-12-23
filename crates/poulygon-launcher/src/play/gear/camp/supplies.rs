@@ -35,7 +35,7 @@ impl Gear {
         if wanted.ends_with("_log") {
             close(player);
             select_tool(player, "_axe");
-            self.gather(stream, collisions, feet, now);
+            self.gather(stream, collisions, player, feet, now);
             return false;
         }
         if wanted.ends_with("_wool") || wanted == "minecraft:wool" {
@@ -198,7 +198,7 @@ impl Gear {
                     .request_personal_open(stream.local_player_runtime_id());
                 self.craft(player, "planks", now);
             } else {
-                self.gather(stream, collisions, feet, now);
+                self.gather(stream, collisions, player, feet, now);
             }
             return false;
         }

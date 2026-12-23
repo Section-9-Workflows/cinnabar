@@ -87,6 +87,30 @@ struct PrevObs {
     shelter_closed: bool,
 }
 
+/// Runtime teacher-capture directive parsed from the brain's latest decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainTeacherDirective {
+    /// No decision frame currently held (startup or cleared while dead).
+    None,
+    /// Brain sent a decision without teacher capture (normal `drive` or plain `shadow`).
+    Off,
+    /// Brain sent `mode == "shadow"` with a non-empty `teacher_stage`.
+    Active {
+        stage: String,
+        demo_session_id: Option<String>,
+    },
+}
+
+/// Active demonstration provenance stamped on observations and frames while
+/// runtime teacher capture is active (default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeacherProvenance {
+    pub action_source: String,
+    pub demo_session_id: String,
+    pub controller_mode: String,
+    pub stage: String,
+}
+
 pub struct MandersLink {
     out: Option<SyncSender<String>>,
     storage: Arc<StorageManager>,
@@ -112,6 +136,8 @@ pub struct MandersLink {
     episode: super::gear::contract_v3::EpisodeTracker,
     /// Last server-confirmed inventory observed while alive, attached to death outcomes.
     last_alive_inventory: BTreeMap<String, u64>,
+    /// Active runtime teacher-capture provenance override (default `None`).
+    teacher_provenance: Option<TeacherProvenance>,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -139,14 +165,6 @@ fn client_build_id() -> &'static str {
 
 const CONTRACT_VERSION: &str = "3.0-draft";
 const ACTION_SOURCE_NEURAL: &str = "neural";
-
-fn stamp_provenance(message: &mut serde_json::Value) {
-    if message.get("action_source").is_none_or(serde_json::Value::is_null) {
-        message["action_source"] = serde_json::json!(ACTION_SOURCE_NEURAL);
-    }
-    message["client_build"] = serde_json::json!(client_build_id());
-    message["contract_version"] = serde_json::json!(CONTRACT_VERSION);
-}
 
 impl MandersLink {
     pub fn from_env(storage: Arc<StorageManager>) -> Self {
@@ -177,6 +195,7 @@ impl MandersLink {
                 last_state_sig: None,
                 episode: Default::default(),
                 last_alive_inventory: BTreeMap::new(),
+                teacher_provenance: None,
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
@@ -228,11 +247,92 @@ impl MandersLink {
             last_state_sig: None,
             episode: Default::default(),
             last_alive_inventory: BTreeMap::new(),
+            teacher_provenance: None,
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.out.is_some()
+    }
+
+    /// Updates runtime teacher-capture provenance stamped on outgoing frames.
+    pub fn set_teacher_provenance(&mut self, provenance: Option<TeacherProvenance>) {
+        self.teacher_provenance = provenance;
+    }
+
+    /// Inspects the latest brain decision for a runtime teacher-capture window
+    /// (`mode == "shadow"` plus a non-empty `teacher_stage`).
+    pub fn teacher_directive(&self) -> BrainTeacherDirective {
+        let Ok(guard) = self.last_decision.lock() else {
+            return BrainTeacherDirective::None;
+        };
+        let Some(text) = guard.as_deref() else {
+            return BrainTeacherDirective::None;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return BrainTeacherDirective::None;
+        };
+        let mode = value.get("mode").and_then(|m| m.as_str()).unwrap_or("shadow");
+        let stage = value
+            .get("teacher_stage")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                value
+                    .get("params")
+                    .and_then(|p| p.get("teacher_stage"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if mode == "shadow"
+            && let Some(stage) = stage
+        {
+            let demo_session_id = value
+                .get("demo_session_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    value
+                        .get("params")
+                        .and_then(|p| p.get("demo_session_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            BrainTeacherDirective::Active {
+                stage: stage.to_owned(),
+                demo_session_id,
+            }
+        } else {
+            BrainTeacherDirective::Off
+        }
+    }
+
+    fn stamp(&self, message: &mut serde_json::Value) {
+        if let Some(prov) = self.teacher_provenance.as_ref() {
+            if message.get("action_source").is_none_or(serde_json::Value::is_null) {
+                message["action_source"] = serde_json::json!(prov.action_source);
+            }
+            if message
+                .get("demo_session_id")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                message["demo_session_id"] = serde_json::json!(prov.demo_session_id);
+            }
+            if message
+                .get("controller_mode")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                message["controller_mode"] = serde_json::json!(prov.controller_mode);
+            }
+            if message.get("stage").is_none_or(serde_json::Value::is_null) {
+                message["stage"] = serde_json::json!(prov.stage);
+            }
+        } else if message.get("action_source").is_none_or(serde_json::Value::is_null) {
+            message["action_source"] = serde_json::json!(ACTION_SOURCE_NEURAL);
+        }
+        message["client_build"] = serde_json::json!(client_build_id());
+        message["contract_version"] = serde_json::json!(CONTRACT_VERSION);
     }
 
     /// Session label and latest observation sequence for keyframe attribution.
@@ -290,7 +390,7 @@ impl MandersLink {
             "t": t,
             "detail": {"label": label, "data": detail},
         });
-        stamp_provenance(&mut msg);
+        self.stamp(&mut msg);
         self.record_and_send(msg)
     }
 
@@ -299,7 +399,7 @@ impl MandersLink {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("outcome");
         message["session"] = serde_json::json!(self.session);
-        stamp_provenance(&mut message);
+        self.stamp(&mut message);
         self.send_live_best_effort(&message);
         if let Err(err) = self.storage.append_json("observations", message) {
             self.storage
@@ -313,7 +413,7 @@ impl MandersLink {
     pub fn telemetry_frame(&self, mut message: serde_json::Value) {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["session"] = serde_json::json!(self.session);
-        stamp_provenance(&mut message);
+        self.stamp(&mut message);
         self.send_live_best_effort(&message);
         if let Err(err) = self.storage.append_json("observations", message) {
             self.storage
@@ -374,7 +474,7 @@ impl MandersLink {
         observation["step_index"] = serde_json::json!(step_index);
         observation["episode_boundary"] = serde_json::json!(episode_boundary);
         observation["gru_state_id"] = serde_json::json!(gru_state_id);
-        stamp_provenance(&mut observation);
+        self.stamp(&mut observation);
         observation["missing_mask"] =
             super::gear::contract_v3::missing_mask(&observation);
 
@@ -491,7 +591,7 @@ impl MandersLink {
                     "after": { "inventory": current.inventory },
                     "inventory_before_death": pre_death,
                 });
-                stamp_provenance(&mut death_msg);
+                self.stamp(&mut death_msg);
                 if !self.record_and_send(death_msg) {
                     return;
                 }

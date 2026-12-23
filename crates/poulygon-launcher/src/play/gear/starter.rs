@@ -113,7 +113,7 @@ impl Gear {
         }
         close(player);
         select_tool(player, "_axe");
-        self.gather(stream, collisions, feet, now);
+        self.gather(stream, collisions, player, feet, now);
         true
     }
 

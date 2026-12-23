@@ -153,8 +153,10 @@ pub(in crate::play) fn missing_mask(observation: &Value) -> Value {
         .is_none_or(Value::is_null)
         && observation.get("active_choice").is_none_or(Value::is_null);
     let confirmed_outcome_missing = true;
-    let demo_fields_missing = observation.get("demo_session_id").is_none_or(Value::is_null)
+    let demo_fields_missing = observation.get("action_source").is_none_or(Value::is_null)
+        || observation.get("demo_session_id").is_none_or(Value::is_null)
         || observation.get("controller_mode").is_none_or(Value::is_null)
+        || observation.get("interruptions").is_none_or(|v| !v.is_array())
         || observation.get("stage").is_none_or(Value::is_null);
     json!({
         "voxel": u8::from(voxel_missing),
@@ -419,6 +421,37 @@ impl Gear {
         now: Duration,
     ) -> (Value, Value, &'static str) {
         let Some(active) = self.active_decision.as_ref() else {
+            if self.teacher.active
+                && let Some(action) = self.teacher.last_action.as_deref()
+            {
+                let elapsed = self
+                    .teacher
+                    .started_at
+                    .map_or(0., |s| now.saturating_sub(s).as_secs_f64());
+                let target = if !self.teacher.last_params.is_null() {
+                    self.teacher.last_params.clone()
+                } else if let Some(goal) = self.goal {
+                    json!({ "position": goal })
+                } else {
+                    Value::Null
+                };
+                let goal = json!({
+                    "behaviour": action,
+                    "target": target,
+                    "reason": self.objective_reason,
+                });
+                let task = json!({
+                    "id": self.teacher.demo_session_id.as_deref().unwrap_or(action),
+                    "state": "running",
+                    "step": self.status,
+                    "elapsed_seconds": elapsed,
+                    "progress": {
+                        "server_acknowledged": player.inventory.ledger().pending_request_count() == 0
+                            && self.waiting_craft.is_none(),
+                    },
+                });
+                return (goal, task, "none");
+            }
             return (Value::Null, Value::Null, "none");
         };
         let elapsed = now.saturating_sub(active.started_at).as_secs_f64();

@@ -1610,7 +1610,7 @@ impl Gear {
     /// position or a nearby standing cell, then aiming and swinging at that
     /// log through the existing mining drive. Never cuts a log that is part
     /// of or touches another player's build.
-    fn gather_wood_step(
+    pub(super) fn gather_wood_step(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
