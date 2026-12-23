@@ -15,6 +15,7 @@ pub(in crate::play) const MENU_VERSION: u32 = 2;
 const SCAN_RADIUS: i32 = 12;
 const THREAT_RADIUS: f32 = 24.;
 const WOOD_LEDGE_CLEARANCE: f32 = 12.;
+const THREAT_HOLD_RADIUS: f32 = 16.;
 const PLAYER_RADIUS: f32 = 32.;
 
 #[derive(Clone, Debug, Default)]
@@ -2115,23 +2116,26 @@ impl Gear {
         let inside_house = (62.0..=66.0).contains(&feet[1])
             && (-113.0..=-90.0).contains(&feet[0])
             && (-13.0..=7.0).contains(&feet[2]);
-        let close_landing = state
-            .threats
-            .iter()
-            .filter_map(|t| {
-                let pos = t["position"].as_array()?;
-                Some([
-                    pos.first()?.as_f64()? as f32,
-                    pos.get(1)?.as_f64()? as f32,
-                    pos.get(2)?.as_f64()? as f32,
-                ])
-            })
-            .filter(|p| {
-                (p[1] - SOUTH_LANDING[1]).abs() <= 6.
-                    && (p[0] - SOUTH_LANDING[0]).hypot(p[2] - SOUTH_LANDING[2])
-                        <= WOOD_LEDGE_CLEARANCE
-            })
-            .count();
+        let threat_positions = |point: [f32; 3], radius: f32, vertical: f32| -> usize {
+            state
+                .threats
+                .iter()
+                .filter_map(|t| {
+                    let pos = t["position"].as_array()?;
+                    Some([
+                        pos.first()?.as_f64()? as f32,
+                        pos.get(1)?.as_f64()? as f32,
+                        pos.get(2)?.as_f64()? as f32,
+                    ])
+                })
+                .filter(|p| {
+                    (p[1] - point[1]).abs() <= vertical
+                        && (p[0] - point[0]).hypot(p[2] - point[2]) <= radius
+                })
+                .count()
+        };
+        let close_landing = threat_positions(SOUTH_LANDING, WOOD_LEDGE_CLEARANCE, 6.);
+        let close_rim = threat_positions(feet, THREAT_HOLD_RADIUS, 6.);
         let danger = close_landing > 0
             || state
                 .threats
@@ -2139,7 +2143,11 @@ impl Gear {
                 .and_then(|t| t["distance"].as_f64())
                 .is_some_and(|d| d <= 8.);
         let healthy = self.health_fraction.is_none_or(|h| h >= 0.6);
-        if inside_house && healthy && !state.in_combat && !danger {
+        // A mob horde gathering on the rim above the crater can shoot or climb
+        // onto the wood drop even while the landing itself looks clear. Hold
+        // the committed trip on the house side instead of walking into it.
+        let rim_unsafe = feet[1] >= 61. && (danger || close_rim >= 3);
+        if inside_house && healthy && !state.in_combat && !rim_unsafe {
             if self.wood_route.is_empty() {
                 let (_, stand) = KNOWN_LEGAL_TREES[0];
                 self.wood_route = wood_route_legs(stand);
@@ -2167,7 +2175,7 @@ impl Gear {
             self.wood_route.remove(0);
         }
         if let Some(&wp) = self.wood_route.first() {
-            if feet[1] >= 61. && danger {
+            if rim_unsafe {
                 return None;
             }
             self.goal = Some(wp);
