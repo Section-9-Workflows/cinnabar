@@ -1581,7 +1581,12 @@ impl Gear {
         let mut capture = picker_capture::Capture::default();
         capture.trunks = trunks.clone();
         for trunk in trunks {
-            if self.unreachable_targets.iter().any(|(c, until)| *until > now && *c == trunk) {
+            let known_trunk = KNOWN_LEGAL_TREES
+                .iter()
+                .any(|(base, _)| (base[0] - trunk[0]).abs() <= 4 && (base[2] - trunk[2]).abs() <= 4);
+            if !known_trunk
+                && self.unreachable_targets.iter().any(|(c, until)| *until > now && *c == trunk)
+            {
                 capture.guard_skips.push((trunk, "unreachable"));
                 continue;
             }
@@ -1937,6 +1942,15 @@ impl Gear {
     /// Remember a target whose route failed for a bounded window so the
     /// same choice can move on to the next reachable target.
     fn mark_unreachable(&mut self, cell: [i32; 3], now: Duration) {
+        // A legal tree with a decoded unguarded stand is a trip destination,
+        // not a failed target: blacklisting it for 20 s at a time stopped the
+        // picker from ever selecting its logs once the player arrived.
+        if KNOWN_LEGAL_TREES
+            .iter()
+            .any(|(trunk, _)| (trunk[0] - cell[0]).abs() <= 4 && (trunk[2] - cell[2]).abs() <= 4)
+        {
+            return;
+        }
         self.unreachable_targets.retain(|(_, until)| *until > now);
         if self.unreachable_targets.len() >= 32 {
             self.unreachable_targets.remove(0);
