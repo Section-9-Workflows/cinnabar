@@ -105,6 +105,7 @@ impl Gear {
         dimension: i32,
     ) {
         self.camp.bed_cell = Some(foot);
+        self.last_placed_block = Some((foot, "minecraft:bed"));
         for cell in std::iter::once(foot).chain(companion) {
             if !self
                 .camp

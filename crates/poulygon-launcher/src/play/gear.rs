@@ -2,6 +2,7 @@
 mod bed;
 mod camp;
 pub(super) mod campaign;
+pub(in crate::play) mod contract_v3;
 mod crafting;
 mod drive;
 mod escape;
@@ -171,6 +172,8 @@ pub struct Gear {
     sleep: SleepState,
     /// Transient bed placement, spawn registration, and sleep-click state.
     bed_state: bed::BedState,
+    /// Latest server-confirmed block placement `(cell, item_id)` for Contract v3 confirmation frames.
+    pub(in crate::play) last_placed_block: Option<([i32; 3], &'static str)>,
     /// Latest server bed HUD/chat notice `(fifo_sequence, text)`.
     last_bed_notice: Option<(u64, String)>,
     /// Wake request consumed by the movement layer's network path.

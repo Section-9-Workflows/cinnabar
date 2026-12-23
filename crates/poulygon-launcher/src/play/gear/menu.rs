@@ -1202,17 +1202,8 @@ impl Gear {
             "flee" => {
                 if !state.threats.is_empty() || escaping {
                     super::close(player);
-                    let away = active
-                        .params
-                        .get("goal")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| {
-                            Some([
-                                a.first()?.as_f64()? as f32,
-                                a.get(1)?.as_f64()? as f32,
-                                a.get(2)?.as_f64()? as f32,
-                            ])
-                        })
+                    let away = super::contract_v3::param_position(&active.params)
+                        .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 12.))
                         .or(retreat_goal);
                     if let Some(away) = away {
                         self.goal = Some(away);
@@ -1225,13 +1216,17 @@ impl Gear {
                 }
             }
             "fight" => {
-                if let Some(threat) = state.threats.first().and_then(|t| t["position"].as_array()).and_then(|a| {
-                    Some([
-                        a.first()?.as_f64()? as f32,
-                        a.get(1)?.as_f64()? as f32,
-                        a.get(2)?.as_f64()? as f32,
-                    ])
-                }) {
+                let target = super::contract_v3::param_entity_target(&active.params, stream)
+                    .or_else(|| {
+                        state.threats.first().and_then(|t| t["position"].as_array()).and_then(|a| {
+                            Some([
+                                a.first()?.as_f64()? as f32,
+                                a.get(1)?.as_f64()? as f32,
+                                a.get(2)?.as_f64()? as f32,
+                            ])
+                        })
+                    });
+                if let Some(threat) = target {
                     super::close(player);
                     let has_hotbar_sword = items(player).any(|(s, id, _)| {
                         s < protocol::HOTBAR_SLOT_COUNT && super::sword(id)
@@ -1333,23 +1328,12 @@ impl Gear {
                 }
             }
             "mine" => {
-                let target = active
-                    .params
-                    .get("target")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| {
-                        Some([
-                            a.first()?.as_i64()? as i32,
-                            a.get(1)?.as_i64()? as i32,
-                            a.get(2)?.as_i64()? as i32,
-                        ])
+                let target = super::contract_v3::param_block_cell(&active.params).or_else(|| {
+                    active.pinned_target.filter(|&cell| {
+                        terrain::identifier(stream, collisions, cell)
+                            .is_some_and(super::terrain::natural_solid)
                     })
-                    .or_else(|| {
-                        active.pinned_target.filter(|&cell| {
-                            terrain::identifier(stream, collisions, cell)
-                                .is_some_and(super::terrain::natural_solid)
-                        })
-                    });
+                });
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     (pos, cell)
@@ -1434,8 +1418,11 @@ impl Gear {
                 Err(reason) => Err(reason),
             },
             "collect_drops" => {
-                if let Some(pos) = state.nearest.get("dropped_items") {
-                    self.goal = Some(*pos);
+                if let Some(pos) = super::contract_v3::param_position(&active.params)
+                    .or_else(|| state.nearest.get("dropped_items").copied())
+                {
+                    super::close(player);
+                    self.goal = Some(pos);
                     self.pursue(Objective::RecoverItems, "Brain choice: collect dropped items");
                     self.note("Collecting dropped items");
                     Ok("walking to drops")
@@ -1444,7 +1431,11 @@ impl Gear {
                 }
             }
             "explore" => {
-                if let Some(goal) = self.exploration_goal(feet, stream, collisions, &own_cells) {
+                if let Some(goal) = super::contract_v3::param_position(&active.params)
+                    .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 14.))
+                    .or_else(|| self.exploration_goal(feet, stream, collisions, &own_cells))
+                {
+                    super::close(player);
                     self.goal = Some(goal);
                     self.pursue(Objective::Escape, "Brain choice: explore");
                     self.note("Exploring");
@@ -1475,12 +1466,14 @@ impl Gear {
                         ])
                     })
                 };
-                let goal = match site {
-                    Some("home") => state.home,
-                    Some("spawn") => site_vec("spawn"),
-                    Some("exit") => site_vec("exit"),
-                    _ => None,
-                };
+                let goal = super::contract_v3::param_position(&active.params).or_else(|| {
+                    match site {
+                        Some("home") => state.home,
+                        Some("spawn") => site_vec("spawn"),
+                        Some("exit") => site_vec("exit"),
+                        _ => None,
+                    }
+                });
                 if let Some(goal) = goal {
                     super::close(player);
                     self.goal = Some(goal);

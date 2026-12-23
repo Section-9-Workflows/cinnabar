@@ -600,6 +600,11 @@ pub fn run(
                     &game.progress.map_sites(),
                 );
                 for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
+                    let v3_frame = super::gear::contract_v3::skill_terminal_frame(
+                        &outcome,
+                        game.gear.last_placed_block,
+                    );
+                    game.manders.telemetry_frame(v3_frame);
                     game.manders.outcome_message(outcome);
                 }
                 game.gear.refresh_campaign(
@@ -844,6 +849,21 @@ pub fn run(
                     observation["voxel_build_ms"] =
                         serde_json::json!(voxel_started.elapsed().as_secs_f64() * 1000.);
                     observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
+                    let recipe_prereqs = game.gear.recipe_prerequisites(
+                        &game.stream,
+                        &resources.collisions,
+                        &game.player,
+                        feet,
+                        &state,
+                        started.elapsed(),
+                    );
+                    let (v3_goal, v3_task, continue_semantics) =
+                        game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
+                    observation["item_counts"] = observation["inventory"].clone();
+                    observation["recipe_prerequisites"] = serde_json::json!(recipe_prereqs);
+                    observation["goal"] = v3_goal;
+                    observation["task"] = v3_task;
+                    observation["continue_semantics"] = serde_json::json!(continue_semantics);
                     game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
@@ -1357,6 +1377,9 @@ impl Game {
             let record =
                 self.gear
                     .decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(&record, None),
+            );
             self.manders.outcome_message(record);
         }
         let epoch = std::time::SystemTime::now()
@@ -1390,8 +1413,11 @@ impl Game {
             succeeded: false,
             failure_reason: None,
         };
+        self.gear.last_placed_block = None;
         let mut started = self.gear.decision_record(&active, "started", None, &self.player);
         started["expires_in_ms"] = serde_json::json!(expires_ms);
+        self.manders
+            .telemetry_frame(super::gear::contract_v3::skill_started_frame(&active));
         self.manders.outcome_message(started);
         self.gear.active_decision = Some(active);
     }
@@ -1419,6 +1445,9 @@ impl Game {
             let record = self
                 .gear
                 .decision_record(&failed, "failed", Some("timeout".to_owned()), &self.player);
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(&record, None),
+            );
             self.manders.outcome_message(record);
         }
     }
@@ -1433,6 +1462,9 @@ impl Game {
                 "failed",
                 Some(reason.to_owned()),
                 &self.player,
+            );
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(&record, None),
             );
             self.manders.outcome_message(record);
         }

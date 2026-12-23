@@ -266,7 +266,7 @@ impl Gear {
     /// in the current dimension. Never adopts another player's table, and skips
     /// tables that are rejected or far across an unwalkable crater drop so a
     /// distant home or field table cannot trap crafting in `table_unreachable`.
-    pub(super) fn known_crafting_table(
+    pub(in crate::play::gear) fn known_crafting_table(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -474,6 +474,7 @@ impl Gear {
     fn record_placed_table(&mut self, dest: [i32; 3], dimension: i32) {
         self.table = Some(dest);
         self.table_dimension = Some(dimension);
+        self.last_placed_block = Some((dest, "minecraft:crafting_table"));
         self.table_misses = 0;
         self.table_use_attempts = 0;
         if !self

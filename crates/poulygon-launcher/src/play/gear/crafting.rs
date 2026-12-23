@@ -155,7 +155,7 @@ pub(super) fn acutely_starving(player: &PlayerState) -> bool {
     super::health::critically_hungry(player)
 }
 
-fn is_log(id: &str) -> bool {
+pub(super) fn is_log(id: &str) -> bool {
     log(id) || matches!(id, "minecraft:log" | "minecraft:log2")
 }
 
@@ -177,7 +177,7 @@ fn should_equip_crafted(id: &str) -> bool {
 
 /// Largest count of one wool colour currently carried, distinguishing both
 /// flattened (`*_wool`) and metadata-keyed (`minecraft:wool`) stacks.
-fn matching_wool_count(player: &PlayerState) -> u32 {
+pub(super) fn matching_wool_count(player: &PlayerState) -> u32 {
     let ledger = player.inventory.ledger();
     let mut by_colour: BTreeMap<(&str, u32), u32> = BTreeMap::new();
     for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
@@ -476,7 +476,7 @@ impl Gear {
             }
         }
         if self.craft_state.resolved_item.is_none() {
-            let requested = active.params.get("item").and_then(|v| v.as_str());
+            let requested = super::contract_v3::param_recipe_or_item(&active.params);
             let requested_ready = requested.is_some_and(|item| {
                 let step = CraftStep::from_item(item);
                 has_materials(player, step)

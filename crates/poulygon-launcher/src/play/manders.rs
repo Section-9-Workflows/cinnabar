@@ -107,6 +107,8 @@ pub struct MandersLink {
     obs_since_sites_snap: u32,
     /// Last observation signature for flag-gated state-change sends.
     last_state_sig: Option<u64>,
+    /// Contract v3 life-episode boundary tracker (steps advance 1 per emitted observation).
+    episode: super::gear::contract_v3::EpisodeTracker,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -159,6 +161,7 @@ impl MandersLink {
                 sites_seq: 0,
                 obs_since_sites_snap: 0,
                 last_state_sig: None,
+                episode: Default::default(),
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
@@ -208,6 +211,7 @@ impl MandersLink {
             sites_seq: 0,
             obs_since_sites_snap: 0,
             last_state_sig: None,
+            episode: Default::default(),
         }
     }
 
@@ -284,6 +288,19 @@ impl MandersLink {
         }
     }
 
+    /// Spool and best-effort live-send a Contract v3 telemetry frame
+    /// (`skill_started`, `skill_completed`, `skill_blocked`, `intervention`),
+    /// preserving its `kind`.
+    pub fn telemetry_frame(&self, mut message: serde_json::Value) {
+        message["v"] = serde_json::json!(PROTOCOL_VERSION);
+        message["session"] = serde_json::json!(self.session);
+        self.send_live_best_effort(&message);
+        if let Err(err) = self.storage.append_json("observations", message) {
+            self.storage
+                .trigger_stop(&format!("telemetry frame spool failed: {err}"));
+        }
+    }
+
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.
@@ -327,6 +344,18 @@ impl MandersLink {
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
         observation["state_change_triggered"] =
             serde_json::json!(state_changed);
+        let obs_alive = observation
+            .get("alive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (episode_id, step_index, episode_boundary, gru_state_id) =
+            self.episode.next(&self.session, obs_alive);
+        observation["episode_id"] = serde_json::json!(episode_id);
+        observation["step_index"] = serde_json::json!(step_index);
+        observation["episode_boundary"] = serde_json::json!(episode_boundary);
+        observation["gru_state_id"] = serde_json::json!(gru_state_id);
+        observation["missing_mask"] =
+            super::gear::contract_v3::missing_mask(&observation);
 
         // Lossless sites change-event + periodic checkpoint compaction.
         // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
