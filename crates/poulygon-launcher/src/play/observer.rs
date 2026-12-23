@@ -944,6 +944,77 @@ impl Observer {
             } else {
                 format!("Explorer: {action} | O manual")
             };
+            if escape.is_some()
+                && !self.engaging
+                && !self.hide_active
+                && self.dig_request.is_none()
+            {
+                let threats: Vec<_> = stream
+                    .authority()
+                    .remote_actors()
+                    .filter(|a| hostile(a) && a.position.iter().all(|v| v.is_finite()))
+                    .filter(|a| (a.position[1] - feet[1]).abs() <= 6.)
+                    .collect();
+                let clearance = |p: [f32; 3]| {
+                    threats
+                        .iter()
+                        .map(|a| (p[0] - a.position[0]).hypot(p[2] - a.position[2]))
+                        .min_by(f32::total_cmp)
+                        .unwrap_or(24.)
+                };
+                let nearest = clearance(feet);
+                if nearest < 12. {
+                    let base = feet.map(|v| v.floor() as i32);
+                    let mut best: Option<([f32; 3], f32)> = None;
+                    for dx in -1..=1_i32 {
+                        for dz in -1..=1_i32 {
+                            if dx == 0 && dz == 0 {
+                                continue;
+                            }
+                            let x = base[0] as f32 + dx as f32 + 0.5;
+                            let z = base[2] as f32 + dz as f32 + 0.5;
+                            let Some(step) = navigation::standing(&world, x, z, feet[1]) else {
+                                continue;
+                            };
+                            if step[1] < feet[1] - 1.1 || step[1] > feet[1] + 1.05 {
+                                continue;
+                            }
+                            if navigation::passage_with_drop(
+                                &world,
+                                feet,
+                                step,
+                                self.navigation.drop_limit(),
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
+                            let gap = clearance(step);
+                            if gap > nearest + 0.5 && best.is_none_or(|(_, b)| gap > b) {
+                                best = Some((step, gap));
+                            }
+                        }
+                    }
+                    if let Some((step, _)) = best {
+                        steer(input, rotation, eye, [step[0], eye[1], step[2]], delta);
+                        let yaw = (-(step[0] - feet[0]))
+                            .atan2(step[2] - feet[2])
+                            .to_degrees();
+                        let (sin, cos) =
+                            (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+                        input.movement = [sin, cos];
+                        input.buttons = MovementButtons {
+                            right: sin > 0.1,
+                            left: sin < -0.1,
+                            forward: cos > 0.1,
+                            backward: cos < -0.1,
+                        };
+                        input.sprint.held = true;
+                        self.status = "Survival: stepping clear of the mob swarm | O manual".into();
+                        return;
+                    }
+                }
+            }
             return;
         };
         // A planned dig step: hold position and let the gear drive mine
