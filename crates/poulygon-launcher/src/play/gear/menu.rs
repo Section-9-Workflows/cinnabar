@@ -1070,6 +1070,8 @@ pub(in crate::play) enum GatherStep {
     Travelling,
     DiggingOut,
     Blocked,
+    /// End the choice with an honest reason for the brain's progress record.
+    BlockedReason(&'static str),
 }
 
 /// Result of one tick of authoritative choice execution.
@@ -1343,6 +1345,7 @@ impl Gear {
                             Err("no_reachable_tree")
                         }
                     }
+                    GatherStep::BlockedReason(reason) => Err(reason),
                 }
                 }
             }
@@ -1648,6 +1651,84 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        // While the crater landing is occupied the south drop is held, so a
+        // wood trip must either take a rim-height route to a legal tree or
+        // end quickly with a real blocked reason. Flipping between the
+        // ledge and picker phases for five minutes is neither.
+        let threat_positions = |point: [f32; 3], radius: f32, vertical: f32| -> usize {
+            state
+                .threats
+                .iter()
+                .filter_map(|t| {
+                    let pos = t["position"].as_array()?;
+                    Some([
+                        pos.first()?.as_f64()? as f32,
+                        pos.get(1)?.as_f64()? as f32,
+                        pos.get(2)?.as_f64()? as f32,
+                    ])
+                })
+                .filter(|p| {
+                    (p[1] - point[1]).abs() <= vertical
+                        && (p[0] - point[0]).hypot(p[2] - point[2]) <= radius
+                })
+                .count()
+        };
+        let rim_held = feet[1] >= 61.
+            && (threat_positions(SOUTH_LANDING, WOOD_LEDGE_CLEARANCE, 6.) > 0
+                || threat_positions(feet, THREAT_HOLD_RADIUS, 6.) >= 3
+                || state
+                    .threats
+                    .first()
+                    .and_then(|t| t["distance"].as_f64())
+                    .is_some_and(|d| d <= 8.));
+        if rim_held && self.wood_trip_active() {
+            self.wood_landing_hold.get_or_insert((now, f32::MAX));
+        } else {
+            self.wood_landing_hold = None;
+        }
+        if let Some((since, best)) = self.wood_landing_hold {
+            let targets = KNOWN_LEGAL_TREES
+                .iter()
+                .map(|(_, stand)| *stand)
+                .filter(|stand| stand[1] >= 62.)
+                .collect::<Vec<_>>();
+            let rim_leg = targets.iter().find_map(|stand| {
+                let leg = known_surface_leg(stream, collisions, feet, *stand)?;
+                (horizontal(feet, leg) > 2.
+                    && leg[1] >= 62.
+                    && super::super::observer::navigation::passage_with_drop(
+                        &world,
+                        feet,
+                        leg,
+                        super::super::observer::navigation::PLANNED_DROP,
+                    )
+                    .is_some())
+                .then_some((*stand, leg))
+            });
+            let distance = targets
+                .iter()
+                .map(|stand| horizontal(feet, *stand))
+                .fold(f32::MAX, f32::min)
+                .min(best);
+            self.wood_landing_hold = Some((since, distance));
+            if now.saturating_sub(since) < Duration::from_secs(10)
+                && let Some((stand, leg)) = rim_leg
+            {
+                self.wood_route.clear();
+                self.wood_leg_anchor = None;
+                self.wood_trip = Some((stand, leg, now));
+                self.goal = Some(leg);
+                self.note("Gathering: taking a rim route to a legal tree");
+                return GatherStep::Travelling;
+            }
+            self.wood_landing_hold = None;
+            self.wood_route.clear();
+            self.wood_leg_anchor = None;
+            self.wood_trip = None;
+            if distance >= best - 2. {
+                return GatherStep::BlockedReason("landing_occupied");
+            }
+        }
         let costs = route_costs(stream, collisions, feet);
         if let Some(step) =
             self.wood_route_step(stream, collisions, feet, now, state, route_blocked)
@@ -2065,6 +2146,7 @@ impl Gear {
             // below the 6-block south drop. Take that drop first: the
             // checked edge step is driven directly, not route-planned.
             if (62.0..=66.0).contains(&feet[1])
+                && self.wood_landing_hold.is_none()
                 && self.commit_wood_ledge_exit(feet, now, SOUTH_EDGE_STEP, SOUTH_LANDING)
             {
                 return Some(GatherStep::Travelling);
@@ -2218,8 +2300,11 @@ impl Gear {
         else {
             // No verified standing cell toward the tree or exit: use the
             // decoded south-ledge drop and crater leg route rather than a
-            // raw cell the navigator cannot reach. The neural choice keeps
-            // ownership; only the executor's leg changes.
+            // raw cell the navigator cannot reach, unless the rim hold is
+            // active (then end the choice instead of flipping phases).
+            if self.wood_landing_hold.is_some() {
+                return false;
+            }
             let (_, stand) = KNOWN_LEGAL_TREES[0];
             self.wood_route = wood_route_legs(stand);
             self.wood_leg_anchor = None;
@@ -2257,6 +2342,7 @@ impl Gear {
         self.wood_trip = None;
         self.wood_route.clear();
         self.wood_leg_anchor = None;
+        self.wood_landing_hold = None;
         let key = self
             .active_decision
             .as_ref()
@@ -2338,6 +2424,7 @@ impl Gear {
         self.wood_trip = None;
         self.wood_route.clear();
         self.wood_leg_anchor = None;
+        self.wood_landing_hold = None;
     }
 
     /// Whether a legal-tree stand is currently on route-failure cooldown.
