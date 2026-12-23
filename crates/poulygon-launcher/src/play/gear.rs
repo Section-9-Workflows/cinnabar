@@ -422,9 +422,8 @@ pub struct Gear {
     /// Anchor and time for the current crater waypoint leg, so a waypoint
     /// that cannot be reached releases the wood trip instead of pinning it.
     wood_leg_anchor: Option<([f32; 3], Duration)>,
-    /// Since when the crater landing was occupied, and the closest the rim
-    /// route has come to its legal-tree target.
-    wood_landing_hold: Option<(Duration, f32)>,
+    /// Since when the crater landing was occupied and the rim hold began.
+    wood_landing_hold: Option<Duration>,
     /// Remaining leg waypoints of a crater-floor wood trip, from the
     /// south-ledge drop down to a decoded walkable tree stand.
     wood_route: Vec<[f32; 3]>,

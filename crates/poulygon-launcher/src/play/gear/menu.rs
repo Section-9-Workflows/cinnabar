@@ -1682,11 +1682,11 @@ impl Gear {
                     .and_then(|t| t["distance"].as_f64())
                     .is_some_and(|d| d <= 8.));
         if rim_held && self.wood_trip_active() {
-            self.wood_landing_hold.get_or_insert((now, f32::MAX));
+            self.wood_landing_hold.get_or_insert(now);
         } else {
             self.wood_landing_hold = None;
         }
-        if let Some((since, best)) = self.wood_landing_hold {
+        if let Some(since) = self.wood_landing_hold {
             let targets = KNOWN_LEGAL_TREES
                 .iter()
                 .map(|(_, stand)| *stand)
@@ -1705,12 +1705,6 @@ impl Gear {
                     .is_some())
                 .then_some((*stand, leg))
             });
-            let distance = targets
-                .iter()
-                .map(|stand| horizontal(feet, *stand))
-                .fold(f32::MAX, f32::min)
-                .min(best);
-            self.wood_landing_hold = Some((since, distance));
             if now.saturating_sub(since) < Duration::from_secs(10)
                 && let Some((stand, leg)) = rim_leg
             {
@@ -1725,9 +1719,7 @@ impl Gear {
             self.wood_route.clear();
             self.wood_leg_anchor = None;
             self.wood_trip = None;
-            if distance >= best - 2. {
-                return GatherStep::BlockedReason("landing_occupied");
-            }
+            return GatherStep::BlockedReason("landing_occupied");
         }
         let costs = route_costs(stream, collisions, feet);
         if let Some(step) =
