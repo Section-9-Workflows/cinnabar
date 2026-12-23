@@ -143,6 +143,9 @@ impl Gear {
         again: bool,
         now: Duration,
     ) {
+        if self.wood_trip_active() {
+            return;
+        }
         self.events.push(serde_json::json!({
             "kind": "activity_abandoned",
             "activity": self.status,

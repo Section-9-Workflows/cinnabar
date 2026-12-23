@@ -2316,6 +2316,7 @@ impl Gear {
                 && !self.death_nest_reached
                 && !self.in_closed_refuge
                 && self.hide.is_none()
+                && !self.wood_trip_active()
                 && self.health_fraction.is_none_or(|h| h > 0.25)
             {
                 let goal = self.nest_goal(Some((stream, collisions)), nest, feet, nest_distance);

@@ -764,7 +764,8 @@ impl Progress {
             || !gear.enabled
             || observer.holding_cover
             || gear.waiting_in_cover()
-            || gear.way_out_waiting();
+            || gear.way_out_waiting()
+            || gear.wood_trip_active();
         if let Some(held) = self.stall.observe(feet, health, worked, waiting, now) {
             gear.give_up_activity(stream, collisions, feet, held.seconds, held.again, now);
             observer.replan();
@@ -783,7 +784,8 @@ impl Progress {
             && !gear.health_recovery
             && !gear.status.starts_with("Hiding")
             && !gear.status.starts_with("Digging in")
-            && !gear.gathering_committed();
+            && !gear.gathering_committed()
+            && !gear.wood_trip_active();
         if stalled
             && now >= self.next_reconsider
             && observer.enabled

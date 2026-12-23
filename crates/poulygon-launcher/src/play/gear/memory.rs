@@ -81,6 +81,14 @@ impl Gear {
         self.tree.is_some()
     }
 
+    /// A brain-owned gather_wood choice is running. Its trip owns movement:
+    /// local death-nest and work-site relocations must not redirect it.
+    pub fn wood_trip_active(&self) -> bool {
+        self.active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "gather_wood")
+    }
+
     pub fn shelter_work(&self) -> bool {
         self.status.to_ascii_lowercase().contains("shelter")
     }
@@ -196,6 +204,9 @@ impl Gear {
         collisions: &gameplay::movement::PhysicsCollisionRegistries,
         now: Duration,
     ) {
+        if self.wood_trip_active() {
+            return;
+        }
         self.reconsider_unfinished_refuge(stream, collisions, now);
         self.wood_site = None;
         if let Some(tree) = self.tree.take() {
