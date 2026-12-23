@@ -400,6 +400,10 @@ pub struct Gear {
     home_revoked: bool,
     home_entrance: Option<[f32; 3]>,
     home_blocks_broken: u32,
+    /// When a natural staircase last reached open ground.
+    surface_reached_at: Option<Duration>,
+    /// Observer's no-route state, mirrored for the menu offer each tick.
+    pub route_blocked_hint: bool,
     /// Threat interruptions of the current tree trip; a guarded trunk is
     /// abandoned for another after repeated interruptions.
     tree_interruptions: u8,

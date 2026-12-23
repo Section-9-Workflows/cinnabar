@@ -645,6 +645,7 @@ pub fn run(
                         horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
                     });
                     game.gear.set_menu_state(state.clone());
+                    game.gear.route_blocked_hint = game.observer.route_blocked();
                     let candidates = if alive {
                         super::gear::menu::offer(
                             &game.stream,

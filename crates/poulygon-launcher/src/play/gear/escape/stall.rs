@@ -217,6 +217,34 @@ impl Gear {
         self.note("No progress here; trying something else");
     }
 
+    /// Arms the natural-ground staircase out of a cave or pocket for a
+    /// surface trip. The owner's rule always permits cutting natural ground;
+    /// cut_tunnel_out still refuses placed blocks and fluid-backed cells.
+    pub(in crate::play) fn dig_out_to_surface(&mut self, feet: [f32; 3], now: Duration) -> bool {
+        if self.tunnel_out.is_some() {
+            self.note("Digging a natural staircase to the surface");
+            return true;
+        }
+        self.tunnel_out = Some(TunnelOut {
+            from: feet,
+            until: now + Duration::from_secs(300),
+            heading: 0,
+            cell: feet.map(|v| v.floor() as i32),
+            cell_at: now,
+        });
+        self.recovery.abandon(now);
+        self.hide = None;
+        self.note("Digging a natural staircase to the surface");
+        true
+    }
+
+    /// Whether the staircase reached open ground recently, so the wood trip
+    /// can be offered again at the surface.
+    pub(in crate::play) fn surface_reached(&self, now: Duration) -> bool {
+        self.surface_reached_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(120))
+    }
+
     /// Cut and climb a staircase until clear of the spot. Other players'
     /// structures, the refuge shell and blocks holding back fluid stay.
     pub(in super::super) fn cut_tunnel_out(
@@ -236,6 +264,12 @@ impl Gear {
             .hypot(feet[2] - out.from[2])
             > 6.;
         if clear || now >= out.until {
+            if clear {
+                self.surface_reached_at = Some(now);
+                self.events.push(serde_json::json!({
+                    "kind": "surface_reached", "position": feet,
+                }));
+            }
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);

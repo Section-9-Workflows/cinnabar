@@ -743,6 +743,7 @@ pub(in crate::play) fn timeout_for(
             }).copied())) + 60
         }
         "flee" | "fight" => 90,
+        "dig_out" => 300,
         "eat" | "heal" | "rest" | "sleep_in_bed" | "craft" => 60,
         _ => 90,
     };
@@ -896,20 +897,34 @@ pub(in crate::play) fn offer(
             state.home,
         );
     }
-    if state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword) {
+    let tree_goal = state.nearest.get("trees").copied();
+    if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
+        || gear.surface_reached(now)
+    {
         add(
             "gather_wood",
-            "Tree within scan range",
+            "Tree within scan range or wood trip after reaching the surface",
             json!({}),
-            state.nearest.get("trees").copied(),
+            tree_goal,
         );
     }
-    if has_pickaxe && state.resources.get("ore").copied().unwrap_or(0) > 0 {
+    if state.resources.get("ore").copied().unwrap_or(0) > 0 {
         add(
             "mine",
-            "Ore within scan range and pickaxe held",
+            "Ore within scan range",
             json!({}),
             state.nearest.get("ore").copied(),
+        );
+    }
+    if gear.route_blocked_hint
+        && state.home.is_some_and(|home| feet[1] < home[1] - 4.)
+        && state.resources.get("natural_ground").copied().unwrap_or(0) > 0
+    {
+        add(
+            "dig_out",
+            "No walkable route; dig a natural staircase to the surface",
+            json!({}),
+            None,
         );
     }
     let wood_count: u32 = inv
@@ -1160,8 +1175,21 @@ impl Gear {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
                     Ok("heading home")
+                } else if self.route_blocked_hint && self.dig_out_to_surface(feet, now) {
+                    self.cut_tunnel_out(stream, collisions, player, feet, now, false);
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home via a surface dig-out");
+                    Ok("digging out to reach home")
                 } else {
                     Err("no_route")
+                }
+            }
+            "dig_out" => {
+                if self.dig_out_to_surface(feet, now) {
+                    self.cut_tunnel_out(stream, collisions, player, feet, now, false);
+                    self.pursue(Objective::Escape, "Brain choice: dig out to the surface");
+                    Ok("digging out to surface")
+                } else {
+                    Err("no_dig_out")
                 }
             }
             "gather_wood" => {
@@ -1334,6 +1362,7 @@ impl Gear {
                     inv_changed || (choice == "hunt_animals" && reason == "foraging started")
                 }
                 "gather_wood" => inv.keys().any(|id| id.contains("_log")),
+                "dig_out" => self.surface_reached(now),
                 "mine" => inv_changed,
                 "craft" => inv_changed,
                 "sleep_in_bed" => self.sleep.confirmed,
