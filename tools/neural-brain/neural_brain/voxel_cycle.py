@@ -36,11 +36,16 @@ def _trainer_commit() -> str:
         root = os.path.dirname(root)
     if not os.path.exists(os.path.join(root, ".git")):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    try:
-        return subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"],
-                                       stderr=subprocess.DEVNULL, text=True).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+    for candidate in (root, os.environ.get("VOXEL_TRAINER_REPO", ""),
+                      "/home/agent/orca/workspaces/Manders/cycle-voxel-0030"):
+        if not candidate or not os.path.exists(os.path.join(candidate, ".git")):
+            continue
+        try:
+            return subprocess.check_output(["git", "-C", candidate, "rev-parse", "--short", "HEAD"],
+                                           stderr=subprocess.DEVNULL, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    return ""
 
 
 def main() -> int:
