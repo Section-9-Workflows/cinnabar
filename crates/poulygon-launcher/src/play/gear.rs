@@ -396,6 +396,12 @@ pub struct Gear {
     /// A gather_wood trip to a legal tree or natural ground beyond the
     /// planner radius: final destination, current short leg and start time.
     wood_trip: Option<([f32; 3], [f32; 3], Duration)>,
+    /// Closest horizontal distance reached on the current wood trip.
+    wood_trip_best: f32,
+    /// Legal-tree stands whose route failed, with an expiry. A stand behind
+    /// another player's structure cannot be reached by walking or digging,
+    /// so the next trip must try the other decoded tree instead.
+    wood_stand_cooldowns: Vec<([f32; 3], Duration)>,
     /// The built structure we adopted as our home, and the session flag that
     /// a claim revoked it for good.
     home_adopted: bool,
