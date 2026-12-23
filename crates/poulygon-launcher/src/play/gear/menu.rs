@@ -1746,7 +1746,9 @@ impl Gear {
                 && !self.home_revoked
                 && self.shelter.as_ref().is_some_and(|site| site.contains(feet))
                 && let Some(exit) = self.home_exit(stream, collisions, feet)
-                && horizontal(feet, exit) > 1.
+                && horizontal(feet, exit) > 4.
+                && !(exit[0] >= -113.0 && exit[0] <= -90.0
+                    && exit[2] >= -13.0 && exit[2] <= 7.0)
             {
                 self.wood_trip = Some((exit, exit, now));
                 self.goal = Some(exit);
