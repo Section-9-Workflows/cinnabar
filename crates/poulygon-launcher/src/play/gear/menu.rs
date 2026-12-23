@@ -1909,16 +1909,36 @@ impl Gear {
                     ];
                     let door = self.home_entrance().unwrap_or(front);
                     let mut chain = vec![door];
-                    let dx = goal[0] - door[0];
-                    let dz = goal[2] - door[2];
+                    // Walk out through verified planner cells first: these
+                    // are the real multi-leg route out of the reachable
+                    // pocket, not interpolated points over unknown terrain.
+                    let mut anchors = reachable
+                        .iter()
+                        .map(|(pos, cost)| (*pos, *cost))
+                        .filter(|(pos, _)| horizontal(*pos, door) > 2.)
+                        .collect::<Vec<_>>();
+                    anchors.sort_by(|a, b| {
+                        horizontal(a.0, goal).total_cmp(&horizontal(b.0, goal))
+                    });
+                    for (pos, _) in anchors.into_iter().take(3) {
+                        if chain
+                            .last()
+                            .is_some_and(|last| horizontal(*last, pos) >= 2.)
+                        {
+                            chain.push(pos);
+                        }
+                    }
+                    let dx = goal[0] - chain.last().copied().unwrap_or(door)[0];
+                    let dz = goal[2] - chain.last().copied().unwrap_or(door)[2];
+                    let from = chain.last().copied().unwrap_or(door);
                     let distance = dx.hypot(dz).max(0.1);
                     let legs = (distance / WOOD_TRIP_LEG).ceil().min(4.) as i32;
                     for step in 1..=legs.max(1) {
                         let t = (step as f32 / legs.max(1) as f32).min(1.);
                         let probe = [
-                            door[0] + dx * t,
+                            from[0] + dx * t,
                             goal[1],
-                            door[2] + dz * t,
+                            from[2] + dz * t,
                         ];
                         let verified = super::super::observer::navigation::standing_with_drop(
                             &world,
@@ -1948,6 +1968,8 @@ impl Gear {
                         self.note("Gathering: taking a rim route to a legal tree");
                         tracing::info!(?goal, legs = self.wood_route.len(), "Gathering rim route chain");
                         return GatherStep::Travelling;
+                    } else {
+                        tracing::info!(?goal, ?door, "Gathering rim chain without verified legs");
                     }
                 }
             }
