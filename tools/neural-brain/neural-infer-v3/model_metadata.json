@@ -1,0 +1,38 @@
+{
+ "name": "ws3 skill-level teacher \u00b7 v3 conditioning",
+ "sha256": "b4d28736390b1da84e8478a80d8bbeee2af46064c499450635f97f6907d8c3ce",
+ "trained_at": 1798042790.900665,
+ "trainer_commit": "9fdb7ff47",
+ "schema_version": "3.0.0",
+ "voxel": {
+  "dims": [
+   17,
+   9,
+   17
+  ],
+  "channels": 36,
+  "class_count": 32,
+  "planes": "one-hot classes, guard, solid, threats, nearby_players"
+ },
+ "inputs": [
+  "numeric",
+  "objective",
+  "candidate_mask",
+  "hidden",
+  "voxel",
+  "goal",
+  "task",
+  "missing_mask",
+  "domain"
+ ],
+ "outputs": [
+  "policy_logits",
+  "value",
+  "outcomes",
+  "params",
+  "new_hidden"
+ ],
+ "data_manifest_commit": "b7f0061b9",
+ "data_manifest_sha256": "070bffeae394f107cf411849bc6e745879f751fd17f19522a61342722ca5b1ad",
+ "note": "skill-level teacher pretraining candidate; built for signature validation only, not deployed or promoted"
+}

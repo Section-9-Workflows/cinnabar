@@ -562,6 +562,26 @@ def loss_for_batch(model, batch, ce, class_weights=None, phase: str = "bc",
             + 0.25 * out_loss + 0.25 * param_loss), new_hidden.detach()
 
 
+def load_warm_start(model, path: str) -> dict:
+    """Initialize the model from a real checkpoint with matching shapes.
+
+    Used when Stage 1 teacher recordings arrive: the skill-level teacher
+    checkpoint keeps its learned encoder, GRU and heads. A shape mismatch
+    stops the run instead of loading partial weights.
+    """
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    state = ckpt.get("state_dict", ckpt)
+    own = model.state_dict()
+    mismatched = [k for k, v in state.items()
+                  if k in own and tuple(v.shape) != tuple(own[k].shape)]
+    if mismatched:
+        raise ValueError(f"warm-start shape mismatch: {mismatched}")
+    result = model.load_state_dict(state, strict=False)
+    return {"checkpoint": path, "keys_loaded": len(state),
+            "missing_keys": list(result.missing_keys),
+            "unexpected_keys": list(result.unexpected_keys)}
+
+
 def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_eps, table):
     os.makedirs(out_dir, exist_ok=True)
     model_path = os.path.join(out_dir, "neural_brain.pt")
@@ -684,6 +704,10 @@ def ray_train_loop(config):
                                             config.get("balance_cap", 8.0))
                      if config.get("balance_alpha", 0.0) > 0 else None)
     model = NeuralBrain(hidden=config["hidden"])
+    if config.get("warm_start"):
+        warm = load_warm_start(model, config["warm_start"])
+        if rank == 0:
+            print("warm_start " + json.dumps(warm), flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     model = ray_torch.prepare_model(model)
@@ -749,6 +773,8 @@ def main() -> int:
                     help="bc = behaviour cloning; awr = cautious advantage-weighted improvement")
     ap.add_argument("--awr-clip", type=float, default=5.0,
                     help="upper bound on advantage weights in the awr phase")
+    ap.add_argument("--warm-start", default=None,
+                    help="checkpoint whose state_dict initializes the model before training")
     args = ap.parse_args()
 
     if args.ray:
@@ -772,6 +798,8 @@ def main() -> int:
     constants = train_constants(train_eps)
     table = TableModel(json.load(open(args.served_model)))
     model = NeuralBrain(hidden=args.hidden)
+    if args.warm_start:
+        print("warm_start " + json.dumps(load_warm_start(model, args.warm_start)), flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
     class_weights = (balanced_class_weights(train_eps, args.balance_alpha, args.balance_cap)
@@ -816,6 +844,7 @@ def _ray_main(args: argparse.Namespace) -> int:
         "balance_alpha": args.balance_alpha, "balance_cap": args.balance_cap,
         "rare_alpha": args.rare_alpha, "success_bonus": args.success_bonus,
         "phase": args.phase, "awr_clip": args.awr_clip,
+        "warm_start": args.warm_start,
     }
     trainer = TorchTrainer(
         train_loop_per_worker=ray_train_loop,

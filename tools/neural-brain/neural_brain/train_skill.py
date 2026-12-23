@@ -46,6 +46,31 @@ def _code_commit() -> str:
         return os.environ.get("WS3_CODE_COMMIT", "")
 
 
+def load_warm_start(model, path: str, hidden: int) -> dict:
+    """Initialize a fresh model from a real checkpoint with matching shapes.
+
+    Stage 1 teacher recordings carry per-frame executed actions and params on
+    the headless world. Warm-starting from the skill-level teacher checkpoint
+    keeps the learned encoder, GRU and heads instead of discarding them. A
+    shape mismatch is reported and the run stops: silently partial loads would
+    mix incompatible weights.
+    """
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    state = ckpt.get("state_dict", ckpt)
+    if isinstance(ckpt, dict) and ckpt.get("hidden") not in (None, hidden):
+        raise ValueError(f"warm-start hidden {ckpt['hidden']} != {hidden}")
+    own = model.state_dict()
+    mismatched = [k for k, v in state.items()
+                  if k in own and tuple(v.shape) != tuple(own[k].shape)]
+    if mismatched:
+        raise ValueError(f"warm-start shape mismatch: {mismatched}")
+    result = model.load_state_dict(state, strict=False)
+    return {"checkpoint": path, "checkpoint_sha256": _sha256(path),
+            "keys_loaded": len(state), "missing_keys": list(result.missing_keys),
+            "unexpected_keys": list(result.unexpected_keys),
+            "hidden": hidden}
+
+
 def evaluate(model, episodes, device="cpu") -> dict:
     """Per-skill next-skill accuracy and craft-chain order on real held-out runs."""
     model.eval()
@@ -226,6 +251,8 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--eval-only", action="store_true",
                     help="evaluate and export an existing checkpoint without training")
+    ap.add_argument("--warm-start", default=None,
+                    help="checkpoint whose state_dict initializes the model before training")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     torch.set_num_threads(args.threads)
@@ -241,6 +268,9 @@ def main() -> int:
     weights = balanced_class_weights(train_eps, args.balance_alpha, args.balance_cap)
     ckpt = os.path.join(args.out, "neural_brain.pt")
     model = NeuralBrain(hidden=args.hidden)
+    warm = None
+    if args.warm_start:
+        warm = load_warm_start(model, args.warm_start, args.hidden)
     if args.eval_only:
         model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"])
     else:
@@ -297,6 +327,7 @@ def main() -> int:
         "seed": args.seed,
         "loader_stats": provenance["stats"],
         "observation_files_read": provenance["observation_files_read"],
+        "warm_start": warm,
     }
     with open(os.path.join(args.out, "skill_metrics.json"), "w") as fh:
         json.dump(metrics, fh, indent=1)

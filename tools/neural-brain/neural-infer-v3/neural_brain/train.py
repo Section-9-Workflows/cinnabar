@@ -1,0 +1,606 @@
+"""Train and evaluate the neural brain on real archived episodes.
+
+Split is time-separated and episode-separated: episodes are ordered by
+start time, the latest episodes form the test set, and no episode appears
+in more than one split. Baselines are the served table model r6 and a
+constant (train-majority action / train-mean value / train death rate).
+No synthetic data is used anywhere.
+
+Two entry points share the same data, split, model and hyperparameters:
+
+* ``python -m neural_brain.train`` runs the original single-process loop.
+* ``python -m neural_brain.train --ray --workers N`` runs the same loop
+  through Ray Train (TorchTrainer, CPU, Gloo). Episodes are assigned whole
+  to ranks, so no episode/sequence is split; only rank 0 evaluates and
+  writes the checkpoint and metrics, to one output directory per run.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import math
+import os
+import random
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from .features import candidate_mask, encode_step, objective_idx
+from .model import NeuralBrain
+from .schema import CANDIDATES, VOXEL_CHANNELS, VOXEL_DIMS, candidate_idx
+from .table_baseline import TableModel
+from .voxel import compact_from_row, planes_from_compact
+
+MAX_LEN = 64
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def filter_voxel_episodes(episodes: list[dict], require: bool = True) -> list[dict]:
+    """Keep only real recorded observations that carry a valid voxel field.
+
+    With ``require=False`` (too little voxel data yet) every real row is
+    kept so training can proceed; the counts still say how many carried
+    voxel. No synthetic voxel field is ever generated.
+    """
+    if not require:
+        return episodes
+    out = []
+    for ep in episodes:
+        steps = [s for s in ep["steps"] if s.get("voxel_valid")]
+        if steps:
+            out.append({"id": ep["id"], "start": ep["start"], "steps": steps})
+    return out
+
+
+def load_outcomes(data_dir: str, weight: float = 3.0,
+                  exclude_reasons: frozenset[str] = frozenset(),
+                  require_voxel: bool = True) -> list[dict]:
+    """Load real outcome-record parquet shards as encoded episode steps."""
+    import pyarrow.parquet as pq
+    manifest_path = os.path.join(data_dir, "manifest.json")
+    if not os.path.exists(manifest_path):
+        return []
+    manifest = json.load(open(manifest_path))
+    rows = []
+    for shard in manifest["shards"]:
+        if shard.get("parquet"):
+            rows.extend(pq.read_table(os.path.join(data_dir, shard["parquet"])).to_pylist())
+    if exclude_reasons:
+        before = len(rows)
+        rows = [r for r in rows if str(r.get("reason") or "") not in exclude_reasons]
+        print(f"excluded {before - len(rows)} artificial client-failure outcome rows "
+              f"({sorted(exclude_reasons)})", flush=True)
+    rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
+    episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    ep_idx = 0
+    prev_session = None
+    prev_ts = None
+    prev_seq = None
+    for r in rows:
+        session = str(r.get("session") or "unknown")
+        ts = _num(r.get("ts"))
+        seq = r.get("seq")
+        new_ep = (session != prev_session
+                  or (prev_ts is not None and ts is not None and ts - prev_ts > 10.0)
+                  or (isinstance(seq, int) and isinstance(prev_seq, int) and seq - prev_seq > 10))
+        if new_ep:
+            ep_idx += 1
+        episodes[f"{session}:o{ep_idx}"].append(r)
+        prev_session, prev_ts, prev_seq = session, ts, seq
+    out = []
+    for ep_id, ep_rows in episodes.items():
+        ep_rows.sort(key=lambda r: (r.get("ts") or 0.0, r.get("seq") or 0))
+        encoded = []
+        for r in ep_rows:
+            encoded.append(_encode_raw_row(r, None))
+            encoded[-1]["weight"] = weight
+            if encoded[-1]["reward"] is not None:
+                encoded[-1]["value"] = encoded[-1]["reward"]
+        if encoded:
+            out.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
+    out.sort(key=lambda e: e["start"])
+    return filter_voxel_episodes(out, require_voxel)
+
+
+TABLE_ROW_KEYS = (
+    "action_source", "candidates_json", "executed_action", "campaign_json",
+    "inventory_json", "players_online_json", "night", "storm", "health",
+    "armed", "dist_spawn", "hunger", "has_food", "has_tool", "shelter_closed",
+)
+
+
+PARQUET_COLUMNS = (
+    "episode_id", "step_in_episode", "ts", "health", "hunger",
+    "pos_x", "pos_y", "pos_z", "night", "storm", "shelter_closed",
+    "progress_age_seconds", "players_online_count", "other_players_count",
+    "players_online_json", "objective", "campaign_json", "inv_total",
+    "inv_types", "inv_useful_types", "has_food", "has_tool", "armed",
+    "inventory_json", "last_damage_amount", "dist_spawn", "dist_home",
+    "candidates_json", "executed_action", "action_source", "died_60s",
+    "out_health_loss", "out_food_loss", "out_campaign_steps", "out_useful_items",
+    "value", "outcome_reward",
+    "time_of_day", "dusk_near", "after_dawn", "seconds_until_dusk",
+    "threats_json", "nearby_players_count", "in_combat",
+    "nearby_resources_json", "bed_distance", "bed_occupied", "menu_version",
+    "active_choice_elapsed", "active_choice_progress",
+    "voxel_json", "nearby_players_json",
+)
+
+
+def _columns_for(pq, path: str) -> list[str]:
+    available = set(pq.read_schema(path).names)
+    return [c for c in PARQUET_COLUMNS if c in available]
+
+
+VOXEL_COUNTS: collections.Counter = collections.Counter()
+
+
+def _encode_raw_row(r: dict, prev: dict | None) -> dict:
+    compact = compact_from_row(r)
+    VOXEL_COUNTS["rows_total"] += 1
+    VOXEL_COUNTS["rows_with_voxel" if compact is not None else "rows_without_voxel"] += 1
+    return {
+        "numeric": encode_step(r, prev), "objective": objective_idx(r),
+        "mask": candidate_mask(r), "voxel": compact, "voxel_valid": compact is not None,
+        "row": {k: r.get(k) for k in TABLE_ROW_KEYS},
+        "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
+        "reward": _num(r.get("outcome_reward")),
+        "value": float(r.get("value") or 0.0),
+        "died60": float(r.get("died_60s") or 0),
+        "weight": 1.0,
+        "outcomes": [float(r.get("out_health_loss") or 0) / 20.0,
+                     float(r.get("out_food_loss") or 0) / 20.0,
+                     float(r.get("out_campaign_steps") or 0),
+                     float(r.get("out_useful_items") or 0)],
+    }
+
+
+def _encode_episode_rows(ep_id: str, ep_rows: list[dict]) -> dict:
+    ep_rows.sort(key=lambda r: (r.get("step_in_episode") or 0, r.get("ts") or 0))
+    encoded = []
+    prev = None
+    for r in ep_rows:
+        encoded.append(_encode_raw_row(r, prev))
+        prev = r
+    return {"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded}
+
+
+def load_episodes(data_dir: str, require_voxel: bool = True) -> list[dict]:
+    import pyarrow.parquet as pq
+    manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
+    episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    for shard in manifest["shards"]:
+        if not shard.get("parquet"):
+            continue
+        path = os.path.join(data_dir, shard["parquet"])
+        table = pq.read_table(path, columns=_columns_for(pq, path))
+        for r in table.to_pylist():
+            episodes[r["episode_id"]].append(r)
+        del table
+    out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
+    episodes.clear()
+    out.sort(key=lambda e: e["start"])
+    return filter_voxel_episodes(out, require_voxel)
+
+
+def load_latest_episodes(data_dir: str, n: int = 30, require_voxel: bool = True) -> list[dict]:
+    """Load only the latest `n` real episodes for export agreement checks."""
+    import pyarrow.parquet as pq
+    manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
+    episodes: dict[str, list[dict]] = collections.defaultdict(list)
+    shards = [s for s in manifest["shards"] if s.get("parquet")]
+    for shard in reversed(shards):
+        path = os.path.join(data_dir, shard["parquet"])
+        table = pq.read_table(path, columns=_columns_for(pq, path))
+        for r in table.to_pylist():
+            episodes[r["episode_id"]].append(r)
+        del table
+        if len(episodes) >= n * 4:
+            break
+    out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
+    episodes.clear()
+    out.sort(key=lambda e: e["start"])
+    return filter_voxel_episodes(out[-n:], require_voxel)
+
+
+def chunk_episode(ep: dict) -> list[list[dict]]:
+    steps = ep["steps"]
+    return [steps[i:i + MAX_LEN] for i in range(0, len(steps), MAX_LEN) if steps[i:i + MAX_LEN]]
+
+
+class ChunkDataset(Dataset):
+    def __init__(self, episodes):
+        self.chunks = [c for ep in episodes for c in chunk_episode(ep)]
+
+    def __len__(self):
+        return len(self.chunks)
+
+    def __getitem__(self, i):
+        return self.chunks[i]
+
+
+def collate(batch):
+    maxlen = max(len(c) for c in batch)
+    numeric, objective, mask, executed, value, reward, died, outcomes, weights, lengths = (
+        [], [], [], [], [], [], [], [], [], [])
+    voxel = np.zeros((len(batch), maxlen, VOXEL_CHANNELS,
+                      VOXEL_DIMS[1], VOXEL_DIMS[0], VOXEL_DIMS[2]), dtype=np.float32)
+    for b, chunk in enumerate(batch):
+        pad = maxlen - len(chunk)
+        numeric.append([s["numeric"] for s in chunk] + [[0.0] * len(chunk[0]["numeric"])] * pad)
+        objective.append([s["objective"] for s in chunk] + [0] * pad)
+        mask.append([s["mask"] for s in chunk] + [[0.0] * len(CANDIDATES)] * pad)
+        for t, step in enumerate(chunk):
+            if step["voxel"] is not None:
+                voxel[b, t] = planes_from_compact(step["voxel"])
+        executed.append([s["executed"] for s in chunk] + [-1] * pad)
+        value.append([s["value"] for s in chunk] + [0.0] * pad)
+        reward.append([s.get("reward") if s.get("reward") is not None else s["value"]
+                       for s in chunk] + [0.0] * pad)
+        died.append([s["died60"] for s in chunk] + [0.0] * pad)
+        outcomes.append([s["outcomes"] for s in chunk] + [[0.0] * 4] * pad)
+        weights.append([s.get("weight", 1.0) for s in chunk] + [0.0] * pad)
+        lengths.append(len(chunk))
+    return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
+            torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
+            torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths,
+            torch.from_numpy(voxel))
+
+
+def run_model(model, batch, device):
+    """Run a padded chunk batch through encoder+GRU in one GRU call."""
+    raw = getattr(model, "module", model)
+    numeric, objective, mask = batch[0], batch[1], batch[2]
+    voxel = batch[10]
+    numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
+    voxel = voxel.to(device)
+    bsz, steps = numeric.shape[0], numeric.shape[1]
+    x = raw.encode_step(numeric.reshape(bsz * steps, -1),
+                        objective.reshape(bsz * steps),
+                        mask.reshape(bsz * steps, -1),
+                        voxel.reshape(bsz * steps, *voxel.shape[2:]))
+    x = x.reshape(bsz, steps, -1)
+    out, _ = raw.gru(x)
+    return raw.policy_head(out), raw.value_head(out).squeeze(-1), raw.outcome_head(out)
+
+
+def evaluate(model, episodes, table: TableModel, constants, device) -> dict:
+    model.eval()
+    rows = [s for ep in episodes for s in ep["steps"] if s["executed"] >= 0]
+    n = len(rows)
+    neural_correct = table_correct = const_correct = 0
+    neural_value_se = table_value_se = const_value_se = 0.0
+    neural_brier = table_brier = const_brier = 0.0
+    per_source = collections.defaultdict(lambda: [0, 0, 0])  # total, neural correct, table correct
+    with torch.no_grad():
+        for ep in episodes:
+            for chunk in chunk_episode(ep):
+                batch = collate([chunk])
+                logits, values, outcomes = run_model(model, batch, device)
+                masked = logits.clone()
+                mask_t = batch[2]
+                masked[mask_t == 0] = -1e9
+                picks = masked.argmax(-1)[0].tolist()
+                for i, step in enumerate(chunk):
+                    if step["executed"] < 0:
+                        continue
+                    row = step["row"]
+                    src = row.get("action_source") or "unknown"
+                    per_source[src][0] += 1
+                    if picks[i] == step["executed"]:
+                        neural_correct += 1; per_source[src][1] += 1
+                    offered = json.loads(row.get("candidates_json") or "[]")
+                    table_pick = table.pick(row, offered) if offered else None
+                    if table_pick is not None and candidate_idx(table_pick) == step["executed"]:
+                        table_correct += 1; per_source[src][2] += 1
+                    if constants["action"] == step["executed"]:
+                        const_correct += 1
+                    neural_value_se += (float(values[0, i]) - step["value"]) ** 2
+                    table_value_se += (table.value(row, row.get("executed_action")) - step["value"]) ** 2
+                    const_value_se += (constants["value"] - step["value"]) ** 2
+                    p_neural = torch.sigmoid(outcomes[0, i, 0]).item()
+                    neural_brier += (p_neural - step["died60"]) ** 2
+                    table_brier += (table.death_rate(row, row.get("executed_action")) - step["died60"]) ** 2
+                    const_brier += (constants["death_rate"] - step["died60"]) ** 2
+    def mse(se): return se / n if n else float("nan")
+    return {
+        "steps_with_known_execution": n, "episodes": len(episodes),
+        "policy_accuracy": {"neural": neural_correct / n if n else 0, "table_r6": table_correct / n if n else 0,
+                            "constant": const_correct / n if n else 0},
+        "value_mse": {"neural": mse(neural_value_se), "table_r6": mse(table_value_se), "constant": mse(const_value_se)},
+        "death60_brier": {"neural": mse(neural_brier), "table_r6": mse(table_brier), "constant": mse(const_brier)},
+        "policy_accuracy_by_action_source": {
+            src: {"n": v[0], "neural": v[1] / v[0] if v[0] else 0, "table_r6": v[2] / v[0] if v[0] else 0}
+            for src, v in sorted(per_source.items())},
+    }
+
+
+def split_episodes(episodes: list[dict]):
+    """Time-separated, episode-separated split with the baseline cut points.
+
+    Cut points are chosen so the test set holds the latest ~20% of steps
+    with known execution (early legacy fragments have no executed_action
+    telemetry), matching the original single-process trainer exactly.
+    """
+    known_per_ep = [sum(1 for s in ep["steps"] if s["executed"] >= 0) for ep in episodes]
+    total_known = sum(known_per_ep)
+
+    def _cut(target_from_end):
+        acc, idx = 0, len(episodes)
+        for i in range(len(episodes) - 1, -1, -1):
+            acc += known_per_ep[i]
+            if acc >= target_from_end:
+                idx = i
+                break
+        return idx
+
+    test_start = _cut(int(total_known * 0.2))
+    val_start = _cut(int(total_known * 0.3))
+    return episodes[:val_start], episodes[val_start:test_start], episodes[test_start:]
+
+
+def train_constants(train_eps: list[dict]) -> dict:
+    train_steps = [s for ep in train_eps for s in ep["steps"] if s["executed"] >= 0]
+    return {
+        "action": collections.Counter(s["executed"] for s in train_steps).most_common(1)[0][0],
+        "value": sum(s["value"] for s in train_steps) / max(1, len(train_steps)),
+        "death_rate": sum(s["died60"] for s in train_steps) / max(1, len(train_steps)),
+    }
+
+
+def loss_for_batch(model, batch, ce):
+    logits, values, outcomes = run_model(model, batch, "cpu")
+    executed, value, reward, died, out_t, weights = (
+        batch[3], batch[4], batch[5], batch[6], batch[7], batch[8])
+    # Policy learns only where execution is proven; value/outcome heads
+    # learn on every real (non-padded) step. Padded positions are excluded
+    # so a chunk without executed actions never produces a NaN loss.
+    valid = torch.arange(logits.shape[1]).unsqueeze(0) < torch.tensor(batch[9]).unsqueeze(1)
+    policy_valid = valid & (executed >= 0)
+    if policy_valid.any():
+        per_step_ce = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, len(CANDIDATES)), executed.reshape(-1),
+            ignore_index=-1, reduction="none"
+        ).reshape(logits.shape[0], logits.shape[1])
+        w = weights[policy_valid]
+        loss_policy = (per_step_ce[policy_valid] * w).sum() / w.sum().clamp_min(1e-6)
+    else:
+        loss_policy = torch.tensor(0.0)
+    target_value = torch.where(torch.isfinite(reward), reward, value)
+    vw = weights[valid]
+    loss_value = ((((values - target_value) ** 2)[valid] * vw).sum() / vw.sum().clamp_min(1e-6)
+                  if valid.any() else torch.tensor(0.0))
+    death_loss = nn.functional.binary_cross_entropy_with_logits(
+        outcomes[..., 0][valid], died[valid]) if valid.any() else torch.tensor(0.0)
+    out_loss = ((outcomes[..., 1:][valid] - out_t[valid]) ** 2).mean() if valid.any() else torch.tensor(0.0)
+    return loss_policy + 0.5 * loss_value + 0.5 * death_loss + 0.25 * out_loss
+
+
+def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_eps, table):
+    os.makedirs(out_dir, exist_ok=True)
+    model_path = os.path.join(out_dir, "neural_brain.pt")
+    torch.save({"state_dict": model.state_dict(), "hidden": args.hidden,
+                "constants": constants, "seed": args.seed}, model_path)
+    metrics = {
+        "split": split_info,
+        "constants_train": {"action": CANDIDATES[constants["action"]], "value": constants["value"],
+                            "death_rate": constants["death_rate"]},
+        "table_model": {"version": table.version},
+        "val": evaluate(model, val_eps, table, constants, "cpu"),
+        "test": evaluate(model, test_eps, table, constants, "cpu"),
+        "model_sha256": hashlib.sha256(open(model_path, "rb").read()).hexdigest(),
+        "voxel": {
+            "require_voxel": not getattr(args, "allow_no_voxel", False),
+            "counts": dict(VOXEL_COUNTS),
+        },
+    }
+    with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+        json.dump(metrics, fh, indent=1)
+    return metrics
+
+
+def _split_info(episodes, train_eps, val_eps, test_eps):
+    return {"episodes_total": len(episodes), "train_episodes": len(train_eps),
+            "val_episodes": len(val_eps), "test_episodes": len(test_eps),
+            "train_steps": sum(len(ep["steps"]) for ep in train_eps),
+            "val_steps": sum(len(ep["steps"]) for ep in val_eps),
+            "test_steps": sum(len(ep["steps"]) for ep in test_eps),
+            "test_start_ts": test_eps[0]["start"] if test_eps else None,
+            "train_end_ts": train_eps[-1]["start"] if train_eps else None,
+            "note": "time-ordered by episode start; no episode crosses splits"}
+
+
+def ray_train_loop(config):
+    """Ray Train worker: train on whole episodes assigned to this rank.
+
+    Rank 0 unwraps the DDP model, runs the single global evaluation and is
+    the only writer of the checkpoint and metrics, at ``config['out']``.
+    """
+    import ray.train as train
+    import ray.train.torch as ray_torch
+
+    rank = train.get_context().get_world_rank()
+    threads = config["threads_per_worker"]
+    torch.set_num_threads(threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    torch.manual_seed(config["seed"] + rank)
+    random.seed(config["seed"] + rank)
+
+    import pyarrow.parquet as pq
+    manifest_path = os.path.join(config["data_dir"], "manifest.json")
+    manifest = json.load(open(manifest_path))
+    rows = []
+    for shard in manifest["shards"]:
+        if shard.get("parquet"):
+            path = os.path.join(config["data_dir"], shard["parquet"])
+            rows.extend(pq.read_table(path, columns=_columns_for(pq, path)).to_pylist())
+    by_ep = collections.defaultdict(list)
+    for r in rows:
+        by_ep[r["episode_id"]].append(r)
+    from .features import candidate_mask, encode_step, objective_idx
+    episodes = []
+    for ep_id, ep_rows in by_ep.items():
+        episodes.append(_encode_episode_rows(ep_id, ep_rows))
+    by_ep.clear()
+    episodes.sort(key=lambda e: e["start"])
+    require_voxel = not config.get("allow_no_voxel", False)
+    episodes = filter_voxel_episodes(episodes, require_voxel)
+    train_eps, val_eps, test_eps = split_episodes(episodes)
+    if config.get("outcomes"):
+        outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0),
+                                    frozenset(config.get("exclude_reasons") or []),
+                                    require_voxel)
+        cut = int(len(outcome_eps) * 0.8)
+        train_eps = train_eps + outcome_eps[:cut]
+        test_eps = test_eps + outcome_eps[cut:]
+        print(f"rank {rank}: loaded {len(outcome_eps)} outcome-record episodes "
+              f"({cut} train, {len(outcome_eps) - cut} test)", flush=True)
+    constants = train_constants(train_eps)
+    world_size = train.get_context().get_world_size()
+    # Whole episodes assigned to ranks; no episode (or its sequence) is
+    # split across workers. Round-robin balances chunk counts roughly.
+    my_eps = train_eps[rank::world_size]
+    local_batch = max(1, 8 // world_size)
+    loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
+
+    model = NeuralBrain(hidden=config["hidden"])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    ce = nn.CrossEntropyLoss(ignore_index=-1)
+    model = ray_torch.prepare_model(model)
+    for epoch in range(config["epochs"]):
+        model.train(); total = 0.0; nb = 0
+        for batch in loader:
+            loss = loss_for_batch(model, batch, ce)
+            opt.zero_grad(); loss.backward(); opt.step()
+            total += float(loss); nb += 1
+        train.report({"epoch": epoch, "loss": total / max(1, nb), "chunks": len(loader.dataset)})
+
+    unwrapped = getattr(model, "module", model)
+    if rank == 0:
+        table = TableModel(json.load(open(config["served_model"])))
+        info = _split_info(episodes, train_eps, val_eps, test_eps)
+        metrics = _write_outputs(config["out"], unwrapped, constants,
+                                 argparse.Namespace(hidden=config["hidden"], seed=config["seed"],
+                                                    allow_no_voxel=not require_voxel),
+                                 info, val_eps, test_eps, table)
+        print(json.dumps({"run": config["run_name"], "rank": 0, "workers": world_size,
+                          "threads_per_worker": threads, "out": config["out"],
+                          "test_policy_neural": metrics["test"]["policy_accuracy"]["neural"],
+                          "test_episodes": metrics["split"]["test_episodes"]}), flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "..", "data", "v1"))
+    ap.add_argument("--outcomes", default=None,
+                    help="directory of real outcome-record parquet shards with before/after/delta")
+    ap.add_argument("--outcome-weight", type=float, default=3.0,
+                    help="loss weight multiplier on real outcome-record steps")
+    ap.add_argument("--exclude-reasons", default="",
+                    help="comma-separated artificial client failure reasons to exclude")
+    ap.add_argument("--served-model", required=True, help="local copy of candidates/_served/de36a92d….json")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "artifacts"))
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--ray", action="store_true", help="use Ray Train (TorchTrainer, CPU, Gloo)")
+    ap.add_argument("--workers", type=int, default=2, help="Ray Train workers (with --ray)")
+    ap.add_argument("--cpus-per-worker", type=int, default=6, help="CPU allocation per Ray worker")
+    ap.add_argument("--threads-per-worker", type=int, default=0,
+                    help="torch threads per worker (0 = min(cpus-per-worker, 4))")
+    ap.add_argument("--run-name", default="ray-train", help="unique name for a Ray run")
+    ap.add_argument("--allow-no-voxel", action="store_true",
+                    help="train on all real rows when too little voxel data exists yet; reports counts")
+    args = ap.parse_args()
+    require_voxel = not args.allow_no_voxel
+
+    if args.ray:
+        return _ray_main(args)
+
+    torch.manual_seed(args.seed); random.seed(args.seed)
+    device = "cpu"
+    episodes = load_episodes(args.data, require_voxel)
+    if not episodes and require_voxel:
+        print("no real recorded voxel observations yet; rerun with --allow-no-voxel "
+              "to train on existing real rows and report counts", flush=True)
+        return 2
+    train_eps, val_eps, test_eps = split_episodes(episodes)
+    if args.outcomes:
+        outcome_eps = load_outcomes(args.outcomes, args.outcome_weight,
+                                    frozenset(s for s in args.exclude_reasons.split(",") if s),
+                                    require_voxel)
+        cut = int(len(outcome_eps) * 0.8)
+        train_eps = train_eps + outcome_eps[:cut]
+        test_eps = test_eps + outcome_eps[cut:]
+        print(f"loaded {len(outcome_eps)} outcome-record episodes from {args.outcomes} "
+              f"({cut} train, {len(outcome_eps) - cut} test)", flush=True)
+    constants = train_constants(train_eps)
+    table = TableModel(json.load(open(args.served_model)))
+    model = NeuralBrain(hidden=args.hidden)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    ce = nn.CrossEntropyLoss(ignore_index=-1)
+    loader = DataLoader(ChunkDataset(train_eps), batch_size=8, shuffle=True, collate_fn=collate)
+    for epoch in range(args.epochs):
+        model.train(); total = 0.0
+        for batch in loader:
+            loss = loss_for_batch(model, batch, ce)
+            opt.zero_grad(); loss.backward(); opt.step()
+            total += float(loss)
+        print(f"epoch {epoch}: loss {total / max(1, len(loader)):.4f}", flush=True)
+    metrics = _write_outputs(args.out, model, constants, args,
+                             _split_info(episodes, train_eps, val_eps, test_eps),
+                             val_eps, test_eps, table)
+    print(json.dumps({"voxel_counts": dict(VOXEL_COUNTS),
+                      "require_voxel": require_voxel}), flush=True)
+    print(json.dumps(metrics, indent=1))
+    return 0
+
+
+def _ray_main(args: argparse.Namespace) -> int:
+    import ray
+    from ray.train import RunConfig, ScalingConfig
+    from ray.train.torch import TorchConfig, TorchTrainer
+
+    if not ray.is_initialized():
+        ray.init(address="auto")
+    threads = args.threads_per_worker or max(1, min(args.cpus_per_worker, 4))
+    config = {
+        "data_dir": args.data, "outcomes": args.outcomes,
+        "outcome_weight": args.outcome_weight,
+        "exclude_reasons": [s for s in args.exclude_reasons.split(",") if s],
+        "served_model": args.served_model, "out": args.out,
+        "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
+        "threads_per_worker": threads, "run_name": args.run_name,
+        "allow_no_voxel": args.allow_no_voxel,
+    }
+    trainer = TorchTrainer(
+        train_loop_per_worker=ray_train_loop,
+        train_loop_config=config,
+        scaling_config=ScalingConfig(
+            num_workers=args.workers, use_gpu=False,
+            resources_per_worker={"CPU": args.cpus_per_worker},
+            trainer_resources={"CPU": 0},
+        ),
+        torch_config=TorchConfig(backend="gloo"),
+        run_config=RunConfig(name=args.run_name, storage_path=args.out,
+                             verbose=1),
+    )
+    result = trainer.fit()
+    print(json.dumps({"run": args.run_name,
+                      "workers": args.workers, "threads_per_worker": threads,
+                      "metrics": result.metrics}), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
