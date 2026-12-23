@@ -18,6 +18,7 @@ mod props;
 mod resources;
 mod stall;
 mod ui;
+mod voxel;
 mod waypoint;
 mod world;
 mod world_view;

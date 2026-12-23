@@ -692,6 +692,18 @@ pub fn run(
                         serde_json::json!(executed.and_then(|_| timing.applied_at));
                     observation["action_applied_monotonic_ms"] =
                         serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
+                    let voxel_started = std::time::Instant::now();
+                    let (voxel, voxel_bytes) = super::voxel::voxel(
+                        &game.stream,
+                        &resources.collisions,
+                        feet,
+                        game.rotation[1],
+                        game.rotation[0],
+                    );
+                    observation["voxel"] = voxel;
+                    observation["voxel_build_ms"] =
+                        serde_json::json!(voxel_started.elapsed().as_secs_f64() * 1000.);
+                    observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
                     game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
