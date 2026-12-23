@@ -1780,7 +1780,12 @@ impl Gear {
                             && !terrain::threatens_structure(stream, collisions, cell, &[])
                     }
             })
-            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
+            .min_by(|a, b| {
+                let effort = |stand: &[f32; 3]| {
+                    horizontal(feet, *stand) + 2. * (stand[1] - feet[1]).abs()
+                };
+                effort(a).total_cmp(&effort(b))
+            });
         let destination = committed_outward
             .or(known_target)
             .or_else(|| far.first().map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5]))
@@ -1799,6 +1804,22 @@ impl Gear {
                 self.goal = Some(exit);
                 self.note("Gathering: leaving home through the opening");
                 return GatherStep::Travelling;
+            }
+            // No walking route to a decoded rim stand: cut a natural-ground
+            // staircase up to it through guard-0 cells only. The stand sits
+            // about three blocks above the crater floor and the planner's
+            // 1-block step / jump rules cannot climb it in one route.
+            if route_blocked
+                && KNOWN_LEGAL_TREES
+                    .iter()
+                    .any(|(_, stand)| horizontal(*stand, goal) <= 0.1)
+                && horizontal(feet, goal) <= 16.
+            {
+                self.arm_stair_toward(goal, feet, now);
+                if self.cut_tunnel_out(stream, collisions, player, feet, now, false) {
+                    self.note("Gathering: cutting a natural stair to the legal tree");
+                    return GatherStep::DiggingOut;
+                }
             }
             let held = self.wood_trip.filter(|(target, leg, at)| {
                 horizontal(*target, goal) <= 2.
@@ -1873,7 +1894,12 @@ impl Gear {
             .filter(|stand| {
                 horizontal(feet, *stand) > 6. && !self.wood_stand_blocked(*stand, now)
             })
-            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
+            .min_by(|a, b| {
+                let effort = |stand: &[f32; 3]| {
+                    horizontal(feet, *stand) + 2. * (stand[1] - feet[1]).abs()
+                };
+                effort(a).total_cmp(&effort(b))
+            });
         if stream.current_dimension() != 0 {
             return false;
         }

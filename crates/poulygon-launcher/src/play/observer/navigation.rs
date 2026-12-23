@@ -1524,6 +1524,17 @@ impl Navigator {
                         ((x, z), landing, reason)
                     })
                     .collect();
+                tracing::info!(
+                    ?feet,
+                    ?exits,
+                    start = ?cell(feet),
+                    requested = ?goal,
+                    radius = RADIUS,
+                    fail_standing = self.last_fail_standing,
+                    fail_passage = self.last_fail_passage,
+                    dig_fail = ?self.last_dig_fail,
+                    "Navigation route request rejected; live exit checks"
+                );
                 tracing::debug!(
                     ?feet,
                     ?exits,

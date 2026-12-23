@@ -819,8 +819,10 @@ def home_check(record):
     return {"built":built,"home_cell":interior[1] if interior else None,"exit":exit_cell,"expanded":steps}
 
 def last8_check(record):
-    """Replay the picker's final-leg stand injection on one real capture:
-    a decoded stand within 16 blocks plus a guard-0 log with line of sight."""
+    """Replay the picker final-leg injection on one real capture: a decoded
+    stand within 16 blocks plus a guard-0 log with line of sight. Also report
+    whether the navigator's exact standing/passage rules can WALK to that
+    stand, which is the live "no walkable route found" check."""
     grid = Grid.from_capture(record["neighbourhood"])
     feet = record["feet"]
     for trunk, stand in (([-116, 66, -8], [-117.5, 66.0, -9.5]),
@@ -840,8 +842,37 @@ def last8_check(record):
                 continue
             _, reason, _ = los(grid, stand, log, 4.5)
             if reason in ("exact", "leaf"):
-                return {"stand": stand, "log": log, "reason": reason}
+                return {"stand": stand, "log": log, "reason": reason,
+                        "route_reachable": planner_route(grid, feet, stand)[0]}
     return None
+
+
+def stair_check(record, stand):
+    """Whether a guard-0 natural-ground staircase can climb toward `stand`:
+    successive one-block rising cells whose material is clearable (natural
+    solid or leaves) and whose neighbours hold no constructed blocks."""
+    grid = Grid.from_capture(record["neighbourhood"])
+    feet = record["feet"]
+    base = [math.floor(v) for v in feet]
+    dx = 1 if stand[0] > feet[0] else -1
+    dz = 1 if stand[2] > feet[2] else -1
+    steps = 0
+    x, y, z = base
+    for _ in range(12):
+        cell = [x + dx, y, z + dz]
+        ident = grid.at(cell)
+        guard0 = not any(
+            is_constructed(grid.at([cell[0] + a, cell[1] + b, cell[2] + c]))
+            for a in range(-2, 3) for c in range(-2, 3) for b in range(-2, 5)
+        )
+        if ident and natural_solid(ident) and guard0:
+            steps += 1
+        x, z = x + dx, z + dz
+        if y < stand[1]:
+            y += 1
+        if horizontal([x + 0.5, y, z + 0.5], stand) <= 2.:
+            return {"steps": steps, "reached": True}
+    return {"steps": steps, "reached": False}
 
 
 def main():
@@ -870,8 +901,15 @@ def main():
         return
     elif mode == "last8":
         results = [last8_check(c) for c in captures]
-        print(f"mode={mode} captures={len(captures)} ready_and_routable={sum(r is not None for r in results)}")
+        print(f"mode={mode} captures={len(captures)} los_ready={sum(r is not None for r in results)}")
+        print("route_reachable", sum(r is not None and r["route_reachable"] for r in results))
         print("trees", collections.Counter(tuple(r["log"][::2]) if r else None for r in results))
+        return
+    elif mode == "stair":
+        for name, stand in (("t7", [-117.5, 66.0, -9.5]), ("t9", [-100.5, 62.0, -22.5])):
+            res = [stair_check(c, stand) for c in captures]
+            print(name, "stair_steps", collections.Counter(r["steps"] for r in res),
+                  "reached", sum(r["reached"] for r in res), "/", len(res))
         return
     elif mode in ("stage-before", "stage-after"):
         fixed = mode == "stage-after"

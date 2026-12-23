@@ -248,6 +248,29 @@ impl Gear {
             .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(120))
     }
 
+    /// Arm a natural-ground staircase toward a decoded legal-tree stand when
+    /// the walking route to it fails. cut_tunnel_out then cuts only guard-0
+    /// natural cells, as the escape-dig rule requires.
+    pub(in super::super) fn arm_stair_toward(
+        &mut self,
+        stand: [f32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let dx = stand[0] - feet[0];
+        let dz = stand[2] - feet[2];
+        let heading = if dx.abs() >= dz.abs() {
+            if dx >= 0. { 0 } else { 2 }
+        } else if dz >= 0. { 1 } else { 3 };
+        self.tunnel_out = Some(TunnelOut {
+            from: feet,
+            until: now + Duration::from_secs(300),
+            heading,
+            cell: feet.map(|v| v.floor() as i32),
+            cell_at: now,
+        });
+    }
+
     /// Cut and climb a staircase until clear of the spot. Other players'
     /// structures, the refuge shell and blocks holding back fluid stay.
     pub(in super::super) fn cut_tunnel_out(
