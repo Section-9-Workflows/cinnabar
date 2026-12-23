@@ -1521,7 +1521,7 @@ impl Gear {
             stream.current_dimension(),
         );
         let costs = route_costs(stream, collisions, feet);
-        if let Some(step) = self.wood_route_step(feet, now, state) {
+        if let Some(step) = self.wood_route_step(stream, collisions, feet, now, state) {
             return step;
         }
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
@@ -1902,11 +1902,46 @@ impl Gear {
     /// natural ground only. Never breaks a placed block.
     fn wood_route_step(
         &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
         now: Duration,
         state: &MenuState,
     ) -> Option<GatherStep> {
-        let inside_house = feet[1] >= 62.
+        // A carved natural staircase can leave the player above the house
+        // platform. The south-ledge leg only makes sense down on that
+        // platform: from the rim the 6-block drop is far below and the
+        // planner cannot descend to it in one route. Walk the staircase
+        // back down in bounded 3-block steps before arming the drop.
+        if feet[1] > 66. && self.wood_trip_active() {
+            let house = [-101.5, 63.0, 4.5];
+            let dx = house[0] - feet[0];
+            let dz = house[2] - feet[2];
+            let distance = dx.hypot(dz).max(0.1);
+            let step = 3. / distance;
+            let probe = [
+                feet[0] + dx * step,
+                feet[1] - 3.,
+                feet[2] + dz * step,
+            ];
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let goal = super::super::observer::navigation::standing_with_drop(
+                &world,
+                probe[0],
+                probe[2],
+                probe[1],
+                super::super::observer::navigation::PLANNED_DROP,
+            )
+            .unwrap_or(probe);
+            self.goal = Some(goal);
+            self.note("Gathering: descending the carved stair to the house platform");
+            return Some(GatherStep::Travelling);
+        }
+        let inside_house = (62.0..=66.0).contains(&feet[1])
             && (-113.0..=-90.0).contains(&feet[0])
             && (-13.0..=7.0).contains(&feet[2]);
         let threat_close = state
