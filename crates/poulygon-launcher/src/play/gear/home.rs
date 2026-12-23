@@ -42,6 +42,7 @@ impl Gear {
     ) -> bool {
         self.home_center()
             .is_some_and(|home| feet[1] < home[1] - 4.)
+            && !self.open_sky_recently(now)
             && self
                 .still
                 .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(20))

@@ -413,6 +413,8 @@ pub struct Gear {
     home_blocks_broken: u32,
     /// When a natural staircase last reached open ground.
     surface_reached_at: Option<Duration>,
+    /// When the shaft work last found the player already under open sky.
+    open_sky_at: Option<Duration>,
     /// Observer's no-route state, mirrored for the menu offer each tick.
     pub route_blocked_hint: bool,
     /// Persisted open-ground exit from the progress sites, used for outward

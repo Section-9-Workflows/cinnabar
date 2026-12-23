@@ -223,7 +223,17 @@ impl Gear {
     /// Arms the natural-ground staircase out of a cave or pocket for a
     /// surface trip. The owner's rule always permits cutting natural ground;
     /// cut_tunnel_out still refuses placed blocks and fluid-backed cells.
+    /// Whether the shaft work just found the player under open sky, so the
+    /// chosen trip owns movement again instead of re-arming a staircase.
+    pub(in crate::play) fn open_sky_recently(&self, now: Duration) -> bool {
+        self.open_sky_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(15))
+    }
+
     pub(in crate::play) fn dig_out_to_surface(&mut self, feet: [f32; 3], now: Duration) -> bool {
+        if self.open_sky_recently(now) {
+            return false;
+        }
         if self.tunnel_out.is_some() {
             self.note("Digging a natural staircase to the surface");
             return true;
@@ -293,6 +303,7 @@ impl Gear {
             .is_some_and(|(_, sky)| sky >= 12);
         if open_sky {
             self.surface_reached_at = Some(now);
+            self.open_sky_at = Some(now);
             return false;
         }
         let clear = (feet[0] - out.from[0])
