@@ -1719,11 +1719,14 @@ impl Gear {
                     .map(|(_, p)| p)
             })
             .filter(|p| horizontal(feet, *p) > 16.);
+        // Hold a committed trip target even once the player is within 16
+        // blocks of it: re-picking a different destination each tick changes
+        // work_goal by more than a block and clears the observer's route.
         let committed_outward = self
             .wood_trip
             .as_ref()
             .map(|(target, _, _)| *target)
-            .filter(|target| horizontal(feet, *target) > 16.);
+            .filter(|target| horizontal(feet, *target) > 2.);
         let known_target = KNOWN_LEGAL_TREES
             .iter()
             .map(|(_, stand)| *stand)
