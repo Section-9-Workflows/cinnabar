@@ -3,7 +3,7 @@
 //! A finished inventory request is not necessarily a successful craft: every
 //! submitted recipe waits for server confirmation or rejection before reporting
 //! success or failure.
-mod table;
+pub(super) mod table;
 use super::menu::{ActiveDecision, MenuState};
 use super::{Gear, Objective, close, count, door, equip, items, log, planks, sword, terrain};
 use chunk_pipeline::WorldStream;
@@ -40,6 +40,10 @@ pub(super) struct Craft {
 }
 
 impl Craft {
+    pub(super) fn output(&self) -> &str {
+        &self.output
+    }
+
     pub fn new(request: i32, output: String, before: u32, submitted_at: Duration) -> Self {
         Self {
             request,
@@ -91,10 +95,8 @@ enum CraftStep<'a> {
     CraftingTable,
     PlaceCraftingTable,
     Bed,
-    WoodenPickaxe,
-    WoodenSword,
-    StonePickaxe,
-    StoneSword,
+    Door,
+    Tool(&'static str),
     Custom(&'a str),
 }
 
@@ -106,10 +108,13 @@ impl<'a> CraftStep<'a> {
             "minecraft:crafting_table" => Self::CraftingTable,
             PLACE_TABLE_ITEM => Self::PlaceCraftingTable,
             "bed" | "minecraft:bed" => Self::Bed,
-            "minecraft:wooden_pickaxe" => Self::WoodenPickaxe,
-            "minecraft:wooden_sword" => Self::WoodenSword,
-            "minecraft:stone_pickaxe" => Self::StonePickaxe,
-            "minecraft:stone_sword" => Self::StoneSword,
+            "door" | "minecraft:door" | "minecraft:wooden_door" => Self::Door,
+            "minecraft:wooden_pickaxe" => Self::Tool("minecraft:wooden_pickaxe"),
+            "minecraft:wooden_sword" => Self::Tool("minecraft:wooden_sword"),
+            "minecraft:stone_pickaxe" => Self::Tool("minecraft:stone_pickaxe"),
+            "minecraft:stone_sword" => Self::Tool("minecraft:stone_sword"),
+            "minecraft:iron_pickaxe" => Self::Tool("minecraft:iron_pickaxe"),
+            "minecraft:iron_sword" => Self::Tool("minecraft:iron_sword"),
             other => Self::Custom(other),
         }
     }
@@ -121,10 +126,8 @@ impl<'a> CraftStep<'a> {
             Self::CraftingTable => "minecraft:crafting_table",
             Self::PlaceCraftingTable => PLACE_TABLE_ITEM,
             Self::Bed => "minecraft:bed",
-            Self::WoodenPickaxe => "minecraft:wooden_pickaxe",
-            Self::WoodenSword => "minecraft:wooden_sword",
-            Self::StonePickaxe => "minecraft:stone_pickaxe",
-            Self::StoneSword => "minecraft:stone_sword",
+            Self::Door => "minecraft:door",
+            Self::Tool(id) => id,
             Self::Custom(other) => other,
         }
     }
@@ -136,23 +139,19 @@ impl<'a> CraftStep<'a> {
             Self::CraftingTable => "Craft a crafting table from carried planks",
             Self::PlaceCraftingTable => "Place crafting table on clear ground",
             Self::Bed => "Craft a bed from matching wool and planks at the crafting table",
-            Self::WoodenPickaxe => "Craft a wooden pickaxe at the crafting table",
-            Self::WoodenSword => "Craft a wooden sword at the crafting table",
-            Self::StonePickaxe => "Craft a stone pickaxe from cobblestone at the crafting table",
-            Self::StoneSword => "Craft a stone sword from cobblestone at the crafting table",
-            Self::Custom(_) => "Craft requested item from carried materials",
+            Self::Door => "Craft a wooden door at the crafting table",
+            Self::Tool("minecraft:wooden_pickaxe") => "Craft a wooden pickaxe at the crafting table",
+            Self::Tool("minecraft:wooden_sword") => "Craft a wooden sword at the crafting table",
+            Self::Tool("minecraft:stone_pickaxe") => "Craft a stone pickaxe from cobblestone at the crafting table",
+            Self::Tool("minecraft:stone_sword") => "Craft a stone sword from cobblestone at the crafting table",
+            Self::Tool("minecraft:iron_pickaxe") => "Craft an iron pickaxe at the crafting table",
+            Self::Tool("minecraft:iron_sword") => "Craft an iron sword at the crafting table",
+            Self::Tool(_) | Self::Custom(_) => "Craft requested item from carried materials",
         }
     }
 
     fn needs_workbench(self) -> bool {
-        matches!(
-            self,
-            Self::Bed
-                | Self::WoodenPickaxe
-                | Self::WoodenSword
-                | Self::StonePickaxe
-                | Self::StoneSword
-        )
+        matches!(self, Self::Bed | Self::Door | Self::Tool(_))
     }
 }
 
@@ -160,32 +159,20 @@ pub(super) fn acutely_starving(player: &PlayerState) -> bool {
     super::health::critically_hungry(player)
 }
 
-fn is_log(id: &str) -> bool {
+pub(super) fn is_log(id: &str) -> bool {
     log(id) || matches!(id, "minecraft:log" | "minecraft:log2")
 }
 
-fn is_bed(id: &str) -> bool {
+pub(super) fn is_bed(id: &str) -> bool {
     id == "minecraft:bed" || (id.starts_with("minecraft:") && id.ends_with("_bed"))
 }
 
 fn is_stone_or_better_pickaxe(id: &str) -> bool {
-    matches!(
-        id,
-        "minecraft:stone_pickaxe"
-            | "minecraft:iron_pickaxe"
-            | "minecraft:diamond_pickaxe"
-            | "minecraft:netherite_pickaxe"
-    )
+    matches!(id, "minecraft:stone_pickaxe" | "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe" | "minecraft:netherite_pickaxe")
 }
 
 fn is_stone_or_better_sword(id: &str) -> bool {
-    matches!(
-        id,
-        "minecraft:stone_sword"
-            | "minecraft:iron_sword"
-            | "minecraft:diamond_sword"
-            | "minecraft:netherite_sword"
-    )
+    matches!(id, "minecraft:stone_sword" | "minecraft:iron_sword" | "minecraft:diamond_sword" | "minecraft:netherite_sword")
 }
 
 fn should_equip_crafted(id: &str) -> bool {
@@ -194,7 +181,7 @@ fn should_equip_crafted(id: &str) -> bool {
 
 /// Largest count of one wool colour currently carried, distinguishing both
 /// flattened (`*_wool`) and metadata-keyed (`minecraft:wool`) stacks.
-fn matching_wool_count(player: &PlayerState) -> u32 {
+pub(super) fn matching_wool_count(player: &PlayerState) -> u32 {
     let ledger = player.inventory.ledger();
     let mut by_colour: BTreeMap<(&str, u32), u32> = BTreeMap::new();
     for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
@@ -245,27 +232,21 @@ fn find_craftable_recipe(player: &PlayerState, wanted: &str) -> Option<inventory
 }
 
 fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
+    let sticks = |n| count(player, |id| id == "minecraft:stick") >= n;
     match step {
         CraftStep::Planks => count(player, is_log) >= 1,
         CraftStep::Sticks => count(player, planks) >= 2,
         CraftStep::CraftingTable => count(player, planks) >= 4,
         CraftStep::PlaceCraftingTable => count(player, |id| id == "minecraft:crafting_table") >= 1,
         CraftStep::Bed => matching_wool_count(player) >= 3 && count(player, planks) >= 3,
-        CraftStep::WoodenPickaxe => {
-            count(player, planks) >= 3 && count(player, |id| id == "minecraft:stick") >= 2
-        }
-        CraftStep::WoodenSword => {
-            count(player, planks) >= 2 && count(player, |id| id == "minecraft:stick") >= 1
-        }
-        CraftStep::StonePickaxe => {
-            count(player, |id| id == "minecraft:cobblestone") >= 3
-                && count(player, |id| id == "minecraft:stick") >= 2
-        }
-        CraftStep::StoneSword => {
-            count(player, |id| id == "minecraft:cobblestone") >= 2
-                && count(player, |id| id == "minecraft:stick") >= 1
-        }
-        CraftStep::Custom(_) => true,
+        CraftStep::Door => count(player, planks) >= 6,
+        CraftStep::Tool("minecraft:wooden_pickaxe") => count(player, planks) >= 3 && sticks(2),
+        CraftStep::Tool("minecraft:wooden_sword") => count(player, planks) >= 2 && sticks(1),
+        CraftStep::Tool("minecraft:stone_pickaxe") => count(player, |id| id == "minecraft:cobblestone") >= 3 && sticks(2),
+        CraftStep::Tool("minecraft:stone_sword") => count(player, |id| id == "minecraft:cobblestone") >= 2 && sticks(1),
+        CraftStep::Tool("minecraft:iron_pickaxe") => count(player, |id| id == "minecraft:iron_ingot") >= 3 && sticks(2),
+        CraftStep::Tool("minecraft:iron_sword") => count(player, |id| id == "minecraft:iron_ingot") >= 2 && sticks(1),
+        CraftStep::Tool(_) | CraftStep::Custom(_) => true,
     }
 }
 
@@ -320,36 +301,52 @@ impl Gear {
         let boards = count(player, planks);
         let sticks = count(player, |id| id == "minecraft:stick");
         let cobble = count(player, |id| id == "minecraft:cobblestone");
+        let iron = count(player, |id| id == "minecraft:iron_ingot");
         let tables_carried = count(player, |id| id == "minecraft:crafting_table");
         let wool = matching_wool_count(player);
-        let has_bed = count(player, is_bed) > 0 || self.camp.bed_registered;
+        let has_bed =
+            count(player, is_bed) > 0 || self.camp.bed_registered || self.camp.bed_cell().is_some();
         let has_any_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
         let has_any_sword = count(player, sword) > 0;
+        let has_iron_or_better_pick = count(player, |id| {
+            matches!(id, "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe" | "minecraft:netherite_pickaxe")
+        }) > 0;
+        let has_iron_or_better_sword = count(player, |id| {
+            matches!(id, "minecraft:iron_sword" | "minecraft:diamond_sword" | "minecraft:netherite_sword")
+        }) > 0;
         let has_stone_or_better_pick = count(player, is_stone_or_better_pickaxe) > 0;
         let has_stone_or_better_sword = count(player, is_stone_or_better_sword) > 0;
+        let has_door_or_refuge = count(player, door) > 0
+            || self.refuge_ready(stream, collisions)
+            || self.adopted_home_verified(stream, collisions)
+            || self.shelter.as_ref().is_some_and(|s| s.has_door(stream, collisions));
         let placed_table = self.known_crafting_table(stream, collisions, feet, menu_home, now);
 
         let need_table = placed_table.is_none() && tables_carried == 0;
         let need_place_table = placed_table.is_none() && tables_carried > 0;
         let need_bed = !has_bed && wool >= 3;
-        let need_wooden_pick = !has_any_pick;
-        let need_wooden_sword = !has_any_sword;
-        let need_stone_pick = !has_stone_or_better_pick && cobble >= 3;
-        let need_stone_sword = !has_stone_or_better_sword && cobble >= 2;
+        let (sword_id, sword_boards) = super::starter::starter_tool(player, false);
+        let (pick_id, pick_boards) = super::starter::starter_tool(player, true);
+        let need_iron_sword = !has_iron_or_better_sword && iron >= 2;
+        let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
+        let need_wooden_sword = !has_any_sword && sword_boards > 0;
+        let need_iron_pick = !has_iron_or_better_pick && iron >= 3;
+        let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
+        let need_wooden_pick = !has_any_pick && pick_boards > 0;
+        let need_door = !has_door_or_refuge && has_any_sword && has_any_pick;
 
-        let total_sticks_needed = u32::from(need_wooden_pick) * 2
-            + u32::from(need_wooden_sword)
-            + u32::from(need_stone_pick) * 2
-            + u32::from(need_stone_sword);
+        let need_pick = need_iron_pick || need_stone_pick || need_wooden_pick;
+        let need_sword = need_iron_sword || need_stone_sword || need_wooden_sword;
+        let total_sticks_needed = u32::from(need_pick) * 2 + u32::from(need_sword);
         let stick_crafts_needed = total_sticks_needed.saturating_sub(sticks).div_ceil(4);
-        let need_sticks_now = ((need_wooden_pick || need_stone_pick) && sticks < 2)
-            || ((need_wooden_sword || need_stone_sword) && sticks < 1);
+        let need_sticks_now = (need_pick && sticks < 2) || (need_sword && sticks < 1);
 
         let planks_needed = u32::from(need_table) * 4
             + stick_crafts_needed * 2
             + u32::from(need_bed) * 3
-            + u32::from(need_wooden_pick) * 3
-            + u32::from(need_wooden_sword) * 2;
+            + if need_wooden_pick { pick_boards } else { 0 }
+            + if need_wooden_sword { sword_boards } else { 0 }
+            + u32::from(need_door) * 6;
 
         let place_goal = self.craft_home_anchor(menu_home).filter(|home| {
             horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
@@ -371,7 +368,7 @@ impl Gear {
         {
             return Some((CraftStep::CraftingTable, None));
         }
-        // 3. Planks -> sticks for wooden / stone tools once the table is covered.
+        // 3. Planks -> sticks for wooden / stone / iron tools once the table is covered.
         if need_sticks_now
             && boards >= 2
             && find_craftable_recipe(player, "minecraft:stick").is_some()
@@ -387,13 +384,12 @@ impl Gear {
             player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
                 || find_craftable_recipe(player, wanted).is_some()
         };
-        // 5-9. Workbench recipes (bed, wooden tools, stone tools).
+        // 5-10. Arm first (2 logs -> sword; stone/iron when carried), then bed, pickaxe, and door.
         for (ready, step) in [
+            (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
             (need_bed && boards >= 3, CraftStep::Bed),
-            (need_wooden_pick && boards >= 3 && sticks >= 2, CraftStep::WoodenPickaxe),
-            (need_wooden_sword && boards >= 2 && sticks >= 1, CraftStep::WoodenSword),
-            (need_stone_pick && cobble >= 3 && sticks >= 2, CraftStep::StonePickaxe),
-            (need_stone_sword && cobble >= 2 && sticks >= 1, CraftStep::StoneSword),
+            (need_pick && sticks >= 2 && (pick_boards == 0 || boards >= pick_boards), CraftStep::Tool(pick_id)),
+            (need_door && boards >= 6, CraftStep::Door),
         ] {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
                 return Some((step, table_goal));
@@ -484,7 +480,7 @@ impl Gear {
             }
         }
         if self.craft_state.resolved_item.is_none() {
-            let requested = active.params.get("item").and_then(|v| v.as_str());
+            let requested = super::contract_v3::param_recipe_or_item(&active.params);
             let requested_ready = requested.is_some_and(|item| {
                 let step = CraftStep::from_item(item);
                 has_materials(player, step)
@@ -874,12 +870,16 @@ impl Gear {
                     .iter()
                     .filter(|r| r.request_id == craft.request)
                 {
-                    craft.accepted = Some(reply.status == protocol::StackResponseStatus::Accepted);
+                    let accepted = reply.status == protocol::StackResponseStatus::Accepted;
+                    let status_text = format!("{:?}", reply.status);
+                    craft.accepted = Some(accepted);
+                    self.last_craft_ack =
+                        Some((craft.request, craft.output.clone(), status_text.clone(), accepted));
                     self.events.push(json!({
                         "kind": "craft_response",
                         "request": craft.request,
                         "output": craft.output,
-                        "status": format!("{:?}", reply.status),
+                        "status": status_text,
                     }));
                 }
             }
@@ -980,6 +980,8 @@ impl Gear {
             self.craft_state.place_attempts = self.craft_state.place_attempts.saturating_add(1);
         } else if !placement && self.table == Some(target) {
             self.table_use_attempts = self.table_use_attempts.saturating_add(1);
+        } else {
+            self.bed_used(target, placement, dimension, now);
         }
     }
 }

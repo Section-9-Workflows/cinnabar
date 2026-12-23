@@ -16,7 +16,7 @@ use std::time::Duration;
 
 /// Interactive blocks must never be right-clicked as placement support: a normal
 /// click opens a chest, barrel, furnace, or door instead of placing a block.
-fn is_interactive_ground(id: &str) -> bool {
+pub(in crate::play::gear) fn is_interactive_ground(id: &str) -> bool {
     door(id)
         || is_bed(id)
         || id.ends_with("_chest")
@@ -66,7 +66,7 @@ fn is_interactive_ground(id: &str) -> bool {
         )
 }
 
-fn replaceable_for_table(
+pub(in crate::play::gear) fn replaceable_for_table(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     world: &sim::PaletteWorld<'_>,
@@ -87,7 +87,7 @@ fn replaceable_for_table(
         })
 }
 
-fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
+pub(in crate::play::gear) fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
     (feet[0] + 0.35) > cell[0] as f32
         && (feet[0] - 0.35) < (cell[0] + 1) as f32
         && (feet[2] + 0.35) > cell[2] as f32
@@ -96,17 +96,17 @@ fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
         && feet[1] < (cell[1] + 1) as f32
 }
 
-pub(super) fn cell_center(cell: [i32; 3]) -> [f32; 3] {
+pub(in crate::play::gear) fn cell_center(cell: [i32; 3]) -> [f32; 3] {
     [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]
 }
 
-pub(super) fn horizontal_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(in crate::play::gear) fn horizontal_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 
 /// True when a player standing at `feet` can click `target` directly within
 /// interaction reach.
-pub(super) fn can_interact_block(
+pub(in crate::play::gear) fn can_interact_block(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     feet: [f32; 3],
@@ -140,7 +140,7 @@ pub(super) fn can_interact_block(
 }
 
 /// Nearest walkable standing spot beside `table` with line of sight to click it.
-pub(super) fn stand_near_table(
+pub(in crate::play::gear) fn stand_near_table(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     table: [i32; 3],
@@ -183,9 +183,79 @@ pub(super) fn stand_near_table(
 }
 
 impl Gear {
+    /// Keeps `self.table` verified against server terrain under neural choices
+    /// without discarding newly placed tables during `table_unverified_until`
+    /// and without adopting another player's table.
+    pub(in crate::play::gear) fn refresh_own_table(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let dim = stream.current_dimension();
+        if let Some(table) = self.table {
+            let nearby = horizontal_dist(feet, cell_center(table)) <= 28.
+                && (table[1] as f32 - feet[1]).abs() <= 10.;
+            if nearby && now < self.table_unverified_until {
+                return;
+            }
+            if self.table_dimension == Some(dim) && nearby {
+                match terrain::identifier(stream, collisions, table) {
+                    Some("minecraft:crafting_table") => self.table_misses = 0,
+                    Some(_) => {
+                        self.table_misses = self.table_misses.saturating_add(1);
+                        if self.table_misses >= 10 {
+                            self.camp.owned.retain(|(cell, kind)| {
+                                !(*cell == table && kind == "minecraft:crafting_table")
+                            });
+                            self.events.push(json!({
+                                "kind": "workbench_reconsidered",
+                                "position": table,
+                                "reason": "Owned workbench missing in loaded terrain",
+                                "dimension": dim,
+                            }));
+                            self.table = None;
+                            self.table_dimension = None;
+                            self.table_misses = 0;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if self.table.is_none() {
+            if let Some(owned) = self
+                .camp
+                .owned
+                .iter()
+                .filter(|(cell, kind)| {
+                    kind == "minecraft:crafting_table"
+                        && horizontal_dist(feet, cell_center(*cell)) <= 20.
+                        && (cell[1] as f32 - feet[1]).abs() <= 8.
+                        && terrain::identifier(stream, collisions, *cell)
+                            == Some("minecraft:crafting_table")
+                })
+                .map(|(cell, _)| *cell)
+                .min_by(|a, b| {
+                    horizontal_dist(feet, cell_center(*a))
+                        .total_cmp(&horizontal_dist(feet, cell_center(*b)))
+                })
+            {
+                self.table = Some(owned);
+                self.table_dimension = Some(dim);
+                self.table_misses = 0;
+                self.table_use_attempts = 0;
+            }
+        }
+    }
+
     /// Preferred home anchor for crafting-table placement, respecting home
     /// revocation claims.
-    pub(super) fn craft_home_anchor(&self, menu_home: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    pub(in crate::play::gear) fn craft_home_anchor(
+        &self,
+        menu_home: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
         if self.home_revoked {
             return None;
         }
@@ -196,7 +266,7 @@ impl Gear {
     /// in the current dimension. Never adopts another player's table, and skips
     /// tables that are rejected or far across an unwalkable crater drop so a
     /// distant home or field table cannot trap crafting in `table_unreachable`.
-    pub(super) fn known_crafting_table(
+    pub(in crate::play::gear) fn known_crafting_table(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -404,6 +474,7 @@ impl Gear {
     fn record_placed_table(&mut self, dest: [i32; 3], dimension: i32) {
         self.table = Some(dest);
         self.table_dimension = Some(dimension);
+        self.last_placed_block = Some((dest, "minecraft:crafting_table"));
         self.table_misses = 0;
         self.table_use_attempts = 0;
         if !self

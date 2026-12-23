@@ -1,0 +1,489 @@
+//! Client-side Contract v3.0-draft helpers: observation enrichment, typed action
+//! target parsing, episode boundaries, and confirmation frames.
+//!
+//! All observation fields and confirmation frames are additive so existing v2
+//! brain builds continue working without modification.
+use super::crafting::{is_log, matching_wool_count};
+use super::menu::{ActiveDecision, MenuState};
+use super::{Gear, count, planks};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+
+/// Tracks life-level episode boundaries and step indices for GRU state reset.
+#[derive(Default)]
+pub(in crate::play) struct EpisodeTracker {
+    episode_index: u64,
+    step_index: u64,
+    started: bool,
+    was_alive: bool,
+}
+
+impl EpisodeTracker {
+    /// Advances the episode tracker for one emitted observation and returns
+    /// `(episode_id, step_index, episode_boundary, gru_state_id)`.
+    pub(in crate::play) fn next(
+        &mut self,
+        session: &str,
+        alive: bool,
+    ) -> (String, u64, bool, String) {
+        let respawn_edge = !self.started || (alive && !self.was_alive);
+        if respawn_edge {
+            self.episode_index = self.episode_index.saturating_add(1);
+            self.step_index = 0;
+            self.started = true;
+        }
+        self.was_alive = alive;
+        let step = self.step_index;
+        self.step_index = self.step_index.saturating_add(1);
+        let episode_id = format!("{session}:ep-{}", self.episode_index);
+        let boundary = step == 0;
+        let gru_state_id = episode_id.clone();
+        (episode_id, step, boundary, gru_state_id)
+    }
+}
+
+/// Parses a target recipe/item identifier from v3 (`params.recipe.output` or
+/// `params.item.id`) or v2 (`params.item` string).
+pub(super) fn param_recipe_or_item(params: &BTreeMap<String, Value>) -> Option<&str> {
+    params
+        .get("recipe")
+        .and_then(|v| v.get("output"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            params
+                .get("item")
+                .and_then(|v| v.get("id").and_then(|s| s.as_str()).or_else(|| v.as_str()))
+        })
+}
+
+/// Parses a block cell from v3 (`params.block.cell`) or v2 (`params.target`).
+pub(super) fn param_block_cell(params: &BTreeMap<String, Value>) -> Option<[i32; 3]> {
+    let arr = params
+        .get("block")
+        .and_then(|v| v.get("cell"))
+        .and_then(|v| v.as_array())
+        .or_else(|| params.get("target").and_then(|v| v.as_array()))?;
+    Some([
+        arr.first()?.as_i64()? as i32,
+        arr.get(1)?.as_i64()? as i32,
+        arr.get(2)?.as_i64()? as i32,
+    ])
+}
+
+/// Parses a 3D position from v3 (`params.position`) or v2 (`params.goal`).
+pub(super) fn param_position(params: &BTreeMap<String, Value>) -> Option<[f32; 3]> {
+    let arr = params
+        .get("position")
+        .and_then(|v| v.as_array())
+        .or_else(|| params.get("goal").and_then(|v| v.as_array()))?;
+    Some([
+        arr.first()?.as_f64()? as f32,
+        arr.get(1)?.as_f64()? as f32,
+        arr.get(2)?.as_f64()? as f32,
+    ])
+}
+
+/// Resolves a v3 entity target (`params.entity.runtime_id` against live actors,
+/// falling back to `params.entity.position`).
+pub(super) fn param_entity_target(
+    params: &BTreeMap<String, Value>,
+    stream: &WorldStream,
+) -> Option<[f32; 3]> {
+    let entity = params.get("entity")?.as_object()?;
+    if let Some(id) = entity.get("runtime_id").and_then(|v| v.as_u64())
+        && let Some(actor) = stream.authority().actor(id)
+        && !actor.life().dead
+    {
+        return Some(actor.position);
+    }
+    let arr = entity.get("position")?.as_array()?;
+    Some([
+        arr.first()?.as_f64()? as f32,
+        arr.get(1)?.as_f64()? as f32,
+        arr.get(2)?.as_f64()? as f32,
+    ])
+}
+
+/// Converts a v3 compass `params.direction` into a target point `distance` blocks away.
+pub(super) fn param_direction_goal(
+    params: &BTreeMap<String, Value>,
+    feet: [f32; 3],
+    distance: f32,
+) -> Option<[f32; 3]> {
+    let dir = params.get("direction")?.as_str()?.to_ascii_lowercase();
+    let (dx, dz): (f32, f32) = match dir.as_str() {
+        "north" | "n" => (0., -1.),
+        "south" | "s" => (0., 1.),
+        "east" | "e" => (1., 0.),
+        "west" | "w" => (-1., 0.),
+        "ne" | "northeast" => (0.707, -0.707),
+        "nw" | "northwest" => (-0.707, -0.707),
+        "se" | "southeast" => (0.707, 0.707),
+        "sw" | "southwest" => (-0.707, 0.707),
+        _ => return None,
+    };
+    Some([feet[0] + dx * distance, feet[1], feet[2] + dz * distance])
+}
+
+/// Builds the explicit Contract v3 missing-data mask (0 = present, 1 = missing).
+pub(in crate::play) fn missing_mask(observation: &Value) -> Value {
+    let voxel_missing = observation
+        .get("voxel")
+        .is_none_or(|v| v.is_null() || !v.is_object());
+    let item_counts_missing = observation.get("item_counts").is_none_or(Value::is_null)
+        && observation.get("inventory").is_none_or(Value::is_null);
+    let recipe_prereqs_missing = observation
+        .get("recipe_prerequisites")
+        .is_none_or(|v| !v.is_array());
+    let goal_missing = observation.get("goal").is_none_or(Value::is_null);
+    let task_missing = observation.get("task").is_none_or(Value::is_null);
+    let episode_missing = observation
+        .get("episode_id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    let last_damage_missing = observation.get("last_damage").is_none_or(Value::is_null);
+    let threats_missing = observation.get("threats").is_none_or(|v| !v.is_array());
+    let hunger_missing = observation.get("hunger").is_none_or(Value::is_null);
+    let health_missing = observation.get("health").is_none_or(Value::is_null);
+    let executed_action_missing = observation
+        .get("executed_action")
+        .is_none_or(Value::is_null)
+        && observation.get("active_choice").is_none_or(Value::is_null);
+    let confirmed_outcome_missing = true;
+    let demo_fields_missing = observation.get("action_source").is_none_or(Value::is_null)
+        || observation.get("demo_session_id").is_none_or(Value::is_null)
+        || observation.get("controller_mode").is_none_or(Value::is_null)
+        || observation.get("interruptions").is_none_or(|v| !v.is_array())
+        || observation.get("stage").is_none_or(Value::is_null);
+    json!({
+        "voxel": u8::from(voxel_missing),
+        "item_counts": u8::from(item_counts_missing),
+        "recipe_prerequisites": u8::from(recipe_prereqs_missing),
+        "goal": u8::from(goal_missing),
+        "task": u8::from(task_missing),
+        "episode_id": u8::from(episode_missing),
+        "last_damage": u8::from(last_damage_missing),
+        "threats": u8::from(threats_missing),
+        "hunger": u8::from(hunger_missing),
+        "health": u8::from(health_missing),
+        "executed_action": u8::from(executed_action_missing),
+        "confirmed_outcome": u8::from(confirmed_outcome_missing),
+        "demo_fields": u8::from(demo_fields_missing),
+    })
+}
+
+/// Reads server-confirmed held item identifier, selected hotbar slot (`0..9`),
+/// and open inventory/container window kind.
+pub(in crate::play) fn hand_and_window(
+    player: &PlayerState,
+) -> (Option<String>, Option<u8>, Option<String>) {
+    let mode = player.facts.player_game_mode();
+    let slot = player.inventory.selected_hotbar_slot(mode);
+    let ledger = player.inventory.ledger();
+    let held_item = slot
+        .and_then(|s| ledger.backing_stack(s))
+        .and_then(|stack| ledger.negotiated_item_entry(stack.network_id))
+        .map(|entry| entry.identifier.to_string());
+    let window_kind = ledger
+        .window_kind()
+        .map(|k| format!("{k:?}"))
+        .or_else(|| ledger.screen_accepts_gestures().then(|| "Personal".to_owned()));
+    (held_item, slot, window_kind)
+}
+
+/// Formats the latest server `ItemStackResponse` acknowledgement for crafting.
+pub(in crate::play) fn craft_ack_json(
+    ack: Option<&(i32, String, String, bool)>,
+) -> Value {
+    match ack {
+        Some((request_id, output, status, accepted)) => json!({
+            "request_id": request_id,
+            "output": output,
+            "status": status,
+            "accepted": accepted,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Builds a Contract v3 `skill_started` confirmation frame.
+pub(in crate::play) fn skill_started_frame(
+    active: &ActiveDecision,
+    player: &PlayerState,
+) -> Value {
+    let (held_item, selected_hotbar_slot, window_kind) = hand_and_window(player);
+    json!({
+        "kind": "skill_started",
+        "decision_id": active.decision_id,
+        "skill": active.choice,
+        "params": active.params,
+        "held_item": held_item,
+        "selected_hotbar_slot": selected_hotbar_slot,
+        "window_kind": window_kind,
+        "craft_ack": Value::Null,
+        "at": active.started_epoch,
+    })
+}
+
+/// Builds a Contract v3 `skill_completed` or `skill_blocked` frame from a
+/// terminal decision `outcome` record.
+pub(in crate::play) fn skill_terminal_frame(
+    record: &Value,
+    player: &PlayerState,
+    placed_block: Option<([i32; 3], &'static str)>,
+    craft_ack: Option<&(i32, String, String, bool)>,
+    inventory_before_death: Option<&BTreeMap<String, u32>>,
+) -> Value {
+    let status = record["status"].as_str().unwrap_or("failed");
+    let skill = record["choice"].as_str().unwrap_or("");
+    let decision_id = &record["decision_id"];
+    let at = record["ended_at"].as_f64().unwrap_or(0.);
+    let (held_item, selected_hotbar_slot, window_kind) = hand_and_window(player);
+    let ack = craft_ack_json(craft_ack);
+    if status == "succeeded" {
+        let best_gain = record["delta"]["inventory"]
+            .as_object()
+            .and_then(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let d = v.as_i64()?;
+                        (d > 0).then_some((k.clone(), d))
+                    })
+                    .max_by_key(|(_, d)| *d)
+            });
+        let (item, count) = match best_gain {
+            Some((id, n)) => (json!(id), json!(n)),
+            None => (Value::Null, Value::Null),
+        };
+        let placed = placed_block
+            .filter(|_| matches!(skill, "craft" | "place_bed" | "build_shelter"))
+            .map(|(cell, id)| json!({ "cell": cell, "item": id }));
+        json!({
+            "kind": "skill_completed",
+            "decision_id": decision_id,
+            "skill": skill,
+            "params": record["params"],
+            "item": item,
+            "count": count,
+            "placed_block": placed,
+            "hunger": record["after"]["hunger"],
+            "health": record["after"]["health"],
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": ack,
+            "at": at,
+        })
+    } else {
+        let reason = record["reason"].as_str().unwrap_or("failed");
+        let mut frame = json!({
+            "kind": "skill_blocked",
+            "decision_id": decision_id,
+            "skill": skill,
+            "reason": reason,
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": ack,
+            "at": at,
+        });
+        if reason == "died"
+            && let Some(pre_death) = inventory_before_death
+        {
+            frame["inventory_before_death"] = json!(pre_death);
+            frame["after_inventory"] = record["after"]["inventory"].clone();
+        }
+        frame
+    }
+}
+
+/// Builds a Contract v3 `intervention` frame following Section 4.3/4.4 without
+/// colliding with the top-level `"kind": "intervention"` envelope.
+pub(in crate::play) fn intervention_frame(
+    active: Option<&ActiveDecision>,
+    intervention_kind: &str,
+    reason: &str,
+    mut detail: Value,
+) -> Value {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.);
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("kind".to_owned(), json!(intervention_kind));
+    }
+    json!({
+        "kind": "intervention",
+        "action_source": "rule_intervention",
+        "intervention_kind": intervention_kind,
+        "decision_id": active.and_then(|a| a.decision_id.as_deref()),
+        "skill": active.map(|a| a.choice.as_str()),
+        "reason": reason,
+        "detail": detail,
+        "at": at,
+    })
+}
+
+impl Gear {
+    /// Evaluates core survival recipe prerequisites strictly from server-confirmed
+    /// inventory counts and verified local crafting-table reachability.
+    pub(in crate::play) fn recipe_prerequisites(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        state: &MenuState,
+        now: Duration,
+    ) -> Vec<Value> {
+        let logs = count(player, is_log);
+        let boards = count(player, planks);
+        let sticks = count(player, |id| id == "minecraft:stick");
+        let cobble = count(player, |id| id == "minecraft:cobblestone");
+        let iron = count(player, |id| id == "minecraft:iron_ingot");
+        let wool = matching_wool_count(player);
+        let table_in_reach = self
+            .known_crafting_table(stream, collisions, feet, state.home, now)
+            .is_some();
+
+        let entry = |output: &str, ingredients: &[(&str, u32, u32)], needs_table: bool| {
+            let have_all = ingredients.iter().all(|(_, req, avail)| avail >= req);
+            let station = if needs_table {
+                json!({ "item": "minecraft:crafting_table", "in_reach": table_in_reach })
+            } else {
+                Value::Null
+            };
+            let ing: Vec<Value> = ingredients
+                .iter()
+                .map(|(item, req, avail)| {
+                    json!({ "item": item, "required": req, "available": avail })
+                })
+                .collect();
+            json!({
+                "item": output,
+                "ingredients": ing,
+                "station": station,
+                "ready": have_all && (!needs_table || table_in_reach),
+            })
+        };
+
+        vec![
+            entry("minecraft:planks", &[("minecraft:log", 1, logs)], false),
+            entry("minecraft:crafting_table", &[("minecraft:planks", 4, boards)], false),
+            entry("minecraft:stick", &[("minecraft:planks", 2, boards)], false),
+            entry(
+                "minecraft:wooden_sword",
+                &[("minecraft:planks", 2, boards), ("minecraft:stick", 1, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:wooden_pickaxe",
+                &[("minecraft:planks", 3, boards), ("minecraft:stick", 2, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:stone_sword",
+                &[("minecraft:cobblestone", 2, cobble), ("minecraft:stick", 1, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:stone_pickaxe",
+                &[("minecraft:cobblestone", 3, cobble), ("minecraft:stick", 2, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:iron_sword",
+                &[("minecraft:iron_ingot", 2, iron), ("minecraft:stick", 1, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:iron_pickaxe",
+                &[("minecraft:iron_ingot", 3, iron), ("minecraft:stick", 2, sticks)],
+                true,
+            ),
+            entry(
+                "minecraft:bed",
+                &[("minecraft:wool", 3, wool), ("minecraft:planks", 3, boards)],
+                true,
+            ),
+            entry("minecraft:door", &[("minecraft:planks", 6, boards)], true),
+        ]
+    }
+
+    /// Builds Contract v3 `goal`, `task`, and `continue_semantics` observation fields.
+    pub(in crate::play) fn v3_goal_and_task(
+        &self,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> (Value, Value, &'static str) {
+        let Some(active) = self.active_decision.as_ref() else {
+            if self.teacher.active
+                && let Some(action) = self.teacher.last_action.as_deref()
+            {
+                let elapsed = self
+                    .teacher
+                    .started_at
+                    .map_or(0., |s| now.saturating_sub(s).as_secs_f64());
+                let target = if !self.teacher.last_params.is_null() {
+                    self.teacher.last_params.clone()
+                } else if let Some(goal) = self.goal {
+                    json!({ "position": goal })
+                } else {
+                    Value::Null
+                };
+                let goal = json!({
+                    "behaviour": action,
+                    "target": target,
+                    "reason": self.objective_reason,
+                });
+                let task = json!({
+                    "id": self.teacher.demo_session_id.as_deref().unwrap_or(action),
+                    "state": "running",
+                    "step": self.status,
+                    "elapsed_seconds": elapsed,
+                    "progress": {
+                        "server_acknowledged": player.inventory.ledger().pending_request_count() == 0
+                            && self.waiting_craft.is_none(),
+                    },
+                });
+                return (goal, task, "none");
+            }
+            return (Value::Null, Value::Null, "none");
+        };
+        let elapsed = now.saturating_sub(active.started_at).as_secs_f64();
+        let mut progress = active.progress(feet, player);
+        let placed_blocks = self
+            .last_placed_block
+            .map(|(cell, item)| vec![json!({ "cell": cell, "item": item })])
+            .unwrap_or_default();
+        progress["placed_blocks"] = json!(placed_blocks);
+        progress["server_acknowledged"] = json!(
+            player.inventory.ledger().pending_request_count() == 0 && self.waiting_craft.is_none()
+        );
+        progress["blocked_reason"] = json!(active.failure_reason);
+        let target = if !active.params.is_empty() {
+            json!(active.params)
+        } else if let Some(goal) = self.goal {
+            json!({ "position": goal })
+        } else {
+            Value::Null
+        };
+        let goal = json!({
+            "behaviour": active.choice,
+            "target": target,
+            "reason": self.objective_reason,
+        });
+        let task = json!({
+            "id": active.decision_id.as_deref().unwrap_or(active.choice.as_str()),
+            "state": "running",
+            "step": self.status,
+            "elapsed_seconds": elapsed,
+            "progress": progress,
+        });
+        (goal, task, "hold_running_skill")
+    }
+}

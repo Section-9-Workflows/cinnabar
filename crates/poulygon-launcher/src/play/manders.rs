@@ -7,6 +7,7 @@
 //! segments are uploaded separately via `spool-v1` and deleted locally ONLY after
 //! the brain confirms durable cloud archive acknowledgement with matching SHA-256.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -86,6 +87,30 @@ struct PrevObs {
     shelter_closed: bool,
 }
 
+/// Runtime teacher-capture directive parsed from the brain's latest decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainTeacherDirective {
+    /// No decision frame currently held (startup or cleared while dead).
+    None,
+    /// Brain sent a decision without teacher capture (normal `drive` or plain `shadow`).
+    Off,
+    /// Brain sent `mode == "shadow"` with a non-empty `teacher_stage`.
+    Active {
+        stage: String,
+        demo_session_id: Option<String>,
+    },
+}
+
+/// Active demonstration provenance stamped on observations and frames while
+/// runtime teacher capture is active (default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeacherProvenance {
+    pub action_source: String,
+    pub demo_session_id: String,
+    pub controller_mode: String,
+    pub stage: String,
+}
+
 pub struct MandersLink {
     out: Option<SyncSender<String>>,
     storage: Arc<StorageManager>,
@@ -107,6 +132,12 @@ pub struct MandersLink {
     obs_since_sites_snap: u32,
     /// Last observation signature for flag-gated state-change sends.
     last_state_sig: Option<u64>,
+    /// Contract v3 life-episode boundary tracker (steps advance 1 per emitted observation).
+    episode: super::gear::contract_v3::EpisodeTracker,
+    /// Last server-confirmed inventory observed while alive, attached to death outcomes.
+    last_alive_inventory: BTreeMap<String, u64>,
+    /// Active runtime teacher-capture provenance override (default `None`).
+    teacher_provenance: Option<TeacherProvenance>,
 }
 
 fn load_config() -> Option<(String, String)> {
@@ -131,6 +162,9 @@ fn load_config() -> Option<(String, String)> {
 fn client_build_id() -> &'static str {
     option_env!("POULYGON_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
+
+const CONTRACT_VERSION: &str = "3.0-draft";
+const ACTION_SOURCE_NEURAL: &str = "neural";
 
 impl MandersLink {
     pub fn from_env(storage: Arc<StorageManager>) -> Self {
@@ -159,6 +193,9 @@ impl MandersLink {
                 sites_seq: 0,
                 obs_since_sites_snap: 0,
                 last_state_sig: None,
+                episode: Default::default(),
+                last_alive_inventory: BTreeMap::new(),
+                teacher_provenance: None,
             };
         };
         let (sender, receiver) = sync_channel::<String>(64);
@@ -208,11 +245,94 @@ impl MandersLink {
             sites_seq: 0,
             obs_since_sites_snap: 0,
             last_state_sig: None,
+            episode: Default::default(),
+            last_alive_inventory: BTreeMap::new(),
+            teacher_provenance: None,
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.out.is_some()
+    }
+
+    /// Updates runtime teacher-capture provenance stamped on outgoing frames.
+    pub fn set_teacher_provenance(&mut self, provenance: Option<TeacherProvenance>) {
+        self.teacher_provenance = provenance;
+    }
+
+    /// Inspects the latest brain decision for a runtime teacher-capture window
+    /// (`mode == "shadow"` plus a non-empty `teacher_stage`).
+    pub fn teacher_directive(&self) -> BrainTeacherDirective {
+        let Ok(guard) = self.last_decision.lock() else {
+            return BrainTeacherDirective::None;
+        };
+        let Some(text) = guard.as_deref() else {
+            return BrainTeacherDirective::None;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return BrainTeacherDirective::None;
+        };
+        let mode = value.get("mode").and_then(|m| m.as_str()).unwrap_or("shadow");
+        let stage = value
+            .get("teacher_stage")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                value
+                    .get("params")
+                    .and_then(|p| p.get("teacher_stage"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if mode == "shadow"
+            && let Some(stage) = stage
+        {
+            let demo_session_id = value
+                .get("demo_session_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    value
+                        .get("params")
+                        .and_then(|p| p.get("demo_session_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            BrainTeacherDirective::Active {
+                stage: stage.to_owned(),
+                demo_session_id,
+            }
+        } else {
+            BrainTeacherDirective::Off
+        }
+    }
+
+    fn stamp(&self, message: &mut serde_json::Value) {
+        if let Some(prov) = self.teacher_provenance.as_ref() {
+            if message.get("action_source").is_none_or(serde_json::Value::is_null) {
+                message["action_source"] = serde_json::json!(prov.action_source);
+            }
+            if message
+                .get("demo_session_id")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                message["demo_session_id"] = serde_json::json!(prov.demo_session_id);
+            }
+            if message
+                .get("controller_mode")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                message["controller_mode"] = serde_json::json!(prov.controller_mode);
+            }
+            if message.get("stage").is_none_or(serde_json::Value::is_null) {
+                message["stage"] = serde_json::json!(prov.stage);
+            }
+        } else if message.get("action_source").is_none_or(serde_json::Value::is_null) {
+            message["action_source"] = serde_json::json!(ACTION_SOURCE_NEURAL);
+        }
+        message["client_build"] = serde_json::json!(client_build_id());
+        message["contract_version"] = serde_json::json!(CONTRACT_VERSION);
     }
 
     /// Session label and latest observation sequence for keyframe attribution.
@@ -263,13 +383,15 @@ impl MandersLink {
     }
 
     fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
-        self.record_and_send(serde_json::json!({
+        let mut msg = serde_json::json!({
             "v": PROTOCOL_VERSION,
             "kind": "outcome",
             "session": self.session,
             "t": t,
             "detail": {"label": label, "data": detail},
-        }))
+        });
+        self.stamp(&mut msg);
+        self.record_and_send(msg)
     }
 
     /// Spool and best-effort live-send a behavior-menu outcome record.
@@ -277,10 +399,25 @@ impl MandersLink {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("outcome");
         message["session"] = serde_json::json!(self.session);
+        self.stamp(&mut message);
         self.send_live_best_effort(&message);
         if let Err(err) = self.storage.append_json("observations", message) {
             self.storage
                 .trigger_stop(&format!("outcome spool failed: {err}"));
+        }
+    }
+
+    /// Spool and best-effort live-send a Contract v3 telemetry frame
+    /// (`skill_started`, `skill_completed`, `skill_blocked`, `intervention`),
+    /// preserving its `kind`.
+    pub fn telemetry_frame(&self, mut message: serde_json::Value) {
+        message["v"] = serde_json::json!(PROTOCOL_VERSION);
+        message["session"] = serde_json::json!(self.session);
+        self.stamp(&mut message);
+        self.send_live_best_effort(&message);
+        if let Err(err) = self.storage.append_json("observations", message) {
+            self.storage
+                .trigger_stop(&format!("telemetry frame spool failed: {err}"));
         }
     }
 
@@ -327,6 +464,19 @@ impl MandersLink {
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
         observation["state_change_triggered"] =
             serde_json::json!(state_changed);
+        let obs_alive = observation
+            .get("alive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (episode_id, step_index, episode_boundary, gru_state_id) =
+            self.episode.next(&self.session, obs_alive);
+        observation["episode_id"] = serde_json::json!(episode_id);
+        observation["step_index"] = serde_json::json!(step_index);
+        observation["episode_boundary"] = serde_json::json!(episode_boundary);
+        observation["gru_state_id"] = serde_json::json!(gru_state_id);
+        self.stamp(&mut observation);
+        observation["missing_mask"] =
+            super::gear::contract_v3::missing_mask(&observation);
 
         // Lossless sites change-event + periodic checkpoint compaction.
         // Brain recomputes authoritative sites_sha256; client links via monotonic sites_id.
@@ -418,9 +568,33 @@ impl MandersLink {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         };
+        if raw_alive == Some(true) && raw_server_alive == Some(true) {
+            self.last_alive_inventory = current.inventory.clone();
+        }
         if let Some(prev) = &self.prev {
-            if died_now && !self.outcome(t, "death", serde_json::json!({})) {
-                return;
+            if died_now {
+                let pre_death = if !self.last_alive_inventory.is_empty() {
+                    &self.last_alive_inventory
+                } else {
+                    &prev.inventory
+                };
+                let mut death_msg = serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "kind": "outcome",
+                    "session": self.session,
+                    "t": t,
+                    "detail": {
+                        "label": "death",
+                        "data": { "inventory_before_death": pre_death },
+                    },
+                    "before": { "inventory": pre_death },
+                    "after": { "inventory": current.inventory },
+                    "inventory_before_death": pre_death,
+                });
+                self.stamp(&mut death_msg);
+                if !self.record_and_send(death_msg) {
+                    return;
+                }
             }
             if respawned_now && !self.outcome(t, "respawned", serde_json::json!({})) {
                 return;

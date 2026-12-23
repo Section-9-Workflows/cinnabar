@@ -1,6 +1,8 @@
 //! Optional starter equipment through normal gathering, recipe and inventory actions.
+mod bed;
 mod camp;
 pub(super) mod campaign;
+pub(in crate::play) mod contract_v3;
 mod crafting;
 mod drive;
 mod escape;
@@ -21,6 +23,7 @@ mod starter;
 pub(super) mod strategy;
 use strategy::Objective;
 mod shelter;
+mod teacher;
 pub(super) mod terrain;
 use chunk_pipeline::WorldStream;
 use player_state::PlayerState;
@@ -60,6 +63,9 @@ struct SleepState {
     fallback: bool,
     /// When entry was confirmed, so damage during sleep can be told from dawn.
     started_at: Option<Duration>,
+    /// Latest wake transition `(at, reason)` so an active `sleep_in_bed` choice
+    /// finishes cleanly after waking instead of clicking the bed again at dawn.
+    last_woke: Option<(Duration, &'static str)>,
 }
 
 /// The action the client actually carried out for a brain decision, recorded
@@ -68,6 +74,7 @@ struct SleepState {
 #[derive(Clone, Debug)]
 pub struct BrainExecution {
     pub action: String,
+    pub params: serde_json::Value,
     pub at: Duration,
     pub answered_observation_seq: Option<u64>,
     pub decision_id: Option<String>,
@@ -165,6 +172,14 @@ pub struct Gear {
     pub after_dawn: bool,
     /// Bed-sleep lifecycle, confirmed only from the local actor's flag.
     sleep: SleepState,
+    /// Transient bed placement, spawn registration, and sleep-click state.
+    bed_state: bed::BedState,
+    /// Latest server-confirmed block placement `(cell, item_id)` for Contract v3 confirmation frames.
+    pub(in crate::play) last_placed_block: Option<([i32; 3], &'static str)>,
+    /// Latest craft `ItemStackResponse` acknowledgement `(request_id, output, status, accepted)`.
+    pub(in crate::play) last_craft_ack: Option<(i32, String, String, bool)>,
+    /// Latest server bed HUD/chat notice `(fifo_sequence, text)`.
+    last_bed_notice: Option<(u64, String)>,
     /// Wake request consumed by the movement layer's network path.
     pub(in crate::play) wake_intent: bool,
     /// Undead burn in the open (daylight, no rain); set like `dusk_near`.
@@ -364,6 +379,8 @@ pub struct Gear {
     digging: bool,
     excavation_safe: bool,
     placing_table: bool,
+    placing_bed: bool,
+    using_bed: bool,
     pub mine: Option<[i32; 3]>,
     pub mine_exact: bool,
     pub use_block: Option<([i32; 3], bool)>,
@@ -546,6 +563,10 @@ pub struct Gear {
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,
+    /// Contract v3 safety-rule intervention frames emitted by structure/home guards.
+    pub(super) menu_interventions: Vec<serde_json::Value>,
+    /// Runtime-controlled teacher demonstration capture (default OFF).
+    pub(super) teacher: teacher::TeacherCapture,
     /// Ownership claims handed off to the home logic, with their trigger source.
     pub pending_home_claims: Vec<super::home_claim::HomeClaim>,
     stock: [u32; 9],
@@ -625,6 +646,13 @@ impl Gear {
     /// Returns whether the player is asleep (or the local actor is missing
     /// mid-sleep), so no cover, recovery, defence or work can act.
     fn update_sleep(&mut self, stream: &WorldStream, feet: [f32; 3], now: Duration) -> bool {
+        if !self.dark && !self.after_dawn && !self.sleep.confirmed {
+            self.sleep.fallback = false;
+            self.sleep.attempts = 0;
+            self.sleep.pending_bed = None;
+            self.sleep.requested_at = None;
+            self.sleep.retry_at = None;
+        }
         let authority = stream.authority();
         let Some(actor) = authority.local_actor() else {
             return self.sleep.confirmed;
@@ -646,6 +674,18 @@ impl Gear {
                 }));
                 self.note("Sleeping in the registered home bed");
             }
+            let hurt_in_bed = self
+                .sleep
+                .started_at
+                .is_some_and(|start| self.hurt_at.is_some_and(|hurt| hurt > start));
+            let daylight_stayed = !self.dark
+                && self
+                    .sleep
+                    .started_at
+                    .is_some_and(|start| now.saturating_sub(start) >= Duration::from_secs(3));
+            if hurt_in_bed || daylight_stayed {
+                self.wake_intent = true;
+            }
             self.mine = None;
             self.mine_exact = false;
             self.use_block = None;
@@ -659,8 +699,8 @@ impl Gear {
         if !self.sleep.confirmed {
             return false;
         }
-        // A hit after entry is damage waking us; otherwise dawn ends the
-        // night. Anything else is a server-side interruption we acknowledge
+        // A hit after entry is damage waking us; otherwise dawn or skipped night
+        // ends sleep. Anything else is a server-side interruption we acknowledge
         // with our own stop-sleeping request for a clean exit.
         let reason = if self
             .sleep
@@ -668,7 +708,7 @@ impl Gear {
             .is_some_and(|start| self.hurt_at.is_some_and(|hurt| hurt > start))
         {
             "damage"
-        } else if self.after_dawn {
+        } else if self.after_dawn || !self.dark {
             "dawn"
         } else {
             "interrupted"
@@ -684,6 +724,7 @@ impl Gear {
         self.sleep.attempts = 0;
         self.sleep.fallback = false;
         self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+        self.sleep.last_woke = Some((now, reason));
         self.wake_intent = true;
         tracing::info!(reason, "Local player woke from the home bed");
         false
@@ -1146,6 +1187,9 @@ impl Gear {
             camp,
             enabled: self.enabled,
             shelter,
+            home_adopted: self.home_adopted,
+            home_revoked: self.home_revoked,
+            home_entrance: self.home_entrance,
             table,
             table_dimension,
             wood_site: self.wood_site,
@@ -1180,6 +1224,9 @@ impl Gear {
             camp,
             enabled,
             shelter,
+            home_adopted: self.home_adopted,
+            home_revoked: self.home_revoked,
+            home_entrance: self.home_entrance,
             table,
             table_dimension,
             wood_site: self.wood_site,
@@ -1227,8 +1274,14 @@ impl Gear {
         {
             return;
         }
+        let params = self
+            .active_decision
+            .as_ref()
+            .map(|active| serde_json::json!(active.params))
+            .unwrap_or_else(|| serde_json::json!({}));
         self.executed_brain = Some(BrainExecution {
             action: action.to_string(),
+            params,
             at: now,
             answered_observation_seq: seq,
             decision_id: id,
@@ -1746,9 +1799,65 @@ impl Gear {
         self.use_block = None;
         self.use_face = None;
         self.placing_table = false;
+        self.placing_bed = false;
+        self.using_bed = false;
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        self.dark = prefer_refuge;
+        self.in_closed_refuge = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        self.refresh_own_table(stream, collisions, feet, now);
+        // Passive execution state upkeep (no choice override): keep stillness,
+        // escape patience timestamps, flooded-shaft cleanup, and stock logs
+        // accurate while neural choices execute.
+        match self.still {
+            Some((at, _))
+                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
+                    || (feet[1] - at[1]).abs() > 0.4 =>
+            {
+                self.still = Some((feet, now));
+            }
+            None => self.still = Some((feet, now)),
+            _ => {}
+        }
+        let escaping_edge = escaping && !self.was_escaping;
+        self.was_escaping = escaping;
+        if escaping_edge {
+            self.escape_since = Some(now);
+        } else if !escaping {
+            self.escape_since = None;
+        }
+        self.recovery.check_swim_escape(feet, now);
+        self.leave_flooded_shaft(in_water, feet, now);
+        let stock = [
+            count(player, log),
+            count(player, planks),
+            count(player, |id| id == "minecraft:stick"),
+            count(player, sword),
+            count(player, |id| id.ends_with("_axe")),
+            count(player, |id| id.ends_with("_shovel")),
+            count(player, |id| id.ends_with("_pickaxe")),
+            count(player, door),
+            count(player, health::safe_food),
+        ];
+        if self.stock != stock {
+            self.stock = stock;
+            tracing::info!(
+                logs = stock[0],
+                planks = stock[1],
+                sticks = stock[2],
+                swords = stock[3],
+                axes = stock[4],
+                shovels = stock[5],
+                picks = stock[6],
+                doors = stock[7],
+                food = stock[8],
+                "Confirmed survival supplies"
+            );
+        }
         // Sleep owns the tick before any plug, cover, recovery, defence,
         // brain or camp work can act on the player.
         if self.update_sleep(stream, feet, now) {
@@ -1771,6 +1880,7 @@ impl Gear {
                 feet,
                 now,
                 escaping,
+                retreat_goal,
                 route_blocked,
                 sites,
             ) {
@@ -1937,7 +2047,6 @@ impl Gear {
                 self.pit_swim_exclude = None;
             }
         }
-        self.leave_flooded_shaft(in_water, feet, now);
         if self.cut_tunnel_out(stream, collisions, player, feet, now, in_water) {
             return;
         }
@@ -2024,28 +2133,6 @@ impl Gear {
             return;
         }
         self.was_in_water = false;
-        // Keep the stillness tracker current every tick (the dig-in
-        // breakout also maintains it): entry and work branches use
-        // it to notice a walking route that plans forever and never
-        // moves the bot.
-        match self.still {
-            Some((at, _))
-                if (feet[0] - at[0]).hypot(feet[2] - at[2]) > 0.75
-                    || (feet[1] - at[1]).abs() > 0.4 =>
-            {
-                self.still = Some((feet, now));
-            }
-            None => self.still = Some((feet, now)),
-            _ => {}
-        }
-        let escaping_edge = escaping && !self.was_escaping;
-        self.was_escaping = escaping;
-        if escaping_edge {
-            self.escape_since = Some(now);
-        } else if !escaping {
-            self.escape_since = None;
-        }
-        self.recovery.check_swim_escape(feet, now);
         if fighting {
             self.last_melee = now;
         }
@@ -2817,7 +2904,7 @@ impl Gear {
                     self.next_search = now;
                 }
                 close(player);
-                self.gather(stream, collisions, feet, now);
+                self.gather(stream, collisions, player, feet, now);
                 self.pursue(
                     Objective::EquipWeapon,
                     "Gather enough wood for a weapon before further exposure",
@@ -3028,32 +3115,6 @@ impl Gear {
             }
         }
         self.local_table(stream, collisions, feet, now);
-        let stock = [
-            count(player, log),
-            count(player, planks),
-            count(player, |id| id == "minecraft:stick"),
-            count(player, sword),
-            count(player, |id| id.ends_with("_axe")),
-            count(player, |id| id.ends_with("_shovel")),
-            count(player, |id| id.ends_with("_pickaxe")),
-            count(player, door),
-            count(player, health::safe_food),
-        ];
-        if self.stock != stock {
-            self.stock = stock;
-            tracing::info!(
-                logs = stock[0],
-                planks = stock[1],
-                sticks = stock[2],
-                swords = stock[3],
-                axes = stock[4],
-                shovels = stock[5],
-                picks = stock[6],
-                doors = stock[7],
-                food = stock[8],
-                "Confirmed survival supplies"
-            );
-        }
         if self.equip_outfit(stream, player, now) {
             return;
         }
@@ -3166,6 +3227,36 @@ impl Gear {
         if !refuge && self.gather_starter(stream, collisions, player, feet, now) {
             return;
         }
+        // Stage 1 teacher window (`log_acquired_retained`, default OFF): gather
+        // via the crater legal-tree route until a log is confirmed, then retain
+        // the acquired log for the 5-minute checkpoint instead of crafting it
+        // into planks/table/sword during Stage 1.
+        if self.teacher_needs_log_for_stage1(player) {
+            self.pursue(
+                Objective::EquipWeapon,
+                "Stage 1 teacher capture: gather a log",
+            );
+            close(player);
+            select_tool(player, "_axe");
+            self.gather(stream, collisions, player, feet, now);
+            return;
+        }
+        if self.hold_log_for_stage1(player) {
+            close(player);
+            if self.in_closed_refuge {
+                self.pursue(Objective::Rest, "Retaining acquired log inside refuge");
+                self.note("Stage 1: holding acquired log inside refuge");
+            } else {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Returning to refuge to retain acquired log",
+                );
+                if now >= self.next_action {
+                    self.build_shelter(stream, collisions, player, feet, now);
+                }
+            }
+            return;
+        }
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
         let tool = starter::starter_tool(
@@ -3220,7 +3311,7 @@ impl Gear {
             if patch_waiting && count(player, log) < 16 {
                 self.pursue(Objective::ImproveTools, "Gather wood while the refuge patch waits");
                 close(player);
-                self.gather(stream, collisions, feet, now);
+                self.gather(stream, collisions, player, feet, now);
                 return;
             }
             if patch_waiting {
@@ -3306,7 +3397,7 @@ impl Gear {
         if logs == 0 && boards < need_boards {
             close(player);
             select_tool(player, "_axe");
-            self.gather(stream, collisions, feet, now);
+            self.gather(stream, collisions, player, feet, now);
             return;
         }
         if boards < need_boards || sticks < need_sticks || (tables == 0 && self.table.is_none()) {

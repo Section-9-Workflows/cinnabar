@@ -615,8 +615,26 @@ world_packets! {
     SetSpawnPosition(packet) => {
         // Keep personal spawn confirmation separate from the compass world spawn.
         if packet.spawn_position_type != bedrock_protocol_1_26_70::enums::SpawnPositionType::WorldSpawn {
+            let spawn_block = [
+                packet.spawn_block_pos.x.0,
+                packet.spawn_block_pos.y.0,
+                packet.spawn_block_pos.z.0,
+            ];
+            let block_pos = [
+                packet.block_position.x.0,
+                packet.block_position.y.0,
+                packet.block_position.z.0,
+            ];
+            let position = if spawn_block[0] != i32::MIN
+                && spawn_block[1] != i32::MIN
+                && spawn_block[2] != i32::MIN
+            {
+                spawn_block
+            } else {
+                block_pos
+            };
             return Ok(Some(WorldEvent::PlayerSpawn {
-                position: [packet.spawn_block_pos.x.0,packet.spawn_block_pos.y.0,packet.spawn_block_pos.z.0],
+                position,
                 dimension: packet.dimension_type.0,
             }));
         }

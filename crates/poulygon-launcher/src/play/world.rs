@@ -200,6 +200,7 @@ pub fn run(
                         observer,
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
+                        last_alive_inventory: std::collections::BTreeMap::new(),
                         keyframer: super::keyframe::Keyframer::default(),
                         voxel_view: Default::default(),
                         storage: Arc::clone(&storage),
@@ -574,6 +575,27 @@ pub fn run(
                     started.elapsed(),
                 );
                 game.observer.wading_shallow = game.gear.wading_shallow;
+                if game.manders.enabled() {
+                    let directive = game.manders.teacher_directive();
+                    let (session, _, _) = game.manders.identity();
+                    let feet = game.movement.feet().unwrap_or(game.position);
+                    let entering_teacher = game.gear.sync_teacher_mode(
+                        directive,
+                        &session,
+                        &game.player,
+                        started.elapsed(),
+                    );
+                    if entering_teacher && game.gear.active_decision.is_some() {
+                        game.abort_menu_decision("superseded", feet);
+                        game.gear.brain_choice = None;
+                        game.gear.brain_directive = None;
+                    }
+                    for frame in std::mem::take(&mut game.gear.menu_interventions) {
+                        game.manders.telemetry_frame(frame);
+                    }
+                    game.manders
+                        .set_teacher_provenance(game.gear.teacher_provenance());
+                }
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
@@ -599,7 +621,32 @@ pub fn run(
                     Some(sequence),
                     &game.progress.map_sites(),
                 );
+                if alive {
+                    game.last_alive_inventory =
+                        super::gear::menu::inventory_snapshot(&game.player);
+                }
+                if game.gear.active_decision.is_none() {
+                    game.gear.observe_legacy_tick(
+                        &game.stream,
+                        &game.player,
+                        alive,
+                        started.elapsed(),
+                        Some(sequence),
+                        &game.last_alive_inventory,
+                    );
+                }
+                for frame in std::mem::take(&mut game.gear.menu_interventions) {
+                    game.manders.telemetry_frame(frame);
+                }
                 for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
+                    let v3_frame = super::gear::contract_v3::skill_terminal_frame(
+                        &outcome,
+                        &game.player,
+                        game.gear.last_placed_block,
+                        game.gear.last_craft_ack.as_ref(),
+                        None,
+                    );
+                    game.manders.telemetry_frame(v3_frame);
                     game.manders.outcome_message(outcome);
                 }
                 game.gear.refresh_campaign(
@@ -645,6 +692,15 @@ pub fn run(
                         horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
                     });
                     game.gear.set_menu_state(state.clone());
+                    game.gear.observe_bed_notice(&game.ui);
+                    game.gear.check_bed_offer_refusals(
+                        &game.stream,
+                        &resources.collisions,
+                        &game.player,
+                        feet,
+                        &state,
+                        started.elapsed(),
+                    );
                     game.gear.route_blocked_hint = game.observer.route_blocked();
                     let sites = game.progress.map_sites();
                     game.gear.recorded_exit = sites["exit"].as_array().and_then(|a| {
@@ -741,6 +797,11 @@ pub fn run(
                             .executed_brain
                             .as_ref()
                             .map(|exec| exec.action.clone()),
+                        "executed_params": game
+                            .gear
+                            .executed_brain
+                            .as_ref()
+                            .map(|exec| exec.params.clone()),
                         "executed_at": game
                             .gear
                             .executed_brain
@@ -835,6 +896,29 @@ pub fn run(
                     observation["voxel_build_ms"] =
                         serde_json::json!(voxel_started.elapsed().as_secs_f64() * 1000.);
                     observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
+                    let recipe_prereqs = game.gear.recipe_prerequisites(
+                        &game.stream,
+                        &resources.collisions,
+                        &game.player,
+                        feet,
+                        &state,
+                        started.elapsed(),
+                    );
+                    let (v3_goal, v3_task, continue_semantics) =
+                        game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
+                    observation["item_counts"] = observation["inventory"].clone();
+                    observation["recipe_prerequisites"] = serde_json::json!(recipe_prereqs);
+                    observation["goal"] = v3_goal;
+                    observation["task"] = v3_task;
+                    observation["continue_semantics"] = serde_json::json!(continue_semantics);
+                    if let Some(demo) = game.gear.teacher_observation_fields()
+                        && let (Some(dst), Some(src)) =
+                            (observation.as_object_mut(), demo.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
                     game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
@@ -967,8 +1051,7 @@ pub fn run(
                 game.observer.ledge_exit_marked = game.gear.ledge_exit_while_escaping();
                 game.observer.ledge_walk_marked = game.gear.ledge_walk_while_escaping();
                 game.observer.ledge_walk_step = game.gear.ledge_walk_step();
-                game.observer.wood_trip = game.gear.active_decision.as_ref()
-                    .is_some_and(|active| active.choice == "gather_wood");
+                game.observer.wood_trip = game.gear.wood_trip_active();
                 game.observer.hunt_trip = game.gear.hunting_active();
                 game.observer.set_work_goal(
                     game.gear.enabled,
@@ -1012,6 +1095,7 @@ pub fn run(
                 && (!game.observer.escaping
                     || game.gear.emergency_work()
                     || game.gear.crafting_use_active()
+                    || game.gear.bed_use_active()
                     || dig_pending)
                 && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
@@ -1292,6 +1376,8 @@ struct Game {
     gear: super::gear::Gear,
     /// Remote Manders brain link; inert unless MANDERS_URL is set.
     manders: super::manders::MandersLink,
+    /// Last server-confirmed inventory while alive, attached to death outcomes.
+    last_alive_inventory: std::collections::BTreeMap<String, u32>,
     /// CPU-only, flag-gated keyframe capture of the client's own world state.
     keyframer: super::keyframe::Keyframer,
     voxel_view: super::voxel::VoxelView,
@@ -1347,6 +1433,15 @@ impl Game {
             let record =
                 self.gear
                     .decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    None,
+                ),
+            );
             self.manders.outcome_message(record);
         }
         let epoch = std::time::SystemTime::now()
@@ -1374,12 +1469,19 @@ impl Game {
                 f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
             }),
             before_inventory: super::gear::menu::inventory_snapshot(&self.player),
+            before_monument_placed: self.gear.campaign.monument_placed,
+            pinned_target: None,
             started_emitted: true,
             succeeded: false,
             failure_reason: None,
         };
+        self.gear.last_placed_block = None;
+        self.gear.last_craft_ack = None;
         let mut started = self.gear.decision_record(&active, "started", None, &self.player);
         started["expires_in_ms"] = serde_json::json!(expires_ms);
+        self.manders.telemetry_frame(
+            super::gear::contract_v3::skill_started_frame(&active, &self.player),
+        );
         self.manders.outcome_message(started);
         self.gear.active_decision = Some(active);
     }
@@ -1391,11 +1493,12 @@ impl Game {
             self.abort_menu_decision("died", feet);
             return;
         }
-        let expired = self
-            .gear
-            .active_decision
-            .as_ref()
-            .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
+        let expired = !self.gear.sleeping()
+            && self
+                .gear
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
         if expired {
             let Some(active) = self.gear.active_decision.take() else {
                 return;
@@ -1406,6 +1509,15 @@ impl Game {
             let record = self
                 .gear
                 .decision_record(&failed, "failed", Some("timeout".to_owned()), &self.player);
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    None,
+                ),
+            );
             self.manders.outcome_message(record);
         }
     }
@@ -1415,11 +1527,27 @@ impl Game {
             let mut failed = active.clone();
             failed.succeeded = false;
             failed.failure_reason = Some(reason.to_owned());
-            let record = self.gear.decision_record(
+            let mut record = self.gear.decision_record(
                 &failed,
                 "failed",
                 Some(reason.to_owned()),
                 &self.player,
+            );
+            let pre_death = (reason == "died").then_some(&self.last_alive_inventory);
+            if let Some(inv) = pre_death {
+                record["inventory_before_death"] = serde_json::json!(inv);
+                if let Some(before) = record.get_mut("before").and_then(|v| v.as_object_mut()) {
+                    before.insert("inventory".to_owned(), serde_json::json!(inv));
+                }
+            }
+            self.manders.telemetry_frame(
+                super::gear::contract_v3::skill_terminal_frame(
+                    &record,
+                    &self.player,
+                    None,
+                    self.gear.last_craft_ack.as_ref(),
+                    pre_death,
+                ),
             );
             self.manders.outcome_message(record);
         }

@@ -57,6 +57,8 @@ pub(in crate::play) struct ActiveDecision {
     pub before_health: Option<f32>,
     pub before_hunger: Option<f32>,
     pub before_inventory: BTreeMap<String, u32>,
+    pub before_monument_placed: usize,
+    pub pinned_target: Option<[i32; 3]>,
     pub started_emitted: bool,
     pub succeeded: bool,
     pub failure_reason: Option<String>,
@@ -868,13 +870,6 @@ pub(in crate::play) fn offer(
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
     let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
     let has_axe = inv.keys().any(|id| id.ends_with("_axe"));
-    let wool_three = inv
-        .iter()
-        .filter(|(id, _)| id.ends_with("_wool"))
-        .map(|(_, n)| *n)
-        .max()
-        .unwrap_or(0)
-        >= 3;
     let threat_close = state
         .threats
         .iter()
@@ -888,7 +883,6 @@ pub(in crate::play) fn offer(
     let dimension = stream.current_dimension();
     let own_cells = gear.own_structure_cells(dimension);
     let natural_near = has_safe_ground(stream, collisions, feet, &own_cells);
-    let bed_dist = state.bed_distance;
     let home_dist = state.home_distance;
     let mut out = Vec::new();
     let active_id = gear.active_decision.as_ref().map(|a| a.choice.as_str());
@@ -912,13 +906,8 @@ pub(in crate::play) fn offer(
     {
         add("rest", "Protected in own refuge or resting to recover", json!({}), None);
     }
-    if dark && gear.camp.bed_registered && bed_dist.is_some_and(|d| d < 48.) {
-        add(
-            "sleep_in_bed",
-            "Night or storm with registered bed nearby",
-            json!({}),
-            state.bed.map(|b| [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5]),
-        );
+    if let Some(offer) = gear.sleep_in_bed_offer(stream, collisions, feet, state, now) {
+        add("sleep_in_bed", offer.reason, json!({}), offer.goal);
     }
     let nearest_threat = state.threats.first().and_then(|t| {
         let p = t["position"].as_array()?;
@@ -1020,8 +1009,8 @@ pub(in crate::play) fn offer(
     if natural_near && gear.shelter.is_none() {
         add("build_shelter", "Natural ground and no finished refuge", json!({}), None);
     }
-    if wool_three && !gear.camp.bed_registered {
-        add("place_bed", "Three matching wool and no registered bed", json!({}), None);
+    if let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now) {
+        add("place_bed", offer.reason, json!({}), offer.goal);
     }
     if state.nearest.contains_key("dropped_items")
         && state.resources.get("dropped_items").copied().unwrap_or(0) > 0
@@ -1117,6 +1106,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         escaping: bool,
+        retreat_goal: Option<[f32; 3]>,
         route_blocked: bool,
         sites: &Value,
     ) -> MenuOutcome {
@@ -1197,28 +1187,26 @@ impl Gear {
                     Err("no_cover")
                 }
             }
-            "sleep_in_bed" => {
-                if self.update_sleep(stream, feet, now) {
-                    Ok("sleeping")
-                } else if let Some(bed) = self.camp.bed_cell() {
-                    self.goal = Some([bed[0] as f32 + 0.5, bed[1] as f32, bed[2] as f32 + 0.5]);
-                    self.use_block = Some((bed, false));
-                    self.pursue(Objective::Rest, "Brain choice: sleep in registered bed");
-                    self.note("Going to registered bed");
-                    Ok("bed approach started")
-                } else {
-                    Err("bed_unavailable")
-                }
-            }
+            "sleep_in_bed" => match self.execute_sleep_in_bed(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                route_blocked,
+                now,
+            ) {
+                Ok(true) => Ok("sleep_succeeded"),
+                Ok(false) => Ok("sleep_in_progress"),
+                Err(reason) => Err(reason),
+            },
             "flee" => {
                 if !state.threats.is_empty() || escaping {
-                    if let Some(away) = active.params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
-                        Some([
-                            a.first()?.as_f64()? as f32,
-                            a.get(1)?.as_f64()? as f32,
-                            a.get(2)?.as_f64()? as f32,
-                        ])
-                    }) {
+                    super::close(player);
+                    let away = super::contract_v3::param_position(&active.params)
+                        .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 12.))
+                        .or(retreat_goal);
+                    if let Some(away) = away {
                         self.goal = Some(away);
                     }
                     self.pursue(Objective::Escape, "Brain choice: flee");
@@ -1229,13 +1217,22 @@ impl Gear {
                 }
             }
             "fight" => {
-                if let Some(threat) = state.threats.first().and_then(|t| t["position"].as_array()).and_then(|a| {
-                    Some([
-                        a.first()?.as_f64()? as f32,
-                        a.get(1)?.as_f64()? as f32,
-                        a.get(2)?.as_f64()? as f32,
-                    ])
-                }) {
+                let target = super::contract_v3::param_entity_target(&active.params, stream)
+                    .or_else(|| {
+                        state.threats.first().and_then(|t| t["position"].as_array()).and_then(|a| {
+                            Some([
+                                a.first()?.as_f64()? as f32,
+                                a.get(1)?.as_f64()? as f32,
+                                a.get(2)?.as_f64()? as f32,
+                            ])
+                        })
+                    });
+                if let Some(threat) = target {
+                    super::close(player);
+                    let has_hotbar_sword = items(player).any(|(s, id, _)| {
+                        s < protocol::HOTBAR_SLOT_COUNT && super::sword(id)
+                    });
+                    super::select_tool(player, if has_hotbar_sword { "_sword" } else { "_axe" });
                     self.goal = Some(threat);
                     self.pursue(Objective::Defend, "Brain choice: fight");
                     self.note("Brain choice: fighting");
@@ -1259,6 +1256,15 @@ impl Gear {
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);
                     self.pursue(Objective::SecureShelter, "Brain choice: go home via a surface dig-out");
                     Ok("digging out to reach home")
+                } else if self.home_adopted_now()
+                    && let Some(home) = state.home.or_else(|| self.home_center())
+                {
+                    super::close(player);
+                    self.goal = Some(home);
+                    self.securing_refuge = true;
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home to adopted house");
+                    self.note("Returning to the adopted house");
+                    Ok("heading home")
                 } else if self.build_shelter(stream, collisions, player, feet, now) {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
@@ -1287,6 +1293,8 @@ impl Gear {
                     self.pursue(Objective::EquipWeapon, "Brain choice: exit shaft before wood");
                     Ok("digging out before wood trip")
                 } else {
+                super::close(player);
+                super::select_tool(player, "_axe");
                 match self.gather_wood_step(
                     stream,
                     collisions,
@@ -1321,32 +1329,47 @@ impl Gear {
                 }
             }
             "mine" => {
-                let target = active
-                    .params
-                    .get("target")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| {
-                        Some([
-                            a.first()?.as_i64()? as i32,
-                            a.get(1)?.as_i64()? as i32,
-                            a.get(2)?.as_i64()? as i32,
-                        ])
-                    });
+                let target = super::contract_v3::param_block_cell(&active.params).or_else(|| {
+                    active.pinned_target.filter(|&cell| {
+                        terrain::identifier(stream, collisions, cell)
+                            .is_some_and(super::terrain::natural_solid)
+                    })
+                });
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     (pos, cell)
                 } else if let Some((pos, cell, _)) =
                     self.reachable_target(stream, collisions, feet, now, &state.ore_cells)
                 {
+                    if let Some(curr) = self.active_decision.as_mut() {
+                        curr.pinned_target = Some(cell);
+                    }
                     (pos, cell)
                 } else {
                     return self.finish_decision("no_reachable_target", now, stream, player, feet);
                 };
                 {
-                    if terrain::identifier(stream, collisions, cell)
-                        .is_some_and(super::terrain::natural_solid)
+                    let block_id = terrain::identifier(stream, collisions, cell);
+                    if block_id.is_some_and(super::terrain::natural_solid)
                         && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
                     {
+                        super::close(player);
+                        let is_soil = block_id.is_some_and(|id| {
+                            matches!(
+                                id,
+                                "minecraft:dirt"
+                                    | "minecraft:grass_block"
+                                    | "minecraft:coarse_dirt"
+                                    | "minecraft:podzol"
+                                    | "minecraft:sand"
+                                    | "minecraft:red_sand"
+                                    | "minecraft:gravel"
+                                    | "minecraft:clay"
+                                    | "minecraft:soul_sand"
+                                    | "minecraft:soul_soil"
+                            )
+                        });
+                        super::select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
                         self.mine = Some(cell);
                         self.mine_exact = true;
                         self.goal = Some(pos);
@@ -1354,6 +1377,9 @@ impl Gear {
                         self.note("Mining natural ore");
                         Ok("mining")
                     } else {
+                        if let Some(curr) = self.active_decision.as_mut() {
+                            curr.pinned_target = None;
+                        }
                         Err("structure_guard")
                     }
                 }
@@ -1379,16 +1405,25 @@ impl Gear {
                     Err("no_ground")
                 }
             }
-            "place_bed" => {
-                if self.camp_work(stream, collisions, player, feet, now) {
-                    Ok("camp work toward bed")
-                } else {
-                    Err("missing_wool")
-                }
-            }
+            "place_bed" => match self.execute_place_bed(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                route_blocked,
+                now,
+            ) {
+                Ok(true) => Ok("place_bed_succeeded"),
+                Ok(false) => Ok("place_bed_in_progress"),
+                Err(reason) => Err(reason),
+            },
             "collect_drops" => {
-                if let Some(pos) = state.nearest.get("dropped_items") {
-                    self.goal = Some(*pos);
+                if let Some(pos) = super::contract_v3::param_position(&active.params)
+                    .or_else(|| state.nearest.get("dropped_items").copied())
+                {
+                    super::close(player);
+                    self.goal = Some(pos);
                     self.pursue(Objective::RecoverItems, "Brain choice: collect dropped items");
                     self.note("Collecting dropped items");
                     Ok("walking to drops")
@@ -1397,7 +1432,11 @@ impl Gear {
                 }
             }
             "explore" => {
-                if let Some(goal) = self.exploration_goal(feet, stream, collisions, &own_cells) {
+                if let Some(goal) = super::contract_v3::param_position(&active.params)
+                    .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 14.))
+                    .or_else(|| self.exploration_goal(feet, stream, collisions, &own_cells))
+                {
+                    super::close(player);
                     self.goal = Some(goal);
                     self.pursue(Objective::Escape, "Brain choice: explore");
                     self.note("Exploring");
@@ -1418,13 +1457,26 @@ impl Gear {
             }
             "follow_route" => {
                 let site = active.params.get("site").and_then(|v| v.as_str());
-                let goal = match site {
-                    Some("home") => state.home,
-                    Some("spawn") => None,
-                    Some("exit") => None,
-                    _ => None,
+                let site_vec = |key: &str| {
+                    sites.get(key).and_then(|v| {
+                        let a = v.as_array()?;
+                        Some([
+                            a.first()?.as_f64()? as f32,
+                            a.get(1)?.as_f64()? as f32,
+                            a.get(2)?.as_f64()? as f32,
+                        ])
+                    })
                 };
+                let goal = super::contract_v3::param_position(&active.params).or_else(|| {
+                    match site {
+                        Some("home") => state.home,
+                        Some("spawn") => site_vec("spawn"),
+                        Some("exit") => site_vec("exit"),
+                        _ => None,
+                    }
+                });
                 if let Some(goal) = goal {
+                    super::close(player);
                     self.goal = Some(goal);
                     self.pursue(Objective::Escape, "Brain choice: follow route");
                     self.note("Following route");
@@ -1449,7 +1501,44 @@ impl Gear {
         };
         let _ = dark;
         let inv = inventory_snapshot(player);
-        let inv_changed = inv != active.before_inventory;
+        let item_gained = inv
+            .iter()
+            .any(|(id, n)| *n > active.before_inventory.get(id).copied().unwrap_or(0));
+        let log_total = |map: &BTreeMap<String, u32>| -> u32 {
+            map.iter()
+                .filter(|(id, _)| {
+                    id.ends_with("_log") || id.as_str() == "minecraft:log" || id.as_str() == "minecraft:log2"
+                })
+                .map(|(_, n)| *n)
+                .sum()
+        };
+        let mined_total = |map: &BTreeMap<String, u32>| -> u32 {
+            map.iter()
+                .filter(|(id, _)| {
+                    let s = id.as_str();
+                    s.ends_with("_ore")
+                        || s.starts_with("minecraft:raw_")
+                        || matches!(
+                            s,
+                            "minecraft:coal"
+                                | "minecraft:diamond"
+                                | "minecraft:emerald"
+                                | "minecraft:redstone"
+                                | "minecraft:lapis_lazuli"
+                                | "minecraft:quartz"
+                                | "minecraft:cobblestone"
+                                | "minecraft:cobbled_deepslate"
+                                | "minecraft:stone"
+                                | "minecraft:flint"
+                                | "minecraft:gravel"
+                        )
+                })
+                .map(|(_, n)| *n)
+                .sum()
+        };
+        let logs_gained = log_total(&inv) > log_total(&active.before_inventory);
+        let mined_gained = mined_total(&inv) > mined_total(&active.before_inventory);
+        let monument_gained = self.campaign.monument_placed > active.before_monument_placed;
         let hunger_up = active
             .before_hunger
             .zip(state.hunger)
@@ -1462,12 +1551,12 @@ impl Gear {
         let completing: Result<bool, String> = match result {
             Ok(reason) => Ok(match choice {
                 "heal" => health_up || hunger_up,
-                "collect_drops" => inv_changed,
-                "gather_wood" => inv.keys().any(|id| id.contains("_log")),
+                "collect_drops" => item_gained,
+                "gather_wood" => logs_gained,
                 "dig_out" => self.surface_reached(now),
-                "mine" => inv_changed,
+                "mine" => mined_gained,
                 "craft" => reason == "craft_succeeded",
-                "sleep_in_bed" => self.sleep.confirmed,
+                "sleep_in_bed" => reason == "sleep_succeeded",
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
                 "go_home" => state
                     .home
@@ -1497,8 +1586,8 @@ impl Gear {
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
-                "place_bed" => self.camp.bed_registered,
-                "work_on_monument" => inv_changed,
+                "place_bed" => reason == "place_bed_succeeded",
+                "work_on_monument" => monument_gained,
                 _ => false,
             }),
             Err(reason) => Err(reason.to_owned()),
@@ -1522,7 +1611,7 @@ impl Gear {
     /// position or a nearby standing cell, then aiming and swinging at that
     /// log through the existing mining drive. Never cuts a log that is part
     /// of or touches another player's build.
-    fn gather_wood_step(
+    pub(super) fn gather_wood_step(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -2350,6 +2439,26 @@ impl Gear {
         let hunger_after = player.facts.hunger().map(|h| {
             f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
         });
+        let server_confirmed_items: Vec<Value> = delta
+            .iter()
+            .map(|(item, d)| {
+                json!({
+                    "item": item,
+                    "delta": d,
+                    "count": after_inventory.get(item).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        let executed_skill = if active.choice == "craft"
+            && let Some(item) = active.params.get("item").and_then(|v| v.as_str())
+        {
+            format!("craft:{item}")
+        } else {
+            active.choice.clone()
+        };
+        let (held_item, selected_hotbar_slot, window_kind) =
+            super::contract_v3::hand_and_window(player);
+        let craft_ack = super::contract_v3::craft_ack_json(self.last_craft_ack.as_ref());
         json!({
             "kind": "outcome",
             "decision_id": active.decision_id,
@@ -2358,6 +2467,18 @@ impl Gear {
             "params": active.params,
             "status": status,
             "reason": reason,
+            "model_proposal": {
+                "choice": active.choice,
+                "params": active.params,
+                "decision_id": active.decision_id,
+                "answered_observation_seq": active.answered_observation_seq,
+            },
+            "executed_skill": executed_skill,
+            "server_confirmed_items": server_confirmed_items,
+            "held_item": held_item,
+            "selected_hotbar_slot": selected_hotbar_slot,
+            "window_kind": window_kind,
+            "craft_ack": craft_ack,
             "started_at": active.started_epoch,
             "ended_at": now_epoch,
             "duration_seconds": (now_epoch - active.started_epoch).max(0.),

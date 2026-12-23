@@ -1,6 +1,8 @@
-//! Wood gathering with same-shore bounce rejection and detour-tolerant timeouts.
-use super::{Gear, log, terrain};
+//! Wood gathering with same-shore bounce rejection, detour-tolerant timeouts,
+//! and crater legal-tree routing shared with the behavior menu.
+use super::{Gear, log, menu, select_tool, terrain};
 use chunk_pipeline::WorldStream;
+use player_state::PlayerState;
 use std::time::Duration;
 
 impl Gear {
@@ -51,6 +53,7 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
     ) {
@@ -227,6 +230,50 @@ impl Gear {
                 }
             }
             self.pickup = None;
+        }
+        // Collect any dropped log already lying nearby before cutting more
+        // trunk blocks so the first harvested log is secured immediately.
+        {
+            let mut drops = Vec::new();
+            stream.authority().dropped_items_into(0., &mut drops);
+            if let Some(drop) = drops
+                .iter()
+                .filter(|d| {
+                    d.item.identifier.as_deref().is_some_and(log)
+                        && (d.position[0] - feet[0]).hypot(d.position[2] - feet[2]) < 6.
+                        && (d.position[1] - feet[1]).abs() < 4.
+                })
+                .min_by(|a, b| {
+                    let gap = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[2] - feet[2]);
+                    gap(a.position).total_cmp(&gap(b.position))
+                })
+            {
+                self.goal = Some(drop.position);
+                self.note("Collecting observed wood drops before harvesting again");
+                return;
+            }
+        }
+        // Route through the verified KNOWN_LEGAL_TREES crater path and
+        // structure-guarded LOS picker before falling back to local scanning.
+        {
+            let state = self.menu_state.clone();
+            let own = self.own_structure_cells(stream.current_dimension());
+            let step = self.gather_wood_step(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                self.route_blocked_hint,
+                &state,
+                &own,
+            );
+            if !matches!(step, menu::GatherStep::Blocked) {
+                if matches!(step, menu::GatherStep::Ready) {
+                    select_tool(player, "_axe");
+                }
+                return;
+            }
         }
         if self.tree.is_none() && now >= self.next_search {
             self.next_search = now + Duration::from_secs(2);

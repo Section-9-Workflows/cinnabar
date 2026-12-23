@@ -129,7 +129,7 @@ pub(super) fn select_tool(player: &mut PlayerState, suffix: &str) {
         .map(|(slot, _, _)| slot)
         .filter(|&s| s < protocol::HOTBAR_SLOT_COUNT)
         .or_else(|| {
-            if !matches!(suffix, "_shovel" | "_pickaxe") {
+            if !matches!(suffix, "_shovel" | "_pickaxe" | "_axe") {
                 return None;
             }
             (0..protocol::HOTBAR_SLOT_COUNT).find(|&s| {

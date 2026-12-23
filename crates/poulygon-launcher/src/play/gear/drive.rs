@@ -186,7 +186,7 @@ impl Gear {
         // cell: the observer marks goals within 0.7 m as reached without
         // moving, which can leave the player overlapping the placement cell
         // or behind a wall corner.
-        if self.craft_stepping()
+        if (self.craft_stepping() || self.bed_stepping())
             && self.mine.is_none()
             && self.use_block.is_none()
             && let Some(goal) = self.goal
@@ -262,6 +262,9 @@ impl Gear {
                     };
                     let reason = verdict.as_ref().and_then(|v| v.reason.clone());
                     super::record_structure_refusal(&self.dig_out_refusals, &id, cell, reason.clone());
+                    let reason_text = reason
+                        .clone()
+                        .unwrap_or_else(|| "constructed_block_protected".to_owned());
                     let mut event = serde_json::json!({
                         "kind": "structure_guard_veto",
                         "position": target, "identifier": id, "block_cell": cell,
@@ -270,6 +273,16 @@ impl Gear {
                         event["reason"] = serde_json::json!(reason);
                     }
                     self.events.push(event);
+                    self.menu_interventions.push(super::contract_v3::intervention_frame(
+                        self.active_decision.as_ref(),
+                        "structure_guard",
+                        &reason_text,
+                        serde_json::json!({
+                            "position": target,
+                            "identifier": id,
+                            "block_cell": cell,
+                        }),
+                    ));
                 }
                 self.mine = None;
                 self.mine_exact = false;
@@ -319,6 +332,15 @@ impl Gear {
                         && hit.block_pos == [target[0], target[1] + 1, target[2]]
                         && super::terrain::identifier(stream, collisions, hit.block_pos)
                             .is_some_and(super::door))
+                    || (self.use_block.is_some_and(|(_, p)| !p)
+                        && hit.block_pos[1] == target[1]
+                        && (hit.block_pos[0] - target[0]).abs()
+                            + (hit.block_pos[2] - target[2]).abs()
+                            == 1
+                        && super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(super::crafting::is_bed)
+                        && super::terrain::identifier(stream, collisions, target)
+                            .is_some_and(super::crafting::is_bed))
                     || (self.mine.is_some()
                         && !self.mine_exact
                         && super::terrain::identifier(stream, collisions, hit.block_pos)

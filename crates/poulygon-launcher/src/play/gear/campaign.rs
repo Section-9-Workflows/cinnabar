@@ -204,17 +204,19 @@ impl Gear {
         let has_sword = count(player, sword) > 0;
         let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
         let refuge_ready = self.refuge_ready(stream, collisions);
+        let adopted_home = self.adopted_home_verified(stream, collisions);
+        let home_refuge_ok = refuge_ready || adopted_home;
         let shelter_has_door = self
             .shelter
             .as_ref()
             .is_some_and(|s| s.has_door(stream, collisions));
-        let has_door_or_refuge = count(player, door) > 0 || refuge_ready || shelter_has_door;
+        let has_door_or_refuge = count(player, door) > 0 || home_refuge_ok || shelter_has_door;
         let carried_food = count(player, health::safe_food);
         // Two emergency rations end the starter food step: insisting
         // on safe food sent the bot on a 95-block hunt that cost it
         // every tool it owned. Reserves still want real food later.
         let food_ok =
-            carried_food > 0 || count(player, health::emergency_food) >= 2 || refuge_ready;
+            carried_food > 0 || count(player, health::emergency_food) >= 2 || home_refuge_ok;
 
         // Chapter 1: Starter Kit (4 milestones).
         let kit_done = usize::from(has_sword)
@@ -223,20 +225,19 @@ impl Gear {
             + usize::from(food_ok);
 
         // Chapter 2: Sanctuary & Bed Anchor (5 milestones).
-        let room0_ready =
-            self.camp.rooms >= 1 && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty());
-        let has_table = self
-            .camp
-            .owned
-            .iter()
-            .any(|(_, id)| id == "minecraft:crafting_table");
-        let has_chest = self
-            .camp
-            .owned
-            .iter()
-            .any(|(_, id)| id == "minecraft:chest");
+        let room0_ready = (self.camp.rooms >= 1 || adopted_home)
+            && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty());
+        let owned_block_present = |expected: &str| {
+            self.camp.owned.iter().any(|(cell, id)| {
+                id == expected
+                    && super::terrain::identifier(stream, collisions, *cell)
+                        .is_none_or(|actual| actual == expected)
+            })
+        };
+        let has_table = owned_block_present("minecraft:crafting_table");
+        let has_chest = owned_block_present("minecraft:chest");
         let bed_bound = self.camp.bed_registered;
-        let home_done = usize::from(refuge_ready)
+        let home_done = usize::from(home_refuge_ok)
             + usize::from(room0_ready)
             + usize::from(has_table)
             + usize::from(bed_bound)
@@ -312,8 +313,8 @@ impl Gear {
                 "Gather initial food supplies".into()
             };
             (Chapter::StarterKit, kit_done, 4, step)
-        } else if !refuge_ready || !room0_ready || !has_table || !has_chest || can_bind_bed {
-            let step = if !refuge_ready {
+        } else if !home_refuge_ok || !room0_ready || !has_table || !has_chest || can_bind_bed {
+            let step = if !home_refuge_ok {
                 "Carve and close sunlit hillside sanctuary".into()
             } else if !room0_ready {
                 "Excavate sanctuary Room 0".into()
