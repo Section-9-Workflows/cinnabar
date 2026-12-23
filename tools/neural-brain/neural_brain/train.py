@@ -343,13 +343,19 @@ def split_episodes(episodes: list[dict]):
 
     test_start = _cut(int(total_known * 0.2))
     val_start = _cut(int(total_known * 0.3))
+    # A very small real dataset (early voxel era) must still have a train
+    # split; the time/episode separation is unchanged for larger datasets.
+    if not val_start and episodes:
+        val_start = 1
+        test_start = max(test_start, 1)
     return episodes[:val_start], episodes[val_start:test_start], episodes[test_start:]
 
 
 def train_constants(train_eps: list[dict]) -> dict:
     train_steps = [s for ep in train_eps for s in ep["steps"] if s["executed"] >= 0]
+    actions = collections.Counter(s["executed"] for s in train_steps)
     return {
-        "action": collections.Counter(s["executed"] for s in train_steps).most_common(1)[0][0],
+        "action": actions.most_common(1)[0][0] if actions else candidate_idx("continue"),
         "value": sum(s["value"] for s in train_steps) / max(1, len(train_steps)),
         "death_rate": sum(s["died60"] for s in train_steps) / max(1, len(train_steps)),
     }
