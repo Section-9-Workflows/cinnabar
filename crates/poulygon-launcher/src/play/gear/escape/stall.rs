@@ -285,6 +285,16 @@ impl Gear {
         let Some(mut out) = self.tunnel_out.take() else {
             return false;
         };
+        // A surface rim is already under open sky: cutting a staircase here
+        // would only pace the same cells and keep the chosen trip from
+        // moving. Release the shaft work back to the trip owner.
+        let open_sky = stream
+            .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+            .is_some_and(|(_, sky)| sky >= 12);
+        if open_sky {
+            self.surface_reached_at = Some(now);
+            return false;
+        }
         let clear = (feet[0] - out.from[0])
             .hypot(feet[1] - out.from[1])
             .hypot(feet[2] - out.from[2])

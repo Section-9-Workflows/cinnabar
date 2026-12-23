@@ -855,7 +855,7 @@ impl Gear {
                 }
                 // Tries count only once the player is home to place blocks.
                 let approach = site.cell(-2, 0, 0);
-                if (feet[1] - approach[1] as f32).abs() > 4. {
+                if feet[1] < approach[1] as f32 - 4. {
                     self.dig_out_to_surface(feet, now);
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);
                     self.note("Digging out of the shaft before patching the shell");
