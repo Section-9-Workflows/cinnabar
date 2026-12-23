@@ -255,13 +255,19 @@ impl UiRuntime {
         let mut xp_progress = self.session.hud.experience().map(|xp| xp.progress);
         for attribute in envelope.attributes.iter() {
             match attribute.name.as_ref() {
-                // A semantically odd value (non-finite, inverted range) in a
-                // well-formed attribute skips that field, counted, keeping the
-                // previous authoritative value and the session alive.
+                // Finite health <= 0.0 (including negative overkill) transitions
+                // the local player to dead even when the attribute range is odd.
                 "minecraft:health" => match hud_adapter::attribute_stat(attribute) {
                     Some(stat) => {
                         self.publish_local_player_alive(attribute.current > 0.0);
                         health = Some(stat);
+                    }
+                    None if attribute.current.is_finite() && attribute.current <= 0.0 => {
+                        let maximum = health.map_or(20, BoundedStat::maximum);
+                        let scale = health.map_or(1, BoundedStat::scale);
+                        self.publish_local_player_alive(false);
+                        health = BoundedStat::new_scaled(0, maximum, scale);
+                        self.session.gameplay_hud.note_odd_attribute();
                     }
                     None => self.session.gameplay_hud.note_odd_attribute(),
                 },
