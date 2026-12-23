@@ -1518,6 +1518,19 @@ impl Gear {
                 ], cost));
             }
         }
+        // Decoded unguarded rim stands are outside the crater walking graph,
+        // so route_costs never reaches them. Add the final leg explicitly
+        // once the trip is close: LOS from that stand is what starts the cut.
+        for (trunk, stand) in KNOWN_LEGAL_TREES {
+            let trunk_pos = [
+                trunk[0] as f32 + 0.5,
+                trunk[1] as f32,
+                trunk[2] as f32 + 0.5,
+            ];
+            if horizontal(feet, trunk_pos) <= 16. {
+                standing.push((stand, horizontal(feet, stand)));
+            }
+        }
         let los = |pos: [f32; 3], log: [i32; 3]| -> Option<(bool, picker_capture::LosReason, Option<[i32; 3]>)> {
             let eye = [pos[0], pos[1] + 1.62, pos[2]];
             let aim = super::terrain::block_center(&world, log);

@@ -581,10 +581,15 @@ pub fn tree(
                             })
                         })
                     });
+                    // A guard-0 log is proven natural and outside every
+                    // structure, so missing leaves cannot mean a log wall in
+                    // somebody's build. Keep the construction guards below.
+                    let guard_zero = !constructed_near(stream, collisions, p, 3)
+                        && !threatens_structure(stream, collisions, p, own);
                     // Never harvest a trunk beside built structures: a log
                     // cabin or treehouse reads as logs plus leaves, so the
                     // construction veto is what keeps it standing.
-                    if !leaves {
+                    if !leaves && !guard_zero {
                         skip(p, h2, "no leaves");
                     } else if constructed_near(stream, collisions, p, 3) {
                         skip(p, h2, "structure");

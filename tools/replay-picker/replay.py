@@ -66,8 +66,31 @@ class Grid:
         self.cells = cells
         assert len(cells) == self.dims[0] * self.dims[1] * self.dims[2]
 
+    @classmethod
+    def from_capture(cls, neighbourhood):
+        """Real picker_capture neighbourhood: origin is the feet cell at the
+        centre of the 25x15x25 box, iterated dy -6..=8 then dx/dz -12..=12."""
+        grid = cls.__new__(cls)
+        n = neighbourhood
+        raw = gzip.decompress(base64.b64decode(n["data"]))
+        runs = [(int.from_bytes(raw[i:i + 2], "little"), int.from_bytes(raw[i + 2:i + 4], "little"))
+                for i in range(0, len(raw), 4)]
+        cells = []
+        for idx, count in runs:
+            cells.extend([n["palette"][idx]] * count)
+        grid.origin = n["origin"]
+        grid.dims = n["dims"]
+        grid.cells = cells
+        grid.centered = True
+        assert len(cells) == grid.dims[0] * grid.dims[1] * grid.dims[2]
+        return grid
+
     def at(self, p):
         dx, dy, dz = p[0] - self.origin[0] + self.dims[0] // 2, p[1] - self.origin[1] + 6, p[2] - self.origin[2] + self.dims[2] // 2
+        if not getattr(self, "centered", False):
+            dx = p[0] - self.origin[0]
+            dz = p[2] - self.origin[2]
+            dy = p[1] - self.origin[1] + 6
         if not (0 <= dx < self.dims[0] and 0 <= dy < self.dims[1] and 0 <= dz < self.dims[2]):
             return None
         return self.cells[(dy * self.dims[0] + dx) * self.dims[2] + dz]
@@ -795,6 +818,32 @@ def home_check(record):
             seen.add(n); q.append(n)
     return {"built":built,"home_cell":interior[1] if interior else None,"exit":exit_cell,"expanded":steps}
 
+def last8_check(record):
+    """Replay the picker's final-leg stand injection on one real capture:
+    a decoded stand within 16 blocks plus a guard-0 log with line of sight."""
+    grid = Grid.from_capture(record["neighbourhood"])
+    feet = record["feet"]
+    for trunk, stand in (([-116, 66, -8], [-117.5, 66.0, -9.5]),
+                         ([-101, 65, -21], [-100.5, 62.0, -22.5])):
+        if horizontal(feet, stand) > 16.:
+            continue
+        for dy in range(-1, 6):
+            log = [trunk[0], trunk[1] + dy, trunk[2]]
+            ident = grid.at(log)
+            if not ident or not ident.endswith("_log") or "stripped" in ident:
+                continue
+            built = any(
+                is_constructed(grid.at([log[0] + dx, log[1] + ddy, log[2] + dz]))
+                for dx in range(-3, 4) for dz in range(-3, 4) for ddy in range(-2, 5)
+            )
+            if built:
+                continue
+            _, reason, _ = los(grid, stand, log, 4.5)
+            if reason in ("exact", "leaf"):
+                return {"stand": stand, "log": log, "reason": reason}
+    return None
+
+
 def main():
     captures = []
     for line in open(sys.argv[1]):
@@ -818,6 +867,11 @@ def main():
         print("home_cells", sum(h["home_cell"] is not None for h in hs))
         print("exits", sum(h["exit"] is not None for h in hs))
         print("placed_blocks_needed", 0)
+        return
+    elif mode == "last8":
+        results = [last8_check(c) for c in captures]
+        print(f"mode={mode} captures={len(captures)} ready_and_routable={sum(r is not None for r in results)}")
+        print("trees", collections.Counter(tuple(r["log"][::2]) if r else None for r in results))
         return
     elif mode in ("stage-before", "stage-after"):
         fixed = mode == "stage-after"
