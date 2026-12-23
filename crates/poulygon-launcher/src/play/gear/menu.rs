@@ -1278,7 +1278,7 @@ impl Gear {
                         Ok("digging out to surface")
                     }
                     GatherStep::Blocked => {
-                        if self.start_outward_trip(stream, feet, now) {
+                        if self.start_outward_trip(stream, collisions, feet, now) {
                             self.pursue(Objective::EquipWeapon, "Brain choice: walk outward for wood");
                             Ok("walking outward for wood")
                         } else {
@@ -1724,6 +1724,27 @@ impl Gear {
                     .map(|(_, p)| p)
             })
             .filter(|p| horizontal(feet, *p) > 16.);
+        // A stand behind a guarded wall or an ungrounded gap stalls at a
+        // fixed distance no matter how long the trip runs. Give up on that
+        // stand so the next leg heads for the other legal tree instead of
+        // walking back into the same wall every few seconds.
+        if let Some((target, _, started)) = self.wood_trip {
+            let distance = horizontal(feet, target);
+            if distance < self.wood_trip_best - 0.5 {
+                self.wood_trip_best = distance;
+            }
+            let known_stand = KNOWN_LEGAL_TREES
+                .iter()
+                .any(|(_, stand)| horizontal(*stand, target) <= 0.1);
+            if known_stand
+                && now.saturating_sub(started) >= Duration::from_secs(18)
+                && distance >= self.wood_trip_best - 1.5
+                && distance > 4.
+            {
+                self.mark_wood_stand_blocked(target, now);
+                self.note("Gathering: trying another legal tree");
+            }
+        }
         // Hold a committed trip target even once the player is within 16
         // blocks of it: re-picking a different destination each tick changes
         // work_goal by more than a block and clears the observer's route.
@@ -1736,12 +1757,15 @@ impl Gear {
             .iter()
             .map(|(_, stand)| *stand)
             .filter(|stand| {
-                let cell = stand.map(|v| v.floor() as i32);
-                let support = [cell[0], cell[1] - 1, cell[2]];
-                terrain::identifier(stream, collisions, support)
-                    .is_some_and(terrain::natural_solid)
-                    && !terrain::constructed_near(stream, collisions, cell, 3)
-                    && !terrain::threatens_structure(stream, collisions, cell, &[])
+                !self.wood_stand_blocked(*stand, now)
+                    && {
+                        let cell = stand.map(|v| v.floor() as i32);
+                        let support = [cell[0], cell[1] - 1, cell[2]];
+                        terrain::identifier(stream, collisions, support)
+                            .is_some_and(terrain::natural_solid)
+                            && !terrain::constructed_near(stream, collisions, cell, 3)
+                            && !terrain::threatens_structure(stream, collisions, cell, &[])
+                    }
             })
             .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
         let destination = committed_outward
@@ -1804,6 +1828,9 @@ impl Gear {
                 .map(|(_, _, at)| *at)
                 .unwrap_or(now);
             self.wood_trip = Some((goal, leg, trip_start));
+            if trip_start == now {
+                self.wood_trip_best = horizontal(feet, goal);
+            }
             self.tree = None;
             self.mine = None;
             self.goal = Some(leg);
@@ -1823,13 +1850,16 @@ impl Gear {
     fn start_outward_trip(
         &mut self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
         let known = KNOWN_LEGAL_TREES
             .iter()
             .map(|(_, stand)| *stand)
-            .filter(|stand| horizontal(feet, *stand) > 6.)
+            .filter(|stand| {
+                horizontal(feet, *stand) > 6. && !self.wood_stand_blocked(*stand, now)
+            })
             .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
         if stream.current_dimension() != 0 {
             return false;
@@ -1841,12 +1871,15 @@ impl Gear {
         let dx = target[0] - feet[0];
         let dz = target[2] - feet[2];
         let distance = dx.hypot(dz).max(0.1);
-        let leg = [
+        let raw = [
             feet[0] + dx / distance * WOOD_TRIP_LEG.min(distance),
             target[1].max(62.),
             feet[2] + dz / distance * WOOD_TRIP_LEG.min(distance),
         ];
+        let leg = wood_trip_leg(stream, collisions, feet, target, &self.rejected, now)
+            .unwrap_or(raw);
         self.wood_trip = Some((target, leg, now));
+        self.wood_trip_best = horizontal(feet, target);
         self.tree = None;
         self.mine = None;
         self.goal = Some(leg);
@@ -1937,6 +1970,23 @@ impl Gear {
             }
             handled
         }
+    }
+
+    /// Blacklist a legal-tree stand whose trip cannot advance so the next
+    /// wood trip tries the other decoded stand or the outward exit.
+    fn mark_wood_stand_blocked(&mut self, stand: [f32; 3], now: Duration) {
+        self.wood_stand_cooldowns.retain(|(_, until)| *until > now);
+        if !self.wood_stand_cooldowns.iter().any(|(s, _)| horizontal(*s, stand) <= 2.) {
+            self.wood_stand_cooldowns.push((stand, now + Duration::from_secs(180)));
+        }
+        self.wood_trip = None;
+    }
+
+    /// Whether a legal-tree stand is currently on route-failure cooldown.
+    fn wood_stand_blocked(&self, stand: [f32; 3], now: Duration) -> bool {
+        self.wood_stand_cooldowns
+            .iter()
+            .any(|(s, until)| *until > now && horizontal(*s, stand) <= 2.)
     }
 
     /// Remember a target whose route failed for a bounded window so the
