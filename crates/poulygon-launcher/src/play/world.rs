@@ -646,6 +646,14 @@ pub fn run(
                     });
                     game.gear.set_menu_state(state.clone());
                     game.gear.route_blocked_hint = game.observer.route_blocked();
+                    let sites = game.progress.map_sites();
+                    game.gear.recorded_exit = sites["exit"].as_array().and_then(|a| {
+                        Some([
+                            a.first()?.as_f64()? as f32,
+                            a.get(1)?.as_f64()? as f32,
+                            a.get(2)?.as_f64()? as f32,
+                        ])
+                    });
                     let candidates = if alive {
                         super::gear::menu::offer(
                             &game.stream,

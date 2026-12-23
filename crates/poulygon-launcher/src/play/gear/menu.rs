@@ -1215,7 +1215,14 @@ impl Gear {
                         self.pursue(Objective::Escape, "Brain choice: exit to surface for wood");
                         Ok("digging out to surface")
                     }
-                    GatherStep::Blocked => Err("no_reachable_tree"),
+                    GatherStep::Blocked => {
+                        if self.start_outward_trip(stream, feet, now) {
+                            self.pursue(Objective::EquipWeapon, "Brain choice: walk outward for wood");
+                            Ok("walking outward for wood")
+                        } else {
+                            Err("no_reachable_tree")
+                        }
+                    }
                 }
             }
             "mine" => {
@@ -1642,13 +1649,20 @@ impl Gear {
         // recorded open-ground exit and look again from there. Legs and
         // re-planning are handled by the wood_trip state below.
         let outward_exit = self
-            .safe_exit
-            .filter(|(dim, _)| *dim == stream.current_dimension())
-            .map(|(_, p)| p)
+            .recorded_exit
+            .or_else(|| {
+                self.safe_exit
+                    .filter(|(dim, _)| *dim == stream.current_dimension())
+                    .map(|(_, p)| p)
+            })
             .filter(|p| horizontal(feet, *p) > 16.);
-        let destination = far
-            .first()
-            .map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5])
+        let committed_outward = self
+            .wood_trip
+            .as_ref()
+            .map(|(target, _, _)| *target)
+            .filter(|target| horizontal(feet, *target) > 16.);
+        let destination = committed_outward
+            .or_else(|| far.first().map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5]))
             .or(outward_exit)
             .or_else(|| natural_ground_goal(stream, collisions, feet, &self.rejected, now));
         if let Some(goal) = destination {
@@ -1706,6 +1720,37 @@ impl Gear {
             stream, collisions, player, feet, now, exit_goal,
             costs.len(), standing.len(), &capture,
         )
+    }
+
+    /// Starts a committed walk toward the recorded open-ground exit after
+    /// selection found no legal tree nearby. Keeps the gather_wood choice
+    /// active so the per-choice timeout bounds the whole trip.
+    fn start_outward_trip(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some(exit) = self.recorded_exit else {
+            return false;
+        };
+        if stream.current_dimension() != 0 || horizontal(feet, exit) <= 16. {
+            return false;
+        }
+        let dx = exit[0] - feet[0];
+        let dz = exit[2] - feet[2];
+        let distance = dx.hypot(dz).max(0.1);
+        let leg = [
+            feet[0] + dx / distance * WOOD_TRIP_LEG.min(distance),
+            feet[1],
+            feet[2] + dz / distance * WOOD_TRIP_LEG.min(distance),
+        ];
+        self.wood_trip = Some((exit, leg, now));
+        self.tree = None;
+        self.mine = None;
+        self.goal = Some(leg);
+        self.note("Gathering: walking outward to open ground for wood");
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -404,6 +404,9 @@ pub struct Gear {
     surface_reached_at: Option<Duration>,
     /// Observer's no-route state, mirrored for the menu offer each tick.
     pub route_blocked_hint: bool,
+    /// Persisted open-ground exit from the progress sites, used for outward
+    /// wood trips when danger memory has cleared the volatile safe_exit.
+    pub recorded_exit: Option<[f32; 3]>,
     /// Threat interruptions of the current tree trip; a guarded trunk is
     /// abandoned for another after repeated interruptions.
     tree_interruptions: u8,
