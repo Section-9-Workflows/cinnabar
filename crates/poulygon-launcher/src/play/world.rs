@@ -359,6 +359,22 @@ pub fn run(
             if !new_chat.is_empty() {
                 game.gear.events.extend(new_chat.clone());
             }
+            // The brain owns the live-reply switch and its rate limits. Only
+            // an accepted chat_reply frame may queue a public chat line.
+            for (reply_id, text) in super::chat_reply::drain_link_replies() {
+                if let Err(err) =
+                    game.ui.queue_chat_message(&text, started.elapsed().as_millis() as u64)
+                {
+                    tracing::warn!(%reply_id, ?err, "Owner-gated chat reply not queued");
+                    continue;
+                }
+                game.gear.events.push(serde_json::json!({
+                    "kind": "chat_sent",
+                    "reply_id": reply_id,
+                    "text": text,
+                    "at": super::chat_reply::utc_seconds(),
+                }));
+            }
             // Ownership claims from chat and from a player attack share one
             // give-up-home path. Persist the revocation before adopting again.
             if let Some(damage) = game.movement.retaliation.last_damage() {

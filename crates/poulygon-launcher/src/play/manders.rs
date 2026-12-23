@@ -994,6 +994,9 @@ fn session_loop(
                         Some("home_claim") => {
                             super::home_claim::push_link_claim(&value);
                         }
+                        Some("chat_reply") => {
+                            super::chat_reply::push_link_reply(&value);
+                        }
                         Some("decision") => {
                             if shutdown.load(Ordering::Acquire) {
                                 return Ok(());

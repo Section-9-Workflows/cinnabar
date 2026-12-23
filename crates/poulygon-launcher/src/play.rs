@@ -1,5 +1,6 @@
 //! Console ownership for a real Bedrock session.
 mod audio;
+mod chat_reply;
 mod environment;
 mod gear;
 mod held;
