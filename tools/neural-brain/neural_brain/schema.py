@@ -7,8 +7,8 @@ new menu ids begin from exploration. No older model is compatible.
 """
 from __future__ import annotations
 
-SCHEMA_VERSION = "2.0.0"
-DATASET_NAME = "manders-menu-v2-sequences"
+SCHEMA_VERSION = "3.0.0"
+DATASET_NAME = "manders-menu-v2-voxel-sequences"
 
 # Every id offered by menu_version 2 (19 behaviour choices plus `continue`).
 CANDIDATES = [
@@ -56,6 +56,16 @@ FUTURE_COLUMNS = [
     "look_yaw", "look_pitch", "vel_x", "vel_y", "vel_z",
     "nearby_blocks_json", "nearby_entities_json", "low_level_action",
 ]
+
+# Voxel grid from VOXEL-CONTRACT.md. X (east), Y (up), Z (south), index
+# (y * Z + z) * X + x, centred on the player's feet cell.
+VOXEL_DIMS = (17, 9, 17)
+VOXEL_CLASS_COUNT = 32
+VOXEL_CHANNELS = VOXEL_CLASS_COUNT + 4  # one-hot classes, guard, solid, threats, players
+VOXEL_CLASSES_BYTES = VOXEL_DIMS[0] * VOXEL_DIMS[1] * VOXEL_DIMS[2]
+VOXEL_BITS_BYTES = (VOXEL_CLASSES_BYTES + 7) // 8
+VOXEL_INPUT_BYTES = 64 * 1024
+VOXEL_BIT_ORDER = "little"
 
 OUTCOME_HORIZON_SECONDS = 180.0
 DEATH_HORIZON_SECONDS = 60.0

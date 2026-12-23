@@ -24,6 +24,7 @@ import gcs  # noqa: E402
 from .schema import (  # noqa: E402
     CANDIDATES, DATASET_NAME, DEATH_HORIZON_SECONDS, EXECUTION_SEQ_TOLERANCE,
     FUTURE_COLUMNS, IGNORED_PLAYERS, OUTCOME_HORIZON_SECONDS, SCHEMA_VERSION,
+    VOXEL_DIMS,
     TELEPORT_JUMP_BLOCKS, USEFUL_ITEM_TOKENS, combined_value,
 )
 
@@ -337,7 +338,9 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                     "seconds_until_dusk": _num(obs.get("seconds_until_dusk")),
                     "dimension": _num(obs.get("dimension")),
                     "threats_json": json.dumps(obs.get("threats") or [], default=str),
-                    "nearby_players_count": len(obs.get("nearby_players") or []),
+                    "nearby_players_json": json.dumps(obs.get("nearby_players") or [], default=str),
+                    "voxel_json": (json.dumps(obs["voxel"], separators=(",", ":"))
+                                   if isinstance(obs.get("voxel"), dict) else None),
                     "in_combat": bool(obs.get("in_combat")),
                     "nearby_resources_json": json.dumps(obs.get("nearby_resources") or {}, default=str),
                     "bed_distance": _num(obs.get("bed_distance")),
@@ -362,6 +365,7 @@ def extract_epoch(tok, epoch_prefix: str, items: list[dict]) -> dict:
                     **{c: None for c in FUTURE_COLUMNS},
                     "schema_version": SCHEMA_VERSION,
                 }
+                stats["voxel_rows" if row["voxel_json"] else "rows_without_voxel"] += 1
                 rows.append(row)
 
         ep_rows_split = [split_reason]

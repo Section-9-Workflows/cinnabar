@@ -24,14 +24,16 @@ import math
 import os
 import random
 
+import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from .features import candidate_mask, encode_step, objective_idx
 from .model import NeuralBrain
-from .schema import CANDIDATES, candidate_idx
+from .schema import CANDIDATES, VOXEL_CHANNELS, VOXEL_DIMS, candidate_idx
 from .table_baseline import TableModel
+from .voxel import compact_from_row, planes_from_compact
 
 MAX_LEN = 64
 
@@ -40,8 +42,26 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
+def filter_voxel_episodes(episodes: list[dict], require: bool = True) -> list[dict]:
+    """Keep only real recorded observations that carry a valid voxel field.
+
+    With ``require=False`` (too little voxel data yet) every real row is
+    kept so training can proceed; the counts still say how many carried
+    voxel. No synthetic voxel field is ever generated.
+    """
+    if not require:
+        return episodes
+    out = []
+    for ep in episodes:
+        steps = [s for s in ep["steps"] if s.get("voxel_valid")]
+        if steps:
+            out.append({"id": ep["id"], "start": ep["start"], "steps": steps})
+    return out
+
+
 def load_outcomes(data_dir: str, weight: float = 3.0,
-                  exclude_reasons: frozenset[str] = frozenset()) -> list[dict]:
+                  exclude_reasons: frozenset[str] = frozenset(),
+                  require_voxel: bool = True) -> list[dict]:
     """Load real outcome-record parquet shards as encoded episode steps."""
     import pyarrow.parquet as pq
     manifest_path = os.path.join(data_dir, "manifest.json")
@@ -86,7 +106,7 @@ def load_outcomes(data_dir: str, weight: float = 3.0,
         if encoded:
             out.append({"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded})
     out.sort(key=lambda e: e["start"])
-    return out
+    return filter_voxel_episodes(out, require_voxel)
 
 
 TABLE_ROW_KEYS = (
@@ -110,6 +130,7 @@ PARQUET_COLUMNS = (
     "threats_json", "nearby_players_count", "in_combat",
     "nearby_resources_json", "bed_distance", "bed_occupied", "menu_version",
     "active_choice_elapsed", "active_choice_progress",
+    "voxel_json", "nearby_players_json",
 )
 
 
@@ -118,10 +139,16 @@ def _columns_for(pq, path: str) -> list[str]:
     return [c for c in PARQUET_COLUMNS if c in available]
 
 
+VOXEL_COUNTS: collections.Counter = collections.Counter()
+
+
 def _encode_raw_row(r: dict, prev: dict | None) -> dict:
+    compact = compact_from_row(r)
+    VOXEL_COUNTS["rows_total"] += 1
+    VOXEL_COUNTS["rows_with_voxel" if compact is not None else "rows_without_voxel"] += 1
     return {
         "numeric": encode_step(r, prev), "objective": objective_idx(r),
-        "mask": candidate_mask(r),
+        "mask": candidate_mask(r), "voxel": compact, "voxel_valid": compact is not None,
         "row": {k: r.get(k) for k in TABLE_ROW_KEYS},
         "executed": candidate_idx(r["executed_action"]) if r.get("executed_action") else -1,
         "reward": _num(r.get("outcome_reward")),
@@ -145,7 +172,7 @@ def _encode_episode_rows(ep_id: str, ep_rows: list[dict]) -> dict:
     return {"id": ep_id, "start": min((r.get("ts") or 0) for r in ep_rows), "steps": encoded}
 
 
-def load_episodes(data_dir: str) -> list[dict]:
+def load_episodes(data_dir: str, require_voxel: bool = True) -> list[dict]:
     import pyarrow.parquet as pq
     manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
     episodes: dict[str, list[dict]] = collections.defaultdict(list)
@@ -160,10 +187,10 @@ def load_episodes(data_dir: str) -> list[dict]:
     out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
     episodes.clear()
     out.sort(key=lambda e: e["start"])
-    return out
+    return filter_voxel_episodes(out, require_voxel)
 
 
-def load_latest_episodes(data_dir: str, n: int = 30) -> list[dict]:
+def load_latest_episodes(data_dir: str, n: int = 30, require_voxel: bool = True) -> list[dict]:
     """Load only the latest `n` real episodes for export agreement checks."""
     import pyarrow.parquet as pq
     manifest = json.load(open(os.path.join(data_dir, "manifest.json")))
@@ -180,7 +207,7 @@ def load_latest_episodes(data_dir: str, n: int = 30) -> list[dict]:
     out = [_encode_episode_rows(ep_id, ep_rows) for ep_id, ep_rows in episodes.items()]
     episodes.clear()
     out.sort(key=lambda e: e["start"])
-    return out[-n:]
+    return filter_voxel_episodes(out[-n:], require_voxel)
 
 
 def chunk_episode(ep: dict) -> list[list[dict]]:
@@ -201,12 +228,18 @@ class ChunkDataset(Dataset):
 
 def collate(batch):
     maxlen = max(len(c) for c in batch)
-    numeric, objective, mask, executed, value, reward, died, outcomes, weights, lengths = [], [], [], [], [], [], [], [], [], []
-    for chunk in batch:
+    numeric, objective, mask, executed, value, reward, died, outcomes, weights, lengths = (
+        [], [], [], [], [], [], [], [], [], [])
+    voxel = np.zeros((len(batch), maxlen, VOXEL_CHANNELS,
+                      VOXEL_DIMS[1], VOXEL_DIMS[0], VOXEL_DIMS[2]), dtype=np.float32)
+    for b, chunk in enumerate(batch):
         pad = maxlen - len(chunk)
         numeric.append([s["numeric"] for s in chunk] + [[0.0] * len(chunk[0]["numeric"])] * pad)
         objective.append([s["objective"] for s in chunk] + [0] * pad)
         mask.append([s["mask"] for s in chunk] + [[0.0] * len(CANDIDATES)] * pad)
+        for t, step in enumerate(chunk):
+            if step["voxel"] is not None:
+                voxel[b, t] = planes_from_compact(step["voxel"])
         executed.append([s["executed"] for s in chunk] + [-1] * pad)
         value.append([s["value"] for s in chunk] + [0.0] * pad)
         reward.append([s.get("reward") if s.get("reward") is not None else s["value"]
@@ -217,18 +250,23 @@ def collate(batch):
         lengths.append(len(chunk))
     return (torch.tensor(numeric), torch.tensor(objective), torch.tensor(mask),
             torch.tensor(executed), torch.tensor(value), torch.tensor(reward),
-            torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths)
+            torch.tensor(died), torch.tensor(outcomes), torch.tensor(weights), lengths,
+            torch.from_numpy(voxel))
 
 
 def run_model(model, batch, device):
     """Run a padded chunk batch through encoder+GRU in one GRU call."""
     raw = getattr(model, "module", model)
-    numeric, objective, mask, *_ = batch
+    numeric, objective, mask = batch[0], batch[1], batch[2]
+    voxel = batch[10]
     numeric, objective, mask = numeric.to(device), objective.to(device), mask.to(device)
+    voxel = voxel.to(device)
     bsz, steps = numeric.shape[0], numeric.shape[1]
-    emb = raw.objective_emb(objective)
-    x = torch.cat([numeric, emb, mask], dim=-1)
-    x = raw.encoder(x.reshape(bsz * steps, -1)).reshape(bsz, steps, -1)
+    x = raw.encode_step(numeric.reshape(bsz * steps, -1),
+                        objective.reshape(bsz * steps),
+                        mask.reshape(bsz * steps, -1),
+                        voxel.reshape(bsz * steps, *voxel.shape[2:]))
+    x = x.reshape(bsz, steps, -1)
     out, _ = raw.gru(x)
     return raw.policy_head(out), raw.value_head(out).squeeze(-1), raw.outcome_head(out)
 
@@ -358,6 +396,10 @@ def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_ep
         "val": evaluate(model, val_eps, table, constants, "cpu"),
         "test": evaluate(model, test_eps, table, constants, "cpu"),
         "model_sha256": hashlib.sha256(open(model_path, "rb").read()).hexdigest(),
+        "voxel": {
+            "require_voxel": not getattr(args, "allow_no_voxel", False),
+            "counts": dict(VOXEL_COUNTS),
+        },
     }
     with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
         json.dump(metrics, fh, indent=1)
@@ -367,6 +409,9 @@ def _write_outputs(out_dir, model, constants, args, split_info, val_eps, test_ep
 def _split_info(episodes, train_eps, val_eps, test_eps):
     return {"episodes_total": len(episodes), "train_episodes": len(train_eps),
             "val_episodes": len(val_eps), "test_episodes": len(test_eps),
+            "train_steps": sum(len(ep["steps"]) for ep in train_eps),
+            "val_steps": sum(len(ep["steps"]) for ep in val_eps),
+            "test_steps": sum(len(ep["steps"]) for ep in test_eps),
             "test_start_ts": test_eps[0]["start"] if test_eps else None,
             "train_end_ts": train_eps[-1]["start"] if train_eps else None,
             "note": "time-ordered by episode start; no episode crosses splits"}
@@ -408,10 +453,13 @@ def ray_train_loop(config):
         episodes.append(_encode_episode_rows(ep_id, ep_rows))
     by_ep.clear()
     episodes.sort(key=lambda e: e["start"])
+    require_voxel = not config.get("allow_no_voxel", False)
+    episodes = filter_voxel_episodes(episodes, require_voxel)
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if config.get("outcomes"):
         outcome_eps = load_outcomes(config["outcomes"], config.get("outcome_weight", 3.0),
-                                    frozenset(config.get("exclude_reasons") or []))
+                                    frozenset(config.get("exclude_reasons") or []),
+                                    require_voxel)
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -422,7 +470,7 @@ def ray_train_loop(config):
     # Whole episodes assigned to ranks; no episode (or its sequence) is
     # split across workers. Round-robin balances chunk counts roughly.
     my_eps = train_eps[rank::world_size]
-    local_batch = max(1, 32 // world_size)
+    local_batch = max(1, 8 // world_size)
     loader = DataLoader(ChunkDataset(my_eps), batch_size=local_batch, shuffle=True, collate_fn=collate)
 
     model = NeuralBrain(hidden=config["hidden"])
@@ -442,7 +490,8 @@ def ray_train_loop(config):
         table = TableModel(json.load(open(config["served_model"])))
         info = _split_info(episodes, train_eps, val_eps, test_eps)
         metrics = _write_outputs(config["out"], unwrapped, constants,
-                                 argparse.Namespace(hidden=config["hidden"], seed=config["seed"]),
+                                 argparse.Namespace(hidden=config["hidden"], seed=config["seed"],
+                                                    allow_no_voxel=not require_voxel),
                                  info, val_eps, test_eps, table)
         print(json.dumps({"run": config["run_name"], "rank": 0, "workers": world_size,
                           "threads_per_worker": threads, "out": config["out"],
@@ -470,18 +519,26 @@ def main() -> int:
     ap.add_argument("--threads-per-worker", type=int, default=0,
                     help="torch threads per worker (0 = min(cpus-per-worker, 4))")
     ap.add_argument("--run-name", default="ray-train", help="unique name for a Ray run")
+    ap.add_argument("--allow-no-voxel", action="store_true",
+                    help="train on all real rows when too little voxel data exists yet; reports counts")
     args = ap.parse_args()
+    require_voxel = not args.allow_no_voxel
 
     if args.ray:
         return _ray_main(args)
 
     torch.manual_seed(args.seed); random.seed(args.seed)
     device = "cpu"
-    episodes = load_episodes(args.data)
+    episodes = load_episodes(args.data, require_voxel)
+    if not episodes and require_voxel:
+        print("no real recorded voxel observations yet; rerun with --allow-no-voxel "
+              "to train on existing real rows and report counts", flush=True)
+        return 2
     train_eps, val_eps, test_eps = split_episodes(episodes)
     if args.outcomes:
         outcome_eps = load_outcomes(args.outcomes, args.outcome_weight,
-                                    frozenset(s for s in args.exclude_reasons.split(",") if s))
+                                    frozenset(s for s in args.exclude_reasons.split(",") if s),
+                                    require_voxel)
         cut = int(len(outcome_eps) * 0.8)
         train_eps = train_eps + outcome_eps[:cut]
         test_eps = test_eps + outcome_eps[cut:]
@@ -492,7 +549,7 @@ def main() -> int:
     model = NeuralBrain(hidden=args.hidden)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss(ignore_index=-1)
-    loader = DataLoader(ChunkDataset(train_eps), batch_size=32, shuffle=True, collate_fn=collate)
+    loader = DataLoader(ChunkDataset(train_eps), batch_size=8, shuffle=True, collate_fn=collate)
     for epoch in range(args.epochs):
         model.train(); total = 0.0
         for batch in loader:
@@ -503,6 +560,8 @@ def main() -> int:
     metrics = _write_outputs(args.out, model, constants, args,
                              _split_info(episodes, train_eps, val_eps, test_eps),
                              val_eps, test_eps, table)
+    print(json.dumps({"voxel_counts": dict(VOXEL_COUNTS),
+                      "require_voxel": require_voxel}), flush=True)
     print(json.dumps(metrics, indent=1))
     return 0
 
@@ -522,6 +581,7 @@ def _ray_main(args: argparse.Namespace) -> int:
         "served_model": args.served_model, "out": args.out,
         "epochs": args.epochs, "hidden": args.hidden, "seed": args.seed,
         "threads_per_worker": threads, "run_name": args.run_name,
+        "allow_no_voxel": args.allow_no_voxel,
     }
     trainer = TorchTrainer(
         train_loop_per_worker=ray_train_loop,

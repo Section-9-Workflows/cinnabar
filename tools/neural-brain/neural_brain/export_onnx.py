@@ -17,7 +17,8 @@ import numpy as np
 import torch
 
 from .model import NeuralBrain
-from .schema import CANDIDATES, NUMERIC_FEATURES
+from .schema import (CANDIDATES, NUMERIC_FEATURES, SCHEMA_VERSION, VOXEL_CHANNELS,
+                     VOXEL_DIMS)
 from .train import chunk_episode, collate, load_latest_episodes, run_model
 
 
@@ -26,8 +27,8 @@ class OnnxWrapper(torch.nn.Module):
         super().__init__()
         self.model = model
 
-    def forward(self, numeric, objective, candidate_mask, hidden):
-        out = self.model.forward(numeric, objective, candidate_mask, hidden)
+    def forward(self, numeric, objective, candidate_mask, hidden, voxel):
+        out = self.model.forward(numeric, objective, candidate_mask, voxel, hidden)
         return out["policy_logits"], out["value"], out["outcomes"], out["hidden"]
 
 
@@ -39,6 +40,8 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--tail-episodes", type=int, default=30,
                     help="number of latest real episodes for agreement/latency checks")
+    ap.add_argument("--allow-no-voxel", action="store_true",
+                    help="export the ONNX model even when no real voxel trajectories exist yet")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     import onnxruntime as ort
@@ -47,19 +50,23 @@ def main() -> int:
     model = NeuralBrain(hidden=ckpt["hidden"])
     model.load_state_dict(ckpt["state_dict"]); model.eval()
     hidden = model.hidden
+    voxel_shape = (1, VOXEL_CHANNELS, VOXEL_DIMS[1], VOXEL_DIMS[0], VOXEL_DIMS[2])
     dummy = (torch.zeros(1, len(NUMERIC_FEATURES)),
-             torch.zeros(1, dtype=torch.long), torch.ones(1, len(CANDIDATES)), torch.zeros(1, 1, hidden))
+             torch.zeros(1, dtype=torch.long), torch.ones(1, len(CANDIDATES)),
+             torch.zeros(1, 1, hidden), torch.zeros(voxel_shape))
     onnx_path = os.path.join(args.out, "neural_brain.onnx")
     torch.onnx.export(OnnxWrapper(model), dummy, onnx_path,
-                      input_names=["numeric", "objective", "candidate_mask", "hidden"],
+                      input_names=["numeric", "objective", "candidate_mask", "hidden", "voxel"],
                       output_names=["policy_logits", "value", "outcomes", "new_hidden"],
                       dynamic_axes={"numeric": {0: "batch"}, "objective": {0: "batch"},
                                     "candidate_mask": {0: "batch"}, "hidden": {0: "batch"},
+                                    "voxel": {0: "batch"},
                                     "policy_logits": {0: "batch"}, "value": {0: "batch"},
                                     "outcomes": {0: "batch"}, "new_hidden": {0: "batch"}},
                       opset_version=17, dynamo=False)
 
-    test_eps = load_latest_episodes(args.data, args.tail_episodes)
+    test_eps = load_latest_episodes(args.data, args.tail_episodes,
+                                    require_voxel=not args.allow_no_voxel)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = args.threads
     opts.inter_op_num_threads = 1
@@ -75,10 +82,12 @@ def main() -> int:
                 hidden_t = None
                 ort_hidden = np.zeros((1, 1, hidden), dtype=np.float32)
                 for t, step in enumerate(chunk):
-                    out = model(batch[0][:, t], batch[1][:, t], batch[2][:, t], hidden_t)
+                    out = model(batch[0][:, t], batch[1][:, t], batch[2][:, t],
+                                batch[10][:, t], hidden_t)
                     hidden_t = out["hidden"]
                     feed = {"numeric": batch[0][:, t].numpy(), "objective": batch[1][:, t].numpy(),
-                            "candidate_mask": batch[2][:, t].numpy(), "hidden": ort_hidden}
+                            "candidate_mask": batch[2][:, t].numpy(), "hidden": ort_hidden,
+                            "voxel": batch[10][:, t].numpy()}
                     start = time.perf_counter()
                     logits_o, value_o, _outcomes_o, ort_hidden = sess.run(None, feed)
                     latencies.append(time.perf_counter() - start)
@@ -104,6 +113,31 @@ def main() -> int:
     }
     with open(os.path.join(args.out, "onnx_check.json"), "w") as fh:
         json.dump(report, fh, indent=1)
+    metadata = {
+        "name": "menu-v2-voxel · 3D CNN encoder",
+        "sha256": report["onnx_sha256"],
+        "trained_at": time.time(),
+        "trainer_commit": os.environ.get("VOXEL_TRAINER_COMMIT", ""),
+        "schema_version": SCHEMA_VERSION,
+        "voxel": {
+            "dims": list(VOXEL_DIMS),
+            "channels": VOXEL_CHANNELS,
+            "class_count": VOXEL_CHANNELS - 4,
+            "planes": "one-hot classes, guard, solid, threats, nearby_players",
+        },
+        "inputs": ["numeric", "objective", "candidate_mask", "hidden", "voxel"],
+        "outputs": ["policy_logits", "value", "outcomes", "new_hidden"],
+    }
+    metrics_path = os.path.join(args.out, "metrics.json")
+    if os.path.exists(metrics_path):
+        try:
+            metrics = json.load(open(metrics_path))
+            metadata["voxel_counts"] = metrics.get("voxel", {}).get("counts")
+            metadata["train_steps"] = metrics.get("split", {}).get("train_steps")
+        except (OSError, ValueError):
+            pass
+    with open(os.path.join(args.out, "model_metadata.json"), "w") as fh:
+        json.dump(metadata, fh, indent=1)
     print(json.dumps(report, indent=1))
     return 0 if report["action_agreement"] >= 0.999 and max_logit_diff < 1e-3 else 1
 
