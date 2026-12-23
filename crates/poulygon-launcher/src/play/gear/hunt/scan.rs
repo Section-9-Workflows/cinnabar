@@ -312,15 +312,57 @@ pub(super) fn trip_leg(
     health::relocation_standing_cell(stream, collisions, raw)
 }
 
+/// Waypoints of the two walkable corridors out of the house crater, followed
+/// by the open-ground ground where real wild animals were seen in live play.
+/// West runs past T14 `[-101, 65, -21]` toward the northern hillside; east runs
+/// past T09 `[-85, 66, 14]` through the recorded crater exit.
+const FOOD_SWEEP_WEST: [[f32; 3]; 5] = [
+    [-100.5, 62.0, -22.5],
+    [-102.5, 66.0, -27.0],
+    [-115.0, 66.0, -25.0],
+    [-130.0, 68.0, -12.0],
+    [-145.0, 70.0, -7.0],
+];
+const FOOD_SWEEP_EAST: [[f32; 3]; 5] = [
+    [-90.5, 60.0, 6.5],
+    [-84.5, 62.0, 11.5],
+    [-72.0, 62.0, 7.0],
+    [-68.5, 62.0, 6.5],
+    [-64.0, 63.0, -10.0],
+];
+
 /// Natural open-ground destination for roaming outward to locate wild sheep
-/// or wild food when none is currently loaded near the player.
+/// or wild food when none is currently loaded near the player. Chooses the
+/// nearest unvisited sweep waypoint along the two walkable corridors, instead
+/// of committing to one fixed exit point.
 pub(super) fn outward_search_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     gear: &Gear,
     feet: [f32; 3],
+    now: std::time::Duration,
 ) -> Option<[f32; 3]> {
     let dim = stream.current_dimension();
+    let reject = |p: [f32; 3]| {
+        let cell = p.map(|v| v.floor() as i32);
+        gear.rejected
+            .iter()
+            .any(|(pt, until)| *until > now && *pt == cell)
+    };
+    let next_in = |path: &[[f32; 3]; 5]| -> Option<[f32; 3]> {
+        path.iter()
+            .copied()
+            .filter(|p| horizontal(feet, *p) > 10. && !reject(*p))
+            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
+    };
+    if dim == 0
+        && let Some(goal) = next_in(&FOOD_SWEEP_WEST)
+            .into_iter()
+            .chain(next_in(&FOOD_SWEEP_EAST))
+            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
+    {
+        return Some(goal);
+    }
     let safe_exit = gear
         .safe_exit
         .filter(|(d, _)| *d == dim)
