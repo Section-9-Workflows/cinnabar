@@ -1540,7 +1540,9 @@ impl Gear {
             stream.current_dimension(),
         );
         let costs = route_costs(stream, collisions, feet);
-        if let Some(step) = self.wood_route_step(stream, collisions, feet, now, state) {
+        if let Some(step) =
+            self.wood_route_step(stream, collisions, feet, now, state, route_blocked)
+        {
             return step;
         }
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
@@ -1926,7 +1928,16 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
         state: &MenuState,
+        route_blocked: bool,
     ) -> Option<GatherStep> {
+        // A waypoint with no route is a dead end, not a reason to pin the
+        // trip to the same rim cell. Drop the committed chain and let the
+        // picker or its natural-stair fallback choose the next move.
+        if route_blocked && !self.wood_route.is_empty() {
+            self.wood_route.clear();
+            self.wood_trip = None;
+            return None;
+        }
         // A carved natural staircase can leave the player above the house
         // platform. The south-ledge leg only makes sense down on that
         // platform: from the rim the 6-block drop is far below and the
