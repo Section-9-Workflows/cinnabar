@@ -1171,6 +1171,9 @@ impl Gear {
             camp,
             enabled: self.enabled,
             shelter,
+            home_adopted: self.home_adopted,
+            home_revoked: self.home_revoked,
+            home_entrance: self.home_entrance,
             table,
             table_dimension,
             wood_site: self.wood_site,
@@ -1205,6 +1208,9 @@ impl Gear {
             camp,
             enabled,
             shelter,
+            home_adopted: self.home_adopted,
+            home_revoked: self.home_revoked,
+            home_entrance: self.home_entrance,
             table,
             table_dimension,
             wood_site: self.wood_site,
@@ -1777,6 +1783,11 @@ impl Gear {
         self.hunt_target = None;
         self.goal = None;
         self.dark = prefer_refuge;
+        self.in_closed_refuge = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        self.refresh_own_table(stream, collisions, feet, now);
         // Sleep owns the tick before any plug, cover, recovery, defence,
         // brain or camp work can act on the player.
         if self.update_sleep(stream, feet, now) {

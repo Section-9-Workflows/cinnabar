@@ -730,6 +730,16 @@ impl Gear {
             return;
         }
         self.home_last_holed = false;
+        if value["adopted"] == true && !self.home_revoked {
+            self.home_adopted = true;
+            if self.home_entrance.is_none() {
+                self.home_entrance = Some([
+                    mouth[0] as f32 + 0.5,
+                    mouth[1] as f32,
+                    mouth[2] as f32 + 0.5,
+                ]);
+            }
+        }
         self.shelter = Some(Shelter {
             cavity: serde_json::from_value(value["cavity"].clone()).unwrap_or_default(),
             exit: serde_json::from_value(value["exit"].clone()).unwrap_or_default(),
@@ -773,6 +783,7 @@ impl Gear {
             "cavity":site.cavity,"rooms_planned":site.rooms_planned,"exit":site.exit,
             "cells":cells,"clear_cells":clear,"required_cells":required,"known_cells":known,
             "shell_verified":shell,"door_present":has_door,"door_open":open,
+            "adopted":self.home_adopted,
             "complete":known==required && clear==required && shell && has_door && open==Some(false)})
     }
 

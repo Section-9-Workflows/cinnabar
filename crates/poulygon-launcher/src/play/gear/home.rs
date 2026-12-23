@@ -33,6 +33,42 @@ impl Gear {
         self.home_adopted && !self.home_revoked
     }
 
+    /// True when the adopted house is in the current dimension and, whenever
+    /// its chunks are loaded, real constructed wall blocks still surround its
+    /// remembered anchor.
+    pub(super) fn adopted_home_verified(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        if !self.home_adopted_now() {
+            return false;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if site.dimension != stream.current_dimension() {
+            return false;
+        }
+        if super::terrain::identifier(stream, collisions, site.mouth).is_none() {
+            return true;
+        }
+        let walls = (-2..=2_i32)
+            .flat_map(|wx| (-2..=2_i32).map(move |wz| (wx, wz)))
+            .filter(|&(wx, wz)| {
+                (wx != 0 || wz != 0)
+                    && (0..=1).any(|wy| {
+                        constructed_id(super::terrain::identifier(
+                            stream,
+                            collisions,
+                            [site.mouth[0] + wx, site.mouth[1] + wy, site.mouth[2] + wz],
+                        ))
+                    })
+            })
+            .count();
+        walls >= 3
+    }
+
     /// Whether the player is well below the house and the planner has not
     /// moved it for 20 seconds: a cave or dug shaft that walking cannot fix.
     pub(in crate::play) fn needs_surface_digout(
@@ -262,7 +298,42 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        if self.home_revoked || self.home_adopted || self.shelter.is_some() {
+        if self.home_revoked || self.home_adopted {
+            return false;
+        }
+        // Reconcile a persisted adopted house restored from a pre-"adopted"
+        // home_site snapshot once its chunks load with constructed walls and no door.
+        if let Some(site) = self.shelter.as_ref() {
+            if site.dimension == stream.current_dimension()
+                && !site.has_door(stream, collisions)
+                && !site.cavity.is_empty()
+                && super::terrain::identifier(stream, collisions, site.mouth).is_some()
+            {
+                let walls = (-2..=2_i32)
+                    .flat_map(|wx| (-2..=2_i32).map(move |wz| (wx, wz)))
+                    .filter(|&(wx, wz)| {
+                        (wx != 0 || wz != 0)
+                            && (0..=1).any(|wy| {
+                                constructed_id(super::terrain::identifier(
+                                    stream,
+                                    collisions,
+                                    [site.mouth[0] + wx, site.mouth[1] + wy, site.mouth[2] + wz],
+                                ))
+                            })
+                    })
+                    .count();
+                if walls >= 3 {
+                    self.home_adopted = true;
+                    if self.home_entrance.is_none() {
+                        self.home_entrance = Some([
+                            site.mouth[0] as f32 + 0.5,
+                            site.mouth[1] as f32,
+                            site.mouth[2] as f32 + 0.5,
+                        ]);
+                    }
+                    return true;
+                }
+            }
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
@@ -335,6 +406,7 @@ impl Gear {
             "inward": inward,
             "cavity": cavity,
             "rooms_planned": 1,
+            "adopted": true,
             "complete": true,
         });
         self.restore_site(&site);

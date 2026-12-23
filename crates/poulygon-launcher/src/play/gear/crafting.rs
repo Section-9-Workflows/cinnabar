@@ -333,15 +333,13 @@ impl Gear {
         let need_table = placed_table.is_none() && tables_carried == 0;
         let need_place_table = placed_table.is_none() && tables_carried > 0;
         let need_bed = !has_bed && wool >= 3;
-        let need_wooden_pick = !has_any_pick;
-        let need_wooden_sword = !has_any_sword;
-        let need_stone_pick = !has_stone_or_better_pick && cobble >= 3;
         let need_stone_sword = !has_stone_or_better_sword && cobble >= 2;
+        let need_wooden_sword = !has_any_sword && !need_stone_sword;
+        let need_stone_pick = !has_stone_or_better_pick && cobble >= 3;
+        let need_wooden_pick = !has_any_pick && !need_stone_pick;
 
-        let total_sticks_needed = u32::from(need_wooden_pick) * 2
-            + u32::from(need_wooden_sword)
-            + u32::from(need_stone_pick) * 2
-            + u32::from(need_stone_sword);
+        let total_sticks_needed = u32::from(need_wooden_pick || need_stone_pick) * 2
+            + u32::from(need_wooden_sword || need_stone_sword);
         let stick_crafts_needed = total_sticks_needed.saturating_sub(sticks).div_ceil(4);
         let need_sticks_now = ((need_wooden_pick || need_stone_pick) && sticks < 2)
             || ((need_wooden_sword || need_stone_sword) && sticks < 1);
@@ -388,13 +386,13 @@ impl Gear {
             player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
                 || find_craftable_recipe(player, wanted).is_some()
         };
-        // 5-9. Workbench recipes (bed, wooden tools, stone tools).
+        // 5-9. Arm first (2 logs -> sword), then bed and pickaxe; prefer stone when cobble is carried.
         for (ready, step) in [
-            (need_bed && boards >= 3, CraftStep::Bed),
-            (need_wooden_pick && boards >= 3 && sticks >= 2, CraftStep::WoodenPickaxe),
-            (need_wooden_sword && boards >= 2 && sticks >= 1, CraftStep::WoodenSword),
-            (need_stone_pick && cobble >= 3 && sticks >= 2, CraftStep::StonePickaxe),
             (need_stone_sword && cobble >= 2 && sticks >= 1, CraftStep::StoneSword),
+            (need_wooden_sword && boards >= 2 && sticks >= 1, CraftStep::WoodenSword),
+            (need_bed && boards >= 3, CraftStep::Bed),
+            (need_stone_pick && cobble >= 3 && sticks >= 2, CraftStep::StonePickaxe),
+            (need_wooden_pick && boards >= 3 && sticks >= 2, CraftStep::WoodenPickaxe),
         ] {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
                 return Some((step, table_goal));

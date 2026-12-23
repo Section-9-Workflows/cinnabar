@@ -57,6 +57,7 @@ pub(in crate::play) struct ActiveDecision {
     pub before_health: Option<f32>,
     pub before_hunger: Option<f32>,
     pub before_inventory: BTreeMap<String, u32>,
+    pub before_monument_placed: usize,
     pub started_emitted: bool,
     pub succeeded: bool,
     pub failure_reason: Option<String>,
@@ -1441,7 +1442,44 @@ impl Gear {
         };
         let _ = dark;
         let inv = inventory_snapshot(player);
-        let inv_changed = inv != active.before_inventory;
+        let item_gained = inv
+            .iter()
+            .any(|(id, n)| *n > active.before_inventory.get(id).copied().unwrap_or(0));
+        let log_total = |map: &BTreeMap<String, u32>| -> u32 {
+            map.iter()
+                .filter(|(id, _)| {
+                    id.ends_with("_log") || id.as_str() == "minecraft:log" || id.as_str() == "minecraft:log2"
+                })
+                .map(|(_, n)| *n)
+                .sum()
+        };
+        let mined_total = |map: &BTreeMap<String, u32>| -> u32 {
+            map.iter()
+                .filter(|(id, _)| {
+                    let s = id.as_str();
+                    s.ends_with("_ore")
+                        || s.starts_with("minecraft:raw_")
+                        || matches!(
+                            s,
+                            "minecraft:coal"
+                                | "minecraft:diamond"
+                                | "minecraft:emerald"
+                                | "minecraft:redstone"
+                                | "minecraft:lapis_lazuli"
+                                | "minecraft:quartz"
+                                | "minecraft:cobblestone"
+                                | "minecraft:cobbled_deepslate"
+                                | "minecraft:stone"
+                                | "minecraft:flint"
+                                | "minecraft:gravel"
+                        )
+                })
+                .map(|(_, n)| *n)
+                .sum()
+        };
+        let logs_gained = log_total(&inv) > log_total(&active.before_inventory);
+        let mined_gained = mined_total(&inv) > mined_total(&active.before_inventory);
+        let monument_gained = self.campaign.monument_placed > active.before_monument_placed;
         let hunger_up = active
             .before_hunger
             .zip(state.hunger)
@@ -1454,10 +1492,10 @@ impl Gear {
         let completing: Result<bool, String> = match result {
             Ok(reason) => Ok(match choice {
                 "heal" => health_up || hunger_up,
-                "collect_drops" => inv_changed,
-                "gather_wood" => inv.keys().any(|id| id.contains("_log")),
+                "collect_drops" => item_gained,
+                "gather_wood" => logs_gained,
                 "dig_out" => self.surface_reached(now),
-                "mine" => inv_changed,
+                "mine" => mined_gained,
                 "craft" => reason == "craft_succeeded",
                 "sleep_in_bed" => reason == "sleep_succeeded",
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
@@ -1490,7 +1528,7 @@ impl Gear {
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
                 "place_bed" => reason == "place_bed_succeeded",
-                "work_on_monument" => inv_changed,
+                "work_on_monument" => monument_gained,
                 _ => false,
             }),
             Err(reason) => Err(reason.to_owned()),

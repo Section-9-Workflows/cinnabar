@@ -1384,6 +1384,7 @@ impl Game {
                 f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
             }),
             before_inventory: super::gear::menu::inventory_snapshot(&self.player),
+            before_monument_placed: self.gear.campaign.monument_placed,
             started_emitted: true,
             succeeded: false,
             failure_reason: None,
