@@ -436,17 +436,31 @@ impl UiRuntime {
                 self.queue_toast(title, message, fifo_sequence, event_millis);
             }
             HudEvent::Health { health } => {
-                // A negative or overflowing SetHealth is semantically odd but
-                // well-formed wire: skip it, count it, keep the session alive.
-                match u16::try_from(health) {
-                    Ok(health) => {
-                        let maximum = health.max(20);
-                        self.publish_local_player_alive(health > 0);
-                        self.session
-                            .hud
-                            .set_health(BoundedStat::new(health, maximum));
+                // Bedrock sends negative SetHealth on overkill hits; clamp <= 0
+                // to dead instead of skipping it as odd. Only overflowing
+                // positive values are skipped as odd wire data.
+                if health <= 0 {
+                    let maximum = self
+                        .session
+                        .hud
+                        .health()
+                        .map_or(20, BoundedStat::maximum);
+                    let scale = self.session.hud.health().map_or(1, BoundedStat::scale);
+                    self.publish_local_player_alive(false);
+                    self.session
+                        .hud
+                        .set_health(BoundedStat::new_scaled(0, maximum, scale));
+                } else {
+                    match u16::try_from(health) {
+                        Ok(health) => {
+                            let maximum = health.max(20);
+                            self.publish_local_player_alive(true);
+                            self.session
+                                .hud
+                                .set_health(BoundedStat::new(health, maximum));
+                        }
+                        Err(_) => self.session.gameplay_hud.note_odd_hud_packet(),
                     }
-                    Err(_) => self.session.gameplay_hud.note_odd_hud_packet(),
                 }
             }
             HudEvent::PlayerStatus(status) => {

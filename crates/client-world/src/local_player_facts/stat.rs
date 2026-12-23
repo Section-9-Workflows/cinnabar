@@ -9,24 +9,32 @@ pub struct LocalPlayerStat {
 }
 
 impl LocalPlayerStat {
-    /// Validates and quantizes an attribute exactly as the former HUD adapter did.
+    /// Validates and quantizes an attribute. Bedrock reports overkill damage as
+    /// negative `minecraft:health`, so finite negative health clamps to zero
+    /// rather than being dropped.
     #[must_use]
     pub fn from_attribute(attribute: &ActorAttribute) -> Option<Self> {
+        let is_health = attribute.name.as_ref() == "minecraft:health";
         if !attribute.current.is_finite()
             || !attribute.max.is_finite()
             || attribute.max <= 0.0
-            || attribute.current < 0.0
+            || (!is_health && attribute.current < 0.0)
             || attribute.current > attribute.max
         {
             return None;
         }
+        let clamped_current = if is_health {
+            attribute.current.max(0.0)
+        } else {
+            attribute.current
+        };
         let scale = if attribute.max <= u16::MAX as f32 / 100.0 {
             100.0
         } else {
             1.0
         };
         let maximum = u16::try_from((attribute.max * scale).round() as u32).ok()?;
-        let current = u16::try_from((attribute.current * scale).round() as u32).ok()?;
+        let current = u16::try_from((clamped_current * scale).round() as u32).ok()?;
         if maximum == 0 || current > maximum {
             return None;
         }
