@@ -680,6 +680,8 @@ pub struct Navigator {
     last_wait: Option<String>,
     /// Consecutive corner-recovery steps without a real route search.
     corner_steps: u8,
+    /// The live search started from the server's own feet on a thin cover.
+    thin_cover_origin: bool,
 }
 impl Navigator {
     /// Deepest fall a route may plan right now.
@@ -950,6 +952,7 @@ impl Navigator {
             {
                 Some(start) => {
                     self.corner_steps = 0;
+                    self.thin_cover_origin = false;
                     start
                 }
                 None if self.corner_steps >= 3 => {
@@ -1029,6 +1032,43 @@ impl Navigator {
                             step = ?step,
                             "Observer stepping off corner/overhang onto nearest verified floor"
                         );
+                        return;
+                    }
+                    // The server can hold a live player on a thin or odd
+                    // cover block with no collision shape in the registry.
+                    // Its own feet are then the only truthful origin: use
+                    // them as the search start and walk one block into open
+                    // air so physics can drop the player to real ground.
+                    // No placed block is broken.
+                    let origin_ok = world
+                        .ensure_movement_origin(Vec3::new(
+                            feet[0].into(),
+                            f64::from(feet[1]) + 0.05,
+                            feet[2].into(),
+                        ))
+                        .is_ok()
+                        && world.collision_boxes(body(feet, 1.8)).is_ok();
+                    let open_sky = stream
+                        .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+                        .is_some_and(|(_, sky)| sky >= 12);
+                    if origin_ok && open_sky {
+                        let under = super::super::gear::terrain::identifier(
+                            stream,
+                            collisions,
+                            [bx, feet[1].floor() as i32 - 1, bz],
+                        );
+                        tracing::info!(
+                            position = ?feet,
+                            ?under,
+                            "Observer accepting a thin-cover standing origin"
+                        );
+                        let mut search = Search::new(feet, goal, interaction, yaw);
+                        if self.search.replace(search).is_none() {
+                            self.retry_at = Duration::ZERO;
+                        }
+                        self.corner_steps = 0;
+                        self.thin_cover_origin = true;
+                        self.no_route = false;
                         return;
                     }
                     let floor = [
@@ -1561,9 +1601,15 @@ impl Navigator {
                     ))
                     .is_ok();
                 let body_ok = world.collision_boxes(body(feet, 1.8)).is_ok();
+                let under = super::super::gear::terrain::identifier(
+                    stream,
+                    collisions,
+                    [feet_cell[0], feet_cell[1] - 1, feet_cell[2]],
+                );
                 tracing::info!(
                     ?feet,
                     ?exits,
+                    ?under,
                     start = ?feet_cell,
                     ?section,
                     section_loaded,
@@ -1583,6 +1629,17 @@ impl Navigator {
                 );
                 self.retry_at = now + Duration::from_secs(3);
                 self.no_route = true;
+                // A thin cover origin has no walkable neighbour: the only
+                // non-destructive escape is one checked step into open air
+                // so the server drops the player to real ground. Constructed
+                // blocks around the knob are never cut.
+                if self.thin_cover_origin {
+                    let step = [base[0] as f32 + 1.5, feet[1], base[2] as f32 + 0.5];
+                    self.route.push_back(step);
+                    self.route_breaks.push_back(Vec::new());
+                    self.no_route = false;
+                    tracing::info!(position = ?feet, ?step, "Observer walking off a thin-cover knob");
+                }
             } else {
                 self.routes += 1;
                 self.no_route = false;
