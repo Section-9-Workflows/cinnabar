@@ -1840,6 +1840,7 @@ impl Gear {
                 && let Some((_, pos, log, exact, trunk)) = best
             {
                 self.wood_route.clear();
+                self.wood_rim_route = false;
                 self.wood_leg_anchor = None;
                 self.wood_trip = Some((
                     [trunk[0] as f32, trunk[1] as f32, trunk[2] as f32],
@@ -1859,6 +1860,97 @@ impl Gear {
                 tracing::info!(?trunk, ?log, ?pos, "Gathering rim tree route");
                 return GatherStep::Travelling;
             }
+            // The landing hold persists in daylight, so "travel for wood"
+            // needs a way out of the reachable pocket that does not descend
+            // into the crater. Walk a verified multi-leg chain on the rim
+            // toward the nearest rim-height trunk; the navigator plans each
+            // leg on natural ground with the structure guard unchanged.
+            if now.saturating_sub(since) < Duration::from_secs(10) {
+                let rim_trunks = state
+                    .tree_cells
+                    .iter()
+                    .copied()
+                    .chain(KNOWN_LEGAL_TREES.iter().map(|(base, _)| *base))
+                    .filter(|cell| {
+                        cell[1] >= 66
+                            && !terrain::constructed_near(stream, collisions, *cell, 3)
+                            && !terrain::threatens_structure(stream, collisions, *cell, own_cells)
+                    })
+                    .collect::<Vec<_>>();
+                let target = rim_trunks.iter().copied().min_by(|a, b| {
+                    let effort = |cell: &[i32; 3]| {
+                        let point = [
+                            cell[0] as f32 + 0.5,
+                            cell[1] as f32,
+                            cell[2] as f32 + 0.5,
+                        ];
+                        horizontal(feet, point) + (point[1] - feet[1]).abs() * 2.
+                    };
+                    effort(a).total_cmp(&effort(b))
+                });
+                let front = target.and_then(|cell| {
+                    let point = [
+                        cell[0] as f32 + 0.5,
+                        cell[1] as f32,
+                        cell[2] as f32 + 0.5,
+                    ];
+                    reachable
+                        .iter()
+                        .map(|(pos, _)| *pos)
+                        .min_by(|a, b| {
+                            horizontal(*a, point).total_cmp(&horizontal(*b, point))
+                        })
+                });
+                if let (Some(target), Some(front)) = (target, front) {
+                    let goal = [
+                        target[0] as f32 + 0.5,
+                        target[1] as f32,
+                        target[2] as f32 + 0.5,
+                    ];
+                    let door = self.home_entrance().unwrap_or(front);
+                    let mut chain = vec![door];
+                    let dx = goal[0] - door[0];
+                    let dz = goal[2] - door[2];
+                    let distance = dx.hypot(dz).max(0.1);
+                    let legs = (distance / WOOD_TRIP_LEG).ceil().min(4.) as i32;
+                    for step in 1..=legs.max(1) {
+                        let t = (step as f32 / legs.max(1) as f32).min(1.);
+                        let probe = [
+                            door[0] + dx * t,
+                            goal[1],
+                            door[2] + dz * t,
+                        ];
+                        let verified = super::super::observer::navigation::standing_with_drop(
+                            &world,
+                            probe[0],
+                            probe[2],
+                            probe[1] + 0.35,
+                            super::super::observer::navigation::PLANNED_DROP,
+                        );
+                        if let Some(pos) = verified {
+                            chain.push(pos);
+                        } else {
+                            break;
+                        }
+                    }
+                    if chain.len() >= 2 {
+                        self.wood_route = chain;
+                        self.wood_rim_route = true;
+                        self.wood_leg_anchor = None;
+                        self.wood_trip = Some((
+                            goal,
+                            self.wood_route.last().copied().unwrap_or(goal),
+                            now,
+                        ));
+                        self.tree = None;
+                        self.mine = None;
+                        self.goal = Some(door);
+                        self.note("Gathering: taking a rim route to a legal tree");
+                        tracing::info!(?goal, legs = self.wood_route.len(), "Gathering rim route chain");
+                        return GatherStep::Travelling;
+                    }
+                }
+            }
             tracing::info!(
                 ?rejections,
                 reachable = reachable.len(),
@@ -1867,6 +1959,7 @@ impl Gear {
             );
             self.wood_landing_hold = None;
             self.wood_route.clear();
+            self.wood_rim_route = false;
             self.wood_leg_anchor = None;
             self.wood_trip = None;
             return GatherStep::BlockedReason("landing_occupied");
@@ -1985,6 +2078,7 @@ impl Gear {
             if let Some((_, pos, log, exact)) = best {
                 self.wood_trip = None;
                 self.wood_route.clear();
+                self.wood_rim_route = false;
                 self.wood_leg_anchor = None;
                 self.tree = Some(trunk);
                 self.tree_since = now;
@@ -2208,6 +2302,7 @@ impl Gear {
                 Some((anchored, since)) if horizontal(anchored, wp) <= 0.1 => {
                     if now.saturating_sub(since) > Duration::from_secs(30) {
                         self.wood_route.clear();
+                        self.wood_rim_route = false;
                         self.wood_trip = None;
                         self.wood_leg_anchor = None;
                         return None;
@@ -2219,7 +2314,7 @@ impl Gear {
         // A waypoint with no route is a dead end, not a reason to pin the
         // trip to the same rim cell. Drop the committed chain and let the
         // picker or its natural-stair fallback choose the next move.
-        if route_blocked && !self.wood_route.is_empty() {
+        if route_blocked && !self.wood_route.is_empty() && !self.wood_rim_route {
             // On the house platform the blocked leg is the crater route
             // below the 6-block south drop. Take that drop first: the
             // checked edge step is driven directly, not route-planned.
@@ -2230,6 +2325,7 @@ impl Gear {
                 return Some(GatherStep::Travelling);
             }
             self.wood_route.clear();
+            self.wood_rim_route = false;
             self.wood_trip = None;
             self.wood_leg_anchor = None;
             return None;
@@ -2335,10 +2431,23 @@ impl Gear {
             self.wood_route.remove(0);
         }
         if let Some(&wp) = self.wood_route.first() {
-            if rim_unsafe {
+            if rim_unsafe && !self.wood_rim_route {
                 return None;
             }
-            self.goal = Some(wp);
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let goal = super::super::observer::navigation::standing_with_drop(
+                &world,
+                wp[0],
+                wp[2],
+                wp[1],
+                super::super::observer::navigation::PLANNED_DROP,
+            )
+            .unwrap_or(wp);
+            self.goal = Some(goal);
             self.note("Gathering: following the crater route to a legal tree");
             return Some(GatherStep::Travelling);
         }
@@ -2419,6 +2528,7 @@ impl Gear {
     ) -> GatherStep {
         self.wood_trip = None;
         self.wood_route.clear();
+        self.wood_rim_route = false;
         self.wood_leg_anchor = None;
         self.wood_landing_hold = None;
         let key = self
@@ -2501,6 +2611,7 @@ impl Gear {
         }
         self.wood_trip = None;
         self.wood_route.clear();
+        self.wood_rim_route = false;
         self.wood_leg_anchor = None;
         self.wood_landing_hold = None;
     }

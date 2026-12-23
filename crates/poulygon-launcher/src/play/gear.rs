@@ -424,6 +424,9 @@ pub struct Gear {
     wood_leg_anchor: Option<([f32; 3], Duration)>,
     /// Since when the crater landing was occupied and the rim hold began.
     wood_landing_hold: Option<Duration>,
+    /// The committed wood route stays on the rim and needs no crater drop,
+    /// so the landing hold must not veto its waypoints.
+    wood_rim_route: bool,
     /// Remaining leg waypoints of a crater-floor wood trip, from the
     /// south-ledge drop down to a decoded walkable tree stand.
     wood_route: Vec<[f32; 3]>,
