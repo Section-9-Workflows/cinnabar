@@ -243,7 +243,7 @@ impl Observer {
                 "Observer terrain recovery priority changed"
             );
         }
-        let change_limit = if self.wood_trip { 2.2 } else { 1.0 };
+        let change_limit = if self.wood_trip || self.hunt_trip { 2.2 } else { 1.0 };
         let changed = match (self.work_goal, goal) {
             (Some(a), Some(b)) => {
                 (a[0] - b[0]).hypot(a[2] - b[2]) > change_limit

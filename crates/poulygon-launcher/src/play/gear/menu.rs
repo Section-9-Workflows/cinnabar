@@ -805,7 +805,7 @@ pub(in crate::play) fn timeout_for(
                     .or_else(|| state.nearest.get("berries"))
                     .copied()
             });
-            walk(distance_to(target)) + 150
+            (walk(distance_to(target)) + 180).clamp(120, 300)
         }
         "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
         "flee" | "fight" => 90,

@@ -732,7 +732,7 @@ impl Gear {
             .facts
             .hunger()
             .is_some_and(|h| u32::from(h.current()) * 10 <= u32::from(h.maximum()).max(1) * 3);
-        if !starving || carried_food > 0 {
+        if !starving || carried_food > 0 || self.hunting_active() {
             self.clear_food_relocation();
         }
         let shelter_center = self.shelter.as_ref().map(|s| s.center());
@@ -1029,7 +1029,7 @@ impl Gear {
         // built pocket for berries that never grow there. Commit one fixed
         // trip to natural open ground, past the local scan, where food can
         // exist; the next scan there decides what to harvest or hunt.
-        if starving && carried_food == 0 {
+        if starving && carried_food == 0 && !self.hunting_active() {
             // A snapped leg can sit across water or a wall the 16 m planner
             // cannot route around: a standing cell with no contiguous route.
             // The work-goal handoff clears the route on every target change,

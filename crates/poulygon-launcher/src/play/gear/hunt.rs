@@ -14,7 +14,7 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use scan::{
     HUNT_SCAN_RADIUS, HUNT_TRIP_LEG, actor_kind_str, animal_vertical_limit,
-    berry_stand_position, best_edible_food, distance3, has_walkable_surface, horizontal,
+    berry_stand_position, best_edible_food, distance3, horizontal,
     is_underground, nearest_wild_drop, nearest_wild_food_block, needs_bed_wool,
     outward_search_goal, pick_live_animal, trip_leg,
 };
@@ -160,16 +160,11 @@ pub(super) fn offer_food_choices(
         );
     }
 
-    let dark = state.night || state.storm;
     let underground = is_underground(state.home, feet);
-    let on_surface = !underground && has_walkable_surface(stream, collisions, feet);
-    let inside_home_with_exit = gear.home_adopted
-        && !gear.home_revoked
-        && gear.shelter.as_ref().is_some_and(|site| site.contains(feet))
-        && gear.home_exit(stream, collisions, feet).is_some();
     let carried_food = super::count(player, health::safe_food);
     let want_wool = needs_bed_wool(player, gear.camp.bed_registered);
-    let want_food = hungry_any || carried_food < 4;
+    let starving = state.hunger.is_some_and(|h| h < 0.9);
+    let want_food = starving || carried_food < 4;
 
     let live_hunt = pick_live_animal(stream, collisions, gear, player, feet, state.home, now, true);
     let sighting = (!underground)
@@ -185,13 +180,12 @@ pub(super) fn offer_food_choices(
         now,
         is_hunt_drop,
     );
-    let search_goal = (!dark && (on_surface || inside_home_with_exit))
+    // Below the natural regeneration threshold, commit to a whole food trip
+    // even with no animal in view. A short leg is enough to leave the built
+    // pocket and reach natural ground where animals and berries spawn.
+    let search_goal = (starving || want_wool)
         .then(|| outward_search_goal(stream, collisions, gear, feet))
-        .flatten()
-        .filter(|g| {
-            inside_home_with_exit
-                || trip_leg(stream, collisions, feet, *g, &gear.rejected, now).is_some()
-        });
+        .flatten();
 
     if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
@@ -215,13 +209,13 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(pos),
         );
-    } else if (want_wool || want_food) && let Some(goal) = search_goal {
+    } else if let Some(goal) = search_goal.filter(|_| want_wool || want_food) {
         add(
             "hunt_animals",
             if want_wool {
                 "Search open ground for wild sheep for bed wool"
             } else {
-                "Search open ground for wild food animals"
+                "Hungry below regeneration threshold, search open ground for wild food animals"
             },
             json!({}),
             Some(goal),
@@ -270,10 +264,10 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(pos),
         );
-    } else if want_food && let Some(goal) = search_goal {
+    } else if let Some(goal) = search_goal.filter(|_| want_food) {
         add(
             "forage_food",
-            "Search open ground for wild food",
+            "Hungry below regeneration threshold, search open ground for wild food",
             json!({}),
             Some(goal),
         );
@@ -846,11 +840,7 @@ impl Gear {
             })
             .map(|(target, _, _)| *target)
             .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
-            .or_else(|| {
-                (!self.menu_state.night && !self.menu_state.storm)
-                    .then(|| outward_search_goal(stream, collisions, self, feet))
-                    .flatten()
-            });
+            .or_else(|| outward_search_goal(stream, collisions, self, feet));
 
         let Some(goal) = destination else {
             self.hunt.search_trip = None;

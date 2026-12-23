@@ -243,46 +243,6 @@ pub(super) fn best_edible_food(
     })
 }
 
-/// True when walkable surface ground exists at or beside `feet`, tolerating
-/// mid-jump heights and pond-edge steps so transient air/water ticks do not
-/// reject an outdoor hunt or forage choice.
-pub(super) fn has_walkable_surface(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    feet: [f32; 3],
-) -> bool {
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(stream.network_id_mode()),
-        stream.current_dimension(),
-    );
-    let drop = super::super::super::observer::navigation::PLANNED_DROP;
-    for (dx, dz) in [
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 1.0),
-        (0.0, -1.0),
-        (1.0, 1.0),
-        (1.0, -1.0),
-        (-1.0, 1.0),
-        (-1.0, -1.0),
-    ] {
-        if super::super::super::observer::navigation::standing_with_drop(
-            &world,
-            feet[0] + dx,
-            feet[2] + dz,
-            feet[1] + 1.0,
-            drop,
-        )
-        .is_some_and(|p| (p[1] - feet[1]).abs() <= 2.2)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Snaps one short travel leg toward `goal` onto a verified standing cell
 /// within the route planner's 16-block radius, fanning heading angles around
 /// ponds or walls and scanning up to the target's hillside elevation.
@@ -361,10 +321,6 @@ pub(super) fn outward_search_goal(
     feet: [f32; 3],
 ) -> Option<[f32; 3]> {
     let dim = stream.current_dimension();
-    let recorded_exit = gear
-        .recorded_exit
-        .filter(|_| dim == 0)
-        .filter(|p| horizontal(feet, *p) > 16.);
     let safe_exit = gear
         .safe_exit
         .filter(|(d, _)| *d == dim)
@@ -375,9 +331,6 @@ pub(super) fn outward_search_goal(
         .filter(|(d, _)| *d == dim)
         .map(|(_, p)| p)
         .filter(|p| horizontal(feet, *p) > 16.);
-    if let Some(exit) = recorded_exit.or(safe_exit) {
-        return Some(exit);
-    }
     health::food_relocation_goal(stream, collisions, feet, [safe_exit, wood_site], &gear.rejected)
 }
 
