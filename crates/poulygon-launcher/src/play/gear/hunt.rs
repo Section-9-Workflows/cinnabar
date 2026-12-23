@@ -77,8 +77,10 @@ impl HuntState {
     fn reset_for_decision(&mut self, key: Option<&str>) {
         if self.decision_key.as_deref() != key {
             let avoid = std::mem::take(&mut self.unreachable_animals);
+            let search_trip = self.search_trip.take();
             *self = Self {
                 unreachable_animals: avoid,
+                search_trip,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
             };
@@ -184,7 +186,7 @@ pub(super) fn offer_food_choices(
     // even with no animal in view. A short leg is enough to leave the built
     // pocket and reach natural ground where animals and berries spawn.
     let search_goal = (starving || want_wool)
-        .then(|| outward_search_goal(stream, collisions, gear, feet))
+        .then(|| outward_search_goal(stream, collisions, gear, feet, now))
         .flatten();
 
     if let Some(animal) = live_hunt {
@@ -823,11 +825,11 @@ impl Gear {
         }
 
         if let Some((target, _, _)) = self.hunt.search_trip
-            && horizontal(feet, target) <= 8.
+            && horizontal(feet, target) <= 10.
         {
             self.rejected.push((
                 target.map(|v| v.floor() as i32),
-                now + Duration::from_secs(90),
+                now + Duration::from_secs(900),
             ));
             self.hunt.search_trip = None;
         }
@@ -836,11 +838,11 @@ impl Gear {
             .search_trip
             .as_ref()
             .filter(|(target, _, at)| {
-                horizontal(feet, *target) > 8. && now.saturating_sub(*at) < SEARCH_TRIP_TIMEOUT
+                horizontal(feet, *target) > 10. && now.saturating_sub(*at) < SEARCH_TRIP_TIMEOUT
             })
             .map(|(target, _, _)| *target)
-            .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
-            .or_else(|| outward_search_goal(stream, collisions, self, feet));
+            .or_else(|| outward_search_goal(stream, collisions, self, feet, now))
+            .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now));
 
         let Some(goal) = destination else {
             self.hunt.search_trip = None;
