@@ -1686,7 +1686,7 @@ impl Gear {
             let dx = aim[0] - eye[0];
             let dy = aim[1] - eye[1];
             let dz = aim[2] - eye[2];
-            let dist = (dx * dx + dy * dy + dz).sqrt();
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             if dist > GATHER_REACH {
                 return Some((false, picker_capture::LosReason::TooFar, None));
             }
