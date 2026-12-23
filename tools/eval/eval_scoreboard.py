@@ -194,6 +194,188 @@ def apply_change(state, change):
                              or "unknown")[:12]
 
 
+FOOD_ITEMS = {"minecraft:apple", "minecraft:cooked_beef",
+              "minecraft:cooked_porkchop", "minecraft:bread",
+              "minecraft:carrot", "minecraft:potato",
+              "minecraft:beef", "minecraft:porkchop",
+              "minecraft:mutton", "minecraft:cooked_mutton"}
+WOOD_TOOLS = {"minecraft:wooden_sword", "minecraft:wooden_pickaxe",
+              "minecraft:wooden_axe", "minecraft:wooden_shovel"}
+TABLE_ITEMS = {"minecraft:crafting_table"}
+
+
+def stage_checks(records, retain_seconds: float = 120.0):
+    """Stage success checks for demonstration capture, confirmed only.
+
+    Each check reads named fields and records its failure reason; a
+    stage with no confirming event is NOT OBSERVED, never passed.
+    1 log: outcome(status=succeeded, delta.inventory log>0) then the
+      item stays in observation.inventory for retain_seconds with no
+      death (observation.alive false) in between.
+    2 craft: table from delta.inventory or placed_block, then a wooden
+      tool in delta.inventory at a later ended_at.
+    3 food: food item in delta.inventory, then an outcome with
+      delta.hunger > 0.05 at a later ended_at.
+    4 shelter: observation.shelter_closed false->true while night, then
+      observation.night false with alive true and no death in between.
+    """
+    obs = [r for r in records if r.get("kind") == "observation"]
+    obs.sort(key=lambda r: rec_time(r) or 0)
+    outs, seen = [], set()
+    for r in records:
+        if r.get("kind") in ("outcome", "menu_v2_outcome"):
+            key = (r.get("decision_id"), r.get("ended_at"),
+                   r.get("choice"))
+            if key not in seen:
+                seen.add(key)
+                outs.append(r)
+    outs.sort(key=lambda r: rec_time(r) or 0)
+    result = {}
+
+    def fail(stage, reason, at=None):
+        result[stage] = {"status": "FAIL", "reason": reason, "at": at}
+
+    # Stage 1: log acquired and retained.
+    log_at, log_item = None, None
+    for r in outs:
+        if r.get("status") != "succeeded":
+            continue
+        for item, n in ((r.get("delta") or {}).get("inventory")
+                        or {}).items():
+            if item in LOG_ITEMS and isinstance(n, (int, float)) and n > 0:
+                log_at, log_item = rec_time(r), item
+                break
+        if log_at is not None:
+            break
+    if log_at is None:
+        result["stage1_log"] = {"status": "NOT OBSERVED",
+                                "reason": "no succeeded outcome with "
+                                          "delta.inventory log > 0"}
+    else:
+        died = next((rec_time(o) for o in obs
+                     if log_at < (rec_time(o) or 0)
+                     <= log_at + retain_seconds
+                     and not o.get("alive")), None)
+        held = any((rec_time(o) or 0) >= log_at + retain_seconds
+                   and (o.get("inventory") or {}).get(log_item, 0) > 0
+                   for o in obs)
+        if died is not None:
+            fail("stage1_log", f"died at {et(died)} before retention "
+                               f"window ended", log_at)
+        elif held:
+            result["stage1_log"] = {"status": "PASS",
+                                    "reason": f"{log_item} held "
+                                              f"{retain_seconds:.0f}s",
+                                    "at": log_at}
+        else:
+            fail("stage1_log", "log not in inventory after retention "
+                               "window", log_at)
+
+    # Stage 2: table, then wooden tool.
+    table_at = None
+    for r in outs:
+        if r.get("status") != "succeeded":
+            continue
+        delta = (r.get("delta") or {}).get("inventory") or {}
+        if any(delta.get(i, 0) > 0 for i in TABLE_ITEMS) or \
+                (r.get("confirmed_outcome") or {}).get("placed_block"):
+            table_at = rec_time(r)
+            break
+    tool_at = None
+    for r in outs:
+        if r.get("status") != "succeeded":
+            continue
+        delta = (r.get("delta") or {}).get("inventory") or {}
+        if any(delta.get(i, 0) > 0 for i in WOOD_TOOLS):
+            tool_at = rec_time(r)
+            break
+    if table_at is None:
+        result["stage2_craft"] = {"status": "NOT OBSERVED",
+                                  "reason": "no succeeded outcome with "
+                                            "crafting table"}
+    elif tool_at is None:
+        fail("stage2_craft", "table confirmed, no wooden tool followed",
+             table_at)
+    elif tool_at < table_at:
+        fail("stage2_craft", "wooden tool predates table", tool_at)
+    else:
+        result["stage2_craft"] = {"status": "PASS",
+                                  "reason": "table then wooden tool",
+                                  "at": tool_at}
+
+    # Stage 3: food acquired, then eaten with hunger rise.
+    food_at = next((rec_time(r) for r in outs
+                    if r.get("status") == "succeeded" and any(
+                        ((r.get("delta") or {}).get("inventory")
+                         or {}).get(i, 0) > 0 for i in FOOD_ITEMS)),
+                   None)
+    eat = next((r for r in outs
+                if food_at is not None
+                and (rec_time(r) or 0) >= food_at
+                and ((r.get("delta") or {}).get("hunger") or 0) > 0.05),
+               None)
+    if food_at is None:
+        result["stage3_food"] = {"status": "NOT OBSERVED",
+                                 "reason": "no succeeded outcome with "
+                                           "food item gained"}
+    elif eat is None:
+        fail("stage3_food", "food gained, no later hunger rise > 0.05",
+             food_at)
+    else:
+        result["stage3_food"] = {
+            "status": "PASS",
+            "reason": f"hunger rise "
+                      f"{(eat.get('delta') or {}).get('hunger')}",
+            "at": rec_time(eat)}
+
+    # Stage 4: closed shelter at night, alive at morning.
+    close_at = None
+    for prev, cur in zip(obs, obs[1:]):
+        if not prev.get("shelter_closed") and cur.get("shelter_closed") \
+                and cur.get("night"):
+            close_at = rec_time(cur)
+            break
+    if close_at is None:
+        result["stage4_shelter"] = {"status": "NOT OBSERVED",
+                                    "reason": "no shelter_closed "
+                                              "transition at night"}
+    else:
+        died = next((rec_time(o) for o in obs
+                     if (rec_time(o) or 0) > close_at
+                     and not o.get("alive")), None)
+        morning = next((rec_time(o) for o in obs
+                        if (rec_time(o) or 0) > close_at
+                        and not o.get("night") and o.get("alive")), None)
+        if morning is not None and (died is None or morning < died):
+            result["stage4_shelter"] = {"status": "PASS",
+                                        "reason": "alive at morning "
+                                                  "after closure",
+                                        "at": morning}
+        elif died is not None:
+            fail("stage4_shelter", f"died at {et(died)} before morning",
+                 close_at)
+        else:
+            fail("stage4_shelter", "no morning observation after "
+                                   "closure in window", close_at)
+    return result
+
+
+def session_sources(records):
+    """action_source per session: explicit field only, else unknown.
+
+    Live records today carry no action_source, so sessions report
+    unknown rather than guessing neural. Capture sessions must stamp
+    action_source (neural, teacher or owner) on session_started.
+    """
+    sources = {}
+    for rec in records:
+        src = rec.get("action_source")
+        sess = rec.get("session")
+        if src and sess:
+            sources[sess] = str(src)
+    return sources
+
+
 def score_window(records):
     out = {
         "observations": 0, "alive_seconds": 0.0, "deaths": [],
@@ -318,11 +500,26 @@ def fmt_window(w, s) -> str:
     return "\n".join(lines)
 
 
+def fmt_stages(records_by_source, retain_seconds: float) -> list:
+    lines = ["", "## Stage checks by action_source", ""]
+    for source in sorted(records_by_source):
+        stages = stage_checks(records_by_source[source],
+                              retain_seconds)
+        lines.append(f"### Source: {source}")
+        for name, check in stages.items():
+            at = f" at {et(check['at'])}" if check.get("at") else ""
+            lines.append(f"- {name}: {check['status']}"
+                         f"{at} ({check['reason']})")
+    return lines
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hours", type=float, default=24.0)
     ap.add_argument("--since", help="ISO start (overrides --hours)")
     ap.add_argument("--until", help="ISO end (default now)")
+    ap.add_argument("--retain-seconds", type=float, default=120.0,
+                    help="stage 1 retention window (default 120)")
     ap.add_argument("--gcs", action="store_true",
                     help="also read GCS segments (needs MANDERS_GCS_*)")
     ap.add_argument("--out", help="write markdown scoreboard here")
@@ -385,6 +582,11 @@ def main() -> int:
     ]
     body = [fmt_window(w, score_window(by_window.get(i, [])))
             for i, w in enumerate(windows)]
+    sources = session_sources(records)
+    by_source = defaultdict(list)
+    for rec in records:
+        by_source[sources.get(rec.get("session"), "unknown")].append(rec)
+    body.extend(fmt_stages(by_source, args.retain_seconds))
     # Archive hourly buckets (brain scoreboard aggregated over GCS
     # segments) extend coverage beyond the two live episode files.
     try:

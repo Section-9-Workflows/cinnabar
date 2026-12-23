@@ -1,10 +1,10 @@
 # EVAL-SCOREBOARD
 
-Generated 2026-12-23 09:46:51 AM EST from real archive records only. Window: 2026-12-22 09:46:51 AM EST -> 2026-12-23 09:46:51 AM EST. Records in window: 9747.
+Generated 2026-12-23 09:54:58 AM EST from real archive records only. Window: 2026-12-22 09:54:58 AM EST -> 2026-12-23 09:54:58 AM EST. Records in window: 11185.
 
 Dec 14 reference (reported milestones, not counted here): KIT:OK, Chapter 2 reached, HOME 2/5. Prose is never a count.
 
-### Window 2026-12-22 09:46:51 AM EST -> 2026-12-22 09:59:48 AM EST
+### Window 2026-12-22 09:54:58 AM EST -> 2026-12-22 09:59:48 AM EST
 - Builds: client `headless-540783d2c`, brain `fd60dd774dae`, model `outcome-2026`
 - Observations: 0; alive 0.00 h; deaths 0 (None/alive h)
 - Gained (server-confirmed): none observed
@@ -960,9 +960,9 @@ Dec 14 reference (reported milestones, not counted here): KIT:OK, Chapter 2 reac
 - Campaign max: {'kit_done': 0, 'home_done': 0, 'outfit_worn': 0, 'monument_placed': 0}
 - Inventory lost on death: [{'minecraft:dirt': 2}]
 - Safety: guard refusals 0, escape digs 0, chat sends 0
-### Window 2026-12-23 09:26:02 AM EST -> 2026-12-23 09:46:51 AM EST
+### Window 2026-12-23 09:26:02 AM EST -> 2026-12-23 09:54:58 AM EST
 - Builds: client `headless-sky-guard`, brain `6555100`, model `de36a92d72aa`
-- Observations: 1352; alive 0.32 h; deaths 23 (71.49/alive h)
+- Observations: 1800; alive 0.45 h; deaths 27 (59.71/alive h)
   - death at 2026-12-23 09:29:34 AM EST
   - death at 2026-12-23 09:29:49 AM EST
   - death at 2026-12-23 09:30:38 AM EST
@@ -986,13 +986,25 @@ Dec 14 reference (reported milestones, not counted here): KIT:OK, Chapter 2 reac
   - death at 2026-12-23 09:44:41 AM EST
   - death at 2026-12-23 09:46:02 AM EST
   - death at 2026-12-23 09:46:21 AM EST
+  - death at 2026-12-23 09:47:18 AM EST
+  - death at 2026-12-23 09:47:36 AM EST
+  - death at 2026-12-23 09:48:26 AM EST
+  - death at 2026-12-23 09:49:14 AM EST
 - Gained (server-confirmed): none observed
 - Retained at window end: none observed
 - Crafted: none observed
 - Food eaten (hunger rise): 0; home closures 0, returns 0; bed placed 0, slept 0
-- Campaign max: {'kit_done': 0, 'home_done': 0, 'outfit_worn': 0, 'monument_placed': 0}
-- Inventory lost on death: none observed
+- Campaign max: {'kit_done': 1, 'home_done': 0, 'outfit_worn': 0, 'monument_placed': 0}
+- Inventory lost on death: [{'minecraft:rotten_flesh': 2}]
 - Safety: guard refusals 0, escape digs 0, chat sends 0
+
+## Stage checks by action_source
+
+### Source: unknown
+- stage1_log: NOT OBSERVED (no succeeded outcome with delta.inventory log > 0)
+- stage2_craft: NOT OBSERVED (no succeeded outcome with crafting table)
+- stage3_food: NOT OBSERVED (no succeeded outcome with food item gained)
+- stage4_shelter: NOT OBSERVED (no shelter_closed transition at night)
 
 ## Archive hourly buckets (GCS-segment scoreboard)
 
@@ -1008,4 +1020,4 @@ Dec 14 reference (reported milestones, not counted here): KIT:OK, Chapter 2 reac
 | 2026-12-23 06:00:00 AM EST | 11 | 0.99 | 0/0/0 | headless-crater | 2cdcd3cc5c6d |
 | 2026-12-23 07:00:00 AM EST | 1 | 0.98 | 0/0/0 | headless-crater,headless-descend | b26c89a3e1de |
 | 2026-12-23 08:00:00 AM EST | 5 | 0.98 | 0/0/0 | headless-descend,headless-mergequeue,headless-edge,headless-dig-descent,headless-ledge-commit | b26c89a3e1de |
-| 2026-12-23 09:00:00 AM EST | 39 | 0.73 | 0/0/0 | headless-ledge-commit,headless-sky-guard | b26c89a3e1de |
+| 2026-12-23 09:00:00 AM EST | 43 | 0.86 | 0/0/2 | headless-ledge-commit,headless-sky-guard | b26c89a3e1de |
