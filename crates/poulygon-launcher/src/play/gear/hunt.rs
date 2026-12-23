@@ -77,10 +77,8 @@ impl HuntState {
     fn reset_for_decision(&mut self, key: Option<&str>) {
         if self.decision_key.as_deref() != key {
             let avoid = std::mem::take(&mut self.unreachable_animals);
-            let search_trip = self.search_trip.take();
             *self = Self {
                 unreachable_animals: avoid,
-                search_trip,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
             };
@@ -903,6 +901,25 @@ impl Gear {
             self.hunt.route_blocked_since = None;
         }
 
+        // A stale search leg can survive reset_for_decision and keep the
+        // observer replanning blocked routes at 0 m for minutes. End the
+        // choice with a logged reason when the trip has made no real
+        // progress toward its goal, instead of hanging until the timeout.
+        let started = self
+            .hunt
+            .search_trip
+            .as_ref()
+            .filter(|(target, _, _)| horizontal(*target, goal) <= 2.)
+            .map(|(_, _, at)| *at)
+            .unwrap_or(now);
+        if now.saturating_sub(started) >= Duration::from_secs(15)
+            && horizontal(feet, goal) >= horizontal(active.started_feet, goal) - 2.
+        {
+            self.hunt.search_trip = None;
+            self.hunt.route_blocked_since = None;
+            return FoodChoiceStep::Failed("no_route");
+        }
+
         let held = self.hunt.search_trip.filter(|(target, leg, at)| {
             horizontal(*target, goal) <= 2.
                 && now.saturating_sub(*at) < SEARCH_TRIP_TIMEOUT
@@ -914,26 +931,22 @@ impl Gear {
             None => match trip_leg(stream, collisions, feet, goal, &self.rejected, now) {
                 Some(leg) => leg,
                 None => {
-                    // Transient mid-jump or pond-edge frame: keep previous leg
-                    // or step toward the goal instead of failing in 0.1 s.
+                    // Only a verified standing cell may be walked: a raw
+                    // step toward the goal is what the observer rejects.
                     let dx = goal[0] - feet[0];
                     let dz = goal[2] - feet[2];
                     let len = dx.hypot(dz).max(0.1);
                     let step = HUNT_TRIP_LEG.min(len) / len;
-                    self.hunt
-                        .search_trip
-                        .map(|(_, prev_leg, _)| prev_leg)
-                        .unwrap_or([feet[0] + dx * step, goal[1], feet[2] + dz * step])
+                    let raw = [feet[0] + dx * step, goal[1], feet[2] + dz * step];
+                    let Some(leg) = health::relocation_standing_cell(stream, collisions, raw)
+                    else {
+                        self.hunt.search_trip = None;
+                        return FoodChoiceStep::Failed("no_route");
+                    };
+                    leg
                 }
             },
         };
-        let started = self
-            .hunt
-            .search_trip
-            .as_ref()
-            .filter(|(target, _, _)| horizontal(*target, goal) <= 2.)
-            .map(|(_, _, at)| *at)
-            .unwrap_or(now);
         self.hunt.search_trip = Some((goal, leg, started));
         close(player);
         self.goal = Some(leg);

@@ -1750,6 +1750,18 @@ impl Gear {
         } else {
             self.wood_landing_hold = None;
         }
+        // An already armed rim tree must keep its work goal on every tick:
+        // set_work_goal receives None whenever the hold block is skipped,
+        // and the observer then follows a stale Explorer route at 0 m.
+        if self.wood_landing_hold.is_some()
+            && self.tree.is_some()
+            && let Some((_, leg, at)) = self.wood_trip
+            && now.saturating_sub(at) < WOOD_TRIP_TIMEOUT
+        {
+            self.goal = Some(leg);
+            self.note("Gathering: taking a rim route to a legal tree");
+            return GatherStep::Travelling;
+        }
         if let Some(since) = self.wood_landing_hold.filter(|_| self.tree.is_none()) {
             // The leg planner's own reachable standing cells are the honest
             // rim-height route: a single passage check across a 14 m leg
