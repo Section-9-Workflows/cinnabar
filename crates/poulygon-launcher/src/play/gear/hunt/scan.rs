@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, time::Duration};
 /// Maximum horizontal distance to scan loaded wild food and wool animals.
 pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
 /// Length of one committed travel leg toward a far animal or search goal,
-/// kept inside the 16-block route planner radius.
-pub(super) const HUNT_TRIP_LEG: f32 = 14.;
+/// kept comfortably inside the 16-block route planner radius for hillside detours.
+pub(super) const HUNT_TRIP_LEG: f32 = 10.;
 /// Radius for checking whether cardinal directions are walled by a pen.
 const PEN_RAY_RADIUS: i32 = 8;
 
@@ -243,6 +243,9 @@ pub(super) fn best_edible_food(
     })
 }
 
+/// True when walkable surface ground exists at or beside `feet`, tolerating
+/// mid-jump heights and pond-edge steps so transient air/water ticks do not
+/// reject an outdoor hunt or forage choice.
 pub(super) fn has_walkable_surface(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -253,18 +256,36 @@ pub(super) fn has_walkable_surface(
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
-    super::super::super::observer::navigation::standing_with_drop(
-        &world,
-        feet[0],
-        feet[2],
-        feet[1],
-        super::super::super::observer::navigation::PLANNED_DROP,
-    )
-    .is_some_and(|p| (p[1] - feet[1]).abs() <= 0.4)
+    let drop = super::super::super::observer::navigation::PLANNED_DROP;
+    for (dx, dz) in [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (-1.0, -1.0),
+    ] {
+        if super::super::super::observer::navigation::standing_with_drop(
+            &world,
+            feet[0] + dx,
+            feet[2] + dz,
+            feet[1] + 1.0,
+            drop,
+        )
+        .is_some_and(|p| (p[1] - feet[1]).abs() <= 2.2)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Snaps one short travel leg toward `goal` onto a verified standing cell
-/// within the route planner's 16-block radius.
+/// within the route planner's 16-block radius, fanning heading angles around
+/// ponds or walls and scanning up to the target's hillside elevation.
 pub(super) fn trip_leg(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -282,26 +303,49 @@ pub(super) fn trip_leg(
     let dx = goal[0] - feet[0];
     let dz = goal[2] - feet[2];
     let dist = dx.hypot(dz).max(0.1);
-    for fraction in [1.0_f32, 0.75, 0.5, 0.25] {
-        let len = HUNT_TRIP_LEG.min(dist) * fraction;
-        let rx = feet[0] + dx / dist * len;
-        let rz = feet[2] + dz / dist * len;
-        let ix = rx.floor() as i32;
-        let iz = rz.floor() as i32;
-        for y in (feet[1].floor() as i32 - 3..=feet[1].floor() as i32 + 3).rev() {
-            if rejected
-                .iter()
-                .any(|(p, until)| *p == [ix, y, iz] && *until > now)
-            {
+    let base_angle = dz.atan2(dx);
+    let feet_y = feet[1].floor() as i32;
+    let goal_y = goal[1].floor() as i32;
+    let y_min = feet_y.min(goal_y).saturating_sub(3).max(feet_y - 6);
+    let y_max = feet_y.max(goal_y).saturating_add(4).min(feet_y + 10);
+    let mut fallback: Option<[f32; 3]> = None;
+    for angle_deg in [0.0_f32, 25.0, -25.0, 50.0, -50.0, 75.0, -75.0] {
+        let angle = base_angle + angle_deg.to_radians();
+        let (sin_a, cos_a) = angle.sin_cos();
+        for fraction in [1.0_f32, 0.8, 0.6, 0.45] {
+            let len = HUNT_TRIP_LEG.min(dist) * fraction;
+            if len < 3.0 && dist >= 4.0 {
                 continue;
             }
-            if let Some(pos) =
-                nav::standing(&world, ix as f32 + 0.5, iz as f32 + 0.5, y as f32 + 0.35)
-                && (pos[1] - y as f32).abs() < 1.1
-            {
-                return Some([ix as f32 + 0.5, pos[1], iz as f32 + 0.5]);
+            let rx = feet[0] + cos_a * len;
+            let rz = feet[2] + sin_a * len;
+            let ix = rx.floor() as i32;
+            let iz = rz.floor() as i32;
+            for y in (y_min..=y_max).rev() {
+                if rejected
+                    .iter()
+                    .any(|(p, until)| *p == [ix, y, iz] && *until > now)
+                {
+                    continue;
+                }
+                let Some(pos) =
+                    nav::standing(&world, ix as f32 + 0.5, iz as f32 + 0.5, y as f32 + 0.35)
+                else {
+                    continue;
+                };
+                if (pos[1] - y as f32).abs() >= 1.5 || horizontal(feet, pos) < 3.0 {
+                    continue;
+                }
+                let snapped = [ix as f32 + 0.5, pos[1], iz as f32 + 0.5];
+                if !terrain::constructed_near(stream, collisions, [ix, y, iz], 1) {
+                    return Some(snapped);
+                }
+                fallback.get_or_insert(snapped);
             }
         }
+    }
+    if fallback.is_some() {
+        return fallback;
     }
     let step = HUNT_TRIP_LEG.min(dist) / dist;
     let raw = [feet[0] + dx * step, goal[1], feet[2] + dz * step];

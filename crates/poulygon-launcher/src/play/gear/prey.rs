@@ -42,6 +42,14 @@ impl Sightings {
             .any(|(id, until)| *id == animal && *until > now)
     }
 
+    /// Temporarily exclude an animal from sighting visits after a hunt gave up on it.
+    pub(super) fn avoid(&mut self, animal: u64, now: Duration) {
+        self.avoided.retain(|(_, until)| *until > now);
+        if !self.avoided.iter().any(|(id, _)| *id == animal) {
+            self.avoided.push((animal, now + AVOID));
+        }
+    }
+
     /// Record the approach to an animal. False once it has stopped getting
     /// closer, after which the animal is left alone for a while.
     pub fn gaining(&mut self, animal: u64, distance: f32, now: Duration) -> bool {
