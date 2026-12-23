@@ -59,6 +59,9 @@ pub struct RespawnExit {
     best: HashMap<Cell, u32>,
     previous: HashMap<Cell, (Cell, bool, Vec<[i32; 3]>)>,
     stalled_since: Option<Duration>,
+    /// When a checked step was last actually driven; a planning-only exit
+    /// that cannot move must not hold the tick while hostiles close in.
+    last_step_at: Option<Duration>,
     last_step: Option<[f32; 3]>,
     pending_natural_dig: Option<[i32; 3]>,
     reached: bool,
@@ -69,6 +72,14 @@ impl RespawnExit {
     /// True while the respawn exit owns movement before any other step.
     pub fn active(&self) -> bool {
         self.armed && !self.reached
+    }
+
+    /// Hand the tick back to the chosen trip, survival and the brain's flee
+    /// or hide choice. The crater pit kills faster than a natural dig or an
+    /// incremental route plan can finish.
+    fn stand_down(&mut self) {
+        self.armed = false;
+        self.clear_plan();
     }
 
     /// Whether a hop between the previous and current feet is a respawn into the cave.
@@ -99,6 +110,7 @@ impl RespawnExit {
             self.clear_plan();
             self.reached = false;
             self.stalled_since = Some(elapsed);
+            self.last_step_at = None;
             self.last_step = None;
             self.pending_natural_dig = None;
         }
@@ -399,6 +411,17 @@ impl RespawnExit {
             .map(|p| (feet[0] - p[0]).hypot(feet[2] - p[2]))
             .min_by(f32::total_cmp)
             .unwrap_or(24.);
+        let no_progress = self
+            .last_step_at
+            .is_some_and(|at| elapsed.saturating_sub(at) > Duration::from_secs(3))
+            || self
+                .started_at
+                .is_some_and(|at| elapsed.saturating_sub(at) > Duration::from_secs(4)
+                    && self.last_step_at.is_none());
+        if nearest < 12. || no_progress {
+            self.stand_down();
+            return None;
+        }
         if nearest < 6. {
             self.search = None;
             self.digs.clear();
@@ -453,6 +476,7 @@ impl RespawnExit {
             }
         }
         self.last_step = Some(point);
+        self.last_step_at = Some(elapsed);
         self.stalled_since = Some(elapsed);
         let aim = [point[0], eye[1], point[2]];
         super::steer(input, rotation, eye, aim, delta);

@@ -444,6 +444,9 @@ impl Observer {
                 self.status = status;
                 return;
             }
+            // The exit stood down: let survival and the brain's choice own
+            // this tick instead of leaving escaping latched on a dead route.
+            self.escaping = false;
         }
         let close_combat = self.in_melee;
         let response = self.response.take();
