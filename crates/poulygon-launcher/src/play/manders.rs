@@ -56,9 +56,28 @@ fn now_monotonic_ms() -> f64 {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ObservationStateStamp {
+    pub seq: u64,
+    pub state_at: f64,
+    pub state_monotonic_ms: f64,
+    pub state_tick: Option<u64>,
+    pub sent_at: f64,
+    pub sent_monotonic_ms: f64,
+    pub sent_tick: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct DecisionTiming {
     pub decision_id: String,
     pub answered_observation_seq: Option<u64>,
+    pub answered_state_at: f64,
+    pub answered_state_monotonic_ms: f64,
+    pub answered_state_tick: Option<u64>,
+    pub answered_sent_at: f64,
+    pub answered_sent_monotonic_ms: f64,
+    pub answered_sent_tick: Option<u64>,
+    pub brain_received_at: Option<f64>,
+    pub brain_answered_at: Option<f64>,
     pub state_at: f64,
     pub state_monotonic_ms: f64,
     pub state_tick: Option<u64>,
@@ -124,6 +143,8 @@ pub struct MandersLink {
     last_obs_seq: AtomicU64,
     /// Timing of the decision currently awaiting application, guarded by `timing`.
     timing: Arc<Mutex<DecisionTiming>>,
+    /// State read and send times of the last observation actually sent.
+    last_obs_state: Arc<Mutex<ObservationStateStamp>>,
     session: String,
     prev: Option<PrevObs>,
     last_sites_sha: Option<String>,
@@ -186,6 +207,7 @@ impl MandersLink {
                 last_sent: None,
                 last_obs_seq: AtomicU64::new(0),
                 timing: Arc::new(Mutex::new(DecisionTiming::default())),
+                last_obs_state: Arc::new(Mutex::new(ObservationStateStamp::default())),
                 session,
                 prev: None,
                 last_sites_sha: None,
@@ -202,8 +224,10 @@ impl MandersLink {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let decisions = Arc::new(Mutex::new(None));
         let timing = Arc::new(Mutex::new(DecisionTiming::default()));
+        let last_obs_state = Arc::new(Mutex::new(ObservationStateStamp::default()));
         let thread_decisions = Arc::clone(&decisions);
         let thread_timing = Arc::clone(&timing);
+        let thread_obs_state = Arc::clone(&last_obs_state);
         let thread_session = session.clone();
         let thread_storage = Arc::clone(&storage);
         let thread_shutdown = Arc::clone(&shutdown);
@@ -224,6 +248,7 @@ impl MandersLink {
                     receiver,
                     thread_decisions,
                     thread_timing,
+                    thread_obs_state,
                     thread_storage,
                     thread_shutdown,
                 );
@@ -238,6 +263,7 @@ impl MandersLink {
             last_sent: None,
             last_obs_seq: AtomicU64::new(0),
             timing,
+            last_obs_state,
             session,
             prev: None,
             last_sites_sha: None,
@@ -354,6 +380,33 @@ impl MandersLink {
         match self.storage.append_json("observations", message.clone()) {
             Ok(seq) => {
                 self.last_obs_seq.store(seq, Ordering::Release);
+                if message.get("kind").and_then(|k| k.as_str()) == Some("observation") {
+                    if let Ok(mut stamp) = self.last_obs_state.lock() {
+                        stamp.seq = seq;
+                        stamp.state_at = message
+                            .get("observation_state_at")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.);
+                        stamp.state_monotonic_ms = message
+                            .get("observation_state_monotonic_ms")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.);
+                        stamp.state_tick = message
+                            .get("observation_state_tick")
+                            .and_then(|v| v.as_u64());
+                        stamp.sent_at = message
+                            .get("observation_sent_at")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.);
+                        stamp.sent_monotonic_ms = message
+                            .get("observation_sent_monotonic_ms")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.);
+                        stamp.sent_tick = message
+                            .get("observation_sent_tick")
+                            .and_then(|v| v.as_u64());
+                    }
+                }
                 if let Some(obj) = message.as_object_mut() {
                     obj.insert("seq".into(), serde_json::json!(seq));
                     obj.insert(
@@ -752,8 +805,10 @@ impl MandersLink {
             && decision_id.as_deref() == Some(timing.decision_id.as_str())
             && timing.received_tick.is_none()
         {
-            timing.received_at = now_epoch_secs();
-            timing.received_monotonic_ms = now_monotonic_ms();
+            if timing.received_at == 0. {
+                timing.received_at = now_epoch_secs();
+                timing.received_monotonic_ms = now_monotonic_ms();
+            }
             timing.received_tick = tick;
         }
         Some((
@@ -800,7 +855,7 @@ impl MandersLink {
         }
         let applied_at = now_epoch_secs();
         let applied_monotonic_ms = now_monotonic_ms();
-        if timing.state_monotonic_ms == 0. || timing.received_monotonic_ms == 0. {
+        if timing.answered_state_monotonic_ms == 0. || timing.received_monotonic_ms == 0. {
             return;
         }
         timing.applied_at = Some(applied_at);
@@ -812,6 +867,14 @@ impl MandersLink {
             "session": self.session,
             "decision_id": timing.decision_id,
             "answered_observation_seq": timing.answered_observation_seq,
+            "answered_state_at": timing.answered_state_at,
+            "answered_state_monotonic_ms": timing.answered_state_monotonic_ms,
+            "answered_state_tick": timing.answered_state_tick,
+            "answered_sent_at": timing.answered_sent_at,
+            "answered_sent_monotonic_ms": timing.answered_sent_monotonic_ms,
+            "answered_sent_tick": timing.answered_sent_tick,
+            "brain_received_at": timing.brain_received_at,
+            "brain_answered_at": timing.brain_answered_at,
             "state_at": timing.state_at,
             "state_monotonic_ms": timing.state_monotonic_ms,
             "state_tick": timing.state_tick,
@@ -824,11 +887,11 @@ impl MandersLink {
             "action_applied_at": applied_at,
             "action_applied_monotonic_ms": applied_monotonic_ms,
             "action_applied_tick": timing.applied_tick,
-            "state_to_decision_ms": timing.received_monotonic_ms - timing.state_monotonic_ms,
-            "sent_to_applied_ms": applied_monotonic_ms - timing.sent_monotonic_ms,
-            "latency_ms": applied_monotonic_ms - timing.state_monotonic_ms,
-            "send_delay_ms": timing.sent_monotonic_ms - timing.state_monotonic_ms,
-            "roundtrip_ms": timing.received_monotonic_ms - timing.sent_monotonic_ms,
+            "state_to_decision_ms": timing.received_monotonic_ms - timing.answered_state_monotonic_ms,
+            "sent_to_applied_ms": applied_monotonic_ms - timing.answered_sent_monotonic_ms,
+            "latency_ms": applied_monotonic_ms - timing.answered_state_monotonic_ms,
+            "send_delay_ms": timing.answered_sent_monotonic_ms - timing.answered_state_monotonic_ms,
+            "roundtrip_ms": timing.received_monotonic_ms - timing.answered_sent_monotonic_ms,
             "apply_delay_ms": applied_monotonic_ms - timing.received_monotonic_ms,
         });
         let _ = self.storage.append_json("observations", record);
@@ -946,6 +1009,7 @@ fn run_link(
     receiver: Receiver<String>,
     decisions: Arc<Mutex<Option<String>>>,
     timing: Arc<Mutex<DecisionTiming>>,
+    obs_state: Arc<Mutex<ObservationStateStamp>>,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -959,6 +1023,7 @@ fn run_link(
                 &receiver,
                 &decisions,
                 &timing,
+                &obs_state,
                 &storage,
                 &shutdown,
                 &mut last_log,
@@ -1068,6 +1133,7 @@ fn session_loop(
     receiver: &Receiver<String>,
     decisions: &Arc<Mutex<Option<String>>>,
     timing: &Arc<Mutex<DecisionTiming>>,
+    obs_state: &Arc<Mutex<ObservationStateStamp>>,
     storage: &Arc<StorageManager>,
     shutdown: &Arc<AtomicBool>,
     last_log: &mut Option<(String, u64)>,
@@ -1184,20 +1250,40 @@ fn session_loop(
                                 .and_then(|id| id.as_str())
                                 .unwrap_or_default()
                                 .to_string();
+                            let stamp = obs_state.lock().map(|s| s.clone()).unwrap_or_default();
+                            let answered_seq = value
+                                .get("obs_seq")
+                                .and_then(|v| v.as_u64())
+                                .or((stamp.seq != 0).then_some(stamp.seq));
+                            let brain_received_at = value
+                                .get("obs_received_at")
+                                .and_then(|v| v.as_f64());
+                            let brain_answered_at = value
+                                .get("answered_at")
+                                .and_then(|v| v.as_f64());
                             if let Ok(mut timing) = timing.lock() {
                                 if timing.decision_id != id {
                                     *timing = DecisionTiming {
                                         decision_id: id,
-                                        answered_observation_seq: value
-                                            .get("obs_seq")
-                                            .and_then(|v| v.as_u64()),
+                                        answered_observation_seq: answered_seq,
+                                        answered_state_at: stamp.state_at,
+                                        answered_state_monotonic_ms: stamp.state_monotonic_ms,
+                                        answered_state_tick: stamp.state_tick,
+                                        answered_sent_at: stamp.sent_at,
+                                        answered_sent_monotonic_ms: stamp.sent_monotonic_ms,
+                                        answered_sent_tick: stamp.sent_tick,
+                                        brain_received_at,
+                                        brain_answered_at,
                                         received_at: now_epoch_secs(),
                                         received_monotonic_ms: now_monotonic_ms(),
+                                        received_tick: None,
                                         ..DecisionTiming::default()
                                     };
                                 } else if timing.received_at == 0. {
                                     timing.received_at = now_epoch_secs();
                                     timing.received_monotonic_ms = now_monotonic_ms();
+                                    timing.brain_received_at = brain_received_at;
+                                    timing.brain_answered_at = brain_answered_at;
                                 }
                             }
                         }
