@@ -757,7 +757,8 @@ pub(in crate::play) fn timeout_for(
         "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
         "flee" | "fight" => 90,
         "dig_out" => 300,
-        "eat" | "heal" | "rest" | "sleep_in_bed" | "craft" => 60,
+        "craft" => walk(distance_to(goal)) + 60,
+        "eat" | "heal" | "rest" | "sleep_in_bed" => 60,
         _ => 90,
     };
     Duration::from_secs(seconds.clamp(30, 300))
@@ -910,13 +911,8 @@ pub(in crate::play) fn offer(
             None,
         );
     }
-    let wood_count: u32 = inv
-        .iter()
-        .filter(|(id, _)| id.ends_with("_log") || id.ends_with("_planks"))
-        .map(|(_, n)| *n)
-        .sum();
-    if wood_count >= 2 && gear.waiting_craft.is_none() {
-        add("craft", "Wood materials available", json!({}), None);
+    if let Some(offer) = gear.craft_offer(stream, collisions, player, feet, state, now) {
+        add("craft", offer.reason, json!({"item": offer.item}), offer.goal);
     }
     if natural_near && gear.shelter.is_none() {
         add("build_shelter", "Natural ground and no finished refuge", json!({}), None);
@@ -1254,16 +1250,19 @@ impl Gear {
                     }
                 }
             }
-            "craft" => {
-                let wanted = active
-                    .params
-                    .get("item")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("minecraft:wooden_sword")
-                    .to_owned();
-                self.craft(player, &wanted, now);
-                Ok("craft requested")
-            }
+            "craft" => match self.execute_craft_choice(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                route_blocked,
+                now,
+            ) {
+                Ok(true) => Ok("craft_succeeded"),
+                Ok(false) => Ok("craft_in_progress"),
+                Err(reason) => Err(reason),
+            },
             "build_shelter" => {
                 if self.build_shelter(stream, collisions, player, feet, now) {
                     self.pursue(Objective::BuildHome, "Brain choice: build shelter");
@@ -1359,7 +1358,7 @@ impl Gear {
                 "gather_wood" => inv.keys().any(|id| id.contains("_log")),
                 "dig_out" => self.surface_reached(now),
                 "mine" => inv_changed,
-                "craft" => inv_changed,
+                "craft" => reason == "craft_succeeded",
                 "sleep_in_bed" => self.sleep.confirmed,
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
                 "go_home" => state
