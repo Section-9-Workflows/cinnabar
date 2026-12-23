@@ -21,6 +21,67 @@ pub struct HomeClaim {
     pub at: f64,
     pub source: HomeClaimSource,
     pub text: String,
+    /// Brain link frame id, empty for local chat or attack claims.
+    pub claim_id: String,
+}
+
+/// Claim ids already handled, so a repeated link frame is a no-op.
+static SEEN_CLAIM_IDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+/// Claims received from brain link frames, drained by the game loop.
+static LINK_CLAIMS: std::sync::OnceLock<std::sync::Mutex<Vec<HomeClaim>>> =
+    std::sync::OnceLock::new();
+
+/// Accepts one brain `home_claim` link frame. Returns false for a repeated
+/// claim_id or a frame without the expected fields; never sends anything.
+pub fn push_link_claim(value: &Value) -> bool {
+    let Some(claim_id) = value.get("claim_id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if claim_id.is_empty() {
+        return false;
+    }
+    let seen = SEEN_CLAIM_IDS.get_or_init(Default::default);
+    let Ok(mut set) = seen.lock() else {
+        return false;
+    };
+    if set.contains(claim_id) {
+        return false;
+    }
+    let Some(sender) = value.get("sender").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if value.get("intent").and_then(|v| v.as_str()) != Some("home_claim")
+        || value.get("kind").and_then(|v| v.as_str()) != Some("home_claim")
+    {
+        return false;
+    }
+    let claim = HomeClaim {
+        sender: sanitize(sender),
+        at: value.get("at").and_then(|v| v.as_f64()).unwrap_or(0.),
+        source: HomeClaimSource::Chat,
+        text: value
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(sanitize)
+            .unwrap_or_default(),
+        claim_id: claim_id.to_owned(),
+    };
+    set.insert(claim_id.to_owned());
+    LINK_CLAIMS
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut q| q.push(claim))
+        .is_ok()
+}
+
+/// Takes link-frame claims for the single home_revoked path.
+pub fn drain_link_claims() -> Vec<HomeClaim> {
+    LINK_CLAIMS
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -169,6 +230,7 @@ impl ChatCapture {
                     at: epoch,
                     source: HomeClaimSource::Chat,
                     text: text.clone(),
+                    claim_id: String::new(),
                 });
             }
             records.push(event);

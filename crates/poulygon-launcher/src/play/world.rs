@@ -374,11 +374,15 @@ pub fn run(
                                 at: chat_epoch,
                                 source: super::home_claim::HomeClaimSource::Attack,
                                 text: String::new(),
+                                claim_id: String::new(),
                             });
                         }
                     }
                 }
             }
+            game.gear
+                .pending_home_claims
+                .extend(super::home_claim::drain_link_claims());
             let mut claims = game.chat.drain_home_claims();
             claims.extend(game.gear.drain_home_claims());
             if game.gear.home_revoked_now() {

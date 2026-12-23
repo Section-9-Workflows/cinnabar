@@ -991,6 +991,9 @@ fn session_loop(
                                     arr.iter().any(|v| v.as_str() == Some("spool-v1"))
                                 });
                         }
+                        Some("home_claim") => {
+                            super::home_claim::push_link_claim(&value);
+                        }
                         Some("decision") => {
                             if shutdown.load(Ordering::Acquire) {
                                 return Ok(());

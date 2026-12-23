@@ -206,6 +206,7 @@ impl Gear {
                 HomeClaimSource::Attack => "attack",
             },
             "text": claim.text,
+            "claim_id": claim.claim_id,
             "position": feet,
             "blocks_broken": self.home_blocks_broken,
             "session_seconds": now.as_secs_f64(),
