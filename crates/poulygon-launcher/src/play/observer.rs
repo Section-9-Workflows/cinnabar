@@ -1,5 +1,6 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
 pub(in crate::play) mod navigation;
+mod respawn_exit;
 mod routes;
 mod survival;
 mod swim;
@@ -73,6 +74,7 @@ pub struct Observer {
     stalled: Duration,
     last_update: Duration,
     last_feet: Option<[f32; 3]>,
+    respawn_exit: respawn_exit::RespawnExit,
     wave: Option<(i64, Duration)>,
     wave_held: bool,
     waved_at: Vec<(i64, Duration)>,
@@ -136,6 +138,7 @@ impl Observer {
             stalled: Duration::ZERO,
             last_update: Duration::ZERO,
             last_feet: None,
+            respawn_exit: respawn_exit::RespawnExit::default(),
             wave: None,
             wave_held: false,
             waved_at: Vec::new(),
@@ -419,6 +422,30 @@ impl Observer {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        self.respawn_exit.observe(feet, elapsed, elapsed);
+        if self.respawn_exit.active() {
+            self.escaping = true;
+            if let Some(dig) = self.respawn_exit.pending_dig() {
+                self.dig_request = Some(dig);
+            }
+            if let Some(status) = self.respawn_exit.drive(
+                stream,
+                collisions,
+                &world,
+                feet,
+                elapsed,
+                input,
+                rotation,
+                eye,
+                delta,
+                &mut self.jumping,
+                &mut self.jump_until,
+                &mut self.jump_again,
+            ) {
+                self.status = status;
+                return;
+            }
+        }
         let close_combat = self.in_melee;
         let response = self.response.take();
         // Only a checked emergency cut or immediate refuge closure can interrupt retreat.
