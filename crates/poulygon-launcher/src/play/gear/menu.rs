@@ -1261,12 +1261,27 @@ impl Gear {
                 } else if self.home_adopted_now()
                     && let Some(home) = state.home.or_else(|| self.home_center())
                 {
-                    super::close(player);
-                    self.goal = Some(home);
-                    self.securing_refuge = true;
-                    self.pursue(Objective::SecureShelter, "Brain choice: go home to adopted house");
-                    self.note("Returning to the adopted house");
-                    Ok("heading home")
+                    // The house center sits behind constructed walls; the
+                    // recorded doorway is the opening actually used to leave
+                    // and return, so walk to that verified cell instead.
+                    let goal = self.home_entrance().unwrap_or(home);
+                    // A route that cannot be planned is a real blocker: hand
+                    // the failed choice back to the model within seconds
+                    // instead of holding the tick until the 150 s timeout
+                    // eats the time the model gives to other choices.
+                    if self.route_blocked_hint
+                        && horizontal(feet, goal) > 2.
+                        && now.saturating_sub(active.started_at) >= Duration::from_secs(8)
+                    {
+                        Err("no_route")
+                    } else {
+                        super::close(player);
+                        self.goal = Some(goal);
+                        self.securing_refuge = true;
+                        self.pursue(Objective::SecureShelter, "Brain choice: go home to adopted house");
+                        self.note("Returning to the adopted house");
+                        Ok("heading home")
+                    }
                 } else if self.build_shelter(stream, collisions, player, feet, now) {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
@@ -1560,9 +1575,11 @@ impl Gear {
                 "craft" => reason == "craft_succeeded",
                 "sleep_in_bed" => reason == "sleep_succeeded",
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
-                "go_home" => state
-                    .home
-                    .is_some_and(|home| horizontal(feet, home) <= 2.),
+                "go_home" => {
+                    let entrance = self.home_entrance();
+                    state.home.is_some_and(|home| horizontal(feet, home) <= 2.)
+                        || entrance.is_some_and(|door| horizontal(feet, door) <= 2.)
+                },
                 "follow_route" => {
                     let target = match active.params.get("site").and_then(|v| v.as_str()) {
                         Some("home") => state.home,
