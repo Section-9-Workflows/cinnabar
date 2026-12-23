@@ -697,6 +697,7 @@ pub fn run(
                             .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
                         "hunger": game.player.facts.hunger()
                             .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
+                        "saturation": game.ui.gameplay_hud().saturation(),
                         "last_damage": game.movement.retaliation.last_damage().map(|damage| {
                             serde_json::json!({
                                 "kind": damage.source.clone()
@@ -1104,6 +1105,14 @@ pub fn run(
                     &game.environment.rain_ticks,
                     &game.player,
                 );
+            } else {
+                // Headless runs skip audio output; drain committed audio and
+                // local audio cues so retained_commit_count never hits the
+                // 64-event admission cap and stalls WorldStream packet ingress.
+                omitted_effects[0] += game.stream.take_committed_audio().len() as u64;
+                let _ = game.stream.take_actor_status_notices();
+                game.movement.attack_sounds.clear();
+                let _ = game.movement.take_break_cues();
             }
             timings.mark("audio");
             omitted_effects[1] += game.stream.take_committed_particles().len() as u64;
@@ -1151,6 +1160,7 @@ pub fn run(
                     omitted_shapes = omitted_effects[3],
                     stages = ?stats.publication_stages,
                     hunger = ?game.ui.hud().hunger().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
+                    saturation = ?game.ui.gameplay_hud().saturation(),
                     health = ?game.ui.hud().health().map(|h| (f32::from(h.current()) / f32::from(h.scale()), f32::from(h.maximum()) / f32::from(h.scale()))),
                     alive = ?report_life.server_alive,
                     playable_alive = ?report_life.observed_alive(),
