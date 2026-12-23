@@ -125,7 +125,7 @@ fn is_forage_drop(id: &str) -> bool {
 }
 
 fn is_forage_gain(id: &str) -> bool {
-    health::safe_food(id) || id == "minecraft:chicken" || is_wool(id)
+    health::safe_food(id) || id == "minecraft:chicken"
 }
 
 /// Offer `eat`, `forage_food`, and `hunt_animals` with honest preconditions
@@ -355,8 +355,13 @@ impl Gear {
             .before_hunger
             .zip(cur_hunger)
             .is_some_and(|(before, now_h)| now_h > before + 0.001);
-        let food_consumed = edible_count(&inv) < edible_count(&active.before_inventory);
-        if hunger_up || food_consumed {
+        if hunger_up {
+            self.eating = false;
+            return FoodChoiceStep::Succeeded;
+        }
+        if edible_count(&inv) < edible_count(&active.before_inventory)
+            && player.inventory.ledger().pending_request_count() == 0
+        {
             self.eating = false;
             return FoodChoiceStep::Succeeded;
         }
