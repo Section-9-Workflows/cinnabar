@@ -1545,10 +1545,30 @@ impl Navigator {
                         ((x, z), landing, reason)
                     })
                     .collect();
+                let feet_cell = [base[0], feet[1].floor() as i32, base[2]];
+                let section = world::SubChunkKey::new(
+                    stream.current_dimension(),
+                    feet_cell[0].div_euclid(16),
+                    feet_cell[1].div_euclid(16),
+                    feet_cell[2].div_euclid(16),
+                );
+                let section_loaded = stream.collision_store().is_sub_chunk_loaded(section);
+                let origin_ok = world
+                    .ensure_movement_origin(Vec3::new(
+                        feet[0].into(),
+                        f64::from(feet[1]) + 0.05,
+                        feet[2].into(),
+                    ))
+                    .is_ok();
+                let body_ok = world.collision_boxes(body(feet, 1.8)).is_ok();
                 tracing::info!(
                     ?feet,
                     ?exits,
-                    start = ?cell(feet),
+                    start = ?feet_cell,
+                    ?section,
+                    section_loaded,
+                    origin_ok,
+                    body_ok,
                     requested = ?goal,
                     radius = RADIUS,
                     fail_standing = self.last_fail_standing,
