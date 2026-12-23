@@ -27,6 +27,11 @@ fn air_id(id: Option<&str>) -> bool {
 }
 
 impl Gear {
+    /// Whether the built structure was adopted as home this session.
+    pub(in crate::play) fn home_adopted_now(&self) -> bool {
+        self.home_adopted && !self.home_revoked
+    }
+
     /// Whether the adopted home was revoked for this session.
     pub(in crate::play) fn home_revoked_now(&self) -> bool {
         self.home_revoked

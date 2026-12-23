@@ -929,6 +929,8 @@ pub fn run(
                 game.observer.ledge_exit_marked = game.gear.ledge_exit_while_escaping();
                 game.observer.ledge_walk_marked = game.gear.ledge_walk_while_escaping();
                 game.observer.ledge_walk_step = game.gear.ledge_walk_step();
+                game.observer.wood_trip = game.gear.active_decision.as_ref()
+                    .is_some_and(|active| active.choice == "gather_wood");
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,

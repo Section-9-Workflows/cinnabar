@@ -99,7 +99,11 @@ impl Gear {
                 self.safe_exit = None;
             }
         }
-        if let Some(tree) = self.tree {
+        let gathering = self
+            .active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "gather_wood");
+        if let Some(tree) = self.tree.filter(|_| !gathering) {
             if danger.iter().any(|(p, _)| {
                 (p[0] - tree[0] as f32).hypot(p[2] - tree[2] as f32) < 8.
                     && (p[1] - tree[1] as f32).abs() < 8.

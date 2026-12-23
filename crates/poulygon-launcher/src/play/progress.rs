@@ -709,10 +709,11 @@ impl Progress {
                 self.data["shelters"][key] = site.clone();
             }
         }
-        // Record home only from lived evidence: the bot stood inside
-        // with the door closed, or the site verified complete.
+        // Record home from lived evidence, or from an owner-adopted built
+        // structure whose site is known. sites.home must agree with the
+        // home_center the observation reports for that adopted refuge.
         if site.is_object()
-            && (site["complete"] == true || gear.in_closed_refuge)
+            && (site["complete"] == true || gear.in_closed_refuge || gear.home_adopted_now())
             && self.data["home_site"] != site
         {
             self.dirty_save = true;

@@ -15,6 +15,9 @@ pub(super) const ARRIVAL_DISTANCE: f32 = 0.15;
 pub struct Observer {
     pub enabled: bool,
     pub work_goal: Option<[f32; 3]>,
+    /// A brain gather_wood trip is active; its work goal outranks the
+    /// survival retreat goal so the trip can leave the house for wood.
+    pub wood_trip: bool,
     /// Direct step for a committed built-ledge exit; bypasses the route
     /// search whose drop limit cannot reach a landing far below the ledge.
     pub(super) ledge_step: Option<[f32; 3]>,
@@ -87,6 +90,7 @@ impl Observer {
         Self {
             enabled,
             work_goal: None,
+            wood_trip: false,
             ledge_step: None,
             pit_swim_exclude: None,
             wading_shallow: false,
@@ -239,7 +243,7 @@ impl Observer {
             (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[2] - b[2]) > 1. || (a[1] - b[1]).abs() > 1.,
             (a, b) => a != b,
         };
-        let work_controls_route = !self.escaping || recovery_action;
+        let work_controls_route = !self.escaping || recovery_action || self.wood_trip;
         if self.crossing.is_none()
             && ((work_controls_route && (changed || self.work_target != target))
                 || (self.escaping && prev_recovery_action != recovery_action)
@@ -795,7 +799,9 @@ impl Observer {
             });
         let goal = crossing_launch
             .or_else(|| {
-                if run_home {
+                if self.wood_trip && self.work_goal.is_some() {
+                    self.work_goal
+                } else if run_home {
                     self.work_goal
                 } else {
                     escape.as_ref().map(|e| e.goal)
