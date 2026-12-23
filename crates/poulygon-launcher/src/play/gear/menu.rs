@@ -1002,6 +1002,14 @@ impl Gear {
         self.shelter.as_ref().map(|s| s.center())
     }
 
+    pub(in crate::play) fn at_home(&self, feet: [f32; 3]) -> bool {
+        self.shelter.as_ref().is_some_and(|s| s.contains(feet))
+            || self.home_center().is_some_and(|center| {
+                (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 12.
+                    && (feet[1] - center[1]).abs() <= 6.
+            })
+    }
+
     /// Carry out the brain's choice exactly. No branch here may fall through
     /// to a local rule or swap in another behaviour.
     pub(in crate::play) fn execute_brain_choice(

@@ -205,6 +205,7 @@ pub fn run(
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
                         player_log: Default::default(),
+                        chat: super::home_claim::ChatCapture::default(),
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
@@ -307,6 +308,54 @@ pub fn run(
                 started.elapsed().as_millis() as u64,
             )
             .map_err(|e| anyhow::anyhow!("UI admission: {e:?}"))?;
+            let chat_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.);
+            let chat_feet = game.movement.feet().unwrap_or(game.position);
+            let chat_home = game.gear.home_center().or_else(|| {
+                let pos = game.progress.map_sites()["home"]["position"].as_array()?;
+                Some([
+                    pos.first()?.as_f64()? as f32,
+                    pos.get(1)?.as_f64()? as f32,
+                    pos.get(2)?.as_f64()? as f32,
+                ])
+            });
+            let chat_speakers: Vec<(String, [f32; 3])> = game
+                .stream
+                .authority()
+                .remote_actors()
+                .filter_map(|actor| match &actor.kind {
+                    protocol::ActorKind::Player { username, .. } => {
+                        Some((username.to_string(), actor.position))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let chat_known: Vec<String> = game
+                .stream
+                .authority()
+                .player_list_usernames()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect();
+            let context = super::home_claim::SpeakerContext {
+                local_name: game.ui.chat_source_name(),
+                feet: chat_feet,
+                home: chat_home,
+                at_home: game.gear.at_home(chat_feet),
+                speakers: &chat_speakers,
+                known_names: &chat_known,
+            };
+            let new_chat = game.chat.capture(
+                &game.ui,
+                &context,
+                started.elapsed(),
+                chat_epoch,
+            );
+            if !new_chat.is_empty() {
+                game.gear.events.extend(new_chat.clone());
+            }
             if let Some(input) = &mut game.input {
                 input.poll(delta, game.ui.chat_focused())?;
                 if input.quit {
@@ -628,6 +677,7 @@ pub fn run(
                             .as_ref()
                             .and_then(|exec| exec.decision_id.clone()),
                         "sites": game.progress.map_sites(),
+                        "chat": new_chat,
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),
                             "used_bytes": storage_snap.used_bytes,
@@ -1123,6 +1173,7 @@ struct Game {
     environment: super::environment::Environment,
     players: super::players::Players,
     player_log: super::player_log::PlayerLog,
+    chat: super::home_claim::ChatCapture,
     props: super::props::Props,
     hand_palette: super::held::HandPalette,
     position: [f32; 3],

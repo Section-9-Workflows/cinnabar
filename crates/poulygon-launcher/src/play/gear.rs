@@ -515,7 +515,16 @@ pub struct Gear {
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,
+    /// Ownership claims handed off to the home logic, with their trigger source.
+    pub pending_home_claims: Vec<super::home_claim::HomeClaim>,
     stock: [u32; 9],
+}
+
+impl Gear {
+    /// Takes the pending home claims for the home logic to act on.
+    pub fn drain_home_claims(&mut self) -> Vec<super::home_claim::HomeClaim> {
+        std::mem::take(&mut self.pending_home_claims)
+    }
 }
 
 pub(super) fn items(player: &PlayerState) -> impl Iterator<Item = (u8, &str, u32)> {

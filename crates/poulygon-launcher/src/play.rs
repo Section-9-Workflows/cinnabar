@@ -3,6 +3,7 @@ mod audio;
 mod environment;
 mod gear;
 mod held;
+mod home_claim;
 mod input;
 mod keyframe;
 mod life;
