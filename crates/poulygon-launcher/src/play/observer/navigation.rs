@@ -1647,3 +1647,136 @@ impl Navigator {
         }
     }
 }
+
+/// Bounded route over the live loaded world for a committed wood trip that
+/// must stay on the rim. Walking uses the same standing and passage checks as
+/// the navigator; natural-only cut steps climb out of a pocket when no walk
+/// exists. Never enters the crater floor or the landing pit, and every cell
+/// passes the structure guard. Returns the leg chain and dug-block count.
+pub(in crate::play) fn plan_rim_route(
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+) -> Option<(Vec<[f32; 3]>, usize)> {
+    use sim::CollisionWorld;
+    use std::collections::{BinaryHeap, HashMap};
+    const HORIZON: i32 = 48;
+    const MAX_NODES: usize = 4096;
+    const MAX_DIGS: u32 = 8;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let start = standing(&world, feet[0], feet[2], feet[1] + 0.35)?;
+    let start_cell = start.map(|v| v.floor() as i32);
+    if reached(start) {
+        return Some((vec![start], 0));
+    }
+    let guarded = |cell: [i32; 3]| {
+        super::super::gear::terrain::constructed_near(stream, collisions, cell, 2)
+            || super::super::gear::terrain::threatens_structure(stream, collisions, cell, &[])
+    };
+    let in_pit = |p: [f32; 3]| {
+        p[1] < 60.
+            || (p[0] + 104.5).hypot(p[2] - 7.5) < 6.
+    };
+    let mut best: HashMap<[i32; 3], (u32, u32)> = HashMap::new();
+    let mut parents: HashMap<[i32; 3], ([i32; 3], [f32; 3])> = HashMap::new();
+    let mut heap = BinaryHeap::new();
+    best.insert(start_cell, (0, 0));
+    heap.push(std::cmp::Reverse((0_u32, 0_u32, start_cell)));
+    let mut expanded = 0;
+    let dirs = [
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+        (1, 1), (1, -1), (-1, 1), (-1, -1),
+    ];
+    while let Some(std::cmp::Reverse((cost, digs, cell))) = heap.pop() {
+        if expanded >= MAX_NODES {
+            break;
+        }
+        expanded += 1;
+        let from = [
+            cell[0] as f32 + 0.5,
+            cell[1] as f32,
+            cell[2] as f32 + 0.5,
+        ];
+        if (cost, digs) != *best.get(&cell)? {
+            continue;
+        }
+        for (dx, dz) in dirs {
+            let nx = cell[0] + dx;
+            let nz = cell[2] + dz;
+            if (nx - start_cell[0]).abs() > HORIZON || (nz - start_cell[2]).abs() > HORIZON {
+                continue;
+            }
+            let Some(next) = standing_with_drop(
+                &world,
+                nx as f32 + 0.5,
+                nz as f32 + 0.5,
+                from[1] + 0.35,
+                PLANNED_DROP,
+            ) else {
+                continue;
+            };
+            let rise = next[1] - from[1];
+            let drop = from[1] - next[1];
+            if rise > 1.05 || drop > PLANNED_DROP + 0.01 || in_pit(next) {
+                continue;
+            }
+            let next_cell = [nx, next[1].floor() as i32, nz];
+            if guarded(next_cell) {
+                continue;
+            }
+            let walk = passage_with_drop(&world, from, next, PLANNED_DROP).is_some();
+            let cut = if walk {
+                None
+            } else {
+                // A natural column blocking a one-block climb can be cut.
+                let mut breaks = Vec::new();
+                let mut ok = true;
+                for cy in [next_cell[1], next_cell[1] + 1, next_cell[1] + 2] {
+                    let p = [nx, cy, nz];
+                    let id = super::super::gear::terrain::identifier(stream, collisions, p);
+                    if id.is_some_and(super::super::gear::terrain::natural_solid) {
+                        if guarded(p) {
+                            ok = false;
+                            break;
+                        }
+                        breaks.push(p);
+                    } else if id.is_some_and(|id| id != "minecraft:air") {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok.then_some(breaks).filter(|b| !b.is_empty() && b.len() <= 2)
+            };
+            let add_digs = cut.as_ref().map_or(0, |b| b.len() as u32);
+            let new_digs = digs + add_digs;
+            if new_digs > MAX_DIGS || (!walk && cut.is_none()) {
+                continue;
+            }
+            let step_cost = (1 + add_digs * 12) as u32;
+            let new_cost = cost + step_cost;
+            let key = next_cell;
+            if best.get(&key).is_some_and(|(c, d)| *c <= new_cost && *d <= new_digs) {
+                continue;
+            }
+            best.insert(key, (new_cost, new_digs));
+            parents.insert(key, (cell, next));
+            heap.push(std::cmp::Reverse((new_cost, new_digs, key)));
+            if reached(next) {
+                let mut chain = vec![next];
+                let mut cur = key;
+                while let Some((parent, point)) = parents.get(&cur).copied() {
+                    chain.push(point);
+                    cur = parent;
+                }
+                chain.reverse();
+                return Some((chain, new_digs as usize));
+            }
+        }
+    }
+    None
+}

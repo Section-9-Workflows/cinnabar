@@ -1871,11 +1871,11 @@ impl Gear {
             }
             // The landing hold persists in daylight, so "travel for wood"
             // needs a way out of the reachable pocket that does not descend
-            // into the crater. Walk a verified multi-leg chain on the rim
-            // toward the nearest rim-height trunk; the navigator plans each
-            // leg on natural ground with the structure guard unchanged.
+            // into the crater. Plan over the live loaded world with a bounded
+            // 48-block search: natural walking first, natural-only cut steps
+            // to climb out, structure guard on every cell.
             if now.saturating_sub(since) < Duration::from_secs(10) && !self.wood_rim_route {
-                let rim_trunks = state
+                let mut rim_trunks = state
                     .tree_cells
                     .iter()
                     .copied()
@@ -1886,99 +1886,50 @@ impl Gear {
                             && !terrain::threatens_structure(stream, collisions, *cell, own_cells)
                     })
                     .collect::<Vec<_>>();
-                let target = rim_trunks.iter().copied().min_by(|a, b| {
+                rim_trunks.sort_by(|a, b| {
                     let effort = |cell: &[i32; 3]| {
-                        let point = [
+                        horizontal(feet, [
                             cell[0] as f32 + 0.5,
                             cell[1] as f32,
                             cell[2] as f32 + 0.5,
-                        ];
-                        horizontal(feet, point) + (point[1] - feet[1]).abs() * 2.
+                        ])
                     };
                     effort(a).total_cmp(&effort(b))
                 });
-                let front = target.and_then(|cell| {
-                    let point = [
-                        cell[0] as f32 + 0.5,
-                        cell[1] as f32,
-                        cell[2] as f32 + 0.5,
-                    ];
-                    reachable
-                        .iter()
-                        .map(|(pos, _)| *pos)
-                        .min_by(|a, b| {
-                            horizontal(*a, point).total_cmp(&horizontal(*b, point))
-                        })
-                });
-                if let (Some(target), Some(front)) = (target, front) {
-                    let goal = [
-                        target[0] as f32 + 0.5,
-                        target[1] as f32,
-                        target[2] as f32 + 0.5,
-                    ];
-                    let door = self.home_entrance().unwrap_or(front);
-                    let mut chain = vec![door];
-                    // Walk out through verified planner cells first: these
-                    // are the real multi-leg route out of the reachable
-                    // pocket, not interpolated points over unknown terrain.
-                    let mut anchors = reachable
-                        .iter()
-                        .map(|(pos, cost)| (*pos, *cost))
-                        .filter(|(pos, _)| horizontal(*pos, door) > 2.)
-                        .collect::<Vec<_>>();
-                    anchors.sort_by(|a, b| {
-                        horizontal(a.0, goal).total_cmp(&horizontal(b.0, goal))
-                    });
-                    for (pos, _) in anchors.into_iter().take(3) {
-                        if chain
-                            .last()
-                            .is_some_and(|last| horizontal(*last, pos) >= 2.)
-                        {
-                            chain.push(pos);
-                        }
-                    }
-                    let dx = goal[0] - chain.last().copied().unwrap_or(door)[0];
-                    let dz = goal[2] - chain.last().copied().unwrap_or(door)[2];
-                    let from = chain.last().copied().unwrap_or(door);
-                    let distance = dx.hypot(dz).max(0.1);
-                    let legs = (distance / WOOD_TRIP_LEG).ceil().min(4.) as i32;
-                    for step in 1..=legs.max(1) {
-                        let t = (step as f32 / legs.max(1) as f32).min(1.);
-                        let probe = [
-                            from[0] + dx * t,
-                            goal[1],
-                            from[2] + dz * t,
-                        ];
-                        let verified = super::super::observer::navigation::standing_with_drop(
-                            &world,
-                            probe[0],
-                            probe[2],
-                            probe[1] + 0.35,
-                            super::super::observer::navigation::PLANNED_DROP,
-                        );
-                        if let Some(pos) = verified {
-                            chain.push(pos);
-                        } else {
-                            break;
-                        }
-                    }
+                rim_trunks.dedup();
+                for trunk in rim_trunks.into_iter().take(6) {
+                    let aim = [trunk[0] as f32 + 0.5, trunk[1] as f32, trunk[2] as f32 + 0.5];
+                    let reached = |pos: [f32; 3]| {
+                        horizontal(pos, aim) <= 4.
+                            && (pos[1] - aim[1]).abs() <= 4.
+                    };
+                    let Some((chain, digs)) =
+                        super::super::observer::navigation::plan_rim_route(
+                            stream, collisions, feet, reached,
+                        )
+                    else {
+                        continue;
+                    };
                     if chain.len() >= 2 {
                         self.wood_route = chain;
                         self.wood_rim_route = true;
                         self.wood_leg_anchor = None;
                         self.wood_trip = Some((
-                            goal,
-                            self.wood_route.last().copied().unwrap_or(goal),
+                            aim,
+                            self.wood_route.last().copied().unwrap_or(aim),
                             now,
                         ));
                         self.tree = None;
                         self.mine = None;
-                        self.goal = Some(door);
+                        self.goal = self.wood_route.first().copied();
                         self.note("Gathering: taking a rim route to a legal tree");
-                        tracing::info!(?goal, legs = self.wood_route.len(), "Gathering rim route chain");
+                        tracing::info!(
+                            ?trunk,
+                            legs = self.wood_route.len(),
+                            digs,
+                            "Gathering rim route planned"
+                        );
                         return GatherStep::Travelling;
-                    } else {
-                        tracing::info!(?goal, ?door, "Gathering rim chain without verified legs");
                     }
                 }
             }
