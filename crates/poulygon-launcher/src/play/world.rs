@@ -645,6 +645,15 @@ pub fn run(
                         horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
                     });
                     game.gear.set_menu_state(state.clone());
+                    game.gear.observe_bed_notice(&game.ui);
+                    game.gear.check_bed_offer_refusals(
+                        &game.stream,
+                        &resources.collisions,
+                        &game.player,
+                        feet,
+                        &state,
+                        started.elapsed(),
+                    );
                     game.gear.route_blocked_hint = game.observer.route_blocked();
                     let sites = game.progress.map_sites();
                     game.gear.recorded_exit = sites["exit"].as_array().and_then(|a| {
@@ -1012,6 +1021,7 @@ pub fn run(
                 && (!game.observer.escaping
                     || game.gear.emergency_work()
                     || game.gear.crafting_use_active()
+                    || game.gear.bed_use_active()
                     || dig_pending)
                 && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
@@ -1391,11 +1401,12 @@ impl Game {
             self.abort_menu_decision("died", feet);
             return;
         }
-        let expired = self
-            .gear
-            .active_decision
-            .as_ref()
-            .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
+        let expired = !self.gear.sleeping()
+            && self
+                .gear
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
         if expired {
             let Some(active) = self.gear.active_decision.take() else {
                 return;

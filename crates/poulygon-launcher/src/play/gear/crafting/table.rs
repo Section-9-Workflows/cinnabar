@@ -16,7 +16,7 @@ use std::time::Duration;
 
 /// Interactive blocks must never be right-clicked as placement support: a normal
 /// click opens a chest, barrel, furnace, or door instead of placing a block.
-fn is_interactive_ground(id: &str) -> bool {
+pub(in crate::play::gear) fn is_interactive_ground(id: &str) -> bool {
     door(id)
         || is_bed(id)
         || id.ends_with("_chest")
@@ -66,7 +66,7 @@ fn is_interactive_ground(id: &str) -> bool {
         )
 }
 
-fn replaceable_for_table(
+pub(in crate::play::gear) fn replaceable_for_table(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     world: &sim::PaletteWorld<'_>,
@@ -87,7 +87,7 @@ fn replaceable_for_table(
         })
 }
 
-fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
+pub(in crate::play::gear) fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
     (feet[0] + 0.35) > cell[0] as f32
         && (feet[0] - 0.35) < (cell[0] + 1) as f32
         && (feet[2] + 0.35) > cell[2] as f32
@@ -96,17 +96,17 @@ fn overlaps_player(feet: [f32; 3], cell: [i32; 3]) -> bool {
         && feet[1] < (cell[1] + 1) as f32
 }
 
-pub(super) fn cell_center(cell: [i32; 3]) -> [f32; 3] {
+pub(in crate::play::gear) fn cell_center(cell: [i32; 3]) -> [f32; 3] {
     [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]
 }
 
-pub(super) fn horizontal_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(in crate::play::gear) fn horizontal_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 
 /// True when a player standing at `feet` can click `target` directly within
 /// interaction reach.
-pub(super) fn can_interact_block(
+pub(in crate::play::gear) fn can_interact_block(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     feet: [f32; 3],
@@ -140,7 +140,7 @@ pub(super) fn can_interact_block(
 }
 
 /// Nearest walkable standing spot beside `table` with line of sight to click it.
-pub(super) fn stand_near_table(
+pub(in crate::play::gear) fn stand_near_table(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     table: [i32; 3],
@@ -185,7 +185,10 @@ pub(super) fn stand_near_table(
 impl Gear {
     /// Preferred home anchor for crafting-table placement, respecting home
     /// revocation claims.
-    pub(super) fn craft_home_anchor(&self, menu_home: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    pub(in crate::play::gear) fn craft_home_anchor(
+        &self,
+        menu_home: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
         if self.home_revoked {
             return None;
         }

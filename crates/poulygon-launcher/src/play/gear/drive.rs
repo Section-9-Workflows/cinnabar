@@ -186,7 +186,7 @@ impl Gear {
         // cell: the observer marks goals within 0.7 m as reached without
         // moving, which can leave the player overlapping the placement cell
         // or behind a wall corner.
-        if self.craft_stepping()
+        if (self.craft_stepping() || self.bed_stepping())
             && self.mine.is_none()
             && self.use_block.is_none()
             && let Some(goal) = self.goal
@@ -319,6 +319,15 @@ impl Gear {
                         && hit.block_pos == [target[0], target[1] + 1, target[2]]
                         && super::terrain::identifier(stream, collisions, hit.block_pos)
                             .is_some_and(super::door))
+                    || (self.use_block.is_some_and(|(_, p)| !p)
+                        && hit.block_pos[1] == target[1]
+                        && (hit.block_pos[0] - target[0]).abs()
+                            + (hit.block_pos[2] - target[2]).abs()
+                            == 1
+                        && super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .is_some_and(super::crafting::is_bed)
+                        && super::terrain::identifier(stream, collisions, target)
+                            .is_some_and(super::crafting::is_bed))
                     || (self.mine.is_some()
                         && !self.mine_exact
                         && super::terrain::identifier(stream, collisions, hit.block_pos)

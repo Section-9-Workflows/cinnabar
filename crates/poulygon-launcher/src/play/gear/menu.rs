@@ -867,13 +867,6 @@ pub(in crate::play) fn offer(
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
     let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
     let has_axe = inv.keys().any(|id| id.ends_with("_axe"));
-    let wool_three = inv
-        .iter()
-        .filter(|(id, _)| id.ends_with("_wool"))
-        .map(|(_, n)| *n)
-        .max()
-        .unwrap_or(0)
-        >= 3;
     let threat_close = state
         .threats
         .iter()
@@ -887,7 +880,6 @@ pub(in crate::play) fn offer(
     let dimension = stream.current_dimension();
     let own_cells = gear.own_structure_cells(dimension);
     let natural_near = has_safe_ground(stream, collisions, feet, &own_cells);
-    let bed_dist = state.bed_distance;
     let home_dist = state.home_distance;
     let mut out = Vec::new();
     let active_id = gear.active_decision.as_ref().map(|a| a.choice.as_str());
@@ -911,13 +903,8 @@ pub(in crate::play) fn offer(
     {
         add("rest", "Protected in own refuge or resting to recover", json!({}), None);
     }
-    if dark && gear.camp.bed_registered && bed_dist.is_some_and(|d| d < 48.) {
-        add(
-            "sleep_in_bed",
-            "Night or storm with registered bed nearby",
-            json!({}),
-            state.bed.map(|b| [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5]),
-        );
+    if let Some(offer) = gear.sleep_in_bed_offer(stream, collisions, feet, state, now) {
+        add("sleep_in_bed", offer.reason, json!({}), offer.goal);
     }
     let nearest_threat = state.threats.first().and_then(|t| {
         let p = t["position"].as_array()?;
@@ -1019,8 +1006,8 @@ pub(in crate::play) fn offer(
     if natural_near && gear.shelter.is_none() {
         add("build_shelter", "Natural ground and no finished refuge", json!({}), None);
     }
-    if wool_three && !gear.camp.bed_registered {
-        add("place_bed", "Three matching wool and no registered bed", json!({}), None);
+    if let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now) {
+        add("place_bed", offer.reason, json!({}), offer.goal);
     }
     if state.nearest.contains_key("dropped_items")
         && state.resources.get("dropped_items").copied().unwrap_or(0) > 0
@@ -1196,19 +1183,19 @@ impl Gear {
                     Err("no_cover")
                 }
             }
-            "sleep_in_bed" => {
-                if self.update_sleep(stream, feet, now) {
-                    Ok("sleeping")
-                } else if let Some(bed) = self.camp.bed_cell() {
-                    self.goal = Some([bed[0] as f32 + 0.5, bed[1] as f32, bed[2] as f32 + 0.5]);
-                    self.use_block = Some((bed, false));
-                    self.pursue(Objective::Rest, "Brain choice: sleep in registered bed");
-                    self.note("Going to registered bed");
-                    Ok("bed approach started")
-                } else {
-                    Err("bed_unavailable")
-                }
-            }
+            "sleep_in_bed" => match self.execute_sleep_in_bed(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                route_blocked,
+                now,
+            ) {
+                Ok(true) => Ok("sleep_succeeded"),
+                Ok(false) => Ok("sleep_in_progress"),
+                Err(reason) => Err(reason),
+            },
             "flee" => {
                 if !state.threats.is_empty() || escaping {
                     if let Some(away) = active.params.get("goal").and_then(|v| v.as_array()).and_then(|a| {
@@ -1378,13 +1365,19 @@ impl Gear {
                     Err("no_ground")
                 }
             }
-            "place_bed" => {
-                if self.camp_work(stream, collisions, player, feet, now) {
-                    Ok("camp work toward bed")
-                } else {
-                    Err("missing_wool")
-                }
-            }
+            "place_bed" => match self.execute_place_bed(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                route_blocked,
+                now,
+            ) {
+                Ok(true) => Ok("place_bed_succeeded"),
+                Ok(false) => Ok("place_bed_in_progress"),
+                Err(reason) => Err(reason),
+            },
             "collect_drops" => {
                 if let Some(pos) = state.nearest.get("dropped_items") {
                     self.goal = Some(*pos);
@@ -1466,7 +1459,7 @@ impl Gear {
                 "dig_out" => self.surface_reached(now),
                 "mine" => inv_changed,
                 "craft" => reason == "craft_succeeded",
-                "sleep_in_bed" => self.sleep.confirmed,
+                "sleep_in_bed" => reason == "sleep_succeeded",
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
                 "go_home" => state
                     .home
@@ -1496,7 +1489,7 @@ impl Gear {
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
-                "place_bed" => self.camp.bed_registered,
+                "place_bed" => reason == "place_bed_succeeded",
                 "work_on_monument" => inv_changed,
                 _ => false,
             }),

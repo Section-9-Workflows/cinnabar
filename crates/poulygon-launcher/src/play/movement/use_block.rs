@@ -39,12 +39,24 @@ impl super::Movement {
         else {
             return Ok(false);
         };
-        let hit_is_door = collisions
-            .block_identifier(stream.network_id_mode(), hit.runtime_id)
-            .is_some_and(super::super::gear::door);
+        let hit_id = collisions.block_identifier(stream.network_id_mode(), hit.runtime_id);
+        let hit_is_door = hit_id.is_some_and(super::super::gear::door);
+        let hit_is_bed = hit_id.is_some_and(|id| {
+            id == "minecraft:bed" || (id.starts_with("minecraft:") && id.ends_with("_bed"))
+        });
         let matches_expected = expected.is_none_or(|p| {
             hit.block_pos == p
                 || (!placement && hit_is_door && hit.block_pos == [p[0], p[1] + 1, p[2]])
+                || (!placement
+                    && hit_is_bed
+                    && hit.block_pos[1] == p[1]
+                    && (hit.block_pos[0] - p[0]).abs() + (hit.block_pos[2] - p[2]).abs() == 1
+                    && super::super::gear::terrain::identifier(stream, collisions, p).is_some_and(
+                        |id| {
+                            id == "minecraft:bed"
+                                || (id.starts_with("minecraft:") && id.ends_with("_bed"))
+                        },
+                    ))
         });
         if !matches_expected || (placement && hit.face != face) {
             return Ok(false);

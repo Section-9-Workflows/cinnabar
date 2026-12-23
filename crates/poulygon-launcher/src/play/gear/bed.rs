@@ -1,0 +1,702 @@
+//! Bed placement inside the adopted house, respawn registration, and nightly sleep.
+//!
+//! Placement picks a clear two-block floor footprint inside the adopted house
+//! without breaking blocks, blocking openings, or clicking chests/barrels.
+//! Respawn registration confirms only from authoritative `SetSpawnPosition`,
+//! and sleeping confirms only from the local actor's sleeping flag.
+mod place;
+use super::crafting::is_bed;
+use super::crafting::table::{
+    can_interact_block, cell_center, horizontal_dist, stand_near_table,
+};
+use super::menu::{ActiveDecision, MenuState};
+use super::{
+    Gear, Objective, SLEEP_CONFIRM_WINDOW, SLEEP_MAX_ATTEMPTS, SLEEP_RETRY_CADENCE, close, count,
+    terrain,
+};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use serde_json::json;
+use std::time::Duration;
+
+const BED_AIM_TIMEOUT: Duration = Duration::from_secs(4);
+const BED_POSITION_STALL_TIMEOUT: Duration = Duration::from_secs(8);
+const BED_APPROACH_STALL_TIMEOUT: Duration = Duration::from_secs(16);
+const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
+const HOME_BED_DIST: f32 = 12.5;
+const HOME_BED_DY: f32 = 4.0;
+const BED_SLEEP_MAX_DIST: f32 = 48.0;
+/// Bedrock's monster-refusal box around the bed is 8 blocks horizontally and 5 vertically.
+const MONSTER_REFUSAL_HORIZ: f32 = 8.5;
+const MONSTER_REFUSAL_VERT: f32 = 5.5;
+
+/// Cardinal horizontal directions matching Bedrock's bed placement facing order
+/// (south +Z, west -X, north -Z, east +X).
+const CARDINAL_DIRS: [[i32; 2]; 4] = [[0, 1], [-1, 0], [0, -1], [1, 0]];
+
+/// Per-decision transient state for bed placement, respawn registration, and sleep clicks.
+#[derive(Default)]
+pub(super) struct BedState {
+    decision_id: Option<String>,
+    /// Planned `(foot, head, foot_ground, stand)` for two-block bed placement.
+    place_target: Option<([i32; 3], [i32; 3], [i32; 3], [f32; 3])>,
+    place_sent_at: Option<Duration>,
+    place_attempts: u8,
+    register_sent_at: Option<Duration>,
+    register_attempts: u8,
+    aim_wait_since: Option<Duration>,
+    position_wait_since: Option<Duration>,
+    route_blocked_since: Option<Duration>,
+    stepping_to_stand: bool,
+    /// UI FIFO sequence at the latest bed click so only fresh server refusals match.
+    notice_seq_at_click: u64,
+    /// Rate limit for withholding/refusal diagnostics so logs stay readable.
+    last_refusal_log: Option<(&'static str, Duration)>,
+}
+
+/// Honest, currently executable menu offer for `place_bed` or `sleep_in_bed`.
+pub(super) struct BedOffer {
+    pub reason: &'static str,
+    pub goal: Option<[f32; 3]>,
+}
+
+fn is_bed_block(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+) -> Option<bool> {
+    terrain::identifier(stream, collisions, cell).map(is_bed)
+}
+
+fn is_sleep_blocking_hostile(actor: &client_world::ActorSnapshot) -> bool {
+    if actor.life().dead {
+        return false;
+    }
+    matches!(
+        &actor.kind,
+        protocol::ActorKind::Entity { identifier }
+            if matches!(
+                identifier.as_ref(),
+                "minecraft:zombie"
+                    | "minecraft:husk"
+                    | "minecraft:drowned"
+                    | "minecraft:skeleton"
+                    | "minecraft:stray"
+                    | "minecraft:bogged"
+                    | "minecraft:creeper"
+                    | "minecraft:spider"
+                    | "minecraft:cave_spider"
+                    | "minecraft:enderman"
+                    | "minecraft:witch"
+                    | "minecraft:slime"
+                    | "minecraft:magma_cube"
+                    | "minecraft:blaze"
+                    | "minecraft:pillager"
+                    | "minecraft:vindicator"
+                    | "minecraft:ravager"
+                    | "minecraft:evoker"
+                    | "minecraft:phantom"
+                    | "minecraft:zoglin"
+                    | "minecraft:piglin_brute"
+                    | "minecraft:warden"
+            )
+    )
+}
+
+fn hostile_near_bed(
+    stream: &WorldStream,
+    halves: &[[i32; 3]],
+    feet: [f32; 3],
+) -> Option<(String, f32)> {
+    let mut nearest: Option<(String, f32)> = None;
+    for actor in stream.authority().remote_actors() {
+        if !is_sleep_blocking_hostile(actor) {
+            continue;
+        }
+        let blocks_bed = halves.iter().any(|cell| {
+            let cx = cell[0] as f32 + 0.5;
+            let cy = cell[1] as f32;
+            let cz = cell[2] as f32 + 0.5;
+            (actor.position[0] - cx).abs() <= MONSTER_REFUSAL_HORIZ
+                && (actor.position[2] - cz).abs() <= MONSTER_REFUSAL_HORIZ
+                && (actor.position[1] - cy).abs() <= MONSTER_REFUSAL_VERT
+        });
+        let blocks_player = (actor.position[0] - feet[0]).abs() <= MONSTER_REFUSAL_HORIZ
+            && (actor.position[2] - feet[2]).abs() <= MONSTER_REFUSAL_HORIZ
+            && (actor.position[1] - feet[1]).abs() <= MONSTER_REFUSAL_VERT;
+        if !blocks_bed && !blocks_player {
+            continue;
+        }
+        let dist = horizontal_dist(feet, actor.position);
+        let name = match &actor.kind {
+            protocol::ActorKind::Entity { identifier } => identifier.to_string(),
+            protocol::ActorKind::Player { .. } => "minecraft:player".to_owned(),
+        };
+        if nearest.as_ref().is_none_or(|(_, d)| dist < *d) {
+            nearest = Some((name, dist));
+        }
+    }
+    nearest
+}
+
+/// Checks whether a server HUD popup/tip/chat line is a Bedrock bed status or refusal.
+fn is_bed_notice_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("tile.bed.")
+        || lower.contains("monsters nearby")
+        || lower.contains("only sleep at night")
+        || lower.contains("bed is obstructed")
+        || lower.contains("bed is occupied")
+        || lower.contains("bed is too far")
+        || lower.contains("respawn point set")
+        || lower.contains("home bed")
+}
+
+/// Maps a server bed refusal text onto a stable refusal reason.
+fn classify_bed_refusal(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("tile.bed.notsafe") || lower.contains("monsters nearby") {
+        Some("monsters_nearby")
+    } else if lower.contains("tile.bed.nosleep") || lower.contains("only sleep at night") {
+        Some("not_night")
+    } else if lower.contains("tile.bed.obstructed")
+        || lower.contains("tile.bed.notvalid")
+        || lower.contains("obstructed")
+        || lower.contains("missing or obstructed")
+    {
+        Some("bed_obstructed")
+    } else if lower.contains("tile.bed.occupied") || lower.contains("occupied") {
+        Some("bed_occupied")
+    } else if lower.contains("tile.bed.toofar") || lower.contains("too far") {
+        Some("bed_too_far")
+    } else {
+        None
+    }
+}
+
+impl Gear {
+    /// Captures the latest bed-related server HUD popup, tip, actionbar, or chat
+    /// message so sleep/registration refusals log the exact server reason.
+    pub(in crate::play) fn observe_bed_notice(&mut self, ui: &client_ui::ui_runtime::UiRuntime) {
+        let mut best: Option<(u64, String)> = None;
+        let mut consider = |seq: u64, text: &str| {
+            if seq == 0 || !is_bed_notice_text(text) {
+                return;
+            }
+            if best.as_ref().is_none_or(|(b, _)| seq > *b) {
+                best = Some((seq, text.to_owned()));
+            }
+        };
+        let hud = ui.hud();
+        if let Some(t) = hud.jukebox_popup() {
+            consider(t.fifo_sequence, t.text.as_ref());
+        }
+        if let Some(t) = hud.popup() {
+            consider(t.fifo_sequence, t.text.as_ref());
+        }
+        if let Some(t) = hud.tip() {
+            consider(t.fifo_sequence, t.text.as_ref());
+        }
+        if let Some(t) = hud.actionbar_request() {
+            consider(t.fifo_sequence, t.text.as_ref());
+        }
+        for (_, row) in ui.chat().observed_rows().rev().take(6) {
+            consider(row.fifo_sequence, row.message.as_ref());
+        }
+        if let Some((seq, text)) = best
+            && self
+                .last_bed_notice
+                .as_ref()
+                .is_none_or(|(prev, _)| seq > *prev)
+        {
+            self.last_bed_notice = Some((seq, text));
+        }
+    }
+
+    /// True while a bed placement or bed click owns aim/movement so a distant mob
+    /// outside the house walls does not mask `gear.drive()`.
+    pub(in crate::play) fn bed_use_active(&self) -> bool {
+        self.placing_bed
+            || self.using_bed
+            || self.bed_state.stepping_to_stand
+            || self.bed_state.place_sent_at.is_some()
+            || self.bed_state.register_sent_at.is_some()
+    }
+
+    /// True while closing the last 0.85 m onto a bed placement or interaction stand.
+    pub(super) fn bed_stepping(&self) -> bool {
+        self.bed_state.stepping_to_stand
+    }
+
+    /// Called from `Gear::used` when the movement layer actually transmitted a
+    /// block-use packet for bed placement, spawn registration, or sleep entry.
+    pub(super) fn bed_used(
+        &mut self,
+        target: [i32; 3],
+        placement: bool,
+        dimension: i32,
+        now: Duration,
+    ) {
+        let notice_seq = self.last_bed_notice.as_ref().map_or(0, |(s, _)| *s);
+        if placement && self.placing_bed {
+            self.bed_state.place_sent_at = Some(now);
+            self.bed_state.place_attempts = self.bed_state.place_attempts.saturating_add(1);
+            self.bed_state.aim_wait_since = None;
+            self.bed_state.notice_seq_at_click = notice_seq;
+            self.events.push(json!({
+                "kind": "bed_place_requested",
+                "ground": target,
+                "dimension": dimension,
+                "attempts": self.bed_state.place_attempts,
+            }));
+        } else if !placement && self.using_bed {
+            self.bed_state.aim_wait_since = None;
+            self.bed_state.notice_seq_at_click = notice_seq;
+            if self
+                .active_decision
+                .as_ref()
+                .is_some_and(|a| a.choice == "sleep_in_bed")
+            {
+                self.sleep.attempts = self.sleep.attempts.saturating_add(1);
+                self.sleep.pending_bed = Some(target);
+                self.sleep.requested_at = Some(now);
+                self.events.push(json!({
+                    "kind": "bed_entered",
+                    "bed": target,
+                    "attempts": self.sleep.attempts,
+                }));
+            } else {
+                self.bed_state.register_sent_at = Some(now);
+                self.bed_state.register_attempts =
+                    self.bed_state.register_attempts.saturating_add(1);
+                self.events.push(json!({
+                    "kind": "bed_register_requested",
+                    "bed": target,
+                    "attempts": self.bed_state.register_attempts,
+                }));
+            }
+        }
+    }
+
+    /// Returns both cells of our own bed when loaded (foot + companion head),
+    /// or `[bed]` when only one cell is known/loaded.
+    fn owned_bed_halves(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        bed: [i32; 3],
+    ) -> Vec<[i32; 3]> {
+        let mut halves = vec![bed];
+        for [dx, dz] in CARDINAL_DIRS {
+            let nb = [bed[0] + dx, bed[1], bed[2] + dz];
+            if is_bed_block(stream, collisions, nb) == Some(true)
+                || self
+                    .camp
+                    .owned
+                    .iter()
+                    .any(|(c, kind)| *c == nb && is_bed(kind))
+            {
+                halves.push(nb);
+            }
+        }
+        halves
+    }
+
+    fn clear_missing_bed(&mut self, bed: [i32; 3], feet: [f32; 3]) {
+        self.camp.bed_registered = false;
+        self.camp.bed_cell = None;
+        self.camp.owned.retain(|(cell, kind)| {
+            !(is_bed(kind)
+                && (cell[0] - bed[0]).abs() <= 1
+                && cell[1] == bed[1]
+                && (cell[2] - bed[2]).abs() <= 1)
+        });
+        self.events.push(json!({
+            "kind": "bed_missing",
+            "bed": bed,
+            "position": feet,
+        }));
+    }
+
+    fn log_bed_refusal_throttled(
+        &mut self,
+        kind: &'static str,
+        reason: &'static str,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.bed_state.last_refusal_log.is_some_and(|(r, at)| {
+            r == reason && now.saturating_sub(at) < BED_OFFER_REFUSAL_LOG_CADENCE
+        }) {
+            return;
+        }
+        self.bed_state.last_refusal_log = Some((reason, now));
+        self.events.push(json!({
+            "kind": kind,
+            "reason": reason,
+            "position": feet,
+        }));
+    }
+
+    /// Emits a rate-limited diagnostic when a player has a bed or registered bed
+    /// at nightfall but `place_bed` or `sleep_in_bed` is withheld from the menu.
+    pub(in crate::play) fn check_bed_offer_refusals(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        state: &MenuState,
+        now: Duration,
+    ) {
+        let dark = state.night || state.storm;
+        if dark && !state.after_dawn && self.camp.bed_registered && !self.sleep.confirmed {
+            if let Some(reason) =
+                self.sleep_offer_refusal_reason(stream, collisions, feet, state, now)
+            {
+                self.log_bed_refusal_throttled("sleep_offer_withheld", reason, feet, now);
+            }
+        }
+        let has_bed_item = count(player, is_bed) > 0;
+        let has_unregistered_bed = !self.camp.bed_registered && self.camp.bed_cell().is_some();
+        if !self.camp.bed_registered && (has_bed_item || has_unregistered_bed) {
+            if let Some(reason) =
+                self.place_bed_refusal_reason(stream, collisions, player, feet, state, now)
+            {
+                self.log_bed_refusal_throttled("place_bed_offer_withheld", reason, feet, now);
+            }
+        }
+    }
+
+    fn sleep_offer_refusal_reason(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        state: &MenuState,
+        now: Duration,
+    ) -> Option<&'static str> {
+        let dark = state.night || state.storm;
+        if stream.current_dimension() != 0 {
+            return Some("wrong_dimension");
+        }
+        if !dark || state.after_dawn {
+            return Some("not_night");
+        }
+        if !self.camp.bed_registered {
+            return Some("bed_unregistered");
+        }
+        let Some(bed) = self.camp.bed_cell() else {
+            return Some("bed_unavailable");
+        };
+        if state.bed_distance.is_none_or(|d| d >= BED_SLEEP_MAX_DIST) {
+            return Some("bed_too_far");
+        }
+        if is_bed_block(stream, collisions, bed) == Some(false) {
+            return Some("bed_missing");
+        }
+        if self.sleep.fallback {
+            return Some("sleep_fallback");
+        }
+        if self.sleep.retry_at.is_some_and(|at| now < at) {
+            return Some("retry_cooldown");
+        }
+        let halves = self.owned_bed_halves(stream, collisions, bed);
+        if hostile_near_bed(stream, &halves, feet).is_some() {
+            return Some("monsters_nearby");
+        }
+        None
+    }
+
+    /// Honest precondition check for offering `"sleep_in_bed"` in the behavior menu.
+    pub(super) fn sleep_in_bed_offer(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        state: &MenuState,
+        now: Duration,
+    ) -> Option<BedOffer> {
+        if self.sleep.confirmed
+            || self
+                .active_decision
+                .as_ref()
+                .is_some_and(|a| a.choice == "sleep_in_bed")
+        {
+            let goal = self.camp.bed_cell().map(cell_center);
+            return Some(BedOffer {
+                reason: "Sleep in our registered bed until morning",
+                goal,
+            });
+        }
+        if self
+            .sleep_offer_refusal_reason(stream, collisions, feet, state, now)
+            .is_some()
+        {
+            return None;
+        }
+        let bed = self.camp.bed_cell()?;
+        Some(BedOffer {
+            reason: "Night or storm with registered bed nearby and no hostiles near bed",
+            goal: Some(cell_center(bed)),
+        })
+    }
+
+    fn sync_bed_decision(&mut self, active: &ActiveDecision) {
+        if self.bed_state.decision_id != active.decision_id {
+            let last_refusal_log = self.bed_state.last_refusal_log;
+            self.bed_state = BedState {
+                decision_id: active.decision_id.clone(),
+                last_refusal_log,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// Executes one tick of a brain `"sleep_in_bed"` decision: walks to our
+    /// registered bed, clicks it when no hostile is near, logs and falls back to
+    /// the adopted house on refusal, and completes cleanly after waking at dawn.
+    pub(super) fn execute_sleep_in_bed(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        active: &ActiveDecision,
+        route_blocked: bool,
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        self.sync_bed_decision(active);
+        self.bed_state.stepping_to_stand = false;
+        self.pursue(Objective::Rest, "Brain choice: sleep in registered bed");
+
+        let dark = self.menu_state.night || self.menu_state.storm;
+        if let Some((woke_at, reason)) = self.sleep.last_woke
+            && woke_at >= active.started_at
+        {
+            return match reason {
+                "dawn" => Ok(true),
+                "damage" => Err("woken_by_damage"),
+                _ if !dark || self.after_dawn => Ok(true),
+                _ => Err("sleep_interrupted"),
+            };
+        }
+        if self.sleep.confirmed {
+            self.goal = None;
+            return Ok(false);
+        }
+
+        let home_fallback = self.craft_home_anchor(self.menu_state.home);
+        if stream.current_dimension() != 0 {
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "wrong_dimension",
+                "dimension": stream.current_dimension(),
+                "position": feet,
+            }));
+            return Err("wrong_dimension");
+        }
+        if !dark || self.after_dawn {
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "not_night",
+                "position": feet,
+            }));
+            return Err("not_night");
+        }
+        let Some(bed) = self.camp.bed_cell().filter(|_| self.camp.bed_registered) else {
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "bed_unavailable",
+                "position": feet,
+            }));
+            return Err("bed_unavailable");
+        };
+        if is_bed_block(stream, collisions, bed) == Some(false) {
+            self.clear_missing_bed(bed, feet);
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "bed_missing",
+                "bed": bed,
+                "position": feet,
+            }));
+            self.goal = home_fallback;
+            return Err("bed_missing");
+        }
+
+        let halves = self.owned_bed_halves(stream, collisions, bed);
+        if let Some((mob, dist)) = hostile_near_bed(stream, &halves, feet) {
+            self.sleep.pending_bed = None;
+            self.sleep.requested_at = None;
+            self.sleep.attempts = self.sleep.attempts.saturating_add(1);
+            self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "monsters_nearby",
+                "mob": mob,
+                "distance": dist,
+                "bed": bed,
+                "attempts": self.sleep.attempts,
+                "position": feet,
+            }));
+            if self.sleep.attempts >= SLEEP_MAX_ATTEMPTS {
+                self.sleep.fallback = true;
+                self.events.push(json!({
+                    "kind": "sleep_fallback",
+                    "reason": "monsters_nearby",
+                    "attempts": self.sleep.attempts,
+                    "position": feet,
+                }));
+            }
+            self.goal = home_fallback;
+            self.note("Hostile too close to bed; falling back to the adopted house");
+            return Err("monsters_nearby");
+        }
+
+        if let Some(requested) = self.sleep.requested_at {
+            let fresh_notice = self
+                .last_bed_notice
+                .as_ref()
+                .filter(|(seq, _)| *seq > self.bed_state.notice_seq_at_click)
+                .map(|(_, msg)| msg.clone());
+            if let Some(msg) = fresh_notice.as_deref()
+                && let Some(reason) = classify_bed_refusal(msg)
+            {
+                self.sleep.pending_bed = None;
+                self.sleep.requested_at = None;
+                self.events.push(json!({
+                    "kind": "sleep_refused",
+                    "reason": reason,
+                    "server_message": msg,
+                    "bed": bed,
+                    "attempts": self.sleep.attempts,
+                    "position": feet,
+                }));
+                match reason {
+                    "not_night" => {
+                        self.sleep.retry_at = Some(now + Duration::from_secs(10));
+                        self.sleep.attempts = self.sleep.attempts.saturating_sub(1);
+                    }
+                    "bed_obstructed" | "bed_occupied" => {
+                        self.sleep.fallback = true;
+                        self.events.push(json!({
+                            "kind": "sleep_fallback",
+                            "reason": reason,
+                            "attempts": self.sleep.attempts,
+                            "position": feet,
+                        }));
+                    }
+                    _ => {
+                        self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+                        if self.sleep.attempts >= SLEEP_MAX_ATTEMPTS {
+                            self.sleep.fallback = true;
+                            self.events.push(json!({
+                                "kind": "sleep_fallback",
+                                "reason": reason,
+                                "attempts": self.sleep.attempts,
+                                "position": feet,
+                            }));
+                        }
+                    }
+                }
+                self.goal = home_fallback;
+                self.note("Server refused sleep; falling back to the adopted house");
+                return Err(reason);
+            }
+            if now.saturating_sub(requested) >= SLEEP_CONFIRM_WINDOW {
+                self.sleep.pending_bed = None;
+                self.sleep.requested_at = None;
+                self.events.push(json!({
+                    "kind": "sleep_refused",
+                    "reason": "no_sleep_flag",
+                    "server_message": fresh_notice,
+                    "bed": bed,
+                    "attempts": self.sleep.attempts,
+                    "position": feet,
+                }));
+                if self.sleep.attempts >= SLEEP_MAX_ATTEMPTS {
+                    self.sleep.fallback = true;
+                    self.events.push(json!({
+                        "kind": "sleep_fallback",
+                        "reason": "attempts_exhausted",
+                        "attempts": self.sleep.attempts,
+                        "position": feet,
+                    }));
+                } else {
+                    self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+                }
+                self.goal = home_fallback;
+                self.note("Bed click unconfirmed; falling back to the adopted house");
+                return Err("no_sleep_flag");
+            }
+            self.goal = None;
+            self.note("Waiting for server sleep confirmation");
+            return Ok(false);
+        }
+
+        if let Some(target) = halves
+            .iter()
+            .copied()
+            .find(|&cell| can_interact_block(stream, collisions, feet, cell))
+        {
+            close(player);
+            self.bed_state.route_blocked_since = None;
+            self.bed_state.position_wait_since = None;
+            self.goal = None;
+            if now >= self.next_action {
+                let aim_since = *self.bed_state.aim_wait_since.get_or_insert(now);
+                if now.saturating_sub(aim_since) >= BED_AIM_TIMEOUT {
+                    self.bed_state.aim_wait_since = None;
+                    self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+                    self.events.push(json!({
+                        "kind": "sleep_refused",
+                        "reason": "bed_aim_timeout",
+                        "bed": bed,
+                        "position": feet,
+                    }));
+                    self.goal = home_fallback;
+                    return Err("bed_aim_timeout");
+                }
+                self.use_block = Some((target, false));
+                self.use_face = None;
+                self.using_bed = true;
+                self.note("Using registered bed to sleep through the night");
+            }
+            return Ok(false);
+        }
+
+        self.bed_state.aim_wait_since = None;
+        let stand = halves
+            .iter()
+            .filter_map(|&cell| stand_near_table(stream, collisions, cell, feet))
+            .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
+            .unwrap_or_else(|| cell_center(bed));
+        let close_to_stand =
+            horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+        let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
+        let timed_out = if route_blocked {
+            let blocked_at = *self.bed_state.route_blocked_since.get_or_insert(now);
+            now.saturating_sub(blocked_at) >= BED_POSITION_STALL_TIMEOUT
+        } else {
+            self.bed_state.route_blocked_since = None;
+            now.saturating_sub(stall_since) >= BED_APPROACH_STALL_TIMEOUT
+        };
+        if timed_out {
+            self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+            self.events.push(json!({
+                "kind": "sleep_refused",
+                "reason": "bed_unreachable",
+                "bed": bed,
+                "position": feet,
+            }));
+            self.goal = home_fallback;
+            return Err("bed_unreachable");
+        }
+        close(player);
+        self.goal = Some(stand);
+        self.bed_state.stepping_to_stand = close_to_stand;
+        self.note("Walking to registered bed for sleep");
+        Ok(false)
+    }
+}

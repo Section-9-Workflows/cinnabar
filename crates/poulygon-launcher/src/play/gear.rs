@@ -1,4 +1,5 @@
 //! Optional starter equipment through normal gathering, recipe and inventory actions.
+mod bed;
 mod camp;
 pub(super) mod campaign;
 mod crafting;
@@ -60,6 +61,9 @@ struct SleepState {
     fallback: bool,
     /// When entry was confirmed, so damage during sleep can be told from dawn.
     started_at: Option<Duration>,
+    /// Latest wake transition `(at, reason)` so an active `sleep_in_bed` choice
+    /// finishes cleanly after waking instead of clicking the bed again at dawn.
+    last_woke: Option<(Duration, &'static str)>,
 }
 
 /// The action the client actually carried out for a brain decision, recorded
@@ -165,6 +169,10 @@ pub struct Gear {
     pub after_dawn: bool,
     /// Bed-sleep lifecycle, confirmed only from the local actor's flag.
     sleep: SleepState,
+    /// Transient bed placement, spawn registration, and sleep-click state.
+    bed_state: bed::BedState,
+    /// Latest server bed HUD/chat notice `(fifo_sequence, text)`.
+    last_bed_notice: Option<(u64, String)>,
     /// Wake request consumed by the movement layer's network path.
     pub(in crate::play) wake_intent: bool,
     /// Undead burn in the open (daylight, no rain); set like `dusk_near`.
@@ -364,6 +372,8 @@ pub struct Gear {
     digging: bool,
     excavation_safe: bool,
     placing_table: bool,
+    placing_bed: bool,
+    using_bed: bool,
     pub mine: Option<[i32; 3]>,
     pub mine_exact: bool,
     pub use_block: Option<([i32; 3], bool)>,
@@ -620,6 +630,13 @@ impl Gear {
     /// Returns whether the player is asleep (or the local actor is missing
     /// mid-sleep), so no cover, recovery, defence or work can act.
     fn update_sleep(&mut self, stream: &WorldStream, feet: [f32; 3], now: Duration) -> bool {
+        if !self.dark && !self.after_dawn && !self.sleep.confirmed {
+            self.sleep.fallback = false;
+            self.sleep.attempts = 0;
+            self.sleep.pending_bed = None;
+            self.sleep.requested_at = None;
+            self.sleep.retry_at = None;
+        }
         let authority = stream.authority();
         let Some(actor) = authority.local_actor() else {
             return self.sleep.confirmed;
@@ -641,6 +658,18 @@ impl Gear {
                 }));
                 self.note("Sleeping in the registered home bed");
             }
+            let hurt_in_bed = self
+                .sleep
+                .started_at
+                .is_some_and(|start| self.hurt_at.is_some_and(|hurt| hurt > start));
+            let daylight_stayed = !self.dark
+                && self
+                    .sleep
+                    .started_at
+                    .is_some_and(|start| now.saturating_sub(start) >= Duration::from_secs(3));
+            if hurt_in_bed || daylight_stayed {
+                self.wake_intent = true;
+            }
             self.mine = None;
             self.mine_exact = false;
             self.use_block = None;
@@ -654,8 +683,8 @@ impl Gear {
         if !self.sleep.confirmed {
             return false;
         }
-        // A hit after entry is damage waking us; otherwise dawn ends the
-        // night. Anything else is a server-side interruption we acknowledge
+        // A hit after entry is damage waking us; otherwise dawn or skipped night
+        // ends sleep. Anything else is a server-side interruption we acknowledge
         // with our own stop-sleeping request for a clean exit.
         let reason = if self
             .sleep
@@ -663,7 +692,7 @@ impl Gear {
             .is_some_and(|start| self.hurt_at.is_some_and(|hurt| hurt > start))
         {
             "damage"
-        } else if self.after_dawn {
+        } else if self.after_dawn || !self.dark {
             "dawn"
         } else {
             "interrupted"
@@ -679,6 +708,7 @@ impl Gear {
         self.sleep.attempts = 0;
         self.sleep.fallback = false;
         self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
+        self.sleep.last_woke = Some((now, reason));
         self.wake_intent = true;
         tracing::info!(reason, "Local player woke from the home bed");
         false
@@ -1741,9 +1771,12 @@ impl Gear {
         self.use_block = None;
         self.use_face = None;
         self.placing_table = false;
+        self.placing_bed = false;
+        self.using_bed = false;
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        self.dark = prefer_refuge;
         // Sleep owns the tick before any plug, cover, recovery, defence,
         // brain or camp work can act on the player.
         if self.update_sleep(stream, feet, now) {

@@ -3,7 +3,7 @@
 //! A finished inventory request is not necessarily a successful craft: every
 //! submitted recipe waits for server confirmation or rejection before reporting
 //! success or failure.
-mod table;
+pub(super) mod table;
 use super::menu::{ActiveDecision, MenuState};
 use super::{Gear, Objective, close, count, door, equip, items, log, planks, sword, terrain};
 use chunk_pipeline::WorldStream;
@@ -164,7 +164,7 @@ fn is_log(id: &str) -> bool {
     log(id) || matches!(id, "minecraft:log" | "minecraft:log2")
 }
 
-fn is_bed(id: &str) -> bool {
+pub(super) fn is_bed(id: &str) -> bool {
     id == "minecraft:bed" || (id.starts_with("minecraft:") && id.ends_with("_bed"))
 }
 
@@ -322,7 +322,8 @@ impl Gear {
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let tables_carried = count(player, |id| id == "minecraft:crafting_table");
         let wool = matching_wool_count(player);
-        let has_bed = count(player, is_bed) > 0 || self.camp.bed_registered;
+        let has_bed =
+            count(player, is_bed) > 0 || self.camp.bed_registered || self.camp.bed_cell().is_some();
         let has_any_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
         let has_any_sword = count(player, sword) > 0;
         let has_stone_or_better_pick = count(player, is_stone_or_better_pickaxe) > 0;
@@ -980,6 +981,8 @@ impl Gear {
             self.craft_state.place_attempts = self.craft_state.place_attempts.saturating_add(1);
         } else if !placement && self.table == Some(target) {
             self.table_use_attempts = self.table_use_attempts.saturating_add(1);
+        } else {
+            self.bed_used(target, placement, dimension, now);
         }
     }
 }
