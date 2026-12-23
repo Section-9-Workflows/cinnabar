@@ -1171,7 +1171,12 @@ impl Gear {
                 }
             }
             "go_home" => {
-                if self.build_shelter(stream, collisions, player, feet, now) {
+                if self.needs_surface_digout(feet, now) {
+                    self.dig_out_to_surface(feet, now);
+                    self.cut_tunnel_out(stream, collisions, player, feet, now, false);
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home via a surface dig-out");
+                    Ok("digging out to reach home")
+                } else if self.build_shelter(stream, collisions, player, feet, now) {
                     self.securing_refuge = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
                     Ok("heading home")
@@ -1193,6 +1198,12 @@ impl Gear {
                 }
             }
             "gather_wood" => {
+                if self.needs_surface_digout(feet, now) {
+                    self.dig_out_to_surface(feet, now);
+                    self.cut_tunnel_out(stream, collisions, player, feet, now, false);
+                    self.pursue(Objective::EquipWeapon, "Brain choice: exit shaft before wood");
+                    Ok("digging out before wood trip")
+                } else {
                 match self.gather_wood_step(
                     stream,
                     collisions,
@@ -1223,6 +1234,7 @@ impl Gear {
                             Err("no_reachable_tree")
                         }
                     }
+                }
                 }
             }
             "mine" => {

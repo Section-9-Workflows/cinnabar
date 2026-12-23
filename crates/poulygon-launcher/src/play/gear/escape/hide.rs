@@ -1684,6 +1684,7 @@ impl Gear {
             let bound_expired = self.hide_surface_bound_expired;
             self.hide = None;
             self.clear_burrow_away();
+            self.dig_out_to_surface(feet, now);
             self.note_quiet_hide(feet, now);
             self.events.push(serde_json::json!({
                 "kind":"hide_ended", "reason":"quiet", "position":feet,

@@ -32,6 +32,20 @@ impl Gear {
         self.home_adopted && !self.home_revoked
     }
 
+    /// Whether the player is well below the house and the planner has not
+    /// moved it for 20 seconds: a cave or dug shaft that walking cannot fix.
+    pub(in crate::play) fn needs_surface_digout(
+        &self,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        self.home_center()
+            .is_some_and(|home| feet[1] < home[1] - 4.)
+            && self
+                .still
+                .is_some_and(|(_, since)| now.saturating_sub(since) >= Duration::from_secs(20))
+    }
+
     /// Whether the adopted home was revoked for this session.
     pub(in crate::play) fn home_revoked_now(&self) -> bool {
         self.home_revoked
