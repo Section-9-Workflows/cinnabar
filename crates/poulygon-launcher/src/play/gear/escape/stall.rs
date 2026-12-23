@@ -461,9 +461,10 @@ impl Gear {
         if health < 0.8 {
             return Err(LedgeRefusal::Health);
         }
-        // Falls cost one heart per block beyond the first three. Keep at
-        // least six hearts after landing; never plan more than eight blocks.
-        let max_drop = (20. * health - 12.).clamp(0., 8.);
+        // Falls cost one heart per block beyond the first three. Voluntary
+        // drops are capped at three blocks (zero fall damage), so the ledge
+        // exit below, which only plans four or more, never takes a cliff.
+        let max_drop = (20. * health - 12.).clamp(0., 3.);
         if max_drop < 4. {
             return Err(LedgeRefusal::Health);
         }

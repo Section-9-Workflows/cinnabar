@@ -291,6 +291,13 @@ const PLANNER_RADIUS: i32 = 16;
 const WOOD_TRIP_LEG: f32 = 14.;
 /// Longest a wood trip may run before its goal is replaced.
 const WOOD_TRIP_TIMEOUT: Duration = Duration::from_secs(240);
+/// Two unguarded trees decoded from real voxel grids, with an unguarded
+/// natural-ground stand cell that puts their logs within mining reach.
+/// Preferred wood-trip destinations before the outward open-ground fallback.
+const KNOWN_LEGAL_TREES: [([i32; 3], [f32; 3]); 2] = [
+    ([-116, 66, -8], [-117.5, 66.0, -9.5]),
+    ([-101, 65, -21], [-100.5, 62.0, -22.5]),
+];
 
 /// Legal trunks beyond the planner radius, nearest first. Structure-guarded
 /// and recently unreachable trunks are excluded.
@@ -1648,7 +1655,20 @@ impl Gear {
             .as_ref()
             .map(|(target, _, _)| *target)
             .filter(|target| horizontal(feet, *target) > 16.);
+        let known_target = KNOWN_LEGAL_TREES
+            .iter()
+            .map(|(_, stand)| *stand)
+            .filter(|stand| {
+                let cell = stand.map(|v| v.floor() as i32);
+                let support = [cell[0], cell[1] - 1, cell[2]];
+                terrain::identifier(stream, collisions, support)
+                    .is_some_and(terrain::natural_solid)
+                    && !terrain::constructed_near(stream, collisions, cell, 3)
+                    && !terrain::threatens_structure(stream, collisions, cell, &[])
+            })
+            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
         let destination = committed_outward
+            .or(known_target)
             .or_else(|| far.first().map(|t| [t[0] as f32 + 0.5, t[1] as f32, t[2] as f32 + 0.5]))
             .or(outward_exit)
             .or_else(|| natural_ground_goal(stream, collisions, feet, &self.rejected, now));
@@ -1718,25 +1738,31 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        let Some(exit) = self.recorded_exit else {
-            return false;
-        };
-        if stream.current_dimension() != 0 || horizontal(feet, exit) <= 16. {
+        let known = KNOWN_LEGAL_TREES
+            .iter()
+            .map(|(_, stand)| *stand)
+            .filter(|stand| horizontal(feet, *stand) > 6.)
+            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
+        if stream.current_dimension() != 0 {
             return false;
         }
-        let dx = exit[0] - feet[0];
-        let dz = exit[2] - feet[2];
+        let Some(exit) = self.recorded_exit.filter(|p| horizontal(feet, *p) > 16.) else {
+            return false;
+        };
+        let target = known.unwrap_or(exit);
+        let dx = target[0] - feet[0];
+        let dz = target[2] - feet[2];
         let distance = dx.hypot(dz).max(0.1);
         let leg = [
             feet[0] + dx / distance * WOOD_TRIP_LEG.min(distance),
             feet[1],
             feet[2] + dz / distance * WOOD_TRIP_LEG.min(distance),
         ];
-        self.wood_trip = Some((exit, leg, now));
+        self.wood_trip = Some((target, leg, now));
         self.tree = None;
         self.mine = None;
         self.goal = Some(leg);
-        self.note("Gathering: walking outward to open ground for wood");
+        self.note("Gathering: walking to a known legal tree");
         true
     }
 
