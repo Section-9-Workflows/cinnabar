@@ -298,10 +298,8 @@ const KNOWN_LEGAL_TREES: [([i32; 3], [f32; 3]); 2] = [
     ([-101, 65, -21], [-100.5, 62.0, -22.5]),
     ([-85, 66, 14], [-84.5, 62.0, 11.5]),
 ];
-/// Open south ledge of the adopted house and its 6-block natural drop onto
-/// the crater floor; no placed block is broken.
-const SOUTH_LEDGE: [f32; 3] = [-104.5, 62.0, 6.5];
-const SOUTH_EDGE_STEP: [f32; 3] = [-104.5, 62.0, 7.5];
+/// Landing of the house's 6-block south drop on the crater floor, where
+/// the verified leg routes to the guard-0 trees begin.
 const SOUTH_LANDING: [f32; 3] = [-104.5, 56.0, 7.5];
 
 /// Verified leg waypoints from the south landing to each walkable stand.
@@ -1982,17 +1980,8 @@ impl Gear {
                 self.wood_trip = Some((stand, SOUTH_LANDING, now));
                 self.wood_trip_best = horizontal(feet, stand);
             }
-            // The 6-block drop is a fall, not a planned route: a goal on the
-            // landing is 6 blocks below PLANNED_DROP=3 and cannot be routed.
-            // Walk one step past the open south edge and let physics land on
-            // the crater floor, then follow the verified leg waypoints.
-            self.goal = Some(if horizontal(feet, SOUTH_LEDGE) > 1.5 {
-                SOUTH_LEDGE
-            } else {
-                SOUTH_EDGE_STEP
-            });
-            self.note("Gathering: leaving the house by the south ledge");
-            return Some(GatherStep::Travelling);
+            // The verified descent to the crater floor cuts natural ground
+            // only; the waypoint chain below leads to the guard-0 tree.
         }
         while self
             .wood_route

@@ -274,8 +274,7 @@ impl Observer {
         // fleeing: after any hit, the old gate forbade digging for
         // seconds at a time, so a hurt bot stood before a one-block
         // wall on its tree route with "no walkable route found".
-        self.navigation.allow_dig = (self.excavation_safe || recovery_action || !self.escaping)
-            && !self.wood_trip;
+        self.navigation.allow_dig = self.excavation_safe || recovery_action || !self.escaping;
         self.navigation.descend_only = descending;
         // Only require a checked return step during pit-escape recovery, not normal exploration or gathering.
         let require_return = self.recovering && !self.escaping;
