@@ -402,6 +402,9 @@ pub struct Gear {
     /// another player's structure cannot be reached by walking or digging,
     /// so the next trip must try the other decoded tree instead.
     wood_stand_cooldowns: Vec<([f32; 3], Duration)>,
+    /// Remaining leg waypoints of a crater-floor wood trip, from the
+    /// south-ledge drop down to a decoded walkable tree stand.
+    wood_route: Vec<[f32; 3]>,
     /// The built structure we adopted as our home, and the session flag that
     /// a claim revoked it for good.
     home_adopted: bool,

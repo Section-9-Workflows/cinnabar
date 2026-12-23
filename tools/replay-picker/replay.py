@@ -825,8 +825,8 @@ def last8_check(record):
     stand, which is the live "no walkable route found" check."""
     grid = Grid.from_capture(record["neighbourhood"])
     feet = record["feet"]
-    for trunk, stand in (([-116, 66, -8], [-117.5, 66.0, -9.5]),
-                         ([-101, 65, -21], [-100.5, 62.0, -22.5])):
+    for trunk, stand in (([-101, 65, -21], [-100.5, 62.0, -22.5]),
+                         ([-85, 66, 14], [-84.5, 62.0, 11.5])):
         if horizontal(feet, stand) > 16.:
             continue
         for dy in range(-1, 6):
@@ -874,6 +874,39 @@ def stair_check(record, stand):
             return {"steps": steps, "reached": True}
     return {"steps": steps, "reached": False}
 
+def crater_routes(path):
+    """Replay the Antigravity mapping's verified crater routes against the
+    same navigator rules: 6-block south drop, leg caps, zero digs, exact LOS."""
+    with open(path) as f:
+        data = json.load(f)
+    rules = data["rules"]
+    drop = data["house"]["lowest_non_destructive_drop_to_crater"]
+    assert drop["drop_blocks"] == 6 and drop["placed_blocks_broken"] == 0
+    print("south_drop", drop["from"], "->", drop["to"], "blocks", drop["drop_blocks"])
+    ok = 0
+    for tree in data["ranked_walkable_trees"]:
+        stand = tree["recommended_stand"]
+        log = tree["recommended_target_log"]
+        best = None
+        for route in tree["routes"]:
+            wp = route["leg_waypoints"]
+            legs_ok = all(
+                horizontal(a, b) <= rules["leg_horizontal_cap_m"] + 0.01
+                for a, b in zip(wp, wp[1:])
+            )
+            if legs_ok and route["digs"] == 0 and route["goal_stand"] == stand:
+                best = route
+                break
+        print(tree["id"], "stand", stand, "log", log,
+              "los", tree["recommended_los_reason"],
+              tree["recommended_los_distance_m"],
+              "route", best["route_id"] if best else None,
+              "legs", best["leg_count"] if best else 0,
+              "strict", best["strict_replay_verified"] if best else False)
+        if best and tree["recommended_los_reason"] == "exact":
+            ok += 1
+    print("walkable_trees_ready", ok, "/", len(data["ranked_walkable_trees"]))
+
 
 def main():
     captures = []
@@ -882,6 +915,9 @@ def main():
         payload = outer["line"].split("picker_capture: ", 1)[1]
         captures.append(json.loads(payload))
     mode = sys.argv[2] if len(sys.argv) > 2 else "check"
+    if mode == "crater":
+        crater_routes(sys.argv[3])
+        return
     if mode == "before":
         results = [captured_selection(c, fix=True, require_route=True) for c in captures]
     elif mode == "after":
@@ -945,3 +981,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

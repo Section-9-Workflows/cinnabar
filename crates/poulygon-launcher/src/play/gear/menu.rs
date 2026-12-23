@@ -291,13 +291,26 @@ const PLANNER_RADIUS: i32 = 16;
 const WOOD_TRIP_LEG: f32 = 14.;
 /// Longest a wood trip may run before its goal is replaced.
 const WOOD_TRIP_TIMEOUT: Duration = Duration::from_secs(240);
-/// Two unguarded trees decoded from real voxel grids, with an unguarded
-/// natural-ground stand cell that puts their logs within mining reach.
-/// Preferred wood-trip destinations before the outward open-ground fallback.
+/// Two guard-0 trees that are walkable from the crater floor after the
+/// south-ledge drop, with the unguarded natural stand that gives exact LOS.
+/// Rank 1 is T14, 25 m north; rank 2 is T09, 18 m southeast.
 const KNOWN_LEGAL_TREES: [([i32; 3], [f32; 3]); 2] = [
-    ([-116, 66, -8], [-117.5, 66.0, -9.5]),
     ([-101, 65, -21], [-100.5, 62.0, -22.5]),
+    ([-85, 66, 14], [-84.5, 62.0, 11.5]),
 ];
+/// Open south ledge of the adopted house and its 6-block natural drop onto
+/// the crater floor; no placed block is broken.
+const SOUTH_LEDGE: [f32; 3] = [-104.5, 62.0, 6.5];
+const SOUTH_LANDING: [f32; 3] = [-104.5, 56.0, 7.5];
+
+/// Verified leg waypoints from the south landing to each walkable stand.
+fn wood_route_legs(stand: [f32; 3]) -> Vec<[f32; 3]> {
+    if horizontal(stand, [-100.5, 62.0, -22.5]) <= 0.1 {
+        vec![[-103.5, 54.0, -6.5], [-98.5, 59.0, -19.5], stand]
+    } else {
+        vec![[-90.5, 60.0, 6.5], stand]
+    }
+}
 
 /// Legal trunks beyond the planner radius, nearest first. Structure-guarded
 /// and recently unreachable trunks are excluded.
@@ -1508,6 +1521,9 @@ impl Gear {
             stream.current_dimension(),
         );
         let costs = route_costs(stream, collisions, feet);
+        if let Some(step) = self.wood_route_step(feet, now, state) {
+            return step;
+        }
         let mut standing: Vec<([f32; 3], f32)> = vec![(feet, 0.)];
         for (cell, &cost) in &costs {
             if (cell[1] as f32 - feet[1]).abs() <= 4. {
@@ -1679,6 +1695,7 @@ impl Gear {
             }
             if let Some((_, pos, log, exact)) = best {
                 self.wood_trip = None;
+                self.wood_route.clear();
                 self.tree = Some(trunk);
                 self.tree_since = now;
                 self.tree_anchor = feet;
@@ -1878,6 +1895,56 @@ impl Gear {
         )
     }
 
+    /// Walk the verified crater route to a guard-0 tree: first the open south
+    /// ledge's 6-block natural drop (only at health >= 0.6 with no threat
+    /// closing), then the decoded leg waypoints up the crater rim. The way
+    /// back is the same ledge via go_home with dig_out; the staircase cuts
+    /// natural ground only. Never breaks a placed block.
+    fn wood_route_step(
+        &mut self,
+        feet: [f32; 3],
+        now: Duration,
+        state: &MenuState,
+    ) -> Option<GatherStep> {
+        let inside_house = feet[1] >= 62.
+            && (-113.0..=-90.0).contains(&feet[0])
+            && (-13.0..=7.0).contains(&feet[2]);
+        let threat_close = state
+            .threats
+            .first()
+            .and_then(|t| t["distance"].as_f64())
+            .is_some_and(|d| d <= 8.);
+        let healthy = self.health_fraction.is_none_or(|h| h >= 0.6);
+        if inside_house && healthy && !state.in_combat && !threat_close {
+            if self.wood_route.is_empty() {
+                let (_, stand) = KNOWN_LEGAL_TREES[0];
+                self.wood_route = wood_route_legs(stand);
+                self.wood_trip = Some((stand, SOUTH_LANDING, now));
+                self.wood_trip_best = horizontal(feet, stand);
+            }
+            self.goal = Some(if horizontal(feet, SOUTH_LEDGE) > 1.5 {
+                SOUTH_LEDGE
+            } else {
+                SOUTH_LANDING
+            });
+            self.note("Gathering: leaving the house by the south ledge");
+            return Some(GatherStep::Travelling);
+        }
+        while self
+            .wood_route
+            .first()
+            .is_some_and(|wp| horizontal(feet, *wp) <= 2.5)
+        {
+            self.wood_route.remove(0);
+        }
+        if let Some(&wp) = self.wood_route.first() {
+            self.goal = Some(wp);
+            self.note("Gathering: following the crater route to a legal tree");
+            return Some(GatherStep::Travelling);
+        }
+        None
+    }
+
     /// Starts a committed walk toward the recorded open-ground exit after
     /// selection found no legal tree nearby. Keeps the gather_wood choice
     /// active so the per-choice timeout bounds the whole trip.
@@ -1940,6 +2007,7 @@ impl Gear {
         capture: &picker_capture::Capture,
     ) -> GatherStep {
         self.wood_trip = None;
+        self.wood_route.clear();
         let key = self
             .active_decision
             .as_ref()
@@ -2019,6 +2087,7 @@ impl Gear {
             self.wood_stand_cooldowns.push((stand, now + Duration::from_secs(180)));
         }
         self.wood_trip = None;
+        self.wood_route.clear();
     }
 
     /// Whether a legal-tree stand is currently on route-failure cooldown.
