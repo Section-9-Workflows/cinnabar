@@ -671,7 +671,7 @@ impl Observer {
                 }
             }
         }
-        if self.engaging || self.navigation.descend_only {
+        if self.engaging || self.navigation.descend_only || self.wood_trip {
             self.crossing = None;
             self.navigation.pending_crossing = None;
         } else if self.crossing.is_none() {
@@ -798,7 +798,7 @@ impl Observer {
             self.next_target = elapsed + Duration::from_secs(40);
         }
         let target = players.iter().find(|a| Some(a.unique_id) == self.target);
-        let crossing_launch = self.crossing.map(|c| c.launch);
+        let crossing_launch = self.crossing.filter(|_| !self.wood_trip).map(|c| c.launch);
         // Run-home precedence: while fleeing (not engaging), a committed
         // work goal within sprint range — the refuge the gear is securing —
         // outranks the away-from-mob retreat goal. Running to a door ends

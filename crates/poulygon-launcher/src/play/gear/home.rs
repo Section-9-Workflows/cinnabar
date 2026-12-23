@@ -146,6 +146,33 @@ impl Gear {
             .find(|(_, name, count)| *name == "minecraft:cobblestone" && *count > 0)
             .map(|(slot, _, _)| slot);
         let Some(slot) = slot else {
+            // No plug in the pack: mine a natural stone or dirt cell near the
+            // house for one. Never cut a placed block or anything guarded.
+            let base = feet.map(|v| v.floor() as i32);
+            for dy in -2..=3 {
+                for dx in -4..=4 {
+                    for dz in -4..=4 {
+                        let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                        if super::terrain::identifier(stream, collisions, cell)
+                            .is_some_and(|id| {
+                                id == "minecraft:stone"
+                                    || id == "minecraft:cobblestone"
+                                    || id == "minecraft:dirt"
+                                    || id == "minecraft:grass_block"
+                            })
+                            && !super::terrain::constructed_near(stream, collisions, cell, 3)
+                            && !super::terrain::threatens_structure(
+                                stream, collisions, cell, &[],
+                            )
+                        {
+                            self.mine = Some(cell);
+                            self.mine_exact = true;
+                            self.note("Mining natural stone for the doorway plug");
+                            return;
+                        }
+                    }
+                }
+            }
             return;
         };
         if equip(player, slot, stream.local_player_runtime_id()) {

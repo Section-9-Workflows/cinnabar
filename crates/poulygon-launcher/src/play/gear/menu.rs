@@ -382,6 +382,46 @@ fn natural_ground_goal(
     None
 }
 
+/// A surface-level leg toward a decoded legal-tree stand. The stand cells
+/// come from real unguarded voxel grids, so keep the leg at the stand's
+/// elevation instead of snapping into the cave below the crater rim.
+fn known_surface_leg(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    stand: [f32; 3],
+) -> Option<[f32; 3]> {
+    let dx = stand[0] - feet[0];
+    let dz = stand[2] - feet[2];
+    let distance = dx.hypot(dz).max(0.1);
+    if distance <= 2. {
+        return Some(stand);
+    }
+    let length = WOOD_TRIP_LEG.min(distance);
+    let x = (feet[0] + dx / distance * length).floor() as i32;
+    let z = (feet[2] + dz / distance * length).floor() as i32;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    for y in (stand[1].floor() as i32 + 2..=stand[1].floor() as i32 + 3).rev() {
+        let pos = super::super::observer::navigation::standing_with_drop(
+            &world,
+            x as f32 + 0.5,
+            z as f32 + 0.5,
+            y as f32 + 0.35,
+            super::super::observer::navigation::PLANNED_DROP,
+        );
+        if let Some(pos) = pos
+            && pos[1] >= 62.
+        {
+            return Some(pos);
+        }
+    }
+    Some([x as f32 + 0.5, stand[1].max(62.), z as f32 + 0.5])
+}
+
 /// Snaps a leg toward `goal` onto a verified standing cell.
 fn wood_trip_leg(
     stream: &WorldStream,
@@ -1722,7 +1762,16 @@ impl Gear {
             let leg = match held {
                 Some((_, leg, _)) => leg,
                 None => {
-                    match wood_trip_leg(stream, collisions, feet, goal, &self.rejected, now) {
+                    let known_stand = KNOWN_LEGAL_TREES
+                        .iter()
+                        .any(|(_, stand)| horizontal(*stand, goal) <= 0.1);
+                    let leg = if known_stand {
+                        known_surface_leg(stream, collisions, feet, goal)
+                            .or_else(|| wood_trip_leg(stream, collisions, feet, goal, &self.rejected, now))
+                    } else {
+                        wood_trip_leg(stream, collisions, feet, goal, &self.rejected, now)
+                    };
+                    match leg {
                         Some(leg) => leg,
                         None => {
                             self.rejected.push((
@@ -1784,7 +1833,7 @@ impl Gear {
         let distance = dx.hypot(dz).max(0.1);
         let leg = [
             feet[0] + dx / distance * WOOD_TRIP_LEG.min(distance),
-            feet[1],
+            target[1].max(62.),
             feet[2] + dz / distance * WOOD_TRIP_LEG.min(distance),
         ];
         self.wood_trip = Some((target, leg, now));
