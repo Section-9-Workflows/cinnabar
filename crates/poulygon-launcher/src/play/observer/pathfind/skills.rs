@@ -1086,15 +1086,20 @@ fn apply_step(
                     );
                     runner.plan = None;
                     runner.step_index = 0;
-                    let mut goal = step.to;
                     // Live f75337ef stood in water at [-103.3, 59.45, 15.91]
                     // and walked at bank [-102.5, 60.0, 16.5]. Drive jumps
                     // only when the goal is more than 0.55 above the feet,
                     // so a 0.55 m bank never got a jump.
                     if in_water && step.to[1] > feet[1] + 0.2 {
+                        let mut goal = step.to;
                         goal[1] = step.to[1].max(feet[1] + 1.0);
+                        gear.goal = Some(goal);
+                    } else {
+                        // Live 26fa433d kept walking at a rejected Jump
+                        // into the pit wall at [-118.5, 56.0, 8.3]. Hold
+                        // the feet so the next search can pick another step.
+                        gear.goal = Some(feet);
                     }
-                    gear.goal = Some(goal);
                     gear.note = "Pathfind: walking";
                     return;
                 }
