@@ -35,6 +35,10 @@ pub(in crate::play) enum SkillOutcome {
 /// How long a flight keeps its direction before it looks at the mobs again.
 const FLEE_HOLD: Duration = Duration::from_secs(6);
 
+/// How long a flight keeps its direction even with a mob in its way, so two
+/// mobs cannot turn it around on every tick.
+const FLEE_TURN_AFTER: Duration = Duration::from_millis(1500);
+
 /// The mob a flight started from and the point it runs to.
 #[derive(Clone, Copy)]
 struct FleeRun {
@@ -375,8 +379,10 @@ impl Runner {
                 // Two mobs at equal range swapped places as the nearest one, so
                 // the goal turned around on every tick and the feet stood still.
                 let held = self.flee_run.filter(|run| {
-                    now.saturating_sub(run.since) < FLEE_HOLD
+                    let held = now.saturating_sub(run.since);
+                    held < FLEE_HOLD
                         && horizontal(feet, run.threat) <= 16.
+                        && (held < FLEE_TURN_AFTER || !runs_at_hostile(feet, run.goal, threat))
                 });
                 let run = held.unwrap_or_else(|| FleeRun {
                     threat,
@@ -2307,6 +2313,14 @@ fn passive_in_view(stream: &WorldStream, feet: [f32; 3]) -> Option<String> {
         .filter(|(_, p)| p.iter().all(|v| v.is_finite()) && horizontal(*p, feet) <= 20.)
         .min_by(|a, b| horizontal(a.1, feet).total_cmp(&horizontal(b.1, feet)))
         .map(|(id, p)| format!("{id}@[{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
+}
+
+/// Whether the way from `feet` to `goal` leads at a hostile within eight blocks.
+fn runs_at_hostile(feet: [f32; 3], goal: [f32; 3], hostile: [f32; 3]) -> bool {
+    let distance = horizontal(feet, hostile);
+    let ahead = (goal[0] - feet[0]) * (hostile[0] - feet[0])
+        + (goal[2] - feet[2]) * (hostile[2] - feet[2]);
+    distance <= 8. && ahead > 0.7 * distance * horizontal(feet, goal)
 }
 
 /// Sixteen blocks from `feet`, away from every hostile in range. The closest

@@ -363,7 +363,14 @@ impl Observer {
                 squared < (attack_reach - 0.2).max(0.0).powi(2)
             });
         self.in_melee = close_combat;
-        if self.escaping != response.is_some() || response.as_ref().is_some_and(|r| r.changed) {
+        // A flight walking its own route keeps it. Live, each change of the
+        // retreat's answer cleared that route and a drowned gained three blocks.
+        let flight_keeps_route =
+            self.flee_drives && response.as_ref().is_none_or(|r| r.engage.is_none());
+        if !flight_keeps_route
+            && (self.escaping != response.is_some()
+                || response.as_ref().is_some_and(|r| r.changed))
+        {
             self.navigation.clear_route();
             self.waypoint = None;
         }
