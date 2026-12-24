@@ -206,6 +206,11 @@ impl Gear {
                     input.buttons.right = false;
                     input.buttons.left = false;
                     input.buttons.backward = false;
+                } else {
+                    // Observer A* may already have set a different walk.
+                    // Turn in place until the pathfind step is ahead.
+                    input.movement = [0., 0.];
+                    input.buttons = Default::default();
                 }
                 if goal[1] > feet_y + 0.55 {
                     input.jump = semantic_input::ActionPhase {

@@ -22,7 +22,8 @@ impl Gear {
         };
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
-                self.pathfind.start_collect_logs(1, player, now);
+                self.pathfind
+                    .start_collect_logs(1, player, now, active.decision_id.clone());
                 (
                     "Pathfind: collecting a log",
                     super::Objective::EquipWeapon,

@@ -47,6 +47,9 @@ pub(in crate::play) struct Runner {
     tried_logs: Vec<Cell>,
     placed_breaks_logged: Vec<Cell>,
     column_log_at: Option<Duration>,
+    step_log_at: Option<Duration>,
+    last_step_dist: Option<f32>,
+    collect_decision: Option<String>,
     pub natural_cut: bool,
     pub placed_cut: bool,
     pub pillar: bool,
@@ -57,8 +60,14 @@ impl Runner {
         *self = Self::default();
     }
 
-    pub fn start_collect_logs(&mut self, count: u32, player: &PlayerState, now: Duration) {
-        if matches!(self.skill, Some(Skill::Collect { .. })) {
+    pub fn start_collect_logs(
+        &mut self,
+        count: u32,
+        player: &PlayerState,
+        now: Duration,
+        decision: Option<String>,
+    ) {
+        if matches!(self.skill, Some(Skill::Collect { .. })) && self.collect_decision == decision {
             return;
         }
         self.reset();
@@ -69,6 +78,7 @@ impl Runner {
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
         self.before_logs = log_count(player);
+        self.collect_decision = decision;
     }
 
     #[allow(dead_code)]
@@ -365,30 +375,66 @@ impl Runner {
         } else {
             // Nearby canopy logs sit over real air. Walk or drop to the
             // ground beside the nearest trunk, then mine from that stand.
-            let stand = nearest_tree_ground(world, feet, &self.tried_logs)
-                .unwrap_or_else(|| legal_tree_stand(feet));
-            match self.follow_or_plan(
-                world,
-                feet,
-                stand,
-                |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
-                gear,
-                player,
-            ) {
-                SkillOutcome::Failed { .. } => {
-                    match self.tick_explore_step(world, feet, gear, player) {
-                        SkillOutcome::Failed { .. } => SkillOutcome::Failed {
-                            reason: "no_reachable_log".into(),
-                        },
-                        other => other,
-                    }
+            if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
+                let at_stand =
+                    horizontal(feet, stand) <= 2.5 && (feet[1] - stand[1]).abs() <= 2.0;
+                if at_stand && !in_mine_reach(feet, log) {
+                    // The lowest log is still above mine reach from this
+                    // ground. Skip it and look for a trunk the player can
+                    // actually cut.
+                    self.tried_logs.push(log);
+                    self.plan = None;
+                    gear.note = "Pathfind: walking";
+                    return SkillOutcome::Active;
                 }
-                other => {
-                    if gear.goal.is_none() {
+                match self.follow_or_plan(
+                    world,
+                    feet,
+                    stand,
+                    |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
+                    gear,
+                    player,
+                ) {
+                    SkillOutcome::Failed { .. } => {
+                        self.tried_logs.push(log);
+                        self.plan = None;
                         gear.goal = Some(stand);
                         gear.note = "Pathfind: walking";
+                        SkillOutcome::Active
                     }
-                    other
+                    other => {
+                        if gear.goal.is_none() {
+                            gear.goal = Some(stand);
+                            gear.note = "Pathfind: walking";
+                        }
+                        other
+                    }
+                }
+            } else {
+                let stand = legal_tree_stand(feet);
+                match self.follow_or_plan(
+                    world,
+                    feet,
+                    stand,
+                    |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
+                    gear,
+                    player,
+                ) {
+                    SkillOutcome::Failed { .. } => {
+                        match self.tick_explore_step(world, feet, gear, player) {
+                            SkillOutcome::Failed { .. } => SkillOutcome::Failed {
+                                reason: "no_reachable_log".into(),
+                            },
+                            other => other,
+                        }
+                    }
+                    other => {
+                        if gear.goal.is_none() {
+                            gear.goal = Some(stand);
+                            gear.note = "Pathfind: walking";
+                        }
+                        other
+                    }
                 }
             }
         }
@@ -430,6 +476,34 @@ impl Runner {
         });
         // Mining in place does not move the feet, so the 5 s stall timer
         // used to throw the plan away before a hand break could finish.
+        // Circling the house also moved more than 0.4 m, so a plan that
+        // never closed on the current step stayed alive. Stall when the
+        // feet are not getting closer to that step.
+        if let Some(step) = self
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.steps.get(self.step_index))
+        {
+            let dist = horizontal(feet, step.to) + (feet[1] - step.to[1]).abs();
+            if self.last_step_dist.is_none_or(|prev| dist + 0.25 < prev) {
+                self.last_step_dist = Some(dist);
+                self.last_progress_at = Some(gear.now);
+            }
+            if self
+                .step_log_at
+                .is_none_or(|at| gear.now.saturating_sub(at) >= Duration::from_secs(2))
+            {
+                self.step_log_at = Some(gear.now);
+                tracing::info!(
+                    index = self.step_index,
+                    kind = ?step.kind,
+                    to = ?step.to,
+                    feet = ?feet,
+                    dist,
+                    "Pathfind following step"
+                );
+            }
+        }
         let stalled = !mining_step
             && self
                 .last_progress_at
@@ -512,6 +586,7 @@ impl Runner {
             }
             self.plan = Some(plan);
             self.step_index = 0;
+            self.last_step_dist = None;
             self.last_progress_at = Some(gear.now);
         }
         let Some(plan) = self.plan.as_ref() else {
@@ -535,6 +610,7 @@ impl Runner {
             let step = plan.steps[self.step_index].clone();
             if step_done(feet, &step, world) {
                 self.step_index += 1;
+                self.last_step_dist = None;
                 continue;
             }
             // Keep the current step as the work goal. Jumping the goal to a
@@ -551,12 +627,11 @@ impl Runner {
         SkillOutcome::Active
     }
 
-    fn note_progress(&mut self, feet: [f32; 3], now: Duration) {
+    fn note_progress(&mut self, feet: [f32; 3], _now: Duration) {
         if self.last_feet.is_none_or(|prev| {
             horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 1.2
         }) {
             self.last_feet = Some(feet);
-            self.last_progress_at = Some(now);
         }
     }
 }
@@ -685,10 +760,12 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     if horizontal(feet, step.to) > 0.85 {
         return false;
     }
-    // A Fall step is finished only after the player actually drops.
-    // The old 1.1 m Y slack marked a one-block drop done while the
-    // player was still standing on the shelf.
-    let y_slack = if step.kind == StepKind::Fall { 0.45 } else { 1.1 };
+    // A downward step is finished only after the player actually drops.
+    // The old 1.1 m Y slack marked a drop done while the player was
+    // still standing on the shelf, including a Walk step whose stand
+    // sat less than 0.6 m below the feet.
+    let dropping = step.kind == StepKind::Fall || step.to[1] < feet[1] - 0.4;
+    let y_slack = if dropping { 0.45 } else { 1.1 };
     if (feet[1] - step.to[1]).abs() <= y_slack {
         return true;
     }
@@ -908,7 +985,7 @@ fn nearest_tree_ground(
     world: &LiveWorld<'_>,
     feet: [f32; 3],
     skip: &[Cell],
-) -> Option<[f32; 3]> {
+) -> Option<(Cell, [f32; 3])> {
     let base = feet.map(|v| v.floor() as i32);
     let mut best: Option<(Cell, f32)> = None;
     let started = std::time::Instant::now();
@@ -968,7 +1045,7 @@ fn nearest_tree_ground(
             break;
         }
     }
-    stand_best.map(|(stand, _)| stand)
+    stand_best.map(|(stand, _)| (log, stand))
 }
 
 fn ground_stand_from(world: &LiveWorld<'_>, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {

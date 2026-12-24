@@ -944,6 +944,12 @@ impl Observer {
             };
             let landed = if self.recovering {
                 (goal[1] - feet[1]).abs() < 0.15
+            } else if self.wood_trip && goal[1] < feet[1] - 1.0 {
+                // A tree stand under the house platform is within 3 m of
+                // the eye while the player is still on the planks. That
+                // used to count as arrival, and gather wood stopped on
+                // the lip instead of dropping to the trunk.
+                false
             } else {
                 (goal[1] - eye[1]).abs() < 3.
             };
