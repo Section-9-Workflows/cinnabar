@@ -1222,6 +1222,7 @@ fn apply_step(
         }
         StepKind::Climb => {
             gear.goal = Some(step.to);
+            runner.dropping = step.to[1] < feet[1] - 0.3;
             gear.note = if step.to[1] > feet[1] + 0.3 {
                 "Pathfind: climbing"
             } else if step.to[1] < feet[1] - 0.3 {
