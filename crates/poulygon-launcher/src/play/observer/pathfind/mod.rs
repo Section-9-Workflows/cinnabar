@@ -42,6 +42,7 @@ pub(in crate::play) enum StepKind {
     Pillar,
     Bridge,
     BreakPlaced,
+    Climb,
 }
 
 /// Result of a bounded search.
