@@ -9,7 +9,10 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 pub(in crate::play) const MENU_VERSION: u32 = 2;
 const SCAN_RADIUS: i32 = 12;
@@ -598,6 +601,8 @@ pub(in crate::play) fn observe_state(
     in_combat: bool,
     shelter_closed: bool,
 ) -> MenuState {
+    let observe_started = Instant::now();
+    let actors_started = Instant::now();
     let dimension = stream.current_dimension();
     let authority = stream.authority();
     let mut threats = Vec::new();
@@ -647,6 +652,7 @@ pub(in crate::play) fn observe_state(
             .as_f64()
             .unwrap_or(f64::MAX).total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
     });
+    let actors_ms = actors_started.elapsed().as_secs_f64() * 1000.;
     let mut resources = BTreeMap::<String, u32>::new();
     let mut nearest = BTreeMap::<String, [f32; 3]>::new();
     let mut tree_cells = Vec::new();
@@ -655,6 +661,9 @@ pub(in crate::play) fn observe_state(
     let mut berry_cells = Vec::new();
     let mut drop_cells = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
+    let scan_started = Instant::now();
+    let mut guard_ms = 0.0;
+    let mut guard_checks = 0u32;
     for dy in -3..=6 {
         for dx in -SCAN_RADIUS..=SCAN_RADIUS {
             for dz in -SCAN_RADIUS..=SCAN_RADIUS {
@@ -673,9 +682,12 @@ pub(in crate::play) fn observe_state(
                     *resources.entry(cat.to_owned()).or_default() += 1;
                     match cat {
                         "trees" => {
-                            if !terrain::constructed_near(stream, collisions, cell, 3)
-                                && !terrain::threatens_structure(stream, collisions, cell, &[])
-                            {
+                            let guard_started = Instant::now();
+                            let blocked = terrain::constructed_near(stream, collisions, cell, 3)
+                                || terrain::threatens_structure(stream, collisions, cell, &[]);
+                            guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
+                            guard_checks += 1;
+                            if !blocked {
                                 tree_cells.push(cell);
                             }
                         }
@@ -690,10 +702,15 @@ pub(in crate::play) fn observe_state(
                                     | "minecraft:granite"
                                     | "minecraft:diorite"
                                     | "minecraft:tuff"
-                            ) && !terrain::constructed_near(stream, collisions, cell, 3)
-                                && !terrain::threatens_structure(stream, collisions, cell, &[])
-                            {
-                                stone_cells.push(cell);
+                            ) {
+                                let guard_started = Instant::now();
+                                let blocked = terrain::constructed_near(stream, collisions, cell, 3)
+                                    || terrain::threatens_structure(stream, collisions, cell, &[]);
+                                guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
+                                guard_checks += 1;
+                                if !blocked {
+                                    stone_cells.push(cell);
+                                }
                             }
                         }
                         "berries" => berry_cells.push(cell),
@@ -703,6 +720,8 @@ pub(in crate::play) fn observe_state(
             }
         }
     }
+    let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.;
+    let drops_started = Instant::now();
     for actor in authority.remote_actors() {
         if actor.life().dead {
             continue;
@@ -715,6 +734,8 @@ pub(in crate::play) fn observe_state(
             drop_cells.push(actor.position.map(|v| v.floor() as i32));
         }
     }
+    let drops_ms = drops_started.elapsed().as_secs_f64() * 1000.;
+    let animals_started = Instant::now();
     let animals = super::hunt::observe_animals(
         stream,
         collisions,
@@ -723,8 +744,12 @@ pub(in crate::play) fn observe_state(
         &mut resources,
         &mut nearest,
     );
+    let animals_ms = animals_started.elapsed().as_secs_f64() * 1000.;
+    let route_started = Instant::now();
     let costs = route_costs(stream, collisions, feet);
+    let route_ms = route_started.elapsed().as_secs_f64() * 1000.;
     let own: &[[i32; 3]] = &[];
+    let rank_started = Instant::now();
     let mut rank = |cells: &[[i32; 3]], cat: &str| {
         if let Some((pos, _, _)) = choose_reachable(stream, collisions, &costs, feet, cells, own, &[], Duration::ZERO) {
             nearest.insert(cat.to_owned(), pos);
@@ -735,6 +760,26 @@ pub(in crate::play) fn observe_state(
     rank(&stone_cells, "stone");
     rank(&berry_cells, "berries");
     rank(&drop_cells, "dropped_items");
+    let rank_ms = rank_started.elapsed().as_secs_f64() * 1000.;
+    let observe_ms = observe_started.elapsed().as_secs_f64() * 1000.;
+    if observe_ms >= 40. {
+        tracing::info!(
+            observe_ms,
+            actors_ms,
+            scan_ms,
+            guard_ms,
+            guard_checks,
+            drops_ms,
+            animals_ms,
+            route_ms,
+            rank_ms,
+            threats = threats.len(),
+            trees = tree_cells.len(),
+            stone = stone_cells.len(),
+            feet_y = feet[1],
+            "Observe state stages"
+        );
+    }
     MenuState {
         threats,
         animals,

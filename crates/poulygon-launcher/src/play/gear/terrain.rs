@@ -6,14 +6,19 @@ use std::collections::HashMap;
 /// Observation scans thousands of nearby cells, then asks `constructed_near`
 /// and `threatens_structure` for every tree and stone. Those checks walk
 /// overlapping neighborhoods, so the same collision-store lookup repeats
-/// hundreds of times. Live collect2-3734b8ba spent 1.8-3.1 s in observation
-/// at y 52-55 while the same scan stayed near 20 ms at y 63. Keep the
-/// decoded ids and the constructed-near answers while the store revision
-/// stays the same.
+/// hundreds of times. Live 193ba06e still spent about 700 ms in
+/// `observe_state` at y 55 because `content_revision` changed while that
+/// scan ran, and the cache keyed on that revision was wiped every time.
+/// Keep each decoded id until that sub-chunk's `Arc` is replaced. A block
+/// update replaces the `Arc`, so a stale id cannot survive a real change.
+struct CachedRuntime {
+    section: usize,
+    id: Option<u32>,
+}
+
 struct TerrainCache {
-    revision: u64,
     dimension: i32,
-    runtime: HashMap<[i32; 3], Option<u32>>,
+    runtime: HashMap<[i32; 3], CachedRuntime>,
     constructed_near: HashMap<([i32; 3], i32), bool>,
     first_constructed: HashMap<[i32; 3], Option<(String, [i32; 3])>>,
 }
@@ -21,7 +26,6 @@ struct TerrainCache {
 impl TerrainCache {
     fn new() -> Self {
         Self {
-            revision: 0,
             dimension: i32::MIN,
             runtime: HashMap::new(),
             constructed_near: HashMap::new(),
@@ -29,8 +33,8 @@ impl TerrainCache {
         }
     }
 
-    fn sync(&mut self, revision: u64, dimension: i32) {
-        if self.revision == revision && self.dimension == dimension {
+    fn sync_dimension(&mut self, dimension: i32) {
+        if self.dimension == dimension {
             if self.runtime.len() > 150_000 {
                 self.runtime.clear();
                 self.constructed_near.clear();
@@ -38,9 +42,13 @@ impl TerrainCache {
             }
             return;
         }
-        self.revision = revision;
         self.dimension = dimension;
         self.runtime.clear();
+        self.constructed_near.clear();
+        self.first_constructed.clear();
+    }
+
+    fn note_section_change(&mut self) {
         self.constructed_near.clear();
         self.first_constructed.clear();
     }
@@ -48,13 +56,6 @@ impl TerrainCache {
 
 thread_local! {
     static CACHE: RefCell<TerrainCache> = RefCell::new(TerrainCache::new());
-}
-
-fn store_key(stream: &WorldStream) -> (u64, i32) {
-    (
-        stream.collision_store().content_revision(),
-        stream.current_dimension(),
-    )
 }
 
 /// Solid natural terrain that can be excavated without dismantling a structure.
@@ -167,10 +168,10 @@ pub(in super::super) fn constructed_near_exempt(
     exempt: &[[i32; 3]],
 ) -> bool {
     if exempt.is_empty() {
-        let (revision, dimension) = store_key(stream);
+        let dimension = stream.current_dimension();
         if let Some(hit) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            cache.sync(revision, dimension);
+            cache.sync_dimension(dimension);
             cache.constructed_near.get(&(p, radius)).copied()
         }) {
             return hit;
@@ -186,10 +187,10 @@ pub(in super::super) fn constructed_near_exempt(
         })
     });
     if exempt.is_empty() {
-        let (revision, dimension) = store_key(stream);
+        let dimension = stream.current_dimension();
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.revision == revision && cache.dimension == dimension {
+            if cache.dimension == dimension {
                 cache.constructed_near.insert((p, radius), found);
             }
         });
@@ -222,10 +223,10 @@ pub(in super::super) fn first_constructed(
     exempt: &[[i32; 3]],
 ) -> Option<(String, [i32; 3])> {
     if exempt.is_empty() {
-        let (revision, dimension) = store_key(stream);
+        let dimension = stream.current_dimension();
         if let Some(hit) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            cache.sync(revision, dimension);
+            cache.sync_dimension(dimension);
             cache.first_constructed.get(&p).cloned()
         }) {
             return hit;
@@ -246,10 +247,10 @@ pub(in super::super) fn first_constructed(
         })
     });
     if exempt.is_empty() {
-        let (revision, dimension) = store_key(stream);
+        let dimension = stream.current_dimension();
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.revision == revision && cache.dimension == dimension {
+            if cache.dimension == dimension {
                 cache.first_constructed.insert(p, found.clone());
             }
         });
@@ -405,29 +406,40 @@ pub fn identifier<'a>(
 }
 
 pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
-    let (revision, dimension) = store_key(stream);
+    let dimension = stream.current_dimension();
+    let section = stream.collision_store().sub_chunk_ref(world::SubChunkKey::new(
+        dimension,
+        p[0] >> 4,
+        p[1] >> 4,
+        p[2] >> 4,
+    ));
+    let ptr = section
+        .map(|section| section as *const world::SubChunk as usize)
+        .unwrap_or(0);
     if let Some(hit) = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.sync(revision, dimension);
-        cache.runtime.get(&p).copied()
+        cache.sync_dimension(dimension);
+        cache.runtime.get(&p).and_then(|cached| {
+            (cached.section == ptr).then_some(cached.id)
+        })
     }) {
         return hit;
     }
-    let value = stream
-        .collision_store()
-        .sub_chunk_ref(world::SubChunkKey::new(
-            dimension,
-            p[0] >> 4,
-            p[1] >> 4,
-            p[2] >> 4,
-        ))
-        .and_then(|section| {
-            section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
-        });
+    let value = section.and_then(|section| {
+        section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
+    });
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.revision == revision && cache.dimension == dimension {
-            cache.runtime.insert(p, value);
+        if cache.dimension != dimension {
+            return;
+        }
+        let changed = cache
+            .runtime
+            .get(&p)
+            .is_some_and(|cached| cached.section != ptr);
+        cache.runtime.insert(p, CachedRuntime { section: ptr, id: value });
+        if changed {
+            cache.note_section_change();
         }
     });
     value
