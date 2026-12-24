@@ -233,7 +233,7 @@ impl Gear {
         self.pathfind_placed_cut = false;
         self.pathfind_pillar = false;
         self.pathfind_close = false;
-        let view = View { stream, collisions };
+        let view = View::open(stream, collisions);
         let own = self.own_structure_cells(stream.current_dimension());
 
         // Server-confirmed success: the inventory ledger gained a log.

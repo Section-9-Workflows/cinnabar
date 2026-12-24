@@ -60,6 +60,21 @@ pub(super) fn cell_of(p: [f32; 3]) -> Cell {
 pub(super) struct View<'a> {
     pub(super) stream: &'a WorldStream,
     pub(super) collisions: &'a PhysicsCollisionRegistries,
+    palette: sim::PaletteWorld<'a>,
+}
+
+impl<'a> View<'a> {
+    pub(super) fn open(
+        stream: &'a WorldStream,
+        collisions: &'a PhysicsCollisionRegistries,
+    ) -> Self {
+        let palette = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        Self { stream, collisions, palette }
+    }
 }
 
 impl View<'_> {
@@ -457,6 +472,33 @@ struct Node {
     g: u32,
 }
 
+/// Simulator check for a drop or jump, run before the planner commits
+/// to it. Identifier heights miss slab and shape detail, so a step only
+/// survives when the real tick lands on the target with no fall damage.
+/// Place steps cannot be checked this way: their block does not exist yet.
+fn verified(view: &View<'_>, from: [f32; 3], step: &Step, cache: &mut HashMap<(Cell, Cell, bool), bool>) -> bool {
+    let jump = step.kind == StepKind::Jump;
+    let key = (cell_of(from), cell_of(step.to), jump);
+    if let Some(ok) = cache.get(&key) {
+        return *ok;
+    }
+    let mut state = sim::PlayerState::new(sim::Vec3::new(
+        f64::from(from[0]),
+        f64::from(from[1]),
+        f64::from(from[2]),
+    ));
+    state.on_ground = true;
+    let verdict = sim::verify_move(
+        &view.palette,
+        &state,
+        sim::Vec3::new(f64::from(step.to[0]), f64::from(step.to[1]), f64::from(step.to[2])),
+        sim::VerifyOptions { max_ticks: 60, jump, reach_xz: 0.45 },
+    );
+    let ok = verdict.fall_damage == 0 && verdict.outcome == sim::MoveOutcome::Reached;
+    cache.insert(key, ok);
+    ok
+}
+
 /// Bounded A* to any footing that satisfies `reached`, the GoalNear /
 /// GoalLookAtBlock shape: arrive beside the work, not on a point.
 pub(super) fn plan_to(
@@ -486,6 +528,7 @@ pub(super) fn plan_to(
     let mut best_index = 0usize;
     let mut best_h = heuristic(start, goal);
     let origin = cell_of(start);
+    let mut verdicts: HashMap<(Cell, Cell, bool), bool> = HashMap::new();
     while let Some(Reverse((_, index))) = open.pop() {
         if expanded >= MAX_NODES || started.elapsed() >= PLAN_BUDGET {
             break;
@@ -508,6 +551,11 @@ pub(super) fn plan_to(
         let mut nexts = Vec::new();
         neighbors(&ctx, point, &mut nexts);
         for (step, cost) in nexts {
+            if matches!(step.kind, StepKind::Fall | StepKind::Jump)
+                && !verified(view, point, &step, &mut verdicts)
+            {
+                continue;
+            }
             let key = cell_of(step.to);
             if (key[0] - origin[0]).abs() > 72 || (key[2] - origin[2]).abs() > 72 {
                 continue;
