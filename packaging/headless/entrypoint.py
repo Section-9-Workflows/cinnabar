@@ -275,15 +275,30 @@ def wait_seconds(seconds, child=None):
 
 
 def stop_client(child, grace):
-    """End the client and return only once it is gone."""
-    if child is None or child.poll() is not None:
+    """End the client and its network core; return only once both are gone.
+
+    The core is a separate process and holds the Realm connection, so it must
+    not outlive the client that started it.
+    """
+    if child is None:
         return
-    child.terminate()
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
     try:
-        child.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+    # The core is handed to this process when its parent ends; collect it.
+    try:
+        while True:
+            os.waitpid(-child.pid, 0)
+    except ChildProcessError:
+        pass
 
 
 def main():
@@ -321,7 +336,8 @@ def main():
                 return 1
             beat("running", True)
             started = time.time()
-            child = subprocess.Popen([str(ROOT / "poulygon-realms"), "observe"], env=env)
+            child = subprocess.Popen([str(ROOT / "poulygon-realms"), "observe"], env=env,
+                                     start_new_session=True)
             while child.poll() is None and not stop:
                 reason = keeper.lost()
                 if reason:
@@ -340,6 +356,7 @@ def main():
                     time.sleep(0.2)
                 stop_client(child, STOP_GRACE)
             code = child.poll()
+            stop_client(child, 0)
             ran = time.time() - started
             beat("exited", False)
             log(f"client exited code={code} after {int(ran)}s")
