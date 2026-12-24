@@ -17,6 +17,10 @@ const THREAT_RADIUS: f32 = 24.;
 const WOOD_LEDGE_CLEARANCE: f32 = 12.;
 const THREAT_HOLD_RADIUS: f32 = 16.;
 const PLAYER_RADIUS: f32 = 32.;
+/// Live hunt and forage `no_reachable_target` failures on 2026-12-24 arrived
+/// about 60 s apart. The brain also ends a stalled choice as `no_progress`
+/// after 90 s. Keep explore offered across that gap.
+const UNREACHABLE_EXPLORE_WINDOW: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::play) struct MenuState {
@@ -1058,8 +1062,19 @@ pub(in crate::play) fn offer(
             state.nearest.get("dropped_items").copied(),
         );
     }
-    if !threat_close && (!dark || state.shelter_closed) {
-        add("explore", "Safe to travel to new ground", json!({}), None);
+    let safe_to_travel = !threat_close && (!dark || state.shelter_closed);
+    let after_unreachable = gear.explore_after_unreachable(now);
+    if safe_to_travel || after_unreachable {
+        add(
+            "explore",
+            if after_unreachable && !safe_to_travel {
+                "Recent choice could not reach a target"
+            } else {
+                "Safe to travel to new ground"
+            },
+            json!({}),
+            None,
+        );
     }
     if let Some(site) = state
         .home
@@ -1120,6 +1135,29 @@ pub(in crate::play) enum MenuOutcome {
 impl Gear {
     pub(in crate::play) fn set_menu_state(&mut self, state: MenuState) {
         self.menu_state = state;
+    }
+
+    /// True when a recent choice ended unreachable, or the active choice has
+    /// already run the brain's 90 s no-progress window. Hostiles within 16
+    /// blocks otherwise keep explore off the menu, so the brain cannot leave.
+    fn explore_after_unreachable(&self, now: Duration) -> bool {
+        if self.last_unreachable_failure_at.is_some_and(|at| {
+            now.saturating_sub(at) <= UNREACHABLE_EXPLORE_WINDOW
+        }) {
+            return true;
+        }
+        self.active_decision.as_ref().is_some_and(|active| {
+            now.saturating_sub(active.started_at) >= UNREACHABLE_EXPLORE_WINDOW
+        })
+    }
+
+    fn note_unreachable_failure(&mut self, reason: &str, now: Duration) {
+        if matches!(
+            reason,
+            "no_reachable_target" | "no_route" | "no_progress" | "pathfind_timeout"
+        ) {
+            self.last_unreachable_failure_at = Some(now);
+        }
     }
 
     pub(in crate::play) fn home_center(&self) -> Option<[f32; 3]> {
@@ -2951,7 +2989,7 @@ impl Gear {
     pub(in crate::play) fn finish_decision(
         &mut self,
         reason: &str,
-        _now: Duration,
+        now: Duration,
         _stream: &WorldStream,
         player: &PlayerState,
         _feet: [f32; 3],
@@ -2961,6 +2999,7 @@ impl Gear {
         };
         active.succeeded = false;
         active.failure_reason = Some(reason.to_owned());
+        self.note_unreachable_failure(reason, now);
         MenuOutcome::Finished(self.decision_record(&active, "failed", Some(reason.to_owned()), player))
     }
 
