@@ -34,6 +34,8 @@ const POST_KILL_MAX_WAIT: Duration = Duration::from_secs(12);
 const APPROACH_GIVEUP: Duration = Duration::from_secs(45);
 /// Cooldown before retrying an unreachable animal.
 const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(120);
+/// Keep chasing the last known position if the actor drops out of tracking.
+const MISSING_GRACE: Duration = Duration::from_secs(5);
 /// Restart pathfind go_to when the live target has moved this far.
 const RETARGET_DISTANCE: f32 = 2.5;
 /// Melee range where hunt stops pathfind and attacks.
@@ -58,6 +60,7 @@ struct TrackedPrey {
     kind: String,
     last_pos: [f32; 3],
     was_close: bool,
+    missing_since: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +104,7 @@ impl HuntState {
             .any(|(avoided, until)| *avoided == id && *until > now)
     }
 
+    #[allow(dead_code)]
     fn avoid(&mut self, id: u64, now: Duration) {
         self.unreachable_animals.retain(|(_, until)| *until > now);
         if !self.unreachable_animals.iter().any(|(a, _)| *a == id) {
@@ -920,11 +924,11 @@ impl Gear {
         if let Some(tracked) = self.hunt.target.clone() {
             match stream.authority().actor(tracked.runtime_id) {
                 None => {
-                    self.hunt.target = None;
-                    self.hunt.approach_leg = None;
-                    self.hunt.approach = None;
-                    self.hunt.route_blocked_since = None;
                     if tracked.was_close {
+                        self.hunt.target = None;
+                        self.hunt.approach_leg = None;
+                        self.hunt.approach = None;
+                        self.hunt.route_blocked_since = None;
                         self.hunt.kill_site = Some(KillSite {
                             pos: tracked.last_pos,
                             at: now,
@@ -946,6 +950,44 @@ impl Gear {
                         ));
                         return FoodChoiceStep::Active;
                     }
+                    let missing_since = tracked.missing_since.unwrap_or(now);
+                    if now.saturating_sub(missing_since) < MISSING_GRACE {
+                        if let Some(t) = self.hunt.target.as_mut() {
+                            t.missing_since = Some(missing_since);
+                        }
+                        match self.go_to_with_pathfind(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            tracked.last_pos,
+                            MELEE_RANGE,
+                            "Hunt pathfind: chasing last seen animal position",
+                        ) {
+                            HuntPath::Failed(_) => {
+                                self.goal = Some(tracked.last_pos);
+                            }
+                            HuntPath::Active | HuntPath::Arrived => {}
+                        }
+                        self.pursue(
+                            Objective::StockFood,
+                            if hunt_mode {
+                                "Brain choice: hunt wild animal"
+                            } else {
+                                "Brain choice: hunt wild animal for food"
+                            },
+                        );
+                        self.note(&format!(
+                            "Hunting: approaching {}",
+                            tracked.kind.trim_start_matches("minecraft:")
+                        ));
+                        return FoodChoiceStep::Active;
+                    }
+                    self.hunt.target = None;
+                    self.hunt.approach_leg = None;
+                    self.hunt.approach = None;
+                    self.hunt.route_blocked_since = None;
                 }
                 Some(actor) if actor.life().dead => {
                     let pos = actor.position;
@@ -978,8 +1020,8 @@ impl Gear {
                         && hdist <= HUNT_SCAN_RADIUS + 8.
                         && dy <= animal_vertical_limit(home, feet) + 4.;
                     if !still_allowed {
-                        self.hunt.avoid(tracked.runtime_id, now);
-                        self.sightings.avoid(tracked.runtime_id, now);
+                        // Drop a target that left the hunt rules, but do not
+                        // hide a still-loaded animal from the next scan.
                         self.hunt.target = None;
                         self.hunt.approach_leg = None;
                         self.hunt.approach = None;
@@ -1008,14 +1050,15 @@ impl Gear {
                             false
                         };
                         if stalled || blocked_long {
-                            self.hunt.avoid(actor.runtime_id, now);
-                            self.sightings.avoid(actor.runtime_id, now);
-                            self.hunt.target = None;
-                            self.hunt.approach_leg = None;
-                            self.hunt.approach = None;
+                            // Keep the live target and replan. A hillside climb
+                            // can stall without the animal leaving tracking.
+                            self.reset_hunt_pathfind();
+                            self.hunt.approach = Some((actor.runtime_id, hdist, now));
                             self.hunt.route_blocked_since = None;
-                        } else if let Some(t) = self.hunt.target.as_mut() {
+                        }
+                        if let Some(t) = self.hunt.target.as_mut() {
                             t.last_pos = actor.position;
+                            t.missing_since = None;
                             if distance3(feet, actor.position) <= 6. {
                                 t.was_close = true;
                             }
@@ -1035,6 +1078,7 @@ impl Gear {
                 kind: actor_kind_str(animal).to_owned(),
                 last_pos: animal.position,
                 was_close: hdist <= 6.,
+                missing_since: None,
             });
             self.hunt.approach = Some((animal.runtime_id, hdist, now));
             self.hunt.route_blocked_since = None;
@@ -1077,13 +1121,14 @@ impl Gear {
                 }
             }
 
-            self.hunt_target = Some(actor.runtime_id);
             if close_to_prey {
+                self.hunt_target = Some(actor.runtime_id);
                 self.reset_hunt_pathfind();
                 close(player);
                 self.goal = Some(actor.position);
                 select_best_weapon(player, stream);
             } else {
+                self.hunt_target = None;
                 match self.go_to_with_pathfind(
                     stream,
                     collisions,
@@ -1095,11 +1140,9 @@ impl Gear {
                     "Hunt pathfind: approaching wild animal",
                 ) {
                     HuntPath::Failed(_) => {
-                        self.hunt.avoid(actor.runtime_id, now);
-                        self.sightings.avoid(actor.runtime_id, now);
-                        self.hunt.target = None;
-                        self.hunt.approach = None;
-                        self.hunt_target = None;
+                        // Keep the tracked animal. Pathfind can fail a hillside
+                        // climb while the mob is still loaded and in range.
+                        self.goal = Some(actor.position);
                     }
                     HuntPath::Arrived => {
                         close(player);
@@ -1207,11 +1250,46 @@ impl Gear {
         ) {
             HuntPath::Failed(_) => {
                 self.reset_hunt_pathfind();
-                FoodChoiceStep::Failed(if hunt_mode {
-                    "no_target"
+                let live_food = pick_live_animal(
+                    stream, collisions, self, player, feet, home, now, hunt_mode,
+                )
+                .is_some();
+                let visible_block = !hunt_mode
+                    && nearest_wild_food_block(stream, collisions, feet, &self.rejected, now)
+                        .is_some();
+                let visible_drop = nearest_wild_drop(
+                    stream,
+                    collisions,
+                    feet,
+                    feet,
+                    DROP_COLLECT_RADIUS,
+                    &self.rejected,
+                    now,
+                    drop_pred,
+                )
+                .is_some();
+                if live_food || visible_block || visible_drop {
+                    self.pursue(
+                        Objective::StockFood,
+                        if hunt_mode {
+                            "Brain choice: hunt wild animal"
+                        } else {
+                            "Brain choice: hunt wild animal for food"
+                        },
+                    );
+                    self.note(if hunt_mode {
+                        "Hunting: retrying a visible food animal"
+                    } else {
+                        "Foraging: retrying a visible food source"
+                    });
+                    FoodChoiceStep::Active
                 } else {
-                    "no_food_source"
-                })
+                    FoodChoiceStep::Failed(if hunt_mode {
+                        "no_target"
+                    } else {
+                        "no_food_source"
+                    })
+                }
             }
             HuntPath::Arrived | HuntPath::Active => {
                 self.maybe_eat_mid_trip(active, stream, player, false);

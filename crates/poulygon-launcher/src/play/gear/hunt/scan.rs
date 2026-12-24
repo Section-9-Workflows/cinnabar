@@ -386,12 +386,12 @@ pub(super) fn pick_live_animal<'a>(
     feet: [f32; 3],
     home: Option<[f32; 3]>,
     now: Duration,
-    prioritize_wool: bool,
+    _prioritize_wool: bool,
 ) -> Option<&'a client_world::ActorSnapshot> {
     let dy_limit = animal_vertical_limit(home, feet);
-    let want_wool = prioritize_wool && needs_bed_wool(player, gear.camp.bed_registered);
     let want_leather = super::super::outfit::needs_leather(player);
-    let mut best: Option<(f32, &'a client_world::ActorSnapshot)> = None;
+    // Sheep first for food and wool, then the nearest other tracked passive.
+    let mut best: Option<(u8, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
         if !wild_animal_allowed(stream, collisions, actor)
             || gear.hunt.is_avoided(actor.runtime_id, now)
@@ -404,11 +404,7 @@ pub(super) fn pick_live_animal<'a>(
             continue;
         }
         let kind = actor_kind_str(actor);
-        let sheep_bonus = if want_wool && kind == "minecraft:sheep" {
-            -24.0
-        } else {
-            0.0
-        };
+        let sheep_rank = u8::from(kind != "minecraft:sheep");
         let cow_bonus = if want_leather && kind == "minecraft:cow" {
             -6.0
         } else {
@@ -419,12 +415,12 @@ pub(super) fn pick_live_animal<'a>(
             "minecraft:chicken" | "minecraft:rabbit" => 6.0,
             _ => 12.0,
         };
-        let score = hdist + dy * 2.5 + species_cost + sheep_bonus + cow_bonus;
-        if best.is_none_or(|(b, _)| score < b) {
-            best = Some((score, actor));
+        let score = hdist + dy * 2.5 + species_cost + cow_bonus;
+        if best.is_none_or(|(rank, b, _)| (sheep_rank, score) < (rank, b)) {
+            best = Some((sheep_rank, score, actor));
         }
     }
-    best.map(|(_, a)| a)
+    best.map(|(_, _, a)| a)
 }
 
 #[allow(clippy::too_many_arguments)]
