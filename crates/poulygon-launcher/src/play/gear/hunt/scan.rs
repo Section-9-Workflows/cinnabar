@@ -9,8 +9,9 @@ use std::{collections::BTreeMap, time::Duration};
 
 /// Maximum horizontal distance to scan loaded wild food and wool animals.
 pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
-/// Last live sheep kill, 11:24 AM EST, used when no sheep is in view.
-pub(super) const LAST_KNOWN_SHEEP: [f32; 3] = [-86.7, 74.0, -46.0];
+/// Middle of the ground where hunt followed a live sheep on December 24 from
+/// 3:30 to 3:32 PM EST, used when no sheep is in view or remembered.
+pub(super) const LAST_KNOWN_SHEEP: [f32; 3] = [-55.0, 62.0, -12.0];
 /// Bedrock sheep colour index 0 is white through 15 black.
 const WOOL_BY_SHEEP_COLOUR: [&str; 16] = [
     "minecraft:white_wool",
