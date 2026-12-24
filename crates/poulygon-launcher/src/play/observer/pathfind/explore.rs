@@ -235,6 +235,16 @@ fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> 
                     if !swim && (stand[1] >= current[1] - 0.5 || stand[1] < current[1] - 3.05) {
                         continue;
                     }
+                    // Live 338d01a3 explore from the house floor picked the
+                    // guarded pool at [-104.5, 63.4, -3.5]. Ascent already
+                    // skips the house and constructed floors; descent did not.
+                    let cell = stand.map(|v| v.floor() as i32);
+                    if in_guarded_house(cell)
+                        || world.constructed([cell[0], cell[1] - 1, cell[2]])
+                        || state.tried.contains(&cell)
+                    {
+                        continue;
+                    }
                     if swim || verified(world, current, stand) {
                         hop = Some(stand);
                         if swim {
