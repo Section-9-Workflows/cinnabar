@@ -374,14 +374,22 @@ impl Gear {
                     break;
                 }
                 // Elevated trunk, no footing in reach, no blocks: get dirt.
+                // Only commit when the dirt stand itself is reachable;
+                // committing to unreachable dirt burned one cell per tick
+                // in a scaffold loop while the player sat on a canopy.
                 if !has_scaffold(player) && self.collect2.scaffold_cell.is_none() {
                     if let Some(dirt) = nearest_dirt(&view, feet, &self.collect2.scaffold_failed, now) {
-                        self.collect2.scaffold_cell = Some(dirt);
-                        self.collect2.scaffold_before = dirt_count(player);
-                        self.collect2.scaffold_until = None;
-                        self.collect2.plan = None;
-                        tracing::info!(?dirt, "Collect2 collecting natural scaffold");
-                        return MenuOutcome::Active;
+                        let stand = [dirt[0] as f32 + 0.5, dirt[1] as f32 + 1., dirt[2] as f32 + 0.5];
+                        let dirt_plan = plan_to(&view, feet, stand, |p| horizontal(p, stand) <= 1.4 && (p[1] - stand[1]).abs() <= 2., false, false, &own, &self.collect2.blocked_edges);
+                        if dirt_plan.reached {
+                            self.collect2.scaffold_cell = Some(dirt);
+                            self.collect2.scaffold_before = dirt_count(player);
+                            self.collect2.scaffold_until = None;
+                            self.collect2.plan = None;
+                            tracing::info!(?dirt, "Collect2 collecting natural scaffold");
+                            return MenuOutcome::Active;
+                        }
+                        self.collect2.scaffold_failed.push((dirt, now + Duration::from_secs(60)));
                     }
                 }
                 self.collect2.scan_cache.remove(0);

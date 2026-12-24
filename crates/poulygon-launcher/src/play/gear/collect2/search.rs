@@ -215,7 +215,10 @@ struct Ctx<'a> {
 /// the block itself forbid it. Mirrors mineflayer `safeOrBreak`.
 fn break_cost(ctx: &Ctx<'_>, cell: Cell, placed_ok: bool) -> Option<u32> {
     let id = ctx.view.id(cell)?;
-    if passable(Some(id)) {
+    // Leaves read as passable for standing, but they are solid blocks:
+    // a route whose body cells hold leaves must dig them, not walk
+    // through them. Wedging against a leaf wall froze the walk.
+    if passable(Some(id)) && !id.ends_with("_leaves") {
         return Some(0);
     }
     if ctx.view.hazard(cell) || ctx.view.water(cell) {
