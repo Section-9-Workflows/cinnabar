@@ -154,43 +154,46 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
         (-1, 1),
         (-1, -1),
     ];
-    let mut best: Option<([f32; 3], bool, f32)> = None;
-    let mut sims = 0;
-    for dist in [18, 26, 34] {
-        for (dx, dz) in dirs {
-            let x = base[0] + dx * dist;
-            let z = base[2] + dz * dist;
-            let Some((stand, swim)) = standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 3.)
-            else {
-                continue;
-            };
-            if swim || stand[1] > feet[1] + 2.5 || stand[1] < feet[1] - 8. {
-                continue;
-            }
-            let cell = stand.map(|v| v.floor() as i32);
-            if state.tried.contains(&cell) || !flat_stand(world, stand) {
-                continue;
-            }
-            if (stand[1] - feet[1]).abs() > 1.0 {
-                if sims >= 6 {
+    // Score every flat candidate first, then verify only the chosen one:
+    // running the simulator on each candidate froze collect2's search.
+    let mut ruled_out: Vec<Cell> = Vec::new();
+    loop {
+        let mut best: Option<([f32; 3], f32)> = None;
+        for dist in [18, 26, 34] {
+            for (dx, dz) in dirs {
+                let x = base[0] + dx * dist;
+                let z = base[2] + dz * dist;
+                let Some((stand, swim)) =
+                    standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 3.)
+                else {
+                    continue;
+                };
+                if swim || stand[1] > feet[1] + 2.5 || stand[1] < feet[1] - 8. {
                     continue;
                 }
-                sims += 1;
-                if !verified(world, feet, stand) {
+                let cell = stand.map(|v| v.floor() as i32);
+                if state.tried.contains(&cell) || ruled_out.contains(&cell) {
                     continue;
                 }
+                if !flat_stand(world, stand) {
+                    continue;
+                }
+                let trunk = grounded_trunk_near(world, stand, 10).is_some();
+                let score = horizontal(feet, stand) - if trunk { 12. } else { 0. };
+                if best.is_none_or(|(_, s)| score < s) {
+                    best = Some((stand, score));
+                }
             }
-            let trunk = grounded_trunk_near(world, stand, 10).is_some();
-            let score = horizontal(feet, stand) - if trunk { 12. } else { 0. };
-            if best.is_none_or(|(_, _, s)| score < s) {
-                best = Some((stand, trunk, score));
+            if best.is_some() {
+                break;
             }
         }
-        if best.is_some() {
-            break;
+        let (stand, _) = best?;
+        if (stand[1] - feet[1]).abs() <= 1.0 || verified(world, feet, stand) {
+            return Some(stand);
         }
+        ruled_out.push(stand.map(|v| v.floor() as i32));
     }
-    best.map(|(stand, _, _)| stand)
 }
 
 /// What is in view at a candidate stopping point, for the result log.
