@@ -60,7 +60,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     };
     let rise = next[1] - ctx.from[1];
     let drop = ctx.from[1] - next[1];
-    if drop > PATHFIND_DROP + 0.05 {
+    if !drop_ok(ctx.world, ctx.from[1], next, swim) {
         return;
     }
     if rise > 1.25 && !swim {
@@ -433,7 +433,7 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         return;
     };
     let drop = ctx.from[1] - landing[1];
-    if drop < 1.2 || drop > PATHFIND_DROP + 0.05 {
+    if drop < 1.2 || !drop_ok(ctx.world, ctx.from[1], landing, false) {
         return;
     }
     out.push((
@@ -523,9 +523,35 @@ fn landing_after_break(
             }
             return None;
         }
-        return Some([nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5]);
+        let to = [nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5];
+        let swim = world.water_at([nx, stand_y, nz])
+            || world.swim_at(to[0], to[2], to[1]).is_some();
+        if !drop_ok(world, fy as f32, to, swim) {
+            return None;
+        }
+        return Some(to);
     }
     None
+}
+
+/// A dry fall longer than 3 blocks deals damage. A planned 10-block drop
+/// from the house shelf killed the player. Water landings can still use
+/// the full search drop.
+fn drop_ok(world: &LiveWorld<'_>, from_y: f32, landing: [f32; 3], swim: bool) -> bool {
+    let drop = from_y - landing[1];
+    if drop <= 3.05 {
+        return true;
+    }
+    if drop > PATHFIND_DROP + 0.05 {
+        return false;
+    }
+    swim || world.water_at([
+        landing[0].floor() as i32,
+        landing[1].floor() as i32,
+        landing[2].floor() as i32,
+    ]) || world
+        .swim_at(landing[0], landing[2], landing[1])
+        .is_some()
 }
 
 fn swim_open(

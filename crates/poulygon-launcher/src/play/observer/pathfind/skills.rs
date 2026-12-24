@@ -717,17 +717,29 @@ fn apply_step(
             ];
             let in_water =
                 world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+            let below = [feet_cell[0], feet_cell[1] - 1, feet_cell[2]];
+            let solid_floor = world.identifier(below).is_some_and(|id| {
+                !matches!(
+                    id,
+                    "minecraft:air"
+                        | "minecraft:water"
+                        | "minecraft:flowing_water"
+                        | "minecraft:ladder"
+                        | "minecraft:vine"
+                ) && !id.ends_with("_leaves")
+            });
             if feet[1] > step.to[1] + 0.6 {
-                if in_water {
-                    // Stay on the landing column and let drive sneak down.
+                if in_water && !solid_floor {
+                    // Deep water: stay on the landing column and dive.
                     goal = step.to;
-                } else if horizontal(feet, step.to) <= 1.2 {
-                    // The landing sits under the current floor. Walking to
-                    // that xz keeps the player on the planks. Step to a
-                    // neighbour that is actually lower.
+                } else if solid_floor || horizontal(feet, step.to) <= 1.2 {
+                    // Shallow water over planks is still a floor. Walking
+                    // to the landing xz keeps the player on that floor.
                     if let Some(lip) = drop_lip(world, feet, step.to) {
                         goal = lip;
                         goal[1] = feet[1];
+                    } else if in_water && !solid_floor {
+                        goal = step.to;
                     }
                 } else {
                     // The observer stops when the work goal is within 0.7 m
@@ -825,6 +837,15 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     let y_slack = if dropping { 0.45 } else { 1.1 };
     if (feet[1] - step.to[1]).abs() <= y_slack {
         return true;
+    }
+    // Water used to finish every step. A Fall into the house pool then
+    // counted as done while the player was still 10 blocks above the
+    // landing, and the next Walk kept them on the surface.
+    if dropping {
+        return false;
+    }
+    if step.kind != StepKind::Swim {
+        return false;
     }
     let feet_cell = [
         feet[0].floor() as i32,

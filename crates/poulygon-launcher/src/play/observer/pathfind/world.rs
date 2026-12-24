@@ -217,7 +217,9 @@ pub(in crate::play) fn swim_toward(
     };
     let close_pickup = (goal[0] - feet[0]).hypot(goal[2] - feet[2]) <= 2.5
         && (goal[1] - feet[1]).abs() <= 1.5;
-    let rise = !close_pickup || goal[1] > feet[1] + 0.4;
+    // Holding jump keeps the player on the pool surface. A planned drop
+    // needs the jump released so the body can sink.
+    let rise = goal[1] >= feet[1] - 0.6 && (!close_pickup || goal[1] > feet[1] + 0.4);
     *jumping = rise;
     input.jump = if rise {
         semantic_input::ActionPhase {
