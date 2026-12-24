@@ -246,7 +246,16 @@ impl Runner {
             };
         }
         if !self.skip_drops {
-            if let Some(drop) = nearest_drop(stream, feet, kind) {
+            let drop = nearest_drop(stream, feet, kind).or_else(|| {
+                // Breaking the house wall drops cobble. Pick it up when
+                // the inventory has no block to pillar with.
+                if has_scaffold(player) {
+                    None
+                } else {
+                    nearest_scaffold_drop(stream, feet)
+                }
+            });
+            if let Some(drop) = drop {
                 if self.drop_chase_until.is_none() {
                     self.drop_chase_until = Some(now + Duration::from_secs(8));
                 } else if self.drop_chase_until.is_some_and(|until| now >= until) {
@@ -426,9 +435,10 @@ impl Runner {
             let scaffold = has_scaffold(player);
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
             if !plan.reached {
-                // A short walk on the house shelf used to hide the
-                // last-resort break. Retry with placed breaks when the
-                // first plan never reaches the goal.
+                // The house is ringed by worked stone, and the ground
+                // outside drops away. A 250 ms retry never reached that
+                // wall. Search again with placed breaks and keep the
+                // plan that gets closer, or that opens a logged break.
                 let escape = plan_to_budget(
                     world,
                     feet,
@@ -436,12 +446,16 @@ impl Runner {
                     &reached,
                     scaffold,
                     true,
-                    Duration::from_millis(250),
+                    Duration::from_millis(800),
                 );
-                if escape.reached
-                    || escape.steps.len() > plan.steps.len()
-                    || plan.steps.is_empty()
-                {
+                tracing::info!(
+                    expanded = escape.expanded,
+                    reached = escape.reached,
+                    legs = escape.steps.len(),
+                    placed_breaks = escape.placed_breaks.len(),
+                    "Pathfind placed-break search finished"
+                );
+                if escape_better(&plan, &escape, feet, goal) {
                     plan = escape;
                 }
             }
@@ -941,6 +955,40 @@ fn explore_goal(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
         }
     }
     best.map(|(p, _)| p)
+}
+
+fn escape_better(plan: &Plan, escape: &Plan, feet: [f32; 3], goal: [f32; 3]) -> bool {
+    if escape.reached {
+        return true;
+    }
+    if plan.steps.is_empty() && !escape.steps.is_empty() {
+        return true;
+    }
+    if !escape.placed_breaks.is_empty() && plan.placed_breaks.is_empty() {
+        return true;
+    }
+    plan_gap(escape, feet, goal) + 0.5 < plan_gap(plan, feet, goal)
+}
+
+fn plan_gap(plan: &Plan, feet: [f32; 3], goal: [f32; 3]) -> f32 {
+    let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+    horizontal(end, goal) + (end[1] - goal[1]).abs()
+}
+
+fn nearest_scaffold_drop(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let mut drops = Vec::new();
+    stream.authority().dropped_items_into(0., &mut drops);
+    drops
+        .into_iter()
+        .filter(|d| {
+            d.item
+                .identifier
+                .as_deref()
+                .is_some_and(scaffold_item)
+        })
+        .filter(|d| horizontal(d.position, feet) < 16. && (d.position[1] - feet[1]).abs() < 12.)
+        .min_by(|a, b| horizontal(a.position, feet).total_cmp(&horizontal(b.position, feet)))
+        .map(|d| d.position)
 }
 
 fn nearest_drop(stream: &WorldStream, feet: [f32; 3], kind: CollectKind) -> Option<[f32; 3]> {

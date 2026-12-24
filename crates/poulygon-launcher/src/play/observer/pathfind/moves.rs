@@ -1,7 +1,7 @@
 //! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
 
 use super::world::{natural_breakable, LiveWorld};
-use super::{standing_or_swim, walk_ok, Step, StepKind, PATHFIND_DROP};
+use super::{standing_or_swim, walk_ok, Cell, Step, StepKind, PATHFIND_DROP};
 use crate::play::observer::navigation::{diagonal_pit, standing_with_drop};
 
 const DIRS: [(i32, i32); 8] = [
@@ -398,13 +398,13 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     if breaks.is_empty() {
         return;
     }
-    let support = [nx, fy - 1, nz];
-    if ctx.world.identifier(support).is_none_or(|id| {
-        id == "minecraft:air" || id == "minecraft:water" || id == "minecraft:lava"
-    }) {
+    // The house wall is worked stone. The far side often drops several
+    // blocks, so a same-height floor is not required. Land on the first
+    // solid cell under the opening, and break any extra placed blocks
+    // the body would hit on the way down.
+    let Some(to) = landing_after_break(ctx.world, nx, nz, fy, &mut breaks) else {
         return;
-    }
-    let to = [nx as f32 + 0.5, ctx.from[1], nz as f32 + 0.5];
+    };
     out.push((
         Step {
             kind: StepKind::BreakPlaced,
@@ -415,6 +415,68 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
         },
         cost_of(ctx.world, to, 80 + breaks.len() as u32 * 40),
     ));
+}
+
+fn landing_after_break(
+    world: &LiveWorld<'_>,
+    nx: i32,
+    nz: i32,
+    fy: i32,
+    breaks: &mut Vec<Cell>,
+) -> Option<[f32; 3]> {
+    let mut y = fy - 1;
+    let min_y = fy - PATHFIND_DROP as i32 - 1;
+    while y >= min_y {
+        let cell = [nx, y, nz];
+        if !world.loaded(cell) || world.lava_or_hazard(cell) {
+            return None;
+        }
+        if open_cell(world, cell) {
+            y -= 1;
+            continue;
+        }
+        if is_container(world.identifier(cell)) {
+            return None;
+        }
+        // First solid cell is the floor. Stand on it. The west lip sits
+        // over air, and the outer wall starts at y 63, so the landing is
+        // often several blocks below the opening.
+        let stand_y = y + 1;
+        for cy in stand_y..=(fy + 1) {
+            let body = [nx, cy, nz];
+            if breaks.contains(&body) {
+                continue;
+            }
+            if open_cell(world, body) {
+                continue;
+            }
+            if world.constructed(body) && !is_container(world.identifier(body)) {
+                breaks.push(body);
+                continue;
+            }
+            return None;
+        }
+        return Some([nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5]);
+    }
+    None
+}
+
+fn open_cell(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    world.identifier(cell).is_none_or(|id| {
+        id == "minecraft:air"
+            || id == "minecraft:water"
+            || id == "minecraft:flowing_water"
+            || id.ends_with("_leaves")
+            || matches!(
+                id,
+                "minecraft:short_grass"
+                    | "minecraft:tall_grass"
+                    | "minecraft:fern"
+                    | "minecraft:snow_layer"
+                    | "minecraft:red_mushroom"
+                    | "minecraft:brown_mushroom"
+            )
+    })
 }
 
 fn is_container(id: Option<&str>) -> bool {
