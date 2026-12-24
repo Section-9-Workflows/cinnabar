@@ -1,5 +1,61 @@
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Observation scans thousands of nearby cells, then asks `constructed_near`
+/// and `threatens_structure` for every tree and stone. Those checks walk
+/// overlapping neighborhoods, so the same collision-store lookup repeats
+/// hundreds of times. Live collect2-3734b8ba spent 1.8-3.1 s in observation
+/// at y 52-55 while the same scan stayed near 20 ms at y 63. Keep the
+/// decoded ids and the constructed-near answers while the store revision
+/// stays the same.
+struct TerrainCache {
+    revision: u64,
+    dimension: i32,
+    runtime: HashMap<[i32; 3], Option<u32>>,
+    constructed_near: HashMap<([i32; 3], i32), bool>,
+    first_constructed: HashMap<[i32; 3], Option<(String, [i32; 3])>>,
+}
+
+impl TerrainCache {
+    fn new() -> Self {
+        Self {
+            revision: 0,
+            dimension: i32::MIN,
+            runtime: HashMap::new(),
+            constructed_near: HashMap::new(),
+            first_constructed: HashMap::new(),
+        }
+    }
+
+    fn sync(&mut self, revision: u64, dimension: i32) {
+        if self.revision == revision && self.dimension == dimension {
+            if self.runtime.len() > 150_000 {
+                self.runtime.clear();
+                self.constructed_near.clear();
+                self.first_constructed.clear();
+            }
+            return;
+        }
+        self.revision = revision;
+        self.dimension = dimension;
+        self.runtime.clear();
+        self.constructed_near.clear();
+        self.first_constructed.clear();
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<TerrainCache> = RefCell::new(TerrainCache::new());
+}
+
+fn store_key(stream: &WorldStream) -> (u64, i32) {
+    (
+        stream.collision_store().content_revision(),
+        stream.current_dimension(),
+    )
+}
 
 /// Solid natural terrain that can be excavated without dismantling a structure.
 pub(in super::super) fn natural_solid(id: &str) -> bool {
@@ -110,7 +166,17 @@ pub(in super::super) fn constructed_near_exempt(
     radius: i32,
     exempt: &[[i32; 3]],
 ) -> bool {
-    (p[0] - radius..=p[0] + radius).any(|x| {
+    if exempt.is_empty() {
+        let (revision, dimension) = store_key(stream);
+        if let Some(hit) = CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.sync(revision, dimension);
+            cache.constructed_near.get(&(p, radius)).copied()
+        }) {
+            return hit;
+        }
+    }
+    let found = (p[0] - radius..=p[0] + radius).any(|x| {
         (p[1] - 2..=p[1] + 4).any(|y| {
             (p[2] - radius..=p[2] + radius).any(|z| {
                 let cell = [x, y, z];
@@ -118,7 +184,17 @@ pub(in super::super) fn constructed_near_exempt(
                     && !exempt.contains(&cell)
             })
         })
-    })
+    });
+    if exempt.is_empty() {
+        let (revision, dimension) = store_key(stream);
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.revision == revision && cache.dimension == dimension {
+                cache.constructed_near.insert((p, radius), found);
+            }
+        });
+    }
+    found
 }
 
 /// True when removing the natural block at `p` could threaten
@@ -145,7 +221,17 @@ pub(in super::super) fn first_constructed(
     p: [i32; 3],
     exempt: &[[i32; 3]],
 ) -> Option<(String, [i32; 3])> {
-    (-6..=12).find_map(|dy| {
+    if exempt.is_empty() {
+        let (revision, dimension) = store_key(stream);
+        if let Some(hit) = CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.sync(revision, dimension);
+            cache.first_constructed.get(&p).cloned()
+        }) {
+            return hit;
+        }
+    }
+    let found = (-6..=12).find_map(|dy| {
         let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
         (-radius..=radius).find_map(|x| {
             (-radius..=radius).find_map(|z| {
@@ -158,7 +244,17 @@ pub(in super::super) fn first_constructed(
                     .map(|id| (id.to_owned(), cell))
             })
         })
-    })
+    });
+    if exempt.is_empty() {
+        let (revision, dimension) = store_key(stream);
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.revision == revision && cache.dimension == dimension {
+                cache.first_constructed.insert(p, found.clone());
+            }
+        });
+    }
+    found
 }
 
 pub(in super::super) fn threatens_structure(
@@ -309,15 +405,32 @@ pub fn identifier<'a>(
 }
 
 pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
-    let section = stream
+    let (revision, dimension) = store_key(stream);
+    if let Some(hit) = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.sync(revision, dimension);
+        cache.runtime.get(&p).copied()
+    }) {
+        return hit;
+    }
+    let value = stream
         .collision_store()
         .sub_chunk_ref(world::SubChunkKey::new(
-            stream.current_dimension(),
+            dimension,
             p[0] >> 4,
             p[1] >> 4,
             p[2] >> 4,
-        ))?;
-    section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
+        ))
+        .and_then(|section| {
+            section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)
+        });
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.revision == revision && cache.dimension == dimension {
+            cache.runtime.insert(p, value);
+        }
+    });
+    value
 }
 
 fn passable_forest_floor(id: &str) -> bool {
