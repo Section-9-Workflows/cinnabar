@@ -46,6 +46,8 @@ pub(super) struct Collector {
     scan_cache: Vec<Cell>,
     scan_at: Option<Duration>,
     stand_cache: Option<(Cell, [f32; 3])>,
+    blocked_edges: Vec<(Cell, Cell)>,
+    step_log_at: Option<Duration>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
@@ -357,9 +359,9 @@ impl Gear {
                 };
                 self.collect2.stand_cache = Some((log_cell, stand));
                 let target = log_cell;
-                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own);
+                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own, &self.collect2.blocked_edges);
                 if !plan.reached && enclosed(&view, feet) {
-                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own);
+                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own, &self.collect2.blocked_edges);
                     if escape.reached || !escape.steps.is_empty() {
                         plan = escape;
                     }
@@ -509,15 +511,24 @@ impl Gear {
             }
             if stalled {
                 self.collect2.replans += 1;
+                // Ban the step the walk could not execute, so the new
+                // search routes around it instead of repeating it.
+                if let Some(step) = self.collect2.plan.as_ref().and_then(|p| p.steps.get(self.collect2.step_index)) {
+                    let edge = (cell_of(feet), cell_of(step.to));
+                    if !self.collect2.blocked_edges.contains(&edge) && self.collect2.blocked_edges.len() < 32 {
+                        self.collect2.blocked_edges.push(edge);
+                        tracing::info!(?edge, kind = ?step.kind, "Collect2 blocked step edge");
+                    }
+                }
             }
             let target = self.collect2.target;
             let mut plan = plan_to(view, feet, goal, |p| {
                 target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
-            }, has_scaffold(player), false, own);
+            }, has_scaffold(player), false, own, &self.collect2.blocked_edges);
             if !plan.reached && enclosed(view, feet) {
                 let escape = plan_to(view, feet, goal, |p| {
                     target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
-                }, has_scaffold(player), true, own);
+                }, has_scaffold(player), true, own, &self.collect2.blocked_edges);
                 if escape.reached || !escape.steps.is_empty() {
                     plan = escape;
                 }
@@ -551,6 +562,10 @@ impl Gear {
                 self.collect2.step_index += 1;
                 self.collect2.last_step_dist = None;
                 continue;
+            }
+            if self.collect2.step_log_at.is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(2)) {
+                self.collect2.step_log_at = Some(now);
+                tracing::info!(index = self.collect2.step_index, kind = ?step.kind, to = ?step.to, feet = ?feet, "Collect2 following step");
             }
             self.apply_step(view, feet, step, player);
             return PlanRun::Running;
