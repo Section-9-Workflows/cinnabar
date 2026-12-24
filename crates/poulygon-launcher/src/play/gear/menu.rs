@@ -1219,7 +1219,13 @@ pub(in crate::play) fn offer(
                 feet[2] + dz / len * 12.,
             ]
         });
-        add("flee", "Threat or recent damage", json!({}), away);
+        let refuge = gear.flee_refuge(stream, feet);
+        let reason = if refuge.is_some() {
+            "Threat or recent damage; take cover in our house"
+        } else {
+            "Threat or recent damage"
+        };
+        add("flee", reason, json!({}), refuge.or(away));
     }
     if threat_reach && (has_sword || has_axe) {
         add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);

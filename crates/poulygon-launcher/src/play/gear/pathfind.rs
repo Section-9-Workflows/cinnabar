@@ -163,6 +163,24 @@ impl Gear {
             && self.pathfind.fleeing_on_route()
     }
 
+    /// Where a flight that starts at our house should end: inside it. Fleeing
+    /// outward took the player from cover into the mobs outside. Nothing when
+    /// the house is not ours or a hostile is already in it.
+    pub(super) fn flee_refuge(&self, stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
+        if !self.home_adopted || self.home_revoked || !self.at_home(feet) {
+            return None;
+        }
+        let home = self.home_center().or_else(|| self.home_entrance())?;
+        let intruder = stream.authority().remote_actors().any(|actor| {
+            let near = |spot: [f32; 3]| {
+                let [x, y, z] = std::array::from_fn(|i| actor.position[i] - spot[i]);
+                x.hypot(z) <= 5. && y.abs() <= 3.
+            };
+            crate::play::observer::hostile(actor) && (near(home) || near(feet))
+        });
+        (!intruder).then_some(home)
+    }
+
     pub(super) fn clear_pathfind_flags(&mut self) {
         self.pathfind.reset();
         self.pathfind_natural_cut = false;
@@ -218,7 +236,10 @@ impl Gear {
                 )
             }
             "flee" => {
-                self.pathfind.start_flee(now);
+                match self.flee_refuge(stream, feet) {
+                    Some(home) => self.pathfind.start_go_home(home, now),
+                    None => self.pathfind.start_flee(now),
+                }
                 (
                     "Pathfind: fleeing",
                     super::Objective::Escape,

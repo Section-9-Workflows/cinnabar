@@ -12,6 +12,9 @@ pub struct Survival {
     goal: Option<[f32; 3]>,
     engaging: bool,
     retreat_origin: Option<[f32; 3]>,
+    /// The mob a walking trip is passing, so its distance wavering around the
+    /// limit does not turn the trip back every tick.
+    passing: Option<u64>,
     retreat_started: Option<Duration>,
     ignored_threats: Vec<(u64, Duration)>,
     threat_memory: Option<(u64, Duration)>,
@@ -106,6 +109,9 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
 /// is walking.
 const SHOOTER_KEEP_WALKING: f32 = 6.;
 const MOB_KEEP_WALKING: f32 = 12.;
+/// How much nearer a mob being passed must come, or how much farther a mob
+/// being fled must be, before the answer changes.
+const PASSING_MARGIN: f32 = 2.;
 
 fn ranged(actor: &client_world::ActorSnapshot) -> bool {
     matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
@@ -772,7 +778,17 @@ impl Survival {
         } else {
             MOB_KEEP_WALKING
         };
+        // Live, a skeleton at 6 blocks flipped this answer several times a
+        // second and the player stood still under its arrows.
+        let far_enough = if self.passing == Some(actor.runtime_id) {
+            far_enough - PASSING_MARGIN
+        } else if self.retreat_origin.is_some() {
+            far_enough + PASSING_MARGIN
+        } else {
+            far_enough
+        };
         if walking_trip && !creeper && distance >= far_enough {
+            self.passing = Some(actor.runtime_id);
             if self.retreat_origin.is_some() || self.engaging {
                 tracing::info!(
                     actor = actor.runtime_id,
@@ -794,6 +810,7 @@ impl Survival {
             self.retreat_still_since = None;
             return None;
         }
+        self.passing = None;
         // Pocket break: a lone melee mob camping the only exit at arm's
         // length, with no retreat progress for 45 seconds, is ignored for
         // ten seconds so the bot can sprint past it. It may land one hit;
