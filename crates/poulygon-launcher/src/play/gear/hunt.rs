@@ -1457,6 +1457,14 @@ impl Gear {
                                 self.hunt.last_sheep_backoff_until =
                                     Some(now + Duration::from_secs(30));
                             }
+                            if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
+                                self.pursue(
+                                    Objective::StockFood,
+                                    "Brain choice: travel for bed wool",
+                                );
+                                self.note("Hunting: searching open grass for sheep");
+                                return FoodChoiceStep::Active;
+                            }
                         }
                         HuntPath::Arrived => {
                             if using_last && horizontal(feet, last) <= 14. {
@@ -1467,6 +1475,14 @@ impl Gear {
                                     goal.map(|v| v.floor() as i32),
                                     now + Duration::from_secs(120),
                                 ));
+                            }
+                            if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
+                                self.pursue(
+                                    Objective::StockFood,
+                                    "Brain choice: travel for bed wool",
+                                );
+                                self.note("Hunting: searching open grass for sheep");
+                                return FoodChoiceStep::Active;
                             }
                         }
                         HuntPath::Active => {
@@ -1521,11 +1537,17 @@ impl Gear {
                         self.hunt.sweep_goal = None;
                         self.rejected
                             .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                        if outward_search_goal(stream, collisions, self, feet, now).is_some() {
+                            return FoodChoiceStep::Active;
+                        }
                     }
                     HuntPath::Arrived => {
                         self.hunt.sweep_goal = None;
                         self.rejected
                             .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                        if outward_search_goal(stream, collisions, self, feet, now).is_some() {
+                            return FoodChoiceStep::Active;
+                        }
                     }
                     HuntPath::Active => {
                         self.maybe_eat_mid_trip(active, stream, player, false);

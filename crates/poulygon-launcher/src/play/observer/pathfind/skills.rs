@@ -82,7 +82,9 @@ impl Runner {
     }
 
     fn stranded_dry_drop_cap(&self) -> f32 {
-        if self.night || self.health_fraction.is_some_and(|h| h < 0.6) {
+        if self.health_fraction.is_some_and(|h| h < 0.6)
+            || (self.night && self.health_fraction.is_some_and(|h| h < 0.8))
+        {
             4.2
         } else {
             6.2
