@@ -1795,5 +1795,6 @@ pub(in crate::play) fn plan_rim_route(
             }
         }
     }
+    tracing::info!(start_y = start[1], expanded, "Gathering rim route search exhausted");
     None
 }

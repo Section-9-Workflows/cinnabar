@@ -1206,8 +1206,7 @@ impl Gear {
                 Err(reason) => Err(reason),
             },
             "flee" => {
-                if route_blocked
-                    && feet[1] < 60.
+                if feet[1] < 60.
                     && let Some(away) = super::contract_v3::param_position(&active.params)
                         .or(retreat_goal)
                     && self.try_floor_climb(stream, collisions, feet, now, away)
@@ -1264,8 +1263,7 @@ impl Gear {
                 }
             }
             "go_home" => {
-                if route_blocked
-                    && feet[1] < 60.
+                if feet[1] < 60.
                     && let Some(home) = state.home.or_else(|| self.home_center())
                     && self.try_floor_climb(stream, collisions, feet, now, home)
                 {
