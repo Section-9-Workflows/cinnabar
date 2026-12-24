@@ -341,12 +341,15 @@ impl Runner {
                 }
             }
         } else {
-            let stand = legal_tree_stand(feet);
+            // Nearby canopy logs sit over real air. Walk or drop to the
+            // ground beside the nearest trunk, then mine from that stand.
+            let stand = nearest_tree_ground(world, feet, &self.tried_logs)
+                .unwrap_or_else(|| legal_tree_stand(feet));
             match self.follow_or_plan(
                 world,
                 feet,
                 stand,
-                |p| horizontal(p, stand) <= 2.5,
+                |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
                 gear,
                 player,
             ) {
@@ -635,10 +638,13 @@ fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
                 if world.identifier(below).is_some_and(gear::log) {
                     continue;
                 }
+                let below = world.identifier(below).unwrap_or("unresolved");
                 tracing::info!(
                     x = wx,
                     z = wz,
                     log_y,
+                    below,
+                    trunk_base = trunk_base(world, [wx, log_y, wz]),
                     "Pathfind log column"
                 );
                 for y in (log_y - 12)..=log_y {
@@ -653,8 +659,20 @@ fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
                         "Pathfind column cell"
                     );
                 }
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = wx + dx;
+                    let nz = wz + dz;
+                    let nbelow = [nx, log_y - 1, nz];
+                    tracing::info!(
+                        x = nx,
+                        z = nz,
+                        y = log_y - 1,
+                        id = world.identifier(nbelow).unwrap_or("unresolved"),
+                        "Pathfind column neighbor"
+                    );
+                }
                 logged += 1;
-                if logged >= 4 {
+                if logged >= 8 {
                     return;
                 }
             }
@@ -683,9 +701,9 @@ fn reachable_log(
                 }
                 let wx = base[0] + x;
                 let wz = base[2] + z;
-                // Use the lowest log in the column. A canopy log with air
-                // under it is not a mine target from the house platform.
-                let mut lowest: Option<Cell> = None;
+                // A canopy log with air under it is only a mine target when
+                // a ground stand is already inside reach. Otherwise collect
+                // wants the trunk base, or a farther tree that has one.
                 for y in (base[1] - 12)..=(base[1] + 20) {
                     let cell = [wx, y, wz];
                     if skip.contains(&cell) {
@@ -694,20 +712,17 @@ fn reachable_log(
                     if in_guarded_house(cell) || world.guarded(cell) {
                         continue;
                     }
-                    if world.identifier(cell).is_some_and(gear::log) {
-                        lowest = Some(cell);
-                        break;
+                    if !world.identifier(cell).is_some_and(gear::log) {
+                        continue;
                     }
-                }
-                let Some(cell) = lowest else {
-                    continue;
-                };
-                let Some(stand) = mine_stand(world, cell) else {
-                    continue;
-                };
-                let dist = horizontal(feet, stand);
-                if best.is_none_or(|(_, _, d)| dist < d) {
-                    best = Some((cell, stand, dist));
+                    let Some(stand) = mine_stand(world, cell) else {
+                        continue;
+                    };
+                    let dist = horizontal(feet, stand)
+                        + if trunk_base(world, cell) { 0. } else { 4. };
+                    if best.is_none_or(|(_, _, d)| dist < d) {
+                        best = Some((cell, stand, dist));
+                    }
                 }
             }
         }
@@ -715,7 +730,9 @@ fn reachable_log(
     best.map(|(cell, stand, _)| (cell, stand))
 }
 
-/// A stand beside `log` from which the log is inside mine reach.
+/// A ground stand beside `log` from which the log is inside mine reach.
+/// The highest collision surface is often the canopy log itself. That stand
+/// floats over the air under the trunk, so collect looks down to solid ground.
 fn mine_stand(world: &LiveWorld<'_>, log: Cell) -> Option<[f32; 3]> {
     let mut best: Option<([f32; 3], f32)> = None;
     for radius in 0_i32..=3 {
@@ -726,13 +743,7 @@ fn mine_stand(world: &LiveWorld<'_>, log: Cell) -> Option<[f32; 3]> {
                 }
                 let x = (log[0] + dx) as f32 + 0.5;
                 let z = (log[2] + dz) as f32 + 0.5;
-                let Some(stand) = super::navigation_standing_from(
-                    world,
-                    x,
-                    z,
-                    log[1] as f32 + 2.0,
-                    24.0,
-                ) else {
+                let Some(stand) = ground_stand_from(world, x, z, log[1] as f32 + 2.0) else {
                     continue;
                 };
                 if !in_mine_reach(stand, log) {
@@ -749,6 +760,142 @@ fn mine_stand(world: &LiveWorld<'_>, log: Cell) -> Option<[f32; 3]> {
         }
     }
     best.map(|(stand, _)| stand)
+}
+
+fn nearest_tree_ground(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    skip: &[Cell],
+) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<(Cell, f32)> = None;
+    let started = std::time::Instant::now();
+    for radius in 1_i32..=64 {
+        if best.is_some_and(|(_, d)| (radius as f32) >= d)
+            || started.elapsed() >= Duration::from_millis(40)
+        {
+            break;
+        }
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs() != radius && z.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + x;
+                let wz = base[2] + z;
+                for y in (base[1] - 12)..=(base[1] + 20) {
+                    let cell = [wx, y, wz];
+                    if skip.contains(&cell) || in_guarded_house(cell) || world.guarded(cell) {
+                        continue;
+                    }
+                    if !world.identifier(cell).is_some_and(gear::log) {
+                        continue;
+                    }
+                    let dist = horizontal(
+                        feet,
+                        [wx as f32 + 0.5, feet[1], wz as f32 + 0.5],
+                    );
+                    if best.is_none_or(|(_, d)| dist < d) {
+                        best = Some((cell, dist));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let (log, _) = best?;
+    let mut stand_best: Option<([f32; 3], f32)> = None;
+    for radius in 1_i32..=3 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = (log[0] + dx) as f32 + 0.5;
+                let z = (log[2] + dz) as f32 + 0.5;
+                let Some(stand) = ground_stand_from(world, x, z, log[1] as f32 + 2.0) else {
+                    continue;
+                };
+                let dist = horizontal(feet, stand);
+                if stand_best.is_none_or(|(_, d)| dist < d) {
+                    stand_best = Some((stand, dist));
+                }
+            }
+        }
+        if stand_best.is_some() {
+            break;
+        }
+    }
+    stand_best.map(|(stand, _)| stand)
+}
+
+fn ground_stand_from(world: &LiveWorld<'_>, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
+    let mut from_y = from_y;
+    for _ in 0..8 {
+        let stand = super::navigation_standing_from(world, x, z, from_y, 24.0)?;
+        if ground_supported(world, stand) {
+            return Some(stand);
+        }
+        let next = stand[1] - 0.25;
+        if next >= from_y - 0.01 {
+            return None;
+        }
+        from_y = next;
+    }
+    None
+}
+
+fn stand_support_cell(stand: [f32; 3]) -> Cell {
+    [
+        stand[0].floor() as i32,
+        (stand[1] - 0.05).floor() as i32,
+        stand[2].floor() as i32,
+    ]
+}
+
+fn leaf(id: &str) -> bool {
+    id.starts_with("minecraft:") && id.ends_with("_leaves")
+}
+
+fn solid_support(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    world.identifier(cell).is_some_and(|id| {
+        id != "minecraft:air"
+            && id != "minecraft:water"
+            && id != "minecraft:flowing_water"
+            && id != "minecraft:lava"
+            && !leaf(id)
+    })
+}
+
+fn ground_supported(world: &LiveWorld<'_>, stand: [f32; 3]) -> bool {
+    let cell = stand_support_cell(stand);
+    let Some(id) = world.identifier(cell) else {
+        return false;
+    };
+    if gear::log(id) {
+        return column_grounded(world, cell);
+    }
+    solid_support(world, cell)
+}
+
+fn column_grounded(world: &LiveWorld<'_>, mut cell: Cell) -> bool {
+    for _ in 0..16 {
+        let below = [cell[0], cell[1] - 1, cell[2]];
+        match world.identifier(below) {
+            Some(id) if gear::log(id) => cell = below,
+            Some(_) if solid_support(world, below) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn trunk_base(world: &LiveWorld<'_>, log: Cell) -> bool {
+    let below = [log[0], log[1] - 1, log[2]];
+    if world.identifier(below).is_some_and(gear::log) {
+        return false;
+    }
+    solid_support(world, below)
 }
 
 fn explore_goal(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
