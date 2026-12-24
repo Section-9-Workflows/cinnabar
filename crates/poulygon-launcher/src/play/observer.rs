@@ -431,6 +431,11 @@ impl Observer {
             self.status = "Explorer: waiting for player position | O manual".into();
             return;
         };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
         let close_combat = self.in_melee;
         let response = self.response.take();
         // Only a checked emergency cut or immediate refuge closure can interrupt retreat.

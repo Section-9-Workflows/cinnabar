@@ -784,7 +784,7 @@ impl Gear {
 
     fn finish_chain_failed(
         &mut self,
-        active: &super::menu::ActiveDecision,
+        _active: &super::menu::ActiveDecision,
         reason: &str,
         now: Duration,
         stream: &WorldStream,
