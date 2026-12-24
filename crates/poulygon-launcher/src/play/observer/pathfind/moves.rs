@@ -1,6 +1,6 @@
 //! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
 
-use super::world::{natural_breakable, tool_suffix_for, LiveWorld};
+use super::world::{natural_breakable, replaceable_for_place, tool_suffix_for, LiveWorld};
 use super::{standing_or_swim, walk_ok, Cell, Step, StepKind, PATHFIND_DROP};
 use crate::play::observer::navigation::{diagonal_pit, standing_with_drop};
 
@@ -19,7 +19,8 @@ pub(super) struct Expand<'a> {
     pub world: &'a LiveWorld<'a>,
     pub from: [f32; 3],
     pub swimming: bool,
-    pub scaffold: bool,
+    pub scaffold_left: u16,
+    pub placed_support: Option<Cell>,
     pub allow_placed_break: bool,
     pub has_pickaxe: bool,
     pub max_dry_drop: f32,
@@ -32,7 +33,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
             try_enter_ladder(ctx, dx, dz, out);
             jump_gap(ctx, dx, dz, out);
             try_dig(ctx, dx, dz, out);
-            if ctx.scaffold {
+            if ctx.scaffold_left > 0 {
                 try_bridge(ctx, dx, dz, out);
             }
             if ctx.allow_placed_break {
@@ -43,7 +44,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     try_fall_column(ctx, out);
     try_dig_down_leaves(ctx, out);
     try_ladder(ctx, out);
-    if ctx.scaffold {
+    if ctx.scaffold_left > 0 {
         try_pillar(ctx, out);
     }
 }
@@ -310,26 +311,43 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
 }
 
 fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
-    let nx = ctx.from[0].floor() as i32 + dx;
-    let nz = ctx.from[2].floor() as i32 + dz;
+    let fx = ctx.from[0].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
+    let nx = fx + dx;
+    let nz = fz + dz;
     // Climb first. A same-height dig used to return before the +1 step,
     // so a natural staircase never appeared beside a flat tunnel.
     for feet_y in [ctx.from[1] + 1., ctx.from[1], ctx.from[1] - 1.] {
         let support_y = (feet_y - 0.05).floor() as i32;
+        let stand_y = (support_y + 1) as f32;
+        if stand_y - ctx.from[1] > 1.25 {
+            continue;
+        }
         let support = [nx, support_y, nz];
         if !ctx.world.loaded(support) {
             continue;
         }
         let support_id = ctx.world.identifier(support);
         let support_ok = support_id.is_some_and(|id| {
-            id != "minecraft:air" && id != "minecraft:water" && id != "minecraft:lava"
+            id != "minecraft:air"
+                && id != "minecraft:water"
+                && id != "minecraft:flowing_water"
+                && id != "minecraft:lava"
         });
         if !support_ok {
             continue;
         }
+        if ctx.swimming {
+            let sy = support_y + 1;
+            if !swim_cell_open(ctx.world, [fx, sy, fz])
+                || !swim_cell_open(ctx.world, [fx, sy + 1, fz])
+            {
+                continue;
+            }
+        }
         let mut breaks = Vec::new();
         let mut blocked = false;
-        let head_clear = if feet_y < ctx.from[1] - 0.4 {
+        let head_clear = if stand_y < ctx.from[1] - 0.4 {
             // Stepping down into a canopy needs the cell beside the starting
             // head clear as well, or overhanging leaves catch the player.
             vec![support_y + 1, support_y + 2, support_y + 3]
@@ -360,12 +378,12 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         if blocked || breaks.is_empty() {
             continue;
         }
-        let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
+        let to = [nx as f32 + 0.5, stand_y, nz as f32 + 0.5];
         // Live 38adaaa2 walked to y 62 under spruce [-121, 71, -3] and
         // the 800 ms search returned 0 digs. Keep a climb dig cheaper
         // than a long walk around the cliff so the staircase appears
         // before the budget ends.
-        let extra = if feet_y > ctx.from[1] + 0.4 {
+        let extra = if stand_y > ctx.from[1] + 0.4 {
             2 + breaks.len() as u32 * 2
         } else {
             4 + breaks.len() as u32 * 5
@@ -397,72 +415,101 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
 }
 
 fn try_bridge(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
-    if ctx.swimming {
+    if ctx.swimming || ctx.scaffold_left == 0 {
         return;
     }
-    let nx = ctx.from[0].floor() as i32 + dx;
-    let nz = ctx.from[2].floor() as i32 + dz;
-    if standing_or_swim(
-        ctx.world,
+    if (ctx.from[1] - ctx.from[1].round()).abs() > 0.15 {
+        return;
+    }
+    let fx = ctx.from[0].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
+    let feet_y = ctx.from[1].round() as i32;
+    let support_y = feet_y - 1;
+    let nx = fx + dx;
+    let nz = fz + dz;
+    // Skip columns that already have a dry walk/drop landing within 1.5 blocks.
+    // Bridge across water, ponds, and drops deeper than 1.5 blocks.
+    if let Some(stand) = standing_with_drop(
+        ctx.world.collision(),
         nx as f32 + 0.5,
         nz as f32 + 0.5,
-        ctx.from[1],
-    )
-    .is_some()
+        ctx.from[1] + 0.35,
+        1.5,
+    ) {
+        if !ctx.world.water_at([nx, stand[1].floor() as i32, nz]) {
+            return;
+        }
+    }
+    let dest = [nx, support_y, nz];
+    if !ctx.world.loaded(dest) || ctx.world.lava_or_hazard(dest) {
+        return;
+    }
+    if !ctx.world.identifier(dest).is_some_and(replaceable_for_place) {
+        return;
+    }
+    if !body_open(ctx.world, [nx, feet_y, nz])
+        || !body_open(ctx.world, [nx, feet_y + 1, nz])
+        || ctx.world.water_at([nx, feet_y, nz])
     {
         return;
     }
-    let support_y = (ctx.from[1] - 0.05).floor() as i32;
-    let dest = [nx, support_y, nz];
-    if !ctx.world.loaded(dest) {
+    let below_dest = [nx, support_y - 1, nz];
+    let against_under = [fx, support_y, fz];
+    let (place_against, base_cost) = if solid_placement_face(ctx.world, below_dest) {
+        // Shallow water or a 1-block trench: click the solid floor below `dest`.
+        ((below_dest, 1), 8)
+    } else if ctx.placed_support == Some(against_under)
+        || solid_placement_face(ctx.world, against_under)
+    {
+        // Deep water or ravine: sneak-bridge against the side face underfoot.
+        ((against_under, face_toward(dx, dz)), 10)
+    } else {
         return;
-    }
-    let dest_id = ctx.world.identifier(dest);
-    if dest_id.is_some_and(|id| id != "minecraft:air" && id != "minecraft:water") {
-        return;
-    }
-    let against = [
-        ctx.from[0].floor() as i32,
-        support_y,
-        ctx.from[2].floor() as i32,
-    ];
-    if ctx.world.identifier(against).is_none_or(|id| id == "minecraft:air") {
-        return;
-    }
-    let face = face_toward(dx, dz);
-    let to = [nx as f32 + 0.5, ctx.from[1], nz as f32 + 0.5];
+    };
+    let to = [nx as f32 + 0.5, feet_y as f32, nz as f32 + 0.5];
     out.push((
         Step {
             kind: StepKind::Bridge,
             to,
             dig: Vec::new(),
-            place_against: Some((against, face)),
+            place_against: Some(place_against),
             place_at: Some(dest),
         },
-        cost_of(ctx.world, to, 8),
+        cost_of(ctx.world, to, base_cost),
     ));
 }
 
 fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
-    if ctx.swimming {
+    if ctx.swimming || ctx.scaffold_left == 0 {
+        return;
+    }
+    if (ctx.from[1] - ctx.from[1].round()).abs() > 0.15 {
         return;
     }
     let x = ctx.from[0].floor() as i32;
     let z = ctx.from[2].floor() as i32;
-    let feet_cell = [x, ctx.from[1].floor() as i32, z];
-    let above = [x, feet_cell[1] + 2, z];
-    if ctx
-        .world
-        .identifier(above)
-        .is_some_and(|id| id != "minecraft:air")
+    let feet_y = ctx.from[1].round() as i32;
+    let feet_cell = [x, feet_y, z];
+    let above = [x, feet_y + 2, z];
+    if !ctx.world.loaded(above)
+        || ctx.world.lava_or_hazard(above)
+        || !body_open(ctx.world, above)
+        || ctx.world.water_at(above)
     {
         return;
     }
-    let support = [x, feet_cell[1] - 1, z];
-    if ctx.world.identifier(support).is_none_or(|id| id == "minecraft:air") {
+    if !ctx
+        .world
+        .identifier(feet_cell)
+        .is_some_and(replaceable_for_place)
+    {
         return;
     }
-    let to = [ctx.from[0], ctx.from[1] + 1., ctx.from[2]];
+    let support = [x, feet_y - 1, z];
+    if ctx.placed_support != Some(support) && !solid_placement_face(ctx.world, support) {
+        return;
+    }
+    let to = [x as f32 + 0.5, (feet_y + 1) as f32, z as f32 + 0.5];
     out.push((
         Step {
             kind: StepKind::Pillar,
@@ -473,6 +520,62 @@ fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         },
         cost_of(ctx.world, to, 8),
     ));
+}
+
+fn solid_placement_face(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    if !world.loaded(cell) || world.lava_or_hazard(cell) {
+        return false;
+    }
+    let Some(id) = world.identifier(cell) else {
+        return false;
+    };
+    if replaceable_for_place(id) || is_interactive_block(id) {
+        return false;
+    }
+    !(id.ends_with("_slab")
+        || id.ends_with("_stairs")
+        || id.ends_with("_fence")
+        || id.ends_with("_wall")
+        || id.ends_with("_carpet")
+        || id.ends_with("_pane")
+        || id.ends_with("_sign")
+        || id.ends_with("_torch")
+        || matches!(
+            id,
+            "minecraft:ladder"
+                | "minecraft:vine"
+                | "minecraft:iron_bars"
+                | "minecraft:glass_pane"
+                | "minecraft:torch"
+                | "minecraft:lantern"
+                | "minecraft:soul_lantern"
+        ))
+}
+
+fn is_interactive_block(id: &str) -> bool {
+    is_container(Some(id))
+        || id.ends_with("_door")
+        || id.ends_with("_trapdoor")
+        || id.ends_with("_fence_gate")
+        || id.ends_with("_bed")
+        || id.ends_with("_button")
+        || matches!(
+            id,
+            "minecraft:bed"
+                | "minecraft:crafting_table"
+                | "minecraft:furnace"
+                | "minecraft:lit_furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:anvil"
+                | "minecraft:enchanting_table"
+                | "minecraft:brewing_stand"
+                | "minecraft:lever"
+                | "minecraft:wooden_door"
+                | "minecraft:iron_door"
+                | "minecraft:trapdoor"
+                | "minecraft:fence_gate"
+        )
 }
 
 fn climbable(id: Option<&str>) -> bool {

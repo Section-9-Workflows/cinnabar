@@ -1,7 +1,7 @@
 //! Skills that run on the live-world search and finish with a named result.
 
 use super::explore::ExploreState;
-use super::world::{scaffold_item, LiveWorld};
+use super::world::{replaceable_for_place, scaffold_item, LiveWorld};
 use super::{plan_to, plan_to_budget, plan_to_drop_budget, Cell, Plan, Step, StepKind};
 use crate::play::gear;
 use chunk_pipeline::WorldStream;
@@ -79,6 +79,19 @@ impl Runner {
         *self = Self::default();
         self.night = night;
         self.health_fraction = health_fraction;
+    }
+
+    /// True when the active step is a Bridge that clicks `face` of `against`.
+    pub(in crate::play) fn bridging(&self, against: Cell, face: Option<u8>) -> bool {
+        self.plan
+            .as_ref()
+            .and_then(|plan| plan.steps.get(self.step_index))
+            .is_some_and(|step| {
+                step.kind == StepKind::Bridge
+                    && step
+                        .place_against
+                        .is_some_and(|(cell, side)| cell == against && Some(side) == face)
+            })
     }
 
     fn stranded_dry_drop_cap(&self) -> f32 {
@@ -200,7 +213,14 @@ impl Runner {
         if world.generation() != self.generation {
             self.generation = world.generation();
             let mining_step = mining_in_reach(self, &world, feet, now);
-            if !mining_step {
+            let placing_step = self
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.steps.get(self.step_index))
+                .is_some_and(|step| {
+                    matches!(step.kind, StepKind::Bridge | StepKind::Pillar)
+                });
+            if !mining_step && !placing_step {
                 self.plan = None;
             }
         }
@@ -721,19 +741,8 @@ impl Runner {
                 remember_blocked_step(&mut self.blocked_steps, step.to);
             }
         }
-        let feet_cell = [
-            feet[0].floor() as i32,
-            feet[1].floor() as i32,
-            feet[2].floor() as i32,
-        ];
-        let in_water =
-            world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
-        let goal_in_water = world.swim_at(goal[0], goal[2], goal[1]).is_some()
-            || world.water_at([
-                goal[0].floor() as i32,
-                goal[1].floor() as i32,
-                goal[2].floor() as i32,
-            ]);
+        let in_water = world.in_water_at(feet);
+        let goal_in_water = world.in_water_at(goal);
         if self.plan.is_none() || stalled {
             if !reached(feet)
                 && self
@@ -750,7 +759,7 @@ impl Runner {
                     reason: "no_route".into(),
                 };
             }
-            let scaffold = has_scaffold(player);
+            let scaffold = scaffold_count(player).min(24);
             let pickaxe = has_pickaxe(player);
             let search_started = Instant::now();
             let mut plan = plan_to(
@@ -763,6 +772,25 @@ impl Runner {
                 pickaxe,
                 &self.blocked_steps,
             );
+            if !plan.reached && plan.steps.is_empty() && plan.expanded < super::search::MAX_NODES {
+                // When the 80 ms budget runs out before finding a way around a
+                // wall or pond, give one wider search a chance to find a dry
+                // detour, swim crossing, or dirt bridge before failing no_route.
+                let wide = plan_to_budget(
+                    world,
+                    feet,
+                    goal,
+                    &reached,
+                    scaffold,
+                    false,
+                    pickaxe,
+                    &self.blocked_steps,
+                    Duration::from_millis(280),
+                );
+                if wide.reached || !wide.steps.is_empty() {
+                    plan = wide;
+                }
+            }
             if !plan.reached && plan.expanded <= 128 {
                 // Live 3888b810 respawned on the 7-block roof arch at y 69..71.5
                 // whose only exits are 6-block dry drops to y 63. When the
@@ -1200,8 +1228,9 @@ fn apply_step(
         }
         StepKind::Pillar | StepKind::Bridge => {
             if let Some(at) = step.place_at {
-                if world.identifier(at).is_some_and(|id| id != "minecraft:air") {
+                if !world.identifier(at).is_none_or(replaceable_for_place) {
                     gear.goal = Some(step.to);
+                    gear.note = "Pathfind: walking";
                     return;
                 }
             }
@@ -1239,8 +1268,7 @@ fn apply_step(
                 feet[1].floor() as i32,
                 feet[2].floor() as i32,
             ];
-            let in_water =
-                world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+            let in_water = world.in_water_at(feet);
             let below_open = matches!(
                 world.identifier([feet_cell[0], feet_cell[1] - 1, feet_cell[2]]),
                 Some(
@@ -1339,7 +1367,11 @@ fn apply_step(
                     }
                 }
             }
-            if in_water && step.to[1] > feet[1] + 0.2 {
+            if step.kind == StepKind::Swim && step.to[1] >= feet[1] - 0.6 {
+                // Keep jump held while swimming across a pond surface so the
+                // player stays buoyant instead of sinking into the pond wall.
+                goal[1] = goal[1].max(feet[1] + 0.65);
+            } else if in_water && step.to[1] >= feet[1] - 0.2 {
                 goal[1] = step.to[1].max(feet[1] + 1.0);
             }
             gear.goal = Some(goal);
@@ -1416,10 +1448,7 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
         return false;
     }
     if let Some(at) = step.place_at {
-        if world
-            .identifier(at)
-            .is_none_or(|id| id == "minecraft:air" || id == "minecraft:water")
-        {
+        if world.identifier(at).is_none_or(replaceable_for_place) {
             return false;
         }
     }
@@ -1459,12 +1488,7 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     if step.kind != StepKind::Swim {
         return false;
     }
-    let feet_cell = [
-        feet[0].floor() as i32,
-        feet[1].floor() as i32,
-        feet[2].floor() as i32,
-    ];
-    world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
+    world.in_water_at(feet)
 }
 
 /// Collision-store ids down a planned landing column. A drop longer than
@@ -2156,8 +2180,15 @@ fn log_count(player: &PlayerState) -> u32 {
         .sum()
 }
 
+fn scaffold_count(player: &PlayerState) -> u32 {
+    gear::items(player)
+        .filter(|(_, id, _)| scaffold_item(id))
+        .map(|(_, _, n)| n)
+        .sum()
+}
+
 fn has_scaffold(player: &PlayerState) -> bool {
-    gear::items(player).any(|(_, id, n)| n > 0 && scaffold_item(id))
+    scaffold_count(player) > 0
 }
 
 fn has_pickaxe(player: &PlayerState) -> bool {

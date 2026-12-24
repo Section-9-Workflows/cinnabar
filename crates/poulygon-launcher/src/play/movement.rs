@@ -403,6 +403,7 @@ impl Movement {
                 let turned = (yaw + movement[0].atan2(movement[1]).to_degrees()).to_radians();
                 if movement != [0.; 2]
                     && !input.is_some_and(|i| i.jump.held)
+                    && !input.is_some_and(|i| i.sneak.held)
                     && !gear.stepping_off()
                     && self.feet().is_some_and(|feet| {
                         let heading = [-turned.sin(), turned.cos()];
