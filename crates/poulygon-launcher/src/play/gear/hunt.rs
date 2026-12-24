@@ -9,14 +9,14 @@ pub(super) use scan::{observe_animals, wild_animal_allowed};
 use super::{
     Gear, Objective, close, equip, health, items, menu, select_tool, terrain,
 };
+use crate::play::observer::pathfind::{scaffold_item, tool_suffix_for, SkillDrive, SkillOutcome};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use scan::{
-    HUNT_SCAN_RADIUS, HUNT_TRIP_LEG, actor_kind_str, animal_vertical_limit,
-    berry_stand_position, best_edible_food, distance3, horizontal,
-    is_underground, nearest_wild_drop, nearest_wild_food_block, needs_bed_wool,
-    outward_search_goal, pick_live_animal, trip_leg,
+    HUNT_SCAN_RADIUS, actor_kind_str, animal_vertical_limit, berry_stand_position,
+    best_edible_food, distance3, horizontal, is_underground, nearest_wild_drop,
+    nearest_wild_food_block, needs_bed_wool, outward_search_goal, pick_live_animal,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -30,17 +30,25 @@ const KILL_DROP_RADIUS: f32 = 10.;
 const POST_KILL_MIN_WAIT: Duration = Duration::from_secs(3);
 /// Maximum time spent collecting drops from a single kill site.
 const POST_KILL_MAX_WAIT: Duration = Duration::from_secs(12);
-/// Maximum duration for one outward search trip before choosing another goal.
-const SEARCH_TRIP_TIMEOUT: Duration = Duration::from_secs(180);
 /// Give up on an animal if approach makes no closer progress for this long.
-const APPROACH_GIVEUP: Duration = Duration::from_secs(25);
+const APPROACH_GIVEUP: Duration = Duration::from_secs(45);
 /// Cooldown before retrying an unreachable animal.
 const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(120);
+/// Restart pathfind go_to when the live target has moved this far.
+const RETARGET_DISTANCE: f32 = 2.5;
+/// Melee range where hunt stops pathfind and attacks.
+const MELEE_RANGE: f32 = 3.5;
 
 /// Result of one tick executing `eat`, `forage_food`, or `hunt_animals`.
 pub(super) enum FoodChoiceStep {
     Active,
     Succeeded,
+    Failed(&'static str),
+}
+
+enum HuntPath {
+    Active,
+    Arrived,
     Failed(&'static str),
 }
 
@@ -71,6 +79,8 @@ pub(super) struct HuntState {
     forage_block: Option<[i32; 3]>,
     forage_block_since: Option<Duration>,
     decision_key: Option<String>,
+    pathfind_goal: Option<[f32; 3]>,
+    exploring: bool,
 }
 
 impl HuntState {
@@ -220,6 +230,17 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(goal),
         );
+    } else if want_wool || want_food {
+        add(
+            "hunt_animals",
+            if want_wool {
+                "Explore loaded ground for wild sheep for bed wool"
+            } else {
+                "Explore loaded ground for wild food animals"
+            },
+            json!({}),
+            None,
+        );
     }
 
     let food_drop = nearest_wild_drop(
@@ -271,6 +292,13 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(goal),
         );
+    } else if want_food {
+        add(
+            "forage_food",
+            "Explore loaded ground for wild food",
+            json!({}),
+            None,
+        );
     }
 }
 
@@ -290,7 +318,157 @@ fn edible_count(inv: &BTreeMap<String, u32>) -> u32 {
         .sum()
 }
 
+fn select_best_weapon(player: &mut PlayerState, stream: &WorldStream) {
+    let weapon_slot = items(player)
+        .filter(|(_, id, _)| id.ends_with("_sword") || id.ends_with("_axe"))
+        .max_by_key(|(_, id, _)| (u8::from(id.ends_with("_sword")), super::tool_tier(id)))
+        .map(|(s, _, _)| s);
+    let Some(slot) = weapon_slot else {
+        return;
+    };
+    if slot >= protocol::HOTBAR_SLOT_COUNT {
+        equip(player, slot, stream.local_player_runtime_id());
+    } else if super::count(player, super::sword) > 0 {
+        select_tool(player, "_sword");
+    } else {
+        select_tool(player, "_axe");
+    }
+}
+
 impl Gear {
+    fn reset_hunt_pathfind(&mut self) {
+        self.pathfind.reset();
+        self.hunt.pathfind_goal = None;
+        self.hunt.exploring = false;
+        self.pathfind_natural_cut = false;
+        self.pathfind_placed_cut = false;
+        self.pathfind_pillar = false;
+        self.pathfind_close = false;
+    }
+
+    fn apply_hunt_pathfind_drive(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        drive: SkillDrive<'_>,
+    ) {
+        self.pathfind_natural_cut = self.pathfind.natural_cut;
+        self.pathfind_placed_cut = self.pathfind.placed_cut;
+        self.pathfind_pillar = self.pathfind.pillar;
+        if let Some(goal) = drive.goal {
+            self.goal = Some(goal);
+            self.pathfind_close = true;
+        }
+        if let Some(mine) = drive.mine {
+            self.mine = Some(mine);
+            self.mine_exact = drive.mine_exact;
+            if let Some(id) = terrain::identifier(stream, collisions, mine)
+                && let Some(suffix) = tool_suffix_for(id)
+            {
+                select_tool(player, suffix);
+            }
+        }
+        if drive.need_scaffold {
+            let slot = items(player)
+                .find(|(_, id, n)| *n > 0 && scaffold_item(id))
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
+                equip(player, slot, stream.local_player_runtime_id());
+            }
+        }
+        if let Some(use_block) = drive.use_block {
+            self.use_block = Some(use_block);
+            self.use_face = drive.use_face;
+        }
+        self.note(drive.note);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_hunt_pathfind(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> HuntPath {
+        let mut drive = SkillDrive {
+            now,
+            goal: None,
+            mine: None,
+            mine_exact: false,
+            use_block: None,
+            use_face: None,
+            need_scaffold: false,
+            note,
+        };
+        let outcome = self
+            .pathfind
+            .tick(stream, collisions, player, feet, now, &mut drive);
+        self.apply_hunt_pathfind_drive(stream, collisions, player, drive);
+        match outcome {
+            SkillOutcome::Active => HuntPath::Active,
+            SkillOutcome::Succeeded { detail } => {
+                tracing::info!(%detail, position = ?feet, "Hunt pathfind skill finished");
+                self.reset_hunt_pathfind();
+                HuntPath::Arrived
+            }
+            SkillOutcome::Failed { reason } => {
+                tracing::info!(%reason, position = ?feet, "Hunt pathfind skill failed");
+                self.reset_hunt_pathfind();
+                HuntPath::Failed("no_route")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn go_to_with_pathfind(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        goal: [f32; 3],
+        radius: f32,
+        note: &'static str,
+    ) -> HuntPath {
+        if horizontal(feet, goal) <= radius && (feet[1] - goal[1]).abs() <= 2. {
+            self.reset_hunt_pathfind();
+            return HuntPath::Arrived;
+        }
+        let retarget = self.hunt.exploring
+            || self.hunt.pathfind_goal.is_none_or(|held| {
+                horizontal(held, goal) > RETARGET_DISTANCE || (held[1] - goal[1]).abs() > 2.
+            });
+        if retarget {
+            self.pathfind.start_go_to(goal, radius, now);
+            self.hunt.pathfind_goal = Some(goal);
+            self.hunt.exploring = false;
+        }
+        self.tick_hunt_pathfind(stream, collisions, player, feet, now, note)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explore_with_pathfind(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> HuntPath {
+        if !self.hunt.exploring {
+            self.pathfind.start_explore(now);
+            self.hunt.exploring = true;
+            self.hunt.pathfind_goal = None;
+        }
+        self.tick_hunt_pathfind(stream, collisions, player, feet, now, note)
+    }
+
     /// Whether the active brain choice is hunting or foraging for food.
     pub(in crate::play) fn hunting_active(&self) -> bool {
         self.active_decision
@@ -310,6 +488,9 @@ impl Gear {
         now: Duration,
         route_blocked: bool,
     ) -> FoodChoiceStep {
+        if self.hunt.decision_key.as_deref() != active.decision_id.as_deref() {
+            self.pathfind.reset();
+        }
         self.hunt.reset_for_decision(active.decision_id.as_deref());
         match active.choice.as_str() {
             "eat" => self.execute_eat_choice(active, stream, player, now),
@@ -471,6 +652,7 @@ impl Gear {
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
+            self.reset_hunt_pathfind();
             return FoodChoiceStep::Succeeded;
         }
         if gained
@@ -502,21 +684,40 @@ impl Gear {
                 )
             {
                 close(player);
-                self.goal = Some(drop_pos);
-                self.pursue(
-                    Objective::RecoverItems,
-                    if hunt_mode {
-                        "Brain choice: collect remaining hunt drops"
-                    } else {
-                        "Brain choice: collect remaining food drops"
-                    },
-                );
-                self.note("Collecting remaining wool and food drops");
-                return FoodChoiceStep::Active;
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    drop_pos,
+                    1.2,
+                    "Hunt pathfind: collecting remaining wool and food drops",
+                ) {
+                    HuntPath::Failed(_) => {
+                        self.rejected.push((
+                            drop_pos.map(|v| v.floor() as i32),
+                            now + Duration::from_secs(120),
+                        ));
+                    }
+                    HuntPath::Active | HuntPath::Arrived => {
+                        self.pursue(
+                            Objective::RecoverItems,
+                            if hunt_mode {
+                                "Brain choice: collect remaining hunt drops"
+                            } else {
+                                "Brain choice: collect remaining food drops"
+                            },
+                        );
+                        self.note("Collecting remaining wool and food drops");
+                        return FoodChoiceStep::Active;
+                    }
+                }
             }
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
+            self.reset_hunt_pathfind();
             return FoodChoiceStep::Succeeded;
         }
 
@@ -532,17 +733,44 @@ impl Gear {
                 drop_pred,
             ) {
                 close(player);
-                self.goal = Some(drop_pos);
-                self.pursue(Objective::RecoverItems, "Brain choice: collect hunt drops");
-                self.note("Hunting: collecting drops from kill");
-                return FoodChoiceStep::Active;
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    drop_pos,
+                    1.2,
+                    "Hunt pathfind: collecting drops from kill",
+                ) {
+                    HuntPath::Failed(_) => {
+                        self.rejected.push((
+                            drop_pos.map(|v| v.floor() as i32),
+                            now + Duration::from_secs(120),
+                        ));
+                    }
+                    HuntPath::Active | HuntPath::Arrived => {
+                        self.pursue(Objective::RecoverItems, "Brain choice: collect hunt drops");
+                        self.note("Hunting: collecting drops from kill");
+                        return FoodChoiceStep::Active;
+                    }
+                }
             }
             let age = now.saturating_sub(site.at);
             if age < POST_KILL_MIN_WAIT
                 || (age < POST_KILL_MAX_WAIT && horizontal(feet, site.pos) > 1.5)
             {
                 close(player);
-                self.goal = Some(site.pos);
+                let _ = self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    site.pos,
+                    1.5,
+                    "Hunt pathfind: moving to kill spot for drops",
+                );
                 self.pursue(
                     Objective::RecoverItems,
                     "Brain choice: wait for kill drops",
@@ -564,17 +792,35 @@ impl Gear {
             drop_pred,
         ) {
             close(player);
-            self.goal = Some(drop_pos);
-            self.pursue(
-                Objective::RecoverItems,
-                if hunt_mode {
-                    "Brain choice: collect hunt drops"
-                } else {
-                    "Brain choice: collect dropped food"
-                },
-            );
-            self.note("Collecting nearby wool or food drops");
-            return FoodChoiceStep::Active;
+            match self.go_to_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                drop_pos,
+                1.2,
+                "Hunt pathfind: collecting nearby wool or food drops",
+            ) {
+                HuntPath::Failed(_) => {
+                    self.rejected.push((
+                        drop_pos.map(|v| v.floor() as i32),
+                        now + Duration::from_secs(120),
+                    ));
+                }
+                HuntPath::Active | HuntPath::Arrived => {
+                    self.pursue(
+                        Objective::RecoverItems,
+                        if hunt_mode {
+                            "Brain choice: collect hunt drops"
+                        } else {
+                            "Brain choice: collect dropped food"
+                        },
+                    );
+                    self.note("Collecting nearby wool or food drops");
+                    return FoodChoiceStep::Active;
+                }
+            }
         }
 
         if !hunt_mode {
@@ -607,20 +853,66 @@ impl Gear {
             {
                 close(player);
                 if use_right_click {
-                    self.goal = Some(berry_stand_position(stream, collisions, cell, feet));
-                    self.use_block = Some((cell, false));
-                    self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
-                    self.note("Foraging: harvesting ripe wild berries");
+                    let stand = berry_stand_position(stream, collisions, cell, feet);
+                    match self.go_to_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        stand,
+                        1.5,
+                        "Hunt pathfind: walking to wild berries",
+                    ) {
+                        HuntPath::Failed(_) => {
+                            self.rejected.push((cell, now + Duration::from_secs(120)));
+                            self.hunt.forage_block = None;
+                            self.hunt.forage_block_since = None;
+                        }
+                        HuntPath::Arrived => {
+                            self.use_block = Some((cell, false));
+                            self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
+                            self.note("Foraging: harvesting ripe wild berries");
+                            return FoodChoiceStep::Active;
+                        }
+                        HuntPath::Active => {
+                            self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
+                            self.note("Foraging: walking to ripe wild berries");
+                            return FoodChoiceStep::Active;
+                        }
+                    }
                 } else {
-                    select_tool(player, "_axe");
-                    self.goal =
-                        Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
-                    self.mine = Some(cell);
-                    self.mine_exact = true;
-                    self.pursue(Objective::StockFood, "Brain choice: harvest wild melon");
-                    self.note("Foraging: harvesting wild melon");
+                    let stand = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    match self.go_to_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        stand,
+                        2.5,
+                        "Hunt pathfind: walking to wild melon",
+                    ) {
+                        HuntPath::Failed(_) => {
+                            self.rejected.push((cell, now + Duration::from_secs(120)));
+                            self.hunt.forage_block = None;
+                            self.hunt.forage_block_since = None;
+                        }
+                        HuntPath::Arrived => {
+                            select_tool(player, "_axe");
+                            self.mine = Some(cell);
+                            self.mine_exact = true;
+                            self.pursue(Objective::StockFood, "Brain choice: harvest wild melon");
+                            self.note("Foraging: harvesting wild melon");
+                            return FoodChoiceStep::Active;
+                        }
+                        HuntPath::Active => {
+                            self.pursue(Objective::StockFood, "Brain choice: harvest wild melon");
+                            self.note("Foraging: walking to wild melon");
+                            return FoodChoiceStep::Active;
+                        }
+                    }
                 }
-                return FoodChoiceStep::Active;
             }
         }
 
@@ -637,7 +929,16 @@ impl Gear {
                             pos: tracked.last_pos,
                             at: now,
                         });
-                        self.goal = Some(tracked.last_pos);
+                        let _ = self.go_to_with_pathfind(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            tracked.last_pos,
+                            1.5,
+                            "Hunt pathfind: collecting drops from kill",
+                        );
                         self.pursue(Objective::RecoverItems, "Brain choice: collect kill drops");
                         self.note(&format!(
                             "Hunting: {} killed, collecting drops",
@@ -653,7 +954,16 @@ impl Gear {
                     self.hunt.approach = None;
                     self.hunt.route_blocked_since = None;
                     self.hunt.kill_site = Some(KillSite { pos, at: now });
-                    self.goal = Some(pos);
+                    let _ = self.go_to_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        pos,
+                        1.5,
+                        "Hunt pathfind: collecting drops from kill",
+                    );
                     self.pursue(Objective::RecoverItems, "Brain choice: collect kill drops");
                     self.note(&format!(
                         "Hunting: {} killed, collecting drops",
@@ -735,31 +1045,9 @@ impl Gear {
             && let Some(actor) = stream.authority().actor(tracked.runtime_id)
         {
             let hdist = horizontal(feet, actor.position);
-            let close_to_prey = hdist <= 5.0;
-            if !close_to_prey {
-                let weapon_slot = items(player)
-                    .filter(|(_, id, _)| id.ends_with("_sword") || id.ends_with("_axe"))
-                    .max_by_key(|(_, id, _)| {
-                        (u8::from(id.ends_with("_sword")), super::tool_tier(id))
-                    })
-                    .map(|(s, _, _)| s);
-                if let Some(slot) = weapon_slot {
-                    if slot >= protocol::HOTBAR_SLOT_COUNT {
-                        equip(player, slot, stream.local_player_runtime_id());
-                    } else if super::count(player, super::sword) > 0 {
-                        select_tool(player, "_sword");
-                    } else {
-                        select_tool(player, "_axe");
-                    }
-                }
-            } else {
-                close(player);
-                if super::count(player, super::sword) > 0 {
-                    select_tool(player, "_sword");
-                } else {
-                    select_tool(player, "_axe");
-                }
-            }
+            let dy = (actor.position[1] - feet[1]).abs();
+            let close_to_prey = hdist <= MELEE_RANGE && dy <= 2.;
+            select_best_weapon(player, stream);
 
             if self.home_adopted
                 && !self.home_revoked
@@ -767,108 +1055,78 @@ impl Gear {
                 && let Some(exit) = self.home_exit(stream, collisions, feet)
                 && horizontal(feet, exit) > 1.
             {
-                self.goal = Some(exit);
-                self.pursue(
-                    Objective::StockFood,
-                    "Brain choice: leave home to hunt wild animal",
-                );
-                self.note("Hunting: walking out of home toward prey");
-                return FoodChoiceStep::Active;
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    exit,
+                    1.5,
+                    "Hunt pathfind: leaving home toward prey",
+                ) {
+                    HuntPath::Failed(_) => {}
+                    HuntPath::Active | HuntPath::Arrived => {
+                        self.pursue(
+                            Objective::StockFood,
+                            "Brain choice: leave home to hunt wild animal",
+                        );
+                        self.note("Hunting: walking out of home toward prey");
+                        return FoodChoiceStep::Active;
+                    }
+                }
             }
 
             self.hunt_target = Some(actor.runtime_id);
-            let approach_goal = if hdist > HUNT_TRIP_LEG {
-                let held_leg = self.hunt.approach_leg.filter(|(id, leg, at)| {
-                    *id == actor.runtime_id
-                        && now.saturating_sub(*at) < Duration::from_secs(15)
-                        && horizontal(feet, *leg) > 2.5
-                        && horizontal(*leg, actor.position) <= hdist + 4.
-                        && !route_blocked
-                });
-                match held_leg {
-                    Some((_, leg, _)) => leg,
-                    None => match trip_leg(stream, collisions, feet, actor.position, &self.rejected, now) {
-                        Some(leg) => {
-                            self.hunt.approach_leg = Some((actor.runtime_id, leg, now));
-                            leg
-                        }
-                        None => {
-                            let dx = actor.position[0] - feet[0];
-                            let dz = actor.position[2] - feet[2];
-                            let len = dx.hypot(dz).max(0.1);
-                            let step = HUNT_TRIP_LEG.min(len) / len;
-                            let raw = [
-                                feet[0] + dx * step,
-                                actor.position[1],
-                                feet[2] + dz * step,
-                            ];
-                            let fallback = health::relocation_standing_cell(
-                                stream, collisions, raw,
-                            )
-                            .unwrap_or(raw);
-                            self.hunt.approach_leg = Some((actor.runtime_id, fallback, now));
-                            fallback
-                        }
-                    },
+            if close_to_prey {
+                self.reset_hunt_pathfind();
+                close(player);
+                self.goal = Some(actor.position);
+                select_best_weapon(player, stream);
+            } else {
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    actor.position,
+                    MELEE_RANGE,
+                    "Hunt pathfind: approaching wild animal",
+                ) {
+                    HuntPath::Failed(_) => {
+                        self.hunt.avoid(actor.runtime_id, now);
+                        self.sightings.avoid(actor.runtime_id, now);
+                        self.hunt.target = None;
+                        self.hunt.approach = None;
+                        self.hunt_target = None;
+                    }
+                    HuntPath::Arrived => {
+                        close(player);
+                        self.goal = Some(actor.position);
+                        select_best_weapon(player, stream);
+                    }
+                    HuntPath::Active => {}
                 }
-            } else {
-                self.hunt.approach_leg = None;
-                actor.position
-            };
-            self.goal = Some(approach_goal);
-            self.maybe_eat_mid_trip(active, stream, player, close_to_prey);
-            self.pursue(
-                Objective::StockFood,
-                if hunt_mode {
-                    "Brain choice: hunt wild animal"
-                } else {
-                    "Brain choice: hunt wild animal for food"
-                },
-            );
-            let label = tracked.kind.trim_start_matches("minecraft:");
-            self.note(&format!(
-                "Hunting: {} {label}",
-                if close_to_prey { "attacking" } else { "approaching" }
-            ));
-            return FoodChoiceStep::Active;
+            }
+            if self.hunt.target.is_some() {
+                self.maybe_eat_mid_trip(active, stream, player, close_to_prey);
+                self.pursue(
+                    Objective::StockFood,
+                    if hunt_mode {
+                        "Brain choice: hunt wild animal"
+                    } else {
+                        "Brain choice: hunt wild animal for food"
+                    },
+                );
+                let label = tracked.kind.trim_start_matches("minecraft:");
+                self.note(&format!(
+                    "Hunting: {} {label}",
+                    if close_to_prey { "attacking" } else { "approaching" }
+                ));
+                return FoodChoiceStep::Active;
+            }
         }
-
-        if is_underground(home, feet) {
-            return FoodChoiceStep::Failed(if hunt_mode {
-                "no_target"
-            } else {
-                "no_food_source"
-            });
-        }
-
-        if let Some((target, _, _)) = self.hunt.search_trip
-            && horizontal(feet, target) <= 10.
-        {
-            self.rejected.push((
-                target.map(|v| v.floor() as i32),
-                now + Duration::from_secs(900),
-            ));
-            self.hunt.search_trip = None;
-        }
-        let destination = self
-            .hunt
-            .search_trip
-            .as_ref()
-            .filter(|(target, _, at)| {
-                horizontal(feet, *target) > 10. && now.saturating_sub(*at) < SEARCH_TRIP_TIMEOUT
-            })
-            .map(|(target, _, _)| *target)
-            .or_else(|| outward_search_goal(stream, collisions, self, feet, now))
-            .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now));
-
-        let Some(goal) = destination else {
-            self.hunt.search_trip = None;
-            return FoodChoiceStep::Failed(if hunt_mode {
-                "no_target"
-            } else {
-                "no_food_source"
-            });
-        };
 
         if self.home_adopted
             && !self.home_revoked
@@ -876,94 +1134,102 @@ impl Gear {
             && let Some(exit) = self.home_exit(stream, collisions, feet)
             && horizontal(feet, exit) > 1.
         {
-            self.hunt.search_trip = Some((exit, exit, now));
-            self.goal = Some(exit);
-            self.pursue(
-                Objective::StockFood,
-                "Brain choice: leave home to search for animals",
-            );
-            self.note("Hunting: leaving home to search open ground");
-            return FoodChoiceStep::Active;
-        }
-
-        if route_blocked {
-            let since = *self.hunt.route_blocked_since.get_or_insert(now);
-            if now.saturating_sub(since) >= APPROACH_GIVEUP {
-                self.rejected.push((
-                    goal.map(|v| v.floor() as i32),
-                    now + Duration::from_secs(120),
-                ));
-                self.hunt.search_trip = None;
-                self.hunt.route_blocked_since = None;
-                return FoodChoiceStep::Failed("no_route");
-            }
-        } else {
-            self.hunt.route_blocked_since = None;
-        }
-
-        // A stale search leg can survive reset_for_decision and keep the
-        // observer replanning blocked routes at 0 m for minutes. End the
-        // choice with a logged reason when the trip has made no real
-        // progress toward its goal, instead of hanging until the timeout.
-        let started = self
-            .hunt
-            .search_trip
-            .as_ref()
-            .filter(|(target, _, _)| horizontal(*target, goal) <= 2.)
-            .map(|(_, _, at)| *at)
-            .unwrap_or(now);
-        if now.saturating_sub(started) >= Duration::from_secs(15)
-            && horizontal(feet, goal) >= horizontal(active.started_feet, goal) - 2.
-        {
-            self.hunt.search_trip = None;
-            self.hunt.route_blocked_since = None;
-            return FoodChoiceStep::Failed("no_route");
-        }
-
-        let held = self.hunt.search_trip.filter(|(target, leg, at)| {
-            horizontal(*target, goal) <= 2.
-                && now.saturating_sub(*at) < SEARCH_TRIP_TIMEOUT
-                && horizontal(feet, *leg) > 2.5
-                && horizontal(*leg, *target) + 8. <= horizontal(feet, *target)
-        });
-        let leg = match held {
-            Some((_, leg, _)) => leg,
-            None => match trip_leg(stream, collisions, feet, goal, &self.rejected, now) {
-                Some(leg) => leg,
-                None => {
-                    // Only a verified standing cell may be walked: a raw
-                    // step toward the goal is what the observer rejects.
-                    let dx = goal[0] - feet[0];
-                    let dz = goal[2] - feet[2];
-                    let len = dx.hypot(dz).max(0.1);
-                    let step = HUNT_TRIP_LEG.min(len) / len;
-                    let raw = [feet[0] + dx * step, goal[1], feet[2] + dz * step];
-                    let Some(leg) = health::relocation_standing_cell(stream, collisions, raw)
-                    else {
-                        self.hunt.search_trip = None;
-                        return FoodChoiceStep::Failed("no_route");
-                    };
-                    leg
+            match self.go_to_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                exit,
+                1.5,
+                "Hunt pathfind: leaving home to search for animals",
+            ) {
+                HuntPath::Failed(_) => {}
+                HuntPath::Active | HuntPath::Arrived => {
+                    self.pursue(
+                        Objective::StockFood,
+                        "Brain choice: leave home to search for animals",
+                    );
+                    self.note("Hunting: leaving home to search open ground");
+                    return FoodChoiceStep::Active;
                 }
-            },
-        };
-        self.hunt.search_trip = Some((goal, leg, started));
+            }
+        }
+
+        if let Some(pos) = self.sightings.nearest_sighting(stream, collisions, feet, now) {
+            match self.go_to_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                pos,
+                6.,
+                "Hunt pathfind: walking to a remembered animal sighting",
+            ) {
+                HuntPath::Failed(_) => {
+                    self.rejected
+                        .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                }
+                HuntPath::Arrived => {}
+                HuntPath::Active => {
+                    self.maybe_eat_mid_trip(active, stream, player, false);
+                    self.pursue(
+                        Objective::StockFood,
+                        if hunt_mode {
+                            "Brain choice: search open ground for sheep and food animals"
+                        } else {
+                            "Brain choice: search open ground for wild food"
+                        },
+                    );
+                    self.note(if hunt_mode {
+                        "Hunting: walking to a remembered animal sighting"
+                    } else {
+                        "Foraging: walking to a remembered animal sighting"
+                    });
+                    return FoodChoiceStep::Active;
+                }
+            }
+        }
+
         close(player);
-        self.goal = Some(leg);
-        self.maybe_eat_mid_trip(active, stream, player, false);
-        self.pursue(
-            Objective::StockFood,
+        match self.explore_with_pathfind(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
             if hunt_mode {
-                "Brain choice: search open ground for sheep and food animals"
+                "Hunt pathfind: exploring for sheep and food animals"
             } else {
-                "Brain choice: search open ground for wild food"
+                "Hunt pathfind: exploring for wild food"
             },
-        );
-        self.note(if hunt_mode {
-            "Hunting: searching open ground for sheep and food animals"
-        } else {
-            "Foraging: searching open ground for wild food"
-        });
-        FoodChoiceStep::Active
+        ) {
+            HuntPath::Failed(_) => {
+                self.reset_hunt_pathfind();
+                FoodChoiceStep::Failed(if hunt_mode {
+                    "no_target"
+                } else {
+                    "no_food_source"
+                })
+            }
+            HuntPath::Arrived | HuntPath::Active => {
+                self.maybe_eat_mid_trip(active, stream, player, false);
+                self.pursue(
+                    Objective::StockFood,
+                    if hunt_mode {
+                        "Brain choice: search open ground for sheep and food animals"
+                    } else {
+                        "Brain choice: search open ground for wild food"
+                    },
+                );
+                self.note(if hunt_mode {
+                    "Hunting: exploring for sheep and food animals"
+                } else {
+                    "Foraging: exploring for wild food"
+                });
+                FoodChoiceStep::Active
+            }
+        }
     }
 }
