@@ -1439,6 +1439,19 @@ impl Game {
         if let Some(prev) = self.gear.active_decision.take()
             && prev.decision_id != decision_id
         {
+            if prev.choice == "explore" {
+                // The brain record for a superseded explore has no end
+                // position or view; log both here so the run is readable.
+                tracing::info!(
+                    feet = ?feet,
+                    started_feet = ?prev.started_feet,
+                    moved = horizontal(prev.started_feet, feet),
+                    tree_cells = self.gear.menu_state.tree_cells.len(),
+                    animals = self.gear.menu_state.animals.len(),
+                    next_choice = choice,
+                    "Pathfind explore superseded"
+                );
+            }
             let record =
                 self.gear
                     .decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
