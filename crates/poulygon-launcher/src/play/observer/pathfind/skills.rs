@@ -825,7 +825,12 @@ impl Runner {
                 }
             }
             if plan.steps.is_empty() && !plan.reached {
-                if in_water && !goal_in_water {
+                if in_water
+                    && !goal_in_water
+                    && !self
+                        .last_progress_at
+                        .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(12))
+                {
                     if let Some(shore) = nearest_shore(world, feet) {
                         // Search found no swim or break route. Climb the
                         // nearest bank rather than fail in the pool.
@@ -1163,10 +1168,16 @@ fn apply_step(
             // Walk steps were not checked. Live 7dd54c78 then followed
             // Walk to [-97.5, 63.0, -6.5] from [-98.87, 63.0, -6.40]
             // while the feet cell stood over air and the player never
-            // closed the 1.37 m gap.
-            if matches!(step.kind, StepKind::Jump | StepKind::Fall)
-                || step.to[1] > feet[1] + 0.4
-                || (step.kind == StepKind::Walk && below_open)
+            // closed the 1.37 m gap. Skip dry-ground verify_move while
+            // swimming up a waterfall or climbing onto a bank from water,
+            // where swim_open / swim_exit_open already verified clearance.
+            let swim_climb = in_water
+                && (step.kind == StepKind::Swim
+                    || (step.kind == StepKind::Walk && step.to[1] > feet[1] + 0.2));
+            if !swim_climb
+                && (matches!(step.kind, StepKind::Jump | StepKind::Fall)
+                    || step.to[1] > feet[1] + 0.4
+                    || (step.kind == StepKind::Walk && below_open))
             {
                 if !super::moves::verify_planned_move(
                     world,
@@ -1907,12 +1918,28 @@ fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
 
 fn shore_blocked(world: &LiveWorld<'_>, feet: [f32; 3], stand: [f32; 3]) -> bool {
     let steps = horizontal(feet, stand).ceil() as i32 + 1;
-    let y = feet[1].floor() as i32;
+    let fy = feet[1].floor() as i32;
+    let sy = stand[1].floor() as i32;
+    let fx = feet[0].floor() as i32;
+    let fz = feet[2].floor() as i32;
+    let sx = stand[0].floor() as i32;
+    let sz = stand[2].floor() as i32;
+    if sx != fx && sz != fz {
+        let dx = (sx - fx).signum();
+        let dz = (sz - fz).signum();
+        for (cx, cz) in [(fx + dx, fz), (fx, fz + dz)] {
+            for cy in [sy, sy + 1] {
+                if world.constructed([cx, cy, cz]) {
+                    return true;
+                }
+            }
+        }
+    }
     for i in 1..=steps {
         let t = i as f32 / steps as f32;
         let x = (feet[0] + (stand[0] - feet[0]) * t).floor() as i32;
         let z = (feet[2] + (stand[2] - feet[2]) * t).floor() as i32;
-        for cy in [y, y + 1] {
+        for cy in [fy, sy, sy + 1] {
             let cell = [x, cy, z];
             if world.constructed(cell) {
                 return true;

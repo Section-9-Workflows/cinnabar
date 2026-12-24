@@ -108,6 +108,10 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
             }
         } else if walk_ok(ctx.world, ctx.from, next).is_none()
             && !(drop > 0.6 && can_step_off(ctx.world, ctx.from, next))
+            && !((dx == 0 || dz == 0)
+                && rise >= -0.6
+                && rise <= 1.25
+                && swim_exit_open(ctx, nx, nz, next))
         {
             return;
         }
@@ -845,22 +849,53 @@ fn swim_open(
     dx: i32,
     dz: i32,
 ) -> bool {
+    let fx = ctx.from[0].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
     let dest_y = next[1].floor() as i32;
     let from_y = ctx.from[1].floor() as i32;
-    for y in [dest_y, dest_y + 1, from_y, from_y + 1] {
+    for y in [dest_y, dest_y + 1] {
         if !swim_cell_open(ctx.world, [nx, y, nz]) {
             return false;
         }
     }
+    if dest_y > from_y {
+        // Swimming up a waterfall into a higher stream rises in the current
+        // column before entering (nx, dest_y, nz); (nx, from_y, nz) is the
+        // solid floor under the higher stream.
+        for y in [dest_y, dest_y + 1] {
+            if !swim_cell_open(ctx.world, [fx, y, fz]) {
+                return false;
+            }
+        }
+    } else {
+        for y in [from_y, from_y + 1] {
+            if !swim_cell_open(ctx.world, [nx, y, nz]) {
+                return false;
+            }
+        }
+    }
     if dx != 0 && dz != 0 {
+        let check_y = from_y.max(dest_y);
         for (sx, sz) in [(dx, 0), (0, dz)] {
-            let cx = ctx.from[0].floor() as i32 + sx;
-            let cz = ctx.from[2].floor() as i32 + sz;
-            for y in [from_y, from_y + 1] {
+            let cx = fx + sx;
+            let cz = fz + sz;
+            for y in [check_y, check_y + 1] {
                 if !swim_cell_open(ctx.world, [cx, y, cz]) {
                     return false;
                 }
             }
+        }
+    }
+    true
+}
+
+fn swim_exit_open(ctx: &Expand<'_>, nx: i32, nz: i32, next: [f32; 3]) -> bool {
+    let fx = ctx.from[0].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
+    let dest_y = next[1].floor() as i32;
+    for y in [dest_y, dest_y + 1] {
+        if !swim_cell_open(ctx.world, [fx, y, fz]) || !body_open(ctx.world, [nx, y, nz]) {
+            return false;
         }
     }
     true
