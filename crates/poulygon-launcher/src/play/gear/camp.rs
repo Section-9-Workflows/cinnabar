@@ -724,7 +724,7 @@ impl Gear {
         let Some(cells) = chosen else {
             // If a bare 1x2 starter refuge has no room at all and no placed furnishings yet,
             // relocate to a better expandable surface hillside instead of staying stuck forever.
-            if index == 0 && self.camp.owned.is_empty() {
+            if index == 0 && self.camp.owned.is_empty() && !self.home_adopted {
                 let mouth = site.mouth;
                 let dimension = site.dimension;
                 self.events.push(serde_json::json!({

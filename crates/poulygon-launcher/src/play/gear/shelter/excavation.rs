@@ -59,6 +59,11 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         now: Duration,
     ) {
+        // A slow walk back is no reason to forget the house we live in: without
+        // it there is no way home, no cover for the night and no bed spot.
+        if self.home_adopted {
+            return;
+        }
         let Some(site) = &self.shelter else {
             return;
         };
