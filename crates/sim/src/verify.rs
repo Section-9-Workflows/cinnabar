@@ -166,7 +166,6 @@ pub fn verify_move(
         ticks,
         final_position: state.position,
         on_ground: state.on_ground,
-        in_water: false,
         peak_fall_distance: peak,
         fall_damage: if landed {
             fall_damage(landing_distance)
