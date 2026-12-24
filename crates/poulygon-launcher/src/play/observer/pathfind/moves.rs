@@ -328,7 +328,7 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             match ctx.world.identifier(cell) {
                 Some("minecraft:air") | None => {}
                 Some(id) if natural_breakable(id) => {
-                    if ctx.world.constructed(cell) {
+                    if ctx.world.constructed(cell) || guarded_leaf(ctx.world, cell) {
                         blocked = true;
                         break;
                     }
@@ -612,7 +612,9 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
 }
 
 /// Dig straight down through a leaf block underfoot to descend from a tree
-/// canopy without touching any constructed or house blocks.
+/// canopy. Leaves belonging to oaks planted on a house (guarded) are never dug
+/// on a normal search; they may only be broken on the last-resort unstuck pass
+/// as a logged `BreakPlaced` step with high cost so the fewest are touched.
 fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     if ctx.swimming {
         return;
@@ -631,6 +633,16 @@ fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
+    let is_guarded = ctx.world.guarded(under);
+    if is_guarded && !ctx.allow_placed_break {
+        return;
+    }
+    let kind = if is_guarded {
+        StepKind::BreakPlaced
+    } else {
+        StepKind::Dig
+    };
+    let guard_cost = if is_guarded { 60 } else { 0 };
     let max_scan = PATHFIND_DROP as i32 + 1;
     for depth in 2..=max_scan {
         let cell = [fx, fy - depth, fz];
@@ -644,13 +656,13 @@ fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
             }
             out.push((
                 Step {
-                    kind: StepKind::Dig,
+                    kind,
                     to: landing,
                     dig: vec![under],
                     place_against: None,
                     place_at: None,
                 },
-                cost_of(ctx.world, landing, 4),
+                cost_of(ctx.world, landing, 4 + guard_cost),
             ));
             return;
         }
@@ -670,16 +682,27 @@ fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         };
         out.push((
             Step {
-                kind: StepKind::Dig,
+                kind,
                 to: landing,
                 dig: vec![under],
                 place_against: None,
                 place_at: None,
             },
-            cost_of(ctx.world, landing, 4 + (drop.max(0.) * drop.max(0.)) as u32 + damage_penalty),
+            cost_of(
+                ctx.world,
+                landing,
+                4 + guard_cost + (drop.max(0.) * drop.max(0.)) as u32 + damage_penalty,
+            ),
         ));
         return;
     }
+}
+
+fn guarded_leaf(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    world
+        .identifier(cell)
+        .is_some_and(|id| id.ends_with("_leaves"))
+        && world.guarded(cell)
 }
 
 fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
@@ -689,7 +712,9 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     let mut breaks = Vec::new();
     for cy in [fy, fy + 1] {
         let cell = [nx, cy, nz];
-        if ctx.world.constructed(cell) && !is_container(ctx.world.identifier(cell)) {
+        if (ctx.world.constructed(cell) || guarded_leaf(ctx.world, cell))
+            && !is_container(ctx.world.identifier(cell))
+        {
             breaks.push(cell);
         }
     }
@@ -753,7 +778,9 @@ fn landing_after_break(
             if open_cell(world, body) {
                 continue;
             }
-            if world.constructed(body) && !is_container(world.identifier(body)) {
+            if (world.constructed(body) || guarded_leaf(world, body))
+                && !is_container(world.identifier(body))
+            {
                 breaks.push(body);
                 continue;
             }

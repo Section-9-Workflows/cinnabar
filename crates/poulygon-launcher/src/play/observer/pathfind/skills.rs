@@ -622,7 +622,8 @@ impl Runner {
             .and_then(|plan| plan.steps.get(self.step_index))
             .is_some_and(|step| {
                 if step.kind == StepKind::Fall
-                    || (step.kind == StepKind::Dig && step.to[1] < feet[1] - 0.4)
+                    || (matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+                        && step.to[1] < feet[1] - 0.4)
                 {
                     feet[1] < step.to[1] - 3.05 || feet[1] > step.to[1] + super::PATHFIND_DROP + 1.0
                 } else {
@@ -818,7 +819,8 @@ impl Runner {
             );
             for cell in &plan.placed_breaks {
                 if !self.placed_breaks_logged.contains(cell) {
-                    tracing::info!(?cell, "Pathfind breaking a placed block to get unstuck");
+                    let block = world.identifier(*cell).unwrap_or("unknown");
+                    tracing::info!(?cell, block, "Pathfind breaking a placed block to get unstuck");
                     self.placed_breaks_logged.push(*cell);
                 }
             }
