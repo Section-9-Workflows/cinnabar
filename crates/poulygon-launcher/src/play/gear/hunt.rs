@@ -111,6 +111,11 @@ pub(super) struct HuntState {
     exploring: bool,
     /// Where sheep were seen, oldest first, kept across decisions and restarts.
     sheep_seen: Vec<SheepSeen>,
+    /// Open ground this search already reached or could not reach, and until
+    /// when to look elsewhere.
+    searched: Vec<([f32; 3], Duration)>,
+    /// Last open-grass scan: when, the feet cell and the ground it found.
+    grass_scan: std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
     /// Temporary backoff when routing to seen sheep ground fails so wool
     /// travel walks open-grass sweep waypoints instead of thrashing.
     sheep_backoff_until: Option<Duration>,
@@ -126,12 +131,14 @@ impl HuntState {
             let wild_seen = std::mem::take(&mut self.wild_seen);
             let sheep_seen = std::mem::take(&mut self.sheep_seen);
             let sheep_backoff_until = self.sheep_backoff_until;
+            let searched = std::mem::take(&mut self.searched);
             let lost_wool = self.lost_wool;
             *self = Self {
                 unreachable_animals: avoid,
                 wild_seen,
                 sheep_seen,
                 sheep_backoff_until,
+                searched,
                 lost_wool,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
@@ -520,6 +527,20 @@ impl Gear {
         {
             self.hunt.lost_wool = Some(lost);
         }
+    }
+
+    /// Search somewhere else for a while: this ground is done or has no route.
+    fn leave_ground(&mut self, ground: [f32; 3], now: Duration) {
+        self.rejected
+            .push((ground.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+        self.hunt.searched.retain(|(_, until)| *until > now);
+        if self.hunt.searched.len() >= 32 {
+            self.hunt.searched.remove(0);
+        }
+        self.hunt
+            .searched
+            .push((ground, now + Duration::from_secs(SHEEP_RECHECK_SECONDS)));
+        self.hunt.grass_scan.set(None);
     }
 
     pub(in crate::play::gear) fn food_animal_avoided(&self, id: u64, now: Duration) -> bool {
@@ -1610,8 +1631,7 @@ impl Gear {
                 if let Some(prev) = self.hunt.sweep_goal
                     && horizontal(feet, prev) <= 6.5
                 {
-                    self.rejected
-                        .push((prev.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                    self.leave_ground(prev, now);
                     self.hunt.sweep_goal = None;
                 }
                 let held = self.hunt.sweep_goal.filter(|g| {
@@ -1644,10 +1664,7 @@ impl Gear {
                     HuntPath::Failed(_) => {
                         if ground.is_none() {
                             self.hunt.sweep_goal = None;
-                            self.rejected.push((
-                                goal.map(|v| v.floor() as i32),
-                                now + Duration::from_secs(120),
-                            ));
+                            self.leave_ground(goal, now);
                         } else if horizontal(feet, goal) <= 14. {
                             self.hunt.sheep_ground_empty(goal);
                         } else {
@@ -1668,10 +1685,7 @@ impl Gear {
                             self.hunt.sheep_ground_empty(goal);
                         } else {
                             self.hunt.sweep_goal = None;
-                            self.rejected.push((
-                                goal.map(|v| v.floor() as i32),
-                                now + Duration::from_secs(120),
-                            ));
+                            self.leave_ground(goal, now);
                         }
                         if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
                             self.pursue(
@@ -1703,8 +1717,7 @@ impl Gear {
             if let Some(prev) = self.hunt.sweep_goal
                 && horizontal(feet, prev) <= 6.5
             {
-                self.rejected
-                    .push((prev.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                self.leave_ground(prev, now);
                 self.hunt.sweep_goal = None;
             }
             let held = self.hunt.sweep_goal.filter(|g| {
@@ -1731,16 +1744,14 @@ impl Gear {
                 ) {
                     HuntPath::Failed(_) => {
                         self.hunt.sweep_goal = None;
-                        self.rejected
-                            .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                        self.leave_ground(pos, now);
                         if outward_search_goal(stream, collisions, self, feet, now).is_some() {
                             return FoodChoiceStep::Active;
                         }
                     }
                     HuntPath::Arrived => {
                         self.hunt.sweep_goal = None;
-                        self.rejected
-                            .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                        self.leave_ground(pos, now);
                         if outward_search_goal(stream, collisions, self, feet, now).is_some() {
                             return FoodChoiceStep::Active;
                         }

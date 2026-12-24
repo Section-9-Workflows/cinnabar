@@ -387,29 +387,84 @@ pub(super) fn trip_leg(
     health::relocation_standing_cell(stream, collisions, raw)
 }
 
-/// Waypoints of the two walkable corridors out of the house crater, followed
-/// by the open-ground ground where real wild animals were seen in live play.
-/// West runs past T14 `[-101, 65, -21]` toward the northern hillside; east runs
-/// past T09 `[-85, 66, 14]` through the recorded crater exit.
-const FOOD_SWEEP_WEST: [[f32; 3]; 5] = [
-    [-100.5, 62.0, -22.5],
-    [-102.5, 66.0, -27.0],
-    [-115.0, 66.0, -25.0],
-    [-130.0, 68.0, -12.0],
-    [-145.0, 70.0, -7.0],
-];
-const FOOD_SWEEP_EAST: [[f32; 3]; 5] = [
-    [-90.5, 60.0, 6.5],
-    [-84.5, 62.0, 11.5],
-    [-72.0, 62.0, 7.0],
-    [-68.5, 62.0, 6.5],
-    [-64.0, 63.0, -10.0],
-];
+/// How far around the player to look for open grass, and the sample spacing.
+const GRASS_SCAN_RADIUS: i32 = 56;
+const GRASS_SCAN_STEP: i32 = 8;
+/// Ground this close to a searched place is not worth another trip yet.
+const SEARCHED_RADIUS: f32 = 20.;
+
+/// Standing height on a grass block that is open to the sky for 16 blocks.
+/// Trees, water and unloaded columns give none.
+fn open_grass_at(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    x: i32,
+    z: i32,
+    near_y: i32,
+) -> Option<i32> {
+    for y in (near_y - 16..=near_y + 16).rev() {
+        match terrain::identifier(stream, collisions, [x, y, z])? {
+            "minecraft:grass_block" => return Some(y + 1),
+            "minecraft:air"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Nearest loaded grassland that the search has not visited lately. Sheep live
+/// on grass, so at least five of the eight samples around a place must be grass.
+fn open_grass_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    gear: &Gear,
+    feet: [f32; 3],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    if let Some((at, cell, found)) = gear.hunt.grass_scan.get()
+        && now.saturating_sub(at) < Duration::from_secs(3)
+        && (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() <= 12
+    {
+        return found;
+    }
+    let steps = GRASS_SCAN_RADIUS / GRASS_SCAN_STEP;
+    let mut places: Vec<(f32, i32, i32)> = (-steps..=steps)
+        .flat_map(|dx| (-steps..=steps).map(move |dz| (dx * GRASS_SCAN_STEP, dz * GRASS_SCAN_STEP)))
+        .map(|(dx, dz)| ((dx as f32).hypot(dz as f32), base[0] + dx, base[2] + dz))
+        .filter(|(distance, x, z)| {
+            let place = [*x as f32 + 0.5, feet[1], *z as f32 + 0.5];
+            *distance >= 16.
+                && *distance <= GRASS_SCAN_RADIUS as f32
+                && !gear.hunt.searched.iter().any(|(done, until)| {
+                    *until > now && horizontal(*done, place) < SEARCHED_RADIUS
+                })
+        })
+        .collect();
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let found = places.into_iter().find_map(|(_, x, z)| {
+        let y = open_grass_at(stream, collisions, x, z, base[1])?;
+        let grass = [(4, 0), (-4, 0), (0, 4), (0, -4), (3, 3), (3, -3), (-3, 3), (-3, -3)]
+            .into_iter()
+            .filter(|(dx, dz)| {
+                open_grass_at(stream, collisions, x + dx, z + dz, y)
+                    .is_some_and(|side| (side - y).abs() <= 3)
+            })
+            .count();
+        (grass >= 5).then_some([x as f32 + 0.5, y as f32, z as f32 + 0.5])
+    });
+    gear.hunt.grass_scan.set(Some((now, base, found)));
+    found
+}
 
 /// Natural open-ground destination for roaming outward to locate wild sheep
-/// or wild food when none is currently loaded near the player. Chooses the
-/// nearest unvisited sweep waypoint along the two walkable corridors, instead
-/// of committing to one fixed exit point.
+/// or wild food when none is currently loaded near the player: the nearest
+/// grassland not searched lately, or else ground learned earlier.
 pub(super) fn outward_search_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -418,24 +473,7 @@ pub(super) fn outward_search_goal(
     now: std::time::Duration,
 ) -> Option<[f32; 3]> {
     let dim = stream.current_dimension();
-    let reject = |p: [f32; 3]| {
-        let cell = p.map(|v| v.floor() as i32);
-        gear.rejected
-            .iter()
-            .any(|(pt, until)| *until > now && *pt == cell)
-    };
-    let next_in = |path: &[[f32; 3]; 5]| -> Option<[f32; 3]> {
-        path.iter()
-            .copied()
-            .filter(|p| horizontal(feet, *p) > 6.5 && !reject(*p))
-            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
-    };
-    if dim == 0
-        && let Some(goal) = next_in(&FOOD_SWEEP_WEST)
-            .into_iter()
-            .chain(next_in(&FOOD_SWEEP_EAST))
-            .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
-    {
+    if let Some(goal) = open_grass_goal(stream, collisions, gear, feet, now) {
         return Some(goal);
     }
     let safe_exit = gear
