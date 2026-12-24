@@ -541,6 +541,11 @@ pub struct Gear {
     pub(super) explore_offer_cache:
         std::cell::Cell<Option<(Duration, [i32; 3], bool)>>,
     pub(in crate::play) pathfind: crate::play::observer::pathfind::Runner,
+    /// Plans a survival retreat that interrupts a trip, so the trip's own
+    /// route in `pathfind` is only paused.
+    reflex: crate::play::observer::pathfind::Runner,
+    /// `reflex` set this tick's step.
+    reflex_drives: bool,
     /// Ported movement-and-collect executor for brain `gather_wood`.
     collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.

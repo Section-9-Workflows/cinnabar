@@ -569,7 +569,8 @@ pub fn run(
                     .last_damage()
                     .map(|damage| (damage.source.clone(), damage.at));
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
-                game.gear.pathfind.yielded = ((game.observer.escaping && !game.observer.flee_drives)
+                game.gear.pathfind.yielded = ((game.observer.escaping
+                    && !game.gear.brain_flee_drives())
                     || game.observer.engaging)
                     && !game.gear.emergency_work();
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
@@ -636,6 +637,17 @@ pub fn run(
                         .prefer_refuge(game.stream.current_dimension()),
                     Some(sequence),
                     &game.progress.map_sites(),
+                );
+                game.gear.reflex_flight(
+                    &game.stream,
+                    &resources.collisions,
+                    &mut game.player,
+                    game.movement.feet().unwrap_or(game.position),
+                    started.elapsed(),
+                    alive
+                        && game.observer.escaping
+                        && game.observer.retreat_goal.is_some()
+                        && !game.observer.engaging,
                 );
                 gear_ms = gear_started.elapsed().as_secs_f64() * 1000.;
                 if alive {

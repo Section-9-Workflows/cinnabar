@@ -13,7 +13,7 @@ impl Gear {
             || self.status == CHECKED_LANDING
             || self.ledge_exit.is_some()
             || self.stepping_into_cover()
-            || (self.pathfind_close && self.pathfind.dropping)
+            || (self.pathfind_close && self.steering().dropping)
             || self.status == "Collect2: dropping"
     }
 
@@ -428,7 +428,7 @@ impl Gear {
         };
         // Only an engine Bridge step may sneak to an edge. Bed placement and
         // refuge sealing also set `use_face` and must keep their stand.
-        let bridge_placing = placing && self.pathfind.bridging(target, self.use_face);
+        let bridge_placing = placing && self.steering().bridging(target, self.use_face);
         let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
             .iter()
             .map(|v| v * v)

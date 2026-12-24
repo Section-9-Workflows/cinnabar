@@ -2,7 +2,9 @@
 
 use super::menu::MenuOutcome;
 use super::Gear;
-use crate::play::observer::pathfind::{scaffold_item, tool_suffix_for, SkillDrive, SkillOutcome};
+use crate::play::observer::pathfind::{
+    scaffold_item, tool_suffix_for, Runner, SkillDrive, SkillOutcome,
+};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -47,9 +49,105 @@ impl Gear {
         self.note(drive.note);
     }
 
-    /// Whether the brain's flee choice has a route under the feet. Without one
-    /// the survival retreat keeps control.
+    /// Whether a planned flight moves the player, from the brain's flee choice
+    /// or from a retreat during a trip. Without one the survival retreat steers.
     pub(in crate::play) fn flee_drives(&self) -> bool {
+        self.reflex_drives || self.brain_flee_drives()
+    }
+
+    /// The runner whose step the player follows this tick.
+    pub(super) fn steering(&self) -> &Runner {
+        if self.reflex_drives {
+            &self.reflex
+        } else {
+            &self.pathfind
+        }
+    }
+
+    /// Runs a survival retreat on the engine while the brain's choice is a
+    /// trip. The retreat checks its path once and then walks it, so a push or
+    /// a missed jump at a rim became a fall. Fights, dig-ins and water keep
+    /// their own handling, and so does a retreat with no planned route.
+    pub(in crate::play) fn reflex_flight(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        retreating: bool,
+    ) {
+        self.reflex_drives = false;
+        let trip = self.active_decision.as_ref().is_some_and(|active| {
+            matches!(
+                active.choice.as_str(),
+                "gather_wood"
+                    | "hunt_animals"
+                    | "forage_food"
+                    | "go_home"
+                    | "explore"
+                    | "follow_route"
+            )
+        });
+        if !retreating || !trip || self.hidden() || self.emergency_work() || self.bed_use_active() {
+            self.reflex.reset();
+            return;
+        }
+        self.reflex.night = self.pathfind.night;
+        self.reflex.health_fraction = self.pathfind.health_fraction;
+        self.reflex.start_flee(now);
+        let mut drive = SkillDrive {
+            now,
+            goal: None,
+            mine: None,
+            mine_exact: false,
+            use_block: None,
+            use_face: None,
+            need_scaffold: false,
+            note: "Pathfind: retreating",
+        };
+        let outcome = self
+            .reflex
+            .tick(stream, collisions, player, feet, now, &mut drive);
+        if !matches!(outcome, SkillOutcome::Active) {
+            tracing::info!(?outcome, position = ?feet, "Pathfind retreat finished");
+            self.reflex.reset();
+            return;
+        }
+        if !self.reflex.fleeing_on_route()
+            || (drive.goal.is_none() && drive.mine.is_none() && drive.use_block.is_none())
+        {
+            return;
+        }
+        self.reflex_drives = true;
+        self.goal = drive.goal;
+        self.pathfind_close = drive.goal.is_some();
+        self.mine = drive.mine;
+        self.mine_exact = drive.mine_exact;
+        self.use_block = drive.use_block;
+        self.use_face = drive.use_face;
+        self.pathfind_natural_cut = self.reflex.natural_cut;
+        self.pathfind_placed_cut = self.reflex.placed_cut;
+        self.pathfind_pillar = self.reflex.pillar;
+        if let Some(suffix) = drive
+            .mine
+            .and_then(|cell| super::terrain::identifier(stream, collisions, cell))
+            .and_then(tool_suffix_for)
+        {
+            super::select_tool(player, suffix);
+        }
+        if drive.need_scaffold {
+            let slot = super::items(player)
+                .find(|(_, id, n)| *n > 0 && scaffold_item(id))
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
+                super::equip(player, slot, stream.local_player_runtime_id());
+            }
+        }
+    }
+
+    /// Whether the brain's own flee choice has a route under the feet.
+    pub(in crate::play) fn brain_flee_drives(&self) -> bool {
         self.pathfind_close
             && self
                 .active_decision
