@@ -27,6 +27,7 @@ pub(in crate::play) struct MenuState {
     pub nearest: BTreeMap<String, [f32; 3]>,
     pub tree_cells: Vec<[i32; 3]>,
     pub ore_cells: Vec<[i32; 3]>,
+    pub stone_cells: Vec<[i32; 3]>,
     pub berry_cells: Vec<[i32; 3]>,
     pub drop_cells: Vec<[i32; 3]>,
     pub time_of_day: Option<f32>,
@@ -646,6 +647,7 @@ pub(in crate::play) fn observe_state(
     let mut nearest = BTreeMap::<String, [f32; 3]>::new();
     let mut tree_cells = Vec::new();
     let mut ore_cells = Vec::new();
+    let mut stone_cells = Vec::new();
     let mut berry_cells = Vec::new();
     let mut drop_cells = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
@@ -674,6 +676,22 @@ pub(in crate::play) fn observe_state(
                             }
                         }
                         "ore" => ore_cells.push(cell),
+                        "natural_ground" => {
+                            if matches!(
+                                id,
+                                "minecraft:stone"
+                                    | "minecraft:cobblestone"
+                                    | "minecraft:deepslate"
+                                    | "minecraft:andesite"
+                                    | "minecraft:granite"
+                                    | "minecraft:diorite"
+                                    | "minecraft:tuff"
+                            ) && !terrain::constructed_near(stream, collisions, cell, 3)
+                                && !terrain::threatens_structure(stream, collisions, cell, &[])
+                            {
+                                stone_cells.push(cell);
+                            }
+                        }
                         "berries" => berry_cells.push(cell),
                         _ => {}
                     }
@@ -710,6 +728,7 @@ pub(in crate::play) fn observe_state(
     };
     rank(&tree_cells, "trees");
     rank(&ore_cells, "ore");
+    rank(&stone_cells, "stone");
     rank(&berry_cells, "berries");
     rank(&drop_cells, "dropped_items");
     MenuState {
@@ -720,6 +739,7 @@ pub(in crate::play) fn observe_state(
         nearest,
         tree_cells,
         ore_cells,
+        stone_cells,
         berry_cells,
         drop_cells,
         time_of_day,
@@ -832,7 +852,13 @@ pub(in crate::play) fn timeout_for(
         "build_shelter" => 180,
         "place_bed" => 120,
         "work_on_monument" => 120,
-        "mine" => walk(distance_to(state.nearest.get("ore").copied()))
+        "mine" => walk(distance_to(
+            state
+                .nearest
+                .get("ore")
+                .or_else(|| state.nearest.get("stone"))
+                .copied(),
+        ))
             + if has_pickaxe { 60 } else { 90 },
         "forage_food" | "hunt_animals" => {
             let target = goal.or_else(|| {
@@ -993,6 +1019,13 @@ pub(in crate::play) fn offer(
             "Ore within scan range",
             json!({}),
             state.nearest.get("ore").copied(),
+        );
+    } else if !state.stone_cells.is_empty() {
+        add(
+            "mine",
+            "Stone within scan range for cobblestone",
+            json!({}),
+            state.nearest.get("stone").copied(),
         );
     }
     if gear.route_blocked_hint
@@ -1383,8 +1416,11 @@ impl Gear {
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     (pos, cell)
-                } else if let Some((pos, cell, _)) =
-                    self.reachable_target(stream, collisions, feet, now, &state.ore_cells)
+                } else if let Some((pos, cell, _)) = self
+                    .reachable_target(stream, collisions, feet, now, &state.ore_cells)
+                    .or_else(|| {
+                        self.reachable_target(stream, collisions, feet, now, &state.stone_cells)
+                    })
                 {
                     if let Some(curr) = self.active_decision.as_mut() {
                         curr.pinned_target = Some(cell);

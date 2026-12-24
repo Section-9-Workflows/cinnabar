@@ -111,8 +111,11 @@ impl<'a> CraftStep<'a> {
             "door" | "minecraft:door" | "minecraft:wooden_door" => Self::Door,
             "minecraft:wooden_pickaxe" => Self::Tool("minecraft:wooden_pickaxe"),
             "minecraft:wooden_sword" => Self::Tool("minecraft:wooden_sword"),
+            "minecraft:wooden_axe" => Self::Tool("minecraft:wooden_axe"),
             "minecraft:stone_pickaxe" => Self::Tool("minecraft:stone_pickaxe"),
             "minecraft:stone_sword" => Self::Tool("minecraft:stone_sword"),
+            "minecraft:stone_axe" => Self::Tool("minecraft:stone_axe"),
+            "minecraft:iron_axe" => Self::Tool("minecraft:iron_axe"),
             "minecraft:iron_pickaxe" => Self::Tool("minecraft:iron_pickaxe"),
             "minecraft:iron_sword" => Self::Tool("minecraft:iron_sword"),
             other => Self::Custom(other),
@@ -142,8 +145,11 @@ impl<'a> CraftStep<'a> {
             Self::Door => "Craft a wooden door at the crafting table",
             Self::Tool("minecraft:wooden_pickaxe") => "Craft a wooden pickaxe at the crafting table",
             Self::Tool("minecraft:wooden_sword") => "Craft a wooden sword at the crafting table",
+            Self::Tool("minecraft:wooden_axe") => "Craft a wooden axe at the crafting table",
             Self::Tool("minecraft:stone_pickaxe") => "Craft a stone pickaxe from cobblestone at the crafting table",
             Self::Tool("minecraft:stone_sword") => "Craft a stone sword from cobblestone at the crafting table",
+            Self::Tool("minecraft:stone_axe") => "Craft a stone axe from cobblestone at the crafting table",
+            Self::Tool("minecraft:iron_axe") => "Craft an iron axe at the crafting table",
             Self::Tool("minecraft:iron_pickaxe") => "Craft an iron pickaxe at the crafting table",
             Self::Tool("minecraft:iron_sword") => "Craft an iron sword at the crafting table",
             Self::Tool(_) | Self::Custom(_) => "Craft requested item from carried materials",
@@ -175,8 +181,22 @@ fn is_stone_or_better_sword(id: &str) -> bool {
     matches!(id, "minecraft:stone_sword" | "minecraft:iron_sword" | "minecraft:diamond_sword" | "minecraft:netherite_sword")
 }
 
+/// Axe the starter chain should craft from carried materials, with the
+/// number of planks its wooden head needs.
+fn starter_axe(player: &PlayerState) -> (&'static str, u32) {
+    let cobble = count(player, |id| id == "minecraft:cobblestone");
+    let iron = count(player, |id| id == "minecraft:iron_ingot");
+    if iron >= 3 {
+        ("minecraft:iron_axe", 0)
+    } else if cobble >= 3 {
+        ("minecraft:stone_axe", 0)
+    } else {
+        ("minecraft:wooden_axe", 3)
+    }
+}
+
 fn should_equip_crafted(id: &str) -> bool {
-    id.ends_with("_sword") || id.ends_with("_pickaxe")
+    id.ends_with("_sword") || id.ends_with("_pickaxe") || id.ends_with("_axe")
 }
 
 /// Largest count of one wool colour currently carried, distinguishing both
@@ -242,10 +262,13 @@ fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
         CraftStep::Door => count(player, planks) >= 6,
         CraftStep::Tool("minecraft:wooden_pickaxe") => count(player, planks) >= 3 && sticks(2),
         CraftStep::Tool("minecraft:wooden_sword") => count(player, planks) >= 2 && sticks(1),
+        CraftStep::Tool("minecraft:wooden_axe") => count(player, planks) >= 3 && sticks(2),
         CraftStep::Tool("minecraft:stone_pickaxe") => count(player, |id| id == "minecraft:cobblestone") >= 3 && sticks(2),
         CraftStep::Tool("minecraft:stone_sword") => count(player, |id| id == "minecraft:cobblestone") >= 2 && sticks(1),
+        CraftStep::Tool("minecraft:stone_axe") => count(player, |id| id == "minecraft:cobblestone") >= 3 && sticks(2),
         CraftStep::Tool("minecraft:iron_pickaxe") => count(player, |id| id == "minecraft:iron_ingot") >= 3 && sticks(2),
         CraftStep::Tool("minecraft:iron_sword") => count(player, |id| id == "minecraft:iron_ingot") >= 2 && sticks(1),
+        CraftStep::Tool("minecraft:iron_axe") => count(player, |id| id == "minecraft:iron_ingot") >= 3 && sticks(2),
         CraftStep::Tool(_) | CraftStep::Custom(_) => true,
     }
 }
@@ -327,6 +350,12 @@ impl Gear {
         let need_bed = !has_bed && wool >= 3;
         let (sword_id, sword_boards) = super::starter::starter_tool(player, false);
         let (pick_id, pick_boards) = super::starter::starter_tool(player, true);
+        let (axe_id, axe_boards) = starter_axe(player);
+        let has_any_axe = count(player, |id| id.ends_with("_axe")) > 0;
+        let has_stone_or_better_axe = count(player, |id| {
+            matches!(id, "minecraft:stone_axe" | "minecraft:iron_axe" | "minecraft:diamond_axe" | "minecraft:netherite_axe")
+        }) > 0;
+        let need_axe = !has_stone_or_better_axe && (has_any_pick || !has_any_axe) && (axe_boards == 0 || boards >= axe_boards);
         let need_iron_sword = !has_iron_or_better_sword && iron >= 2;
         let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
         let need_wooden_sword = !has_any_sword && sword_boards > 0;
@@ -337,15 +366,18 @@ impl Gear {
 
         let need_pick = need_iron_pick || need_stone_pick || need_wooden_pick;
         let need_sword = need_iron_sword || need_stone_sword || need_wooden_sword;
-        let total_sticks_needed = u32::from(need_pick) * 2 + u32::from(need_sword);
+        let total_sticks_needed =
+            u32::from(need_pick) * 2 + u32::from(need_sword) + u32::from(need_axe) * 2;
         let stick_crafts_needed = total_sticks_needed.saturating_sub(sticks).div_ceil(4);
-        let need_sticks_now = (need_pick && sticks < 2) || (need_sword && sticks < 1);
+        let need_sticks_now =
+            (need_pick && sticks < 2) || (need_sword && sticks < 1) || (need_axe && sticks < 2);
 
         let planks_needed = u32::from(need_table) * 4
             + stick_crafts_needed * 2
             + u32::from(need_bed) * 3
             + if need_wooden_pick { pick_boards } else { 0 }
             + if need_wooden_sword { sword_boards } else { 0 }
+            + if need_axe { axe_boards } else { 0 }
             + u32::from(need_door) * 6;
 
         let place_goal = self.craft_home_anchor(menu_home).filter(|home| {
@@ -389,6 +421,7 @@ impl Gear {
             (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
             (need_bed && boards >= 3, CraftStep::Bed),
             (need_pick && sticks >= 2 && (pick_boards == 0 || boards >= pick_boards), CraftStep::Tool(pick_id)),
+            (need_axe && sticks >= 2 && (axe_boards == 0 || boards >= axe_boards), CraftStep::Tool(axe_id)),
             (need_door && boards >= 6, CraftStep::Door),
         ] {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
