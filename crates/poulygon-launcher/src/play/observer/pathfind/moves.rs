@@ -456,7 +456,12 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         return;
     };
     let drop = ctx.from[1] - landing[1];
-    if drop < 1.2 || !drop_ok(ctx.world, ctx.from, landing, false) {
+    let swim = ctx.world.water_at([
+        landing[0].floor() as i32,
+        landing[1].floor() as i32,
+        landing[2].floor() as i32,
+    ]);
+    if drop < 1.2 || !drop_ok(ctx.world, ctx.from, landing, swim) {
         return;
     }
     if !verify_planned_move(ctx.world, ctx.from, landing, false) {
@@ -561,23 +566,15 @@ fn landing_after_break(
     None
 }
 
-/// A fall longer than 3 blocks deals damage. Live 03fd8f65 stayed on the
-/// house at y 63 because every exit drop was longer than 3 blocks, and
-/// collect never left toward spruce [-121, 71, -3]. Keep the 3-block
-/// landing when it exists. When it does not, accept a longer drop only
-/// after verify_move lands it.
-fn drop_ok(world: &LiveWorld<'_>, from: [f32; 3], landing: [f32; 3], swim: bool) -> bool {
+/// A dry fall longer than 3 blocks deals damage. Hunt, flee and go home
+/// keep that cap. A drop into water may be longer, up to PATHFIND_DROP,
+/// because water clears the fall.
+fn drop_ok(_world: &LiveWorld<'_>, from: [f32; 3], landing: [f32; 3], swim: bool) -> bool {
     let drop = from[1] - landing[1];
     if drop <= 3.05 {
         return true;
     }
-    if drop > PATHFIND_DROP {
-        return false;
-    }
-    if swim {
-        return true;
-    }
-    verify_planned_move(world, from, landing, false)
+    swim && drop <= PATHFIND_DROP
 }
 
 pub(super) fn verify_planned_move(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3], jump: bool) -> bool {

@@ -199,7 +199,7 @@ impl Runner {
                 }
             }
             Skill::GoHome { home } => {
-                if horizontal(feet, home) <= 2.5 {
+                if horizontal(feet, home) <= 2.5 && (feet[1] - home[1]).abs() <= 2.5 {
                     SkillOutcome::Succeeded {
                         detail: format!("home {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
                     }
@@ -208,7 +208,7 @@ impl Runner {
                         &world,
                         feet,
                         home,
-                        |p| horizontal(p, home) <= 2.5,
+                        |p| horizontal(p, home) <= 2.5 && (p[1] - home[1]).abs() <= 2.5,
                         gear,
                         player,
                     )
@@ -673,7 +673,41 @@ impl Runner {
                     );
                 }
             }
-            let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+            let mut end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+            // Live 2eb74c97 go_home from y 51 reported reached=true at
+            // [-98.5, 52.0, 3.5] for home [-100.5, 63.0, 4.5]. Hunt also
+            // needs the y 71 rabbit from this pit. If the first search
+            // stays more than 1.2 below a higher goal, walk to a nearby
+            // higher stand and search again from there.
+            if goal[1] > feet[1] + 1.2 && end[1] + 1.2 < goal[1] {
+                if let Some(high) = nearest_higher_stand(world, feet, goal) {
+                    let climb = plan_to_budget(
+                        world,
+                        feet,
+                        high,
+                        |p| {
+                            horizontal(p, high) <= 1.2 && (p[1] - high[1]).abs() <= 1.1
+                        },
+                        scaffold,
+                        false,
+                        Duration::from_millis(400),
+                    );
+                    let climb_end = climb.steps.last().map(|step| step.to).unwrap_or(feet);
+                    tracing::info!(
+                        high = ?high,
+                        expanded = climb.expanded,
+                        reached = climb.reached,
+                        legs = climb.steps.len(),
+                        digs = climb.digs,
+                        end = ?climb_end,
+                        "Pathfind climb search finished"
+                    );
+                    if climb_end[1] > end[1] + 0.8 {
+                        plan = climb;
+                        end = climb_end;
+                    }
+                }
+            }
             // Live 16d2ec2e walked toward spruce [-121, 71, -3] and the
             // search stopped at y 62. The trunk column is stone to y 65
             // and dirt to y 70, so collect needs dirt for a pillar.
@@ -1543,6 +1577,44 @@ fn solid_support(world: &LiveWorld<'_>, cell: Cell) -> bool {
             && id != "minecraft:lava"
             && !leaf(id)
     })
+}
+
+fn nearest_higher_stand(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -> Option<[f32; 3]> {
+    let base_x = feet[0].floor() as i32;
+    let base_z = feet[2].floor() as i32;
+    let mut best = None;
+    let mut best_score = f32::MAX;
+    for radius in 1..=12 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = (base_x + dx) as f32 + 0.5;
+                let z = (base_z + dz) as f32 + 0.5;
+                let Some(stand) =
+                    super::navigation_standing_from(world, x, z, goal[1] + 1.5, 24.0)
+                else {
+                    continue;
+                };
+                if stand[1] < feet[1] + 1.0 || stand[1] > goal[1] + 2.0 {
+                    continue;
+                }
+                if !ground_supported(world, stand) {
+                    continue;
+                }
+                let score = horizontal(stand, goal) + (stand[1] - goal[1]).abs() * 2.0;
+                if score < best_score {
+                    best_score = score;
+                    best = Some(stand);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    best
 }
 
 fn ground_supported(world: &LiveWorld<'_>, stand: [f32; 3]) -> bool {
