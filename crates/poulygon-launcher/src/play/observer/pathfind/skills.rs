@@ -1,0 +1,597 @@
+//! Skills that run on the live-world search and finish with a named result.
+
+use super::world::{scaffold_item, LiveWorld};
+use super::{plan_to, Cell, Plan, Step, StepKind};
+use crate::play::gear;
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use std::time::Duration;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(in crate::play) enum Skill {
+    GoTo { goal: [f32; 3], radius: f32 },
+    Collect { kind: CollectKind, count: u32 },
+    FleeToSafety,
+    GoHome { home: [f32; 3] },
+    Explore,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::play) enum CollectKind {
+    Log,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::play) enum SkillOutcome {
+    Active,
+    Succeeded { detail: String },
+    Failed { reason: String },
+}
+
+#[derive(Default)]
+pub(in crate::play) struct Runner {
+    skill: Option<Skill>,
+    plan: Option<Plan>,
+    step_index: usize,
+    started_at: Option<Duration>,
+    last_progress_at: Option<Duration>,
+    last_feet: Option<[f32; 3]>,
+    generation: u64,
+    before_logs: u32,
+    mined: Option<Cell>,
+    pickup_until: Option<Duration>,
+    tried_logs: Vec<Cell>,
+    placed_breaks_logged: Vec<Cell>,
+    pub natural_cut: bool,
+    pub placed_cut: bool,
+    pub pillar: bool,
+}
+
+impl Runner {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn start_collect_logs(&mut self, count: u32, player: &PlayerState, now: Duration) {
+        if matches!(self.skill, Some(Skill::Collect { .. })) {
+            return;
+        }
+        self.reset();
+        self.skill = Some(Skill::Collect {
+            kind: CollectKind::Log,
+            count,
+        });
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+        self.before_logs = log_count(player);
+    }
+
+    #[allow(dead_code)]
+    pub fn start_go_to(&mut self, goal: [f32; 3], radius: f32, now: Duration) {
+        self.reset();
+        self.skill = Some(Skill::GoTo { goal, radius });
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+    }
+
+    #[allow(dead_code)]
+    pub fn start_go_home(&mut self, home: [f32; 3], now: Duration) {
+        self.reset();
+        self.skill = Some(Skill::GoHome { home });
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+    }
+
+    #[allow(dead_code)]
+    pub fn start_flee(&mut self, now: Duration) {
+        self.reset();
+        self.skill = Some(Skill::FleeToSafety);
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+    }
+
+    #[allow(dead_code)]
+    pub fn start_explore(&mut self, now: Duration) {
+        self.reset();
+        self.skill = Some(Skill::Explore);
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+    }
+
+    pub fn tick(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        gear: &mut SkillDrive<'_>,
+    ) -> SkillOutcome {
+        self.natural_cut = false;
+        self.placed_cut = false;
+        self.pillar = false;
+        let Some(skill) = self.skill.clone() else {
+            return SkillOutcome::Failed {
+                reason: "no_skill".into(),
+            };
+        };
+        if self
+            .started_at
+            .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(180))
+        {
+            return SkillOutcome::Failed {
+                reason: "pathfind_timeout".into(),
+            };
+        }
+        let world = LiveWorld::open(stream, collisions);
+        self.note_progress(feet, now);
+        if world.generation() != self.generation {
+            self.generation = world.generation();
+            self.plan = None;
+        }
+        match skill {
+            Skill::Collect { kind, count } => {
+                self.tick_collect(&world, stream, player, feet, now, gear, kind, count)
+            }
+            Skill::GoTo { goal, radius } => {
+                if horizontal(feet, goal) <= radius && (feet[1] - goal[1]).abs() <= 2. {
+                    SkillOutcome::Succeeded {
+                        detail: format!("arrived {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
+                    }
+                } else {
+                    self.follow_or_plan(&world, feet, goal, |p| {
+                        horizontal(p, goal) <= radius && (p[1] - goal[1]).abs() <= 2.
+                    }, gear, player)
+                }
+            }
+            Skill::GoHome { home } => {
+                if horizontal(feet, home) <= 2.5 {
+                    SkillOutcome::Succeeded {
+                        detail: format!("home {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
+                    }
+                } else {
+                    self.follow_or_plan(
+                        &world,
+                        feet,
+                        home,
+                        |p| horizontal(p, home) <= 2.5,
+                        gear,
+                        player,
+                    )
+                }
+            }
+            Skill::FleeToSafety => {
+                let Some(threat) = nearest_hostile(stream, feet) else {
+                    return SkillOutcome::Succeeded {
+                        detail: "no_hostile".into(),
+                    };
+                };
+                if horizontal(feet, threat) > 16. {
+                    return SkillOutcome::Succeeded {
+                        detail: format!("safe {:.1}", horizontal(feet, threat)),
+                    };
+                }
+                let away = [
+                    feet[0] + (feet[0] - threat[0]),
+                    feet[1],
+                    feet[2] + (feet[2] - threat[2]),
+                ];
+                self.follow_or_plan(
+                    &world,
+                    feet,
+                    away,
+                    |p| horizontal(p, threat) > 16.,
+                    gear,
+                    player,
+                )
+            }
+            Skill::Explore => {
+                if let Some(goal) = explore_goal(&world, feet) {
+                    self.follow_or_plan(
+                        &world,
+                        feet,
+                        goal,
+                        |p| horizontal(p, goal) <= 2.,
+                        gear,
+                        player,
+                    )
+                } else {
+                    SkillOutcome::Failed {
+                        reason: "no_explore_goal".into(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn tick_collect(
+        &mut self,
+        world: &LiveWorld<'_>,
+        stream: &WorldStream,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        gear: &mut SkillDrive<'_>,
+        kind: CollectKind,
+        count: u32,
+    ) -> SkillOutcome {
+        let have = match kind {
+            CollectKind::Log => log_count(player),
+        };
+        if have >= self.before_logs.saturating_add(count) {
+            return SkillOutcome::Succeeded {
+                detail: format!("logs {have}"),
+            };
+        }
+        if let Some(drop) = nearest_drop(stream, feet, kind) {
+            gear.goal = Some(drop);
+            gear.note = "Pathfind: picking up a drop";
+            return SkillOutcome::Active;
+        }
+        if let Some(cell) = self.mined {
+            if world.identifier(cell).is_some_and(|id| match kind {
+                CollectKind::Log => gear::log(id),
+            }) {
+                self.mined = None;
+            } else if self.pickup_until.is_none() {
+                self.pickup_until = Some(now + Duration::from_secs(8));
+                gear.goal = Some([
+                    cell[0] as f32 + 0.5,
+                    cell[1] as f32,
+                    cell[2] as f32 + 0.5,
+                ]);
+                gear.note = "Pathfind: waiting for the drop";
+                return SkillOutcome::Active;
+            } else if self.pickup_until.is_some_and(|until| now < until) {
+                gear.goal = Some([
+                    cell[0] as f32 + 0.5,
+                    feet[1],
+                    cell[2] as f32 + 0.5,
+                ]);
+                return SkillOutcome::Active;
+            } else {
+                self.mined = None;
+                self.pickup_until = None;
+            }
+        }
+        if let Some(log) = reachable_log(world, feet, &self.tried_logs) {
+            if in_mine_reach(feet, log) {
+                gear.mine = Some(log);
+                gear.mine_exact = true;
+                self.mined = Some(log);
+                self.natural_cut = true;
+                gear.note = "Pathfind: mining a log";
+                tracing::info!(?log, "Pathfind mining a reachable log");
+                return SkillOutcome::Active;
+            }
+            let stand = [
+                log[0] as f32 + 0.5,
+                log[1] as f32,
+                log[2] as f32 + 0.5,
+            ];
+            match self.follow_or_plan(
+                world,
+                feet,
+                stand,
+                |p| in_mine_reach(p, log),
+                gear,
+                player,
+            ) {
+                SkillOutcome::Failed { reason } if reason == "no_route" => {
+                    self.tried_logs.push(log);
+                    self.plan = None;
+                    SkillOutcome::Active
+                }
+                other => other,
+            }
+        } else if self.tried_logs.len() < 12 {
+            match self.tick_explore_step(world, feet, gear, player) {
+                SkillOutcome::Failed { .. } => SkillOutcome::Failed {
+                    reason: "no_reachable_log".into(),
+                },
+                other => other,
+            }
+        } else {
+            SkillOutcome::Failed {
+                reason: "no_reachable_log".into(),
+            }
+        }
+    }
+
+    fn tick_explore_step(
+        &mut self,
+        world: &LiveWorld<'_>,
+        feet: [f32; 3],
+        gear: &mut SkillDrive<'_>,
+        player: &PlayerState,
+    ) -> SkillOutcome {
+        let Some(goal) = explore_goal(world, feet) else {
+            return SkillOutcome::Failed {
+                reason: "no_explore_goal".into(),
+            };
+        };
+        self.follow_or_plan(world, feet, goal, |p| horizontal(p, goal) <= 2., gear, player)
+    }
+
+    fn follow_or_plan(
+        &mut self,
+        world: &LiveWorld<'_>,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        reached: impl Fn([f32; 3]) -> bool,
+        gear: &mut SkillDrive<'_>,
+        player: &PlayerState,
+    ) -> SkillOutcome {
+        let stalled = self
+            .last_progress_at
+            .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
+        if self.plan.is_none() || stalled {
+            let scaffold = has_scaffold(player);
+            let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
+            if !plan.reached && plan.steps.is_empty() {
+                plan = plan_to(world, feet, goal, &reached, scaffold, true);
+            }
+            tracing::info!(
+                expanded = plan.expanded,
+                reached = plan.reached,
+                legs = plan.steps.len(),
+                digs = plan.digs,
+                places = plan.places,
+                placed_breaks = plan.placed_breaks.len(),
+                "Pathfind search finished"
+            );
+            for cell in &plan.placed_breaks {
+                if !self.placed_breaks_logged.contains(cell) {
+                    tracing::info!(?cell, "Pathfind breaking a placed block to get unstuck");
+                    self.placed_breaks_logged.push(*cell);
+                }
+            }
+            if plan.steps.is_empty() && !plan.reached {
+                return SkillOutcome::Failed {
+                    reason: "no_route".into(),
+                };
+            }
+            self.plan = Some(plan);
+            self.step_index = 0;
+            self.last_progress_at = Some(gear.now);
+        }
+        let Some(plan) = self.plan.as_ref() else {
+            return SkillOutcome::Active;
+        };
+        if reached(feet) {
+            self.plan = None;
+            return SkillOutcome::Active;
+        }
+        while self.step_index < plan.steps.len() {
+            let step = plan.steps[self.step_index].clone();
+            if step_done(feet, &step, world) {
+                self.step_index += 1;
+                continue;
+            }
+            apply_step(gear, player, world, feet, &step, self);
+            return SkillOutcome::Active;
+        }
+        self.plan = None;
+        SkillOutcome::Active
+    }
+
+    fn note_progress(&mut self, feet: [f32; 3], now: Duration) {
+        if self.last_feet.is_none_or(|prev| {
+            horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 0.4
+        }) {
+            self.last_feet = Some(feet);
+            self.last_progress_at = Some(now);
+        }
+    }
+}
+
+pub(in crate::play) struct SkillDrive<'a> {
+    pub now: Duration,
+    pub goal: Option<[f32; 3]>,
+    pub mine: Option<Cell>,
+    pub mine_exact: bool,
+    pub use_block: Option<(Cell, bool)>,
+    pub use_face: Option<u8>,
+    pub need_scaffold: bool,
+    pub note: &'a str,
+}
+
+fn apply_step(
+    gear: &mut SkillDrive<'_>,
+    player: &PlayerState,
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    step: &Step,
+    runner: &mut Runner,
+) {
+    match step.kind {
+        StepKind::Dig | StepKind::BreakPlaced => {
+            if let Some(cell) = step.dig.iter().copied().find(|c| {
+                world
+                    .identifier(*c)
+                    .is_some_and(|id| id != "minecraft:air")
+            }) {
+                gear.mine = Some(cell);
+                gear.mine_exact = true;
+                if step.kind == StepKind::BreakPlaced {
+                    runner.placed_cut = true;
+                    gear.note = "Pathfind: breaking a placed block to get unstuck";
+                } else {
+                    runner.natural_cut = true;
+                    gear.note = "Pathfind: mining a natural block on the route";
+                }
+                return;
+            }
+            gear.goal = Some(step.to);
+        }
+        StepKind::Pillar | StepKind::Bridge => {
+            if let Some(at) = step.place_at {
+                if world.identifier(at).is_some_and(|id| id != "minecraft:air") {
+                    gear.goal = Some(step.to);
+                    return;
+                }
+            }
+            if !has_scaffold(player) {
+                gear.note = "Pathfind: no scaffold block in inventory";
+                gear.goal = Some(step.to);
+                return;
+            }
+            gear.need_scaffold = true;
+            if let Some((against, face)) = step.place_against {
+                gear.use_block = Some((against, true));
+                gear.use_face = Some(face);
+                runner.pillar = step.kind == StepKind::Pillar;
+                gear.note = if runner.pillar {
+                    "Pathfind: pillaring up"
+                } else {
+                    "Pathfind: bridging a gap"
+                };
+            }
+        }
+        StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
+            gear.goal = Some(step.to);
+            gear.note = match step.kind {
+                StepKind::Swim => "Pathfind: swimming",
+                StepKind::Jump => "Pathfind: jumping",
+                StepKind::Fall => "Pathfind: dropping",
+                _ => "Pathfind: walking",
+            };
+            let _ = feet;
+        }
+    }
+}
+
+fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
+    if matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+        && step.dig.iter().any(|c| {
+            world
+                .identifier(*c)
+                .is_some_and(|id| id != "minecraft:air")
+        })
+    {
+        return false;
+    }
+    if let Some(at) = step.place_at {
+        if world
+            .identifier(at)
+            .is_none_or(|id| id == "minecraft:air" || id == "minecraft:water")
+        {
+            return false;
+        }
+    }
+    horizontal(feet, step.to) <= 0.55 && (feet[1] - step.to[1]).abs() <= 1.1
+}
+
+fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option<Cell> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<(Cell, f32)> = None;
+    let started = std::time::Instant::now();
+    for radius in 1_i32..=64 {
+        if best.is_some_and(|(_, d)| (radius as f32) >= d)
+            || started.elapsed() >= Duration::from_millis(8)
+        {
+            break;
+        }
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs() != radius && z.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + x;
+                let wz = base[2] + z;
+                for y in (base[1] - 12)..=(base[1] + 20) {
+                    let cell = [wx, y, wz];
+                    if skip.contains(&cell) {
+                        continue;
+                    }
+                    if !world.identifier(cell).is_some_and(gear::log) {
+                        continue;
+                    }
+                    if world.touches_constructed(cell) {
+                        continue;
+                    }
+                    let dist = horizontal(
+                        feet,
+                        [wx as f32 + 0.5, y as f32, wz as f32 + 0.5],
+                    );
+                    if best.is_none_or(|(_, d)| dist < d) {
+                        best = Some((cell, dist));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(cell, _)| cell)
+}
+
+fn explore_goal(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<([f32; 3], f32)> = None;
+    for (dx, dz) in [(16, 0), (-16, 0), (0, 16), (0, -16), (12, 12), (-12, 12), (12, -12), (-12, -12)] {
+        let x = base[0] + dx;
+        let z = base[2] + dz;
+        if let Some((stand, _)) = super::standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 8.)
+        {
+            let score = stand[1] + horizontal(feet, stand) * 0.05;
+            if best.is_none_or(|(_, s)| score > s) {
+                best = Some((stand, score));
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn nearest_drop(stream: &WorldStream, feet: [f32; 3], kind: CollectKind) -> Option<[f32; 3]> {
+    let mut drops = Vec::new();
+    stream.authority().dropped_items_into(0., &mut drops);
+    drops
+        .into_iter()
+        .filter(|d| {
+            d.item.identifier.as_deref().is_some_and(|id| match kind {
+                CollectKind::Log => gear::log(id),
+            })
+        })
+        .filter(|d| horizontal(d.position, feet) < 16. && (d.position[1] - feet[1]).abs() < 8.)
+        .min_by(|a, b| horizontal(a.position, feet).total_cmp(&horizontal(b.position, feet)))
+        .map(|d| d.position)
+}
+
+fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
+    stream
+        .authority()
+        .remote_actors()
+        .filter(|a| crate::play::observer::survival::hostile(a))
+        .map(|a| a.position)
+        .filter(|p| p.iter().all(|v| v.is_finite()))
+        .min_by(|a, b| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
+}
+
+fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
+    let eye = [feet[0], feet[1] + 1.62, feet[2]];
+    let aim = [
+        cell[0] as f32 + 0.5,
+        cell[1] as f32 + 0.5,
+        cell[2] as f32 + 0.5,
+    ];
+    let dx = aim[0] - eye[0];
+    let dy = aim[1] - eye[1];
+    let dz = aim[2] - eye[2];
+    (dx * dx + dy * dy + dz * dz).sqrt() <= gear::INTERACTION_DISTANCE
+}
+
+fn log_count(player: &PlayerState) -> u32 {
+    gear::items(player)
+        .filter(|(_, id, _)| gear::log(id))
+        .map(|(_, _, n)| n)
+        .sum()
+}
+
+fn has_scaffold(player: &PlayerState) -> bool {
+    gear::items(player).any(|(_, id, n)| n > 0 && scaffold_item(id))
+}
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}

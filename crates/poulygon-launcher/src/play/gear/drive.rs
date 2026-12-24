@@ -232,7 +232,27 @@ impl Gear {
             let trapped = allow_trapped.then(|| {
                 super::escape::trapped_cut_verdict(stream, collisions, target, &own_cells, true)
             });
-            let allowed = plug_allowed || trapped.as_ref().is_some_and(|v| v.allowed);
+            let target_id = super::terrain::identifier(stream, collisions, target);
+            let pathfind_natural = self.pathfind_natural_cut
+                && target_id.is_some_and(|id| {
+                    crate::play::observer::pathfind::natural_breakable(id)
+                        && !super::terrain::is_constructed(id)
+                });
+            let pathfind_placed = self.pathfind_placed_cut
+                && target_id.is_some_and(super::terrain::is_constructed)
+                && !matches!(
+                    target_id,
+                    Some(
+                        "minecraft:chest"
+                            | "minecraft:trapped_chest"
+                            | "minecraft:ender_chest"
+                            | "minecraft:barrel"
+                    )
+                );
+            let allowed = plug_allowed
+                || trapped.as_ref().is_some_and(|v| v.allowed)
+                || pathfind_natural
+                || pathfind_placed;
             if let Some(cut) = trapped
                 .as_ref()
                 .filter(|v| v.allowed && v.nearest.is_some())
@@ -371,6 +391,13 @@ impl Gear {
             input.movement = [0.; 2];
             input.buttons = Default::default();
             input.jump = Default::default();
+        }
+        if self.pathfind_pillar && placing {
+            input.jump = semantic_input::ActionPhase {
+                pressed: true,
+                held: true,
+                released: false,
+            };
         }
         crate::play::observer::steer(input, rotation, eye, aim, delta);
         let (sy, cy) = rotation[1].to_radians().sin_cos();

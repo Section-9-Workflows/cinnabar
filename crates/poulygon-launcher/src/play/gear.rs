@@ -14,6 +14,7 @@ mod hunt;
 mod memory;
 pub(super) mod menu;
 mod outfit;
+mod pathfind;
 pub(super) mod picker_capture;
 mod prey;
 mod repair;
@@ -523,6 +524,13 @@ pub struct Gear {
     pub(super) last_tick: Option<u64>,
     pub(super) menu_state: menu::MenuState,
     pub(super) active_decision: Option<menu::ActiveDecision>,
+    pathfind: crate::play::observer::pathfind::Runner,
+    /// Pathfind asked to mine a natural block, including next to a build.
+    pub pathfind_natural_cut: bool,
+    /// Pathfind asked to break a placed block as the last way out.
+    pub pathfind_placed_cut: bool,
+    /// Pathfind is pillaring: keep jump held while the scaffold is placed.
+    pub pathfind_pillar: bool,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -1803,6 +1811,9 @@ impl Gear {
         self.mine_exact = false;
         self.use_block = None;
         self.use_face = None;
+        self.pathfind_natural_cut = false;
+        self.pathfind_placed_cut = false;
+        self.pathfind_pillar = false;
         self.placing_table = false;
         self.placing_bed = false;
         self.using_bed = false;
@@ -1877,6 +1888,21 @@ impl Gear {
             self.watch_prey(stream, collisions, feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "gather_wood")
+        {
+            match self.pathfind_gather_wood(stream, collisions, player, feet, now) {
+                menu::MenuOutcome::Finished(record) => {
+                    self.menu_outcomes.push(record);
+                    return;
+                }
+                menu::MenuOutcome::Active => return,
+                menu::MenuOutcome::None => {}
+            }
+        }
         if alive && self.active_decision.is_some() {
             if let menu::MenuOutcome::Finished(record) = self.execute_brain_choice(
                 stream,

@@ -1,0 +1,413 @@
+//! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
+
+use super::world::{natural_breakable, LiveWorld};
+use super::{standing_or_swim, walk_ok, Cell, Step, StepKind};
+use crate::play::observer::navigation::{diagonal_pit, standing_with_drop, PLANNED_DROP};
+
+const DIRS: [(i32, i32); 8] = [
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (1, -1),
+    (-1, 1),
+    (-1, -1),
+];
+
+pub(super) struct Expand<'a> {
+    pub world: &'a LiveWorld<'a>,
+    pub from: [f32; 3],
+    pub swimming: bool,
+    pub scaffold: bool,
+    pub allow_placed_break: bool,
+}
+
+pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
+    for (dx, dz) in DIRS {
+        walk_or_swim(ctx, dx, dz, out);
+        if dx == 0 || dz == 0 {
+            jump_gap(ctx, dx, dz, out);
+            try_dig(ctx, dx, dz, out);
+            if ctx.scaffold {
+                try_bridge(ctx, dx, dz, out);
+            }
+            if ctx.allow_placed_break {
+                try_break_placed(ctx, dx, dz, out);
+            }
+        }
+    }
+    try_fall_column(ctx, out);
+    if ctx.scaffold {
+        try_pillar(ctx, out);
+    }
+}
+
+fn cost_of(world: &LiveWorld<'_>, to: [f32; 3], base: u32) -> u32 {
+    base + world.light_penalty(to) + world.mob_penalty(to)
+}
+
+fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    let nx = ctx.from[0].floor() as i32 + dx;
+    let nz = ctx.from[2].floor() as i32 + dz;
+    let Some((next, swim)) = standing_or_swim(
+        ctx.world,
+        nx as f32 + 0.5,
+        nz as f32 + 0.5,
+        ctx.from[1] + 0.35,
+    ) else {
+        return;
+    };
+    let rise = next[1] - ctx.from[1];
+    let drop = ctx.from[1] - next[1];
+    if drop > PLANNED_DROP + 0.05 {
+        return;
+    }
+    if rise > 1.25 && !swim {
+        return;
+    }
+    if dx != 0
+        && dz != 0
+        && diagonal_pit(
+            ctx.world.collision(),
+            ctx.world.stream(),
+            ctx.world.collisions(),
+            [
+                ctx.from[0].floor() as i32,
+                ctx.from[1].floor() as i32,
+                ctx.from[2].floor() as i32,
+            ],
+            dx,
+            dz,
+            ctx.from[1].min(next[1]),
+        )
+    {
+        return;
+    }
+    if swim || ctx.swimming {
+        if ctx.world.lava_or_hazard([nx, next[1].floor() as i32, nz]) {
+            return;
+        }
+        let kind = if swim { StepKind::Swim } else { StepKind::Walk };
+        out.push((
+            Step {
+                kind,
+                to: next,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, next, if swim { 5 } else { 2 }),
+        ));
+        return;
+    }
+    let Some(jump) = walk_ok(ctx.world, ctx.from, next) else {
+        return;
+    };
+    let kind = if drop > 0.6 {
+        StepKind::Fall
+    } else if jump || rise > 0.55 {
+        StepKind::Jump
+    } else {
+        StepKind::Walk
+    };
+    let mut base = match kind {
+        StepKind::Walk => 1,
+        StepKind::Jump => 3,
+        StepKind::Fall => 2 + (drop.max(0.) * drop.max(0.)) as u32,
+        _ => 2,
+    };
+    if dx != 0 && dz != 0 {
+        base += 1;
+    }
+    out.push((
+        Step {
+            kind,
+            to: next,
+            dig: Vec::new(),
+            place_against: None,
+            place_at: None,
+        },
+        cost_of(ctx.world, next, base),
+    ));
+}
+
+fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let nx = ctx.from[0].floor() as i32 + dx * 2;
+    let nz = ctx.from[2].floor() as i32 + dz * 2;
+    let mid_x = ctx.from[0].floor() as i32 + dx;
+    let mid_z = ctx.from[2].floor() as i32 + dz;
+    if standing_with_drop(
+        ctx.world.collision(),
+        mid_x as f32 + 0.5,
+        mid_z as f32 + 0.5,
+        ctx.from[1],
+        1.2,
+    )
+    .is_some()
+    {
+        return;
+    }
+    let Some(next) = standing_with_drop(
+        ctx.world.collision(),
+        nx as f32 + 0.5,
+        nz as f32 + 0.5,
+        ctx.from[1] + 0.2,
+        PLANNED_DROP,
+    ) else {
+        return;
+    };
+    if (next[1] - ctx.from[1]).abs() > 1.1 {
+        return;
+    }
+    let head = [
+        mid_x,
+        ctx.from[1].floor() as i32 + 2,
+        mid_z,
+    ];
+    if ctx.world.identifier(head).is_some_and(|id| id != "minecraft:air")
+        && !ctx.world.water_at(head)
+    {
+        return;
+    }
+    out.push((
+        Step {
+            kind: StepKind::Jump,
+            to: next,
+            dig: Vec::new(),
+            place_against: None,
+            place_at: None,
+        },
+        cost_of(ctx.world, next, 6),
+    ));
+}
+
+fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    let nx = ctx.from[0].floor() as i32 + dx;
+    let nz = ctx.from[2].floor() as i32 + dz;
+    for feet_y in [ctx.from[1], ctx.from[1] + 1., ctx.from[1] - 1.] {
+        let support_y = (feet_y - 0.05).floor() as i32;
+        let support = [nx, support_y, nz];
+        if !ctx.world.loaded(support) {
+            continue;
+        }
+        let support_id = ctx.world.identifier(support);
+        let support_ok = support_id.is_some_and(|id| {
+            id != "minecraft:air" && id != "minecraft:water" && id != "minecraft:lava"
+        });
+        if !support_ok {
+            continue;
+        }
+        let mut breaks = Vec::new();
+        let mut blocked = false;
+        for cy in [support_y + 1, support_y + 2] {
+            let cell = [nx, cy, nz];
+            if ctx.world.lava_or_hazard(cell) || ctx.world.water_at(cell) {
+                blocked = true;
+                break;
+            }
+            match ctx.world.identifier(cell) {
+                Some("minecraft:air") | None => {}
+                Some(id) if natural_breakable(id) => {
+                    if ctx.world.constructed(cell) {
+                        blocked = true;
+                        break;
+                    }
+                    breaks.push(cell);
+                }
+                Some(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if blocked || breaks.is_empty() {
+            continue;
+        }
+        let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
+        let extra = 8 + breaks.len() as u32 * 10;
+        out.push((
+            Step {
+                kind: StepKind::Dig,
+                to,
+                dig: breaks,
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, to, extra),
+        ));
+        return;
+    }
+}
+
+fn try_bridge(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let nx = ctx.from[0].floor() as i32 + dx;
+    let nz = ctx.from[2].floor() as i32 + dz;
+    if standing_or_swim(
+        ctx.world,
+        nx as f32 + 0.5,
+        nz as f32 + 0.5,
+        ctx.from[1],
+    )
+    .is_some()
+    {
+        return;
+    }
+    let support_y = (ctx.from[1] - 0.05).floor() as i32;
+    let dest = [nx, support_y, nz];
+    if !ctx.world.loaded(dest) {
+        return;
+    }
+    let dest_id = ctx.world.identifier(dest);
+    if dest_id.is_some_and(|id| id != "minecraft:air" && id != "minecraft:water") {
+        return;
+    }
+    let against = [
+        ctx.from[0].floor() as i32,
+        support_y,
+        ctx.from[2].floor() as i32,
+    ];
+    if ctx.world.identifier(against).is_none_or(|id| id == "minecraft:air") {
+        return;
+    }
+    let face = face_toward(dx, dz);
+    let to = [nx as f32 + 0.5, ctx.from[1], nz as f32 + 0.5];
+    out.push((
+        Step {
+            kind: StepKind::Bridge,
+            to,
+            dig: Vec::new(),
+            place_against: Some((against, face)),
+            place_at: Some(dest),
+        },
+        cost_of(ctx.world, to, 14),
+    ));
+}
+
+fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let x = ctx.from[0].floor() as i32;
+    let z = ctx.from[2].floor() as i32;
+    let feet_cell = [x, ctx.from[1].floor() as i32, z];
+    let above = [x, feet_cell[1] + 2, z];
+    if ctx
+        .world
+        .identifier(above)
+        .is_some_and(|id| id != "minecraft:air")
+    {
+        return;
+    }
+    let support = [x, feet_cell[1] - 1, z];
+    if ctx.world.identifier(support).is_none_or(|id| id == "minecraft:air") {
+        return;
+    }
+    let to = [ctx.from[0], ctx.from[1] + 1., ctx.from[2]];
+    out.push((
+        Step {
+            kind: StepKind::Pillar,
+            to,
+            dig: Vec::new(),
+            place_against: Some((support, 1)),
+            place_at: Some(feet_cell),
+        },
+        cost_of(ctx.world, to, 16),
+    ));
+}
+
+fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let x = ctx.from[0];
+    let z = ctx.from[2];
+    let Some(landing) = standing_with_drop(
+        ctx.world.collision(),
+        x,
+        z,
+        ctx.from[1] - 0.2,
+        PLANNED_DROP,
+    ) else {
+        return;
+    };
+    let drop = ctx.from[1] - landing[1];
+    if drop < 1.2 || drop > PLANNED_DROP + 0.05 {
+        return;
+    }
+    out.push((
+        Step {
+            kind: StepKind::Fall,
+            to: landing,
+            dig: Vec::new(),
+            place_against: None,
+            place_at: None,
+        },
+        cost_of(ctx.world, landing, 2 + (drop * drop) as u32),
+    ));
+}
+
+fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    let nx = ctx.from[0].floor() as i32 + dx;
+    let nz = ctx.from[2].floor() as i32 + dz;
+    let fy = ctx.from[1].floor() as i32;
+    let mut breaks = Vec::new();
+    for cy in [fy, fy + 1] {
+        let cell = [nx, cy, nz];
+        if ctx.world.constructed(cell) && !is_container(ctx.world.identifier(cell)) {
+            breaks.push(cell);
+        }
+    }
+    if breaks.is_empty() {
+        return;
+    }
+    let support = [nx, fy - 1, nz];
+    if ctx.world.identifier(support).is_none_or(|id| {
+        id == "minecraft:air" || id == "minecraft:water" || id == "minecraft:lava"
+    }) {
+        return;
+    }
+    let to = [nx as f32 + 0.5, ctx.from[1], nz as f32 + 0.5];
+    out.push((
+        Step {
+            kind: StepKind::BreakPlaced,
+            to,
+            dig: breaks.clone(),
+            place_against: None,
+            place_at: None,
+        },
+        cost_of(ctx.world, to, 80 + breaks.len() as u32 * 40),
+    ));
+}
+
+fn is_container(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:ender_chest"
+                | "minecraft:barrel"
+                | "minecraft:hopper"
+                | "minecraft:dispenser"
+                | "minecraft:dropper"
+                | "minecraft:shulker_box"
+        )
+    )
+}
+
+fn face_toward(dx: i32, dz: i32) -> u8 {
+    match (dx, dz) {
+        (0, -1) => 2,
+        (0, 1) => 3,
+        (-1, 0) => 4,
+        (1, 0) => 5,
+        _ => 1,
+    }
+}

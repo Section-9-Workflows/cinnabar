@@ -1,0 +1,81 @@
+//! General navigation and action search over the live loaded world.
+//!
+//! Walking, climbing, swimming, digging natural blocks, and placing a
+//! scaffold all go through this search. Skills on top of it (`go_to`,
+//! `collect`, `flee_to_safety`, `go_home`, `explore`) report a
+//! server-confirmed result or a named failure.
+
+mod moves;
+mod search;
+mod skills;
+mod world;
+
+pub(in crate::play) use skills::{Runner, SkillDrive, SkillOutcome};
+pub(in crate::play) use world::swim_toward;
+
+use super::navigation::{passage_with_drop, standing_with_drop, PLANNED_DROP};
+
+pub(in crate::play) type Cell = [i32; 3];
+
+/// One planned step the skill runner can execute.
+#[derive(Clone, Debug)]
+pub(in crate::play) struct Step {
+    pub kind: StepKind,
+    pub to: [f32; 3],
+    pub dig: Vec<Cell>,
+    pub place_against: Option<(Cell, u8)>,
+    pub place_at: Option<Cell>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::play) enum StepKind {
+    Walk,
+    Jump,
+    Swim,
+    Fall,
+    Dig,
+    Pillar,
+    Bridge,
+    BreakPlaced,
+}
+
+/// Result of a bounded search.
+#[derive(Clone, Debug)]
+pub(in crate::play) struct Plan {
+    pub steps: Vec<Step>,
+    pub reached: bool,
+    pub expanded: usize,
+    pub digs: usize,
+    pub places: usize,
+    pub placed_breaks: Vec<Cell>,
+}
+
+pub(in crate::play) fn standing_or_swim(
+    world: &world::LiveWorld<'_>,
+    x: f32,
+    z: f32,
+    from_y: f32,
+) -> Option<([f32; 3], bool)> {
+    if let Some(stand) = standing_with_drop(world.collision(), x, z, from_y, PLANNED_DROP) {
+        return Some((stand, false));
+    }
+    world.swim_at(x, z, from_y).map(|p| (p, true))
+}
+
+pub(in crate::play) fn walk_ok(
+    world: &world::LiveWorld<'_>,
+    from: [f32; 3],
+    to: [f32; 3],
+) -> Option<bool> {
+    passage_with_drop(world.collision(), from, to, PLANNED_DROP)
+}
+
+pub(in crate::play) fn navigation_standing(
+    world: &world::LiveWorld<'_>,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    standing_with_drop(world.collision(), feet[0], feet[2], feet[1], PLANNED_DROP)
+}
+
+pub(in crate::play) use search::plan_to;
+pub(in crate::play) use world::{natural_breakable, scaffold_item, tool_suffix_for, LiveWorld};

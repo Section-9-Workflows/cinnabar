@@ -1,0 +1,163 @@
+//! Bounded A* over live standing, swimming, dig, and place moves.
+
+use super::moves::{neighbors, Expand};
+use super::world::LiveWorld;
+use super::{standing_or_swim, Cell, Plan, Step};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::time::{Duration, Instant};
+
+const MAX_NODES: usize = 8192;
+const HORIZON: i32 = 72;
+const SEARCH_BUDGET: Duration = Duration::from_millis(20);
+
+struct Node {
+    point: [f32; 3],
+    parent: usize,
+    step: Option<Step>,
+    g: u32,
+    swimming: bool,
+}
+
+pub(in crate::play) fn plan_to(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+    scaffold: bool,
+    allow_placed_break: bool,
+) -> Plan {
+    let start = standing_or_swim(world, feet[0], feet[2], feet[1] + 0.35)
+        .map(|(p, _)| p)
+        .unwrap_or(feet);
+    if reached(start) {
+        return Plan {
+            steps: Vec::new(),
+            reached: true,
+            expanded: 0,
+            digs: 0,
+            places: 0,
+            placed_breaks: Vec::new(),
+        };
+    }
+    let start_swim = world.swim_at(start[0], start[2], start[1]).is_some()
+        && super::navigation_standing(world, start).is_none();
+    let mut nodes = vec![Node {
+        point: start,
+        parent: 0,
+        step: None,
+        g: 0,
+        swimming: start_swim,
+    }];
+    let mut best: HashMap<Cell, u32> = HashMap::new();
+    best.insert(cell_of(start), 0);
+    let mut open = BinaryHeap::new();
+    open.push(Reverse((heuristic(start, goal), 0usize)));
+    let started = Instant::now();
+    let mut expanded = 0usize;
+    let origin = cell_of(start);
+    let mut goal_index = None;
+    let mut best_index = 0usize;
+    let mut best_h = heuristic(start, goal);
+
+    while let Some(Reverse((_, index))) = open.pop() {
+        if expanded >= MAX_NODES || started.elapsed() >= SEARCH_BUDGET {
+            break;
+        }
+        expanded += 1;
+        let point = nodes[index].point;
+        let g = nodes[index].g;
+        if g > *best.get(&cell_of(point)).unwrap_or(&u32::MAX) {
+            continue;
+        }
+        if reached(point) {
+            goal_index = Some(index);
+            break;
+        }
+        let h = heuristic(point, goal);
+        if h < best_h {
+            best_h = h;
+            best_index = index;
+        }
+        let ctx = Expand {
+            world,
+            from: point,
+            swimming: nodes[index].swimming,
+            scaffold,
+            allow_placed_break,
+        };
+        let mut nexts = Vec::new();
+        neighbors(&ctx, &mut nexts);
+        for (step, cost) in nexts {
+            let key = cell_of(step.to);
+            if (key[0] - origin[0]).abs() > HORIZON || (key[2] - origin[2]).abs() > HORIZON {
+                continue;
+            }
+            let ng = g.saturating_add(cost);
+            if best.get(&key).is_some_and(|old| *old <= ng) {
+                continue;
+            }
+            best.insert(key, ng);
+            let swimming = step.kind == super::StepKind::Swim;
+            let next_index = nodes.len();
+            nodes.push(Node {
+                point: step.to,
+                parent: index,
+                step: Some(step),
+                g: ng,
+                swimming,
+            });
+            open.push(Reverse((
+                ng + heuristic(nodes[next_index].point, goal),
+                next_index,
+            )));
+        }
+    }
+
+    let end = goal_index.unwrap_or(best_index);
+    let mut steps = Vec::new();
+    let mut cursor = end;
+    while cursor != 0 {
+        if let Some(step) = nodes[cursor].step.clone() {
+            steps.push(step);
+        }
+        cursor = nodes[cursor].parent;
+        if steps.len() > MAX_NODES {
+            break;
+        }
+    }
+    steps.reverse();
+    let digs = steps.iter().map(|s| s.dig.len()).sum();
+    let places = steps
+        .iter()
+        .filter(|s| s.place_at.is_some())
+        .count();
+    let placed_breaks = steps
+        .iter()
+        .filter(|s| s.kind == super::StepKind::BreakPlaced)
+        .flat_map(|s| s.dig.iter().copied())
+        .collect::<Vec<_>>();
+    Plan {
+        reached: goal_index.is_some(),
+        steps,
+        expanded,
+        digs,
+        places,
+        placed_breaks,
+    }
+}
+
+fn cell_of(p: [f32; 3]) -> Cell {
+    [
+        p[0].floor() as i32,
+        p[1].floor() as i32,
+        p[2].floor() as i32,
+    ]
+}
+
+fn heuristic(from: [f32; 3], goal: [f32; 3]) -> u32 {
+    let dx = (from[0] - goal[0]).abs();
+    let dy = (from[1] - goal[1]).abs();
+    let dz = (from[2] - goal[2]).abs();
+    (dx + dz + dy * 1.5) as u32
+}

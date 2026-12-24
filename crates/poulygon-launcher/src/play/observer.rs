@@ -1,5 +1,6 @@
 //! Optional console observer, using ordinary inputs and the live collision palette.
 pub(in crate::play) mod navigation;
+pub(in crate::play) mod pathfind;
 mod respawn_exit;
 mod routes;
 mod survival;
@@ -618,6 +619,22 @@ impl Observer {
             }
         }
         if in_water && !self.wading_shallow {
+            if self.wood_trip
+                && let Some(goal) = self.work_goal
+            {
+                pathfind::swim_toward(
+                    input,
+                    rotation,
+                    eye,
+                    feet,
+                    goal,
+                    delta,
+                    &mut self.jumping,
+                );
+                self.swimming = true;
+                self.status = "Pathfind: swimming toward work goal | O manual".into();
+                return;
+            }
             if !self.swimming {
                 self.navigation.clear_route();
                 self.swim = Default::default();
@@ -1189,7 +1206,12 @@ impl Observer {
                 self.status = "Explorer: replanning blocked passage | O manual".into();
                 return;
             }
-            if (passage == Some(true) || (corner_recovery && next[1] > feet[1] + 0.25))
+            let gap_jump = self.wood_trip
+                && distance > 1.35
+                && (next[1] - feet[1]).abs() <= 1.1;
+            if (passage == Some(true)
+                || gap_jump
+                || (corner_recovery && next[1] > feet[1] + 0.25))
                 && !self.navigation.descend_only
                 && elapsed >= self.jump_again
             {
