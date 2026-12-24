@@ -1225,7 +1225,10 @@ pub(in crate::play) fn offer(
         } else {
             "Threat or recent damage"
         };
-        add("flee", reason, json!({}), refuge.or(away));
+        // Already under cover in the house: fleeing has nowhere better to go.
+        if refuge.is_none_or(|home| horizontal(feet, home) > 2.) {
+            add("flee", reason, json!({}), refuge.or(away));
+        }
     }
     if threat_reach && (has_sword || has_axe) {
         add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
@@ -2010,12 +2013,18 @@ impl Gear {
                     target.is_some_and(|goal| horizontal(feet, goal) <= 2.)
                 }
                 "explore" => moved >= 18.,
-                "flee" => moved >= 8.
-                    && state
-                        .threats
-                        .first()
-                        .and_then(|t| t["distance"].as_f64())
-                        .is_some_and(|d| d > 16.),
+                "flee" => {
+                    let sheltered = self
+                        .flee_refuge(stream, feet)
+                        .is_some_and(|home| horizontal(feet, home) <= 2.);
+                    let outran = moved >= 8.
+                        && state
+                            .threats
+                            .first()
+                            .and_then(|t| t["distance"].as_f64())
+                            .is_some_and(|d| d > 16.);
+                    sheltered || outran
+                }
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,

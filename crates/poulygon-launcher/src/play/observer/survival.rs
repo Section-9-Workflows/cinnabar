@@ -779,10 +779,17 @@ impl Survival {
             MOB_KEEP_WALKING
         };
         // Live, a skeleton at 6 blocks flipped this answer several times a
-        // second and the player stood still under its arrows.
+        // second and the player stood still under its arrows. A zombie standing
+        // beside the route turned it back at 10 blocks and let it go at 12 for
+        // most of a minute, so a healthy player walks on past a melee mob until
+        // it is as near as a shooter may be.
         let far_enough = if self.passing == Some(actor.runtime_id) {
-            far_enough - PASSING_MARGIN
-        } else if self.retreat_origin.is_some() {
+            if far_enough > SHOOTER_KEEP_WALKING && health.is_some_and(|hp| hp >= 10.) {
+                SHOOTER_KEEP_WALKING
+            } else {
+                far_enough - PASSING_MARGIN
+            }
+        } else if self.retreat_origin.is_some() && far_enough < MOB_KEEP_WALKING {
             far_enough + PASSING_MARGIN
         } else {
             far_enough
