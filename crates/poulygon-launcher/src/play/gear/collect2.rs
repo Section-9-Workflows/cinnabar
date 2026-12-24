@@ -68,13 +68,19 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
     let own = gear.own_structure_cells(view.stream.current_dimension());
     let mut out: Vec<(Cell, f32)> = Vec::new();
     let started = Instant::now();
-    for dx in -SCAN_RADIUS..=SCAN_RADIUS {
-        for dz in -SCAN_RADIUS..=SCAN_RADIUS {
-            if started.elapsed() >= Duration::from_millis(20) {
-                return finish_logs(out);
-            }
-            let wx = base[0] + dx;
-            let wz = base[2] + dz;
+    // Near columns first, so a scan cut short by its frame budget still
+    // returns the closest trunks instead of a far corner of the square.
+    for radius in 0..=SCAN_RADIUS {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                if started.elapsed() >= Duration::from_millis(20) {
+                    return finish_logs(out);
+                }
+                let wx = base[0] + dx;
+                let wz = base[2] + dz;
             for y in (base[1] - 12)..=(base[1] + 16) {
                 let cell = [wx, y, wz];
                 if !view.id(cell).is_some_and(log) {
@@ -97,6 +103,7 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
                 let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
                 out.push((cell, d));
                 break;
+            }
             }
         }
     }
