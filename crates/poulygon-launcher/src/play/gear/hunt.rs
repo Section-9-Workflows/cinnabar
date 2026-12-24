@@ -84,6 +84,9 @@ pub(super) struct HuntState {
     forage_block_since: Option<Duration>,
     decision_key: Option<String>,
     pathfind_goal: Option<[f32; 3]>,
+    /// Committed open-grass sweep waypoint so travel does not flip back and
+    /// forth across a waypoint distance threshold.
+    sweep_goal: Option<[f32; 3]>,
     exploring: bool,
     /// Last seen or killed sheep, kept across hunt decisions.
     pub(super) last_sheep: Option<[f32; 3]>,
@@ -1393,14 +1396,31 @@ impl Gear {
             if self.hunt.last_sheep.is_none() {
                 self.hunt.last_sheep = Some(LAST_KNOWN_SHEEP);
             }
-            if let Some(goal) = wool_travel_goal(stream, collisions, self, feet, now) {
-                let last = self.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-                let using_last = !self.hunt.last_sheep_cleared
-                    && !self
-                        .hunt
-                        .last_sheep_backoff_until
-                        .is_some_and(|until| now < until)
-                    && horizontal(feet, last) > 8.;
+            let last = self.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
+            let using_last = !self.hunt.last_sheep_cleared
+                && !self
+                    .hunt
+                    .last_sheep_backoff_until
+                    .is_some_and(|until| now < until)
+                && horizontal(feet, last) > 8.;
+            let goal = if using_last {
+                self.hunt.sweep_goal = None;
+                Some(last)
+            } else {
+                let held = self.hunt.sweep_goal.filter(|g| {
+                    let cell = g.map(|v| v.floor() as i32);
+                    horizontal(feet, *g) > 6.
+                        && !self
+                            .rejected
+                            .iter()
+                            .any(|(pt, until)| *until > now && *pt == cell)
+                });
+                let picked =
+                    held.or_else(|| wool_travel_goal(stream, collisions, self, feet, now));
+                self.hunt.sweep_goal = picked;
+                picked
+            };
+            if let Some(goal) = goal {
                 if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 12. {
                     self.hunt.last_sheep_cleared = true;
                 } else {
@@ -1420,6 +1440,7 @@ impl Gear {
                     ) {
                         HuntPath::Failed(_) => {
                             if !using_last {
+                                self.hunt.sweep_goal = None;
                                 self.rejected.push((
                                     goal.map(|v| v.floor() as i32),
                                     now + Duration::from_secs(120),
@@ -1435,6 +1456,7 @@ impl Gear {
                             if using_last && horizontal(feet, last) <= 14. {
                                 self.hunt.last_sheep_cleared = true;
                             } else if !using_last {
+                                self.hunt.sweep_goal = None;
                                 self.rejected.push((
                                     goal.map(|v| v.floor() as i32),
                                     now + Duration::from_secs(120),
@@ -1459,43 +1481,57 @@ impl Gear {
             }
         }
 
-        if !want_wool
-            && let Some(pos) = self
-                .sightings
-                .nearest_sighting(stream, collisions, feet, now)
-                .or_else(|| outward_search_goal(stream, collisions, self, feet, now))
-        {
-            match self.go_to_with_pathfind(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                pos,
-                6.,
-                "Hunt pathfind: walking to a remembered animal sighting",
-            ) {
-                HuntPath::Failed(_) => {
-                    self.rejected
-                        .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
-                }
-                HuntPath::Arrived => {}
-                HuntPath::Active => {
-                    self.maybe_eat_mid_trip(active, stream, player, false);
-                    self.pursue(
-                        Objective::StockFood,
-                        if hunt_mode {
-                            "Brain choice: search open ground for sheep and food animals"
+        if !want_wool {
+            let held = self.hunt.sweep_goal.filter(|g| {
+                let cell = g.map(|v| v.floor() as i32);
+                horizontal(feet, *g) > 6.
+                    && !self
+                        .rejected
+                        .iter()
+                        .any(|(pt, until)| *until > now && *pt == cell)
+            });
+            let pos = held
+                .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
+                .or_else(|| outward_search_goal(stream, collisions, self, feet, now));
+            if let Some(pos) = pos {
+                self.hunt.sweep_goal = Some(pos);
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    pos,
+                    6.,
+                    "Hunt pathfind: walking to a remembered animal sighting",
+                ) {
+                    HuntPath::Failed(_) => {
+                        self.hunt.sweep_goal = None;
+                        self.rejected
+                            .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                    }
+                    HuntPath::Arrived => {
+                        self.hunt.sweep_goal = None;
+                        self.rejected
+                            .push((pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                    }
+                    HuntPath::Active => {
+                        self.maybe_eat_mid_trip(active, stream, player, false);
+                        self.pursue(
+                            Objective::StockFood,
+                            if hunt_mode {
+                                "Brain choice: search open ground for sheep and food animals"
+                            } else {
+                                "Brain choice: search open ground for wild food"
+                            },
+                        );
+                        self.note(if hunt_mode {
+                            "Hunting: walking to a remembered animal sighting"
                         } else {
-                            "Brain choice: search open ground for wild food"
-                        },
-                    );
-                    self.note(if hunt_mode {
-                        "Hunting: walking to a remembered animal sighting"
-                    } else {
-                        "Foraging: walking to a remembered animal sighting"
-                    });
-                    return FoodChoiceStep::Active;
+                            "Foraging: walking to a remembered animal sighting"
+                        });
+                        return FoodChoiceStep::Active;
+                    }
                 }
             }
         }

@@ -245,6 +245,15 @@ impl Runner {
                 if self.explore.origin.is_none() {
                     self.explore.origin = Some(feet);
                 }
+                let at_goal = self.explore.goal.is_some_and(|goal| {
+                    horizontal(feet, goal) <= 1.2 && (feet[1] - goal[1]).abs() <= 1.2
+                });
+                if at_goal {
+                    // Run the trunk scan immediately upon reaching the current
+                    // waypoint instead of stalling on a reached goal or leaving
+                    // before checking for trees.
+                    self.explore.scan_age = 20;
+                }
                 let animal = passive_in_view(stream, feet);
                 if let Some(view) = super::explore::arrival(&mut self.explore, &world, feet, animal) {
                     tracing::info!(
@@ -258,6 +267,15 @@ impl Runner {
                             feet[0], feet[1], feet[2]
                         ),
                     };
+                }
+                if at_goal && let Some(goal) = self.explore.goal.take() {
+                    tracing::info!(
+                        goal = ?goal,
+                        feet = ?feet,
+                        "Pathfind explore waypoint reached; picking next goal"
+                    );
+                    self.explore.tried.push(goal.map(|v| v.floor() as i32));
+                    self.plan = None;
                 }
                 if self.explore.goal.is_none() {
                     match super::explore::pick_goal(&self.explore, &world, feet) {
