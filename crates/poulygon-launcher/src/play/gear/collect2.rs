@@ -67,6 +67,10 @@ pub(super) struct Collector {
     chain_cobble_before: Option<u32>,
     chain_stone: Option<Cell>,
     chain_stone_broken_at: Option<Duration>,
+    held_pos: Option<[f32; 3]>,
+    held_until: Option<Duration>,
+    recover_pos: Option<[f32; 3]>,
+    recover_arrived_at: Option<Duration>,
 }
 
 impl Collector {
@@ -278,16 +282,20 @@ impl Gear {
                     self.collect2.chain_needs_log,
                     self.collect2.chain_cobble_before,
                     self.collect2.chain_stone,
+                    self.collect2.held_pos,
+                    self.collect2.held_until,
                 )
             });
             self.collect2.reset();
             self.pathfind.reset();
-            if let Some((needs_log, cobble_before, stone)) = chain {
+            if let Some((needs_log, cobble_before, stone, held_pos, held_until)) = chain {
                 self.collect2.chain = true;
                 self.collect2.chain_needs_log = needs_log;
                 self.collect2.chain_cobble_before = cobble_before;
                 self.collect2.chain_stone = stone;
                 self.collect2.chain_since = Some(now);
+                self.collect2.held_pos = held_pos;
+                self.collect2.held_until = held_until;
                 tracing::info!("Collect2 chain resumed after an interruption");
             }
             self.collect2.decision = active.decision_id.clone();
@@ -314,6 +322,68 @@ impl Gear {
             }
             self.collect2.before_logs = log_count(player);
             self.collect2.chain_needs_log = false;
+        }
+        // Death-drop recovery: while the chain holds materials, note
+        // where they were last carried. If they all vanish (a death
+        // drops everything), go back for the drops inside the
+        // five-minute despawn window the owner approved, when that
+        // spot is reachable, before gathering anything new. At 1:32 PM
+        // the chain lost a log and a crafted table this way.
+        if self.collect2.chain {
+            let materials = items(player)
+                .filter(|(_, id, _)| {
+                    log(id)
+                        || id.ends_with("_planks")
+                        || id.ends_with("_pickaxe")
+                        || matches!(*id, "minecraft:crafting_table" | "minecraft:stick")
+                })
+                .map(|(_, _, n)| n)
+                .sum::<u32>();
+            if materials > 0 {
+                self.collect2.held_pos = Some(feet);
+                self.collect2.held_until = Some(now);
+                self.collect2.recover_pos = None;
+                self.collect2.recover_arrived_at = None;
+            } else if self.collect2.recover_pos.is_none()
+                && let (Some(pos), Some(until)) = (self.collect2.held_pos, self.collect2.held_until)
+                && now.saturating_sub(until) < Duration::from_secs(300)
+            {
+                tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
+                self.collect2.recover_pos = Some(pos);
+            }
+            if let Some(pos) = self.collect2.recover_pos {
+                let expired = self
+                    .collect2
+                    .held_until
+                    .is_none_or(|until| now.saturating_sub(until) >= Duration::from_secs(300));
+                let gave_up = self
+                    .collect2
+                    .recover_arrived_at
+                    .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(10));
+                if expired || gave_up {
+                    tracing::info!("Collect2 drop recovery ended without a pickup");
+                    self.collect2.recover_pos = None;
+                    self.collect2.recover_arrived_at = None;
+                    self.collect2.held_pos = None;
+                } else {
+                    match self.engine_travel(stream, collisions, player, feet, now, pos, 1.6) {
+                        PlanRun::Running => return MenuOutcome::Active,
+                        PlanRun::Arrived => {
+                            if self.collect2.recover_arrived_at.is_none() {
+                                self.collect2.recover_arrived_at = Some(now);
+                            }
+                            self.goal = Some(pos);
+                            self.note("Collect2: recovering dropped items");
+                            return MenuOutcome::Active;
+                        }
+                        PlanRun::Failed => {
+                            tracing::info!("Collect2 drop recovery found no route; carrying on");
+                            self.collect2.recover_pos = None;
+                            self.collect2.held_pos = None;
+                        }
+                    }
+                }
+            }
         }
         if self.collect2.chain && !self.collect2.chain_needs_log {
             return self.chain_tick(&view, &active, stream, collisions, player, feet, now, &own);
