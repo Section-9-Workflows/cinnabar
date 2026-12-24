@@ -218,8 +218,19 @@ impl Gear {
                         held: true,
                         released: false,
                     };
+                    input.sneak = Default::default();
+                } else if in_water && goal[1] < feet_y - 0.6 {
+                    // A planned drop through the house pool needs a dive.
+                    // Walking at the landing xz only swims on the surface.
+                    input.jump = Default::default();
+                    input.sneak = semantic_input::ActionPhase {
+                        pressed: true,
+                        held: true,
+                        released: false,
+                    };
                 } else {
                     input.jump = Default::default();
+                    input.sneak = Default::default();
                 }
             }
             return;

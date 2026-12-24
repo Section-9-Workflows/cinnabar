@@ -710,30 +710,87 @@ fn apply_step(
         }
         StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
             let mut goal = step.to;
-            if step.kind == StepKind::Fall && feet[1] > step.to[1] + 0.4 {
-                // The observer stops when the work goal is within 0.7 m
-                // and the goal Y is within 3 of the eye. A one-block drop
-                // then parks the player on the lip. Keep the goal at the
-                // current height and a little past the landing so the
-                // player walks off the edge.
-                goal[1] = feet[1];
-                let dx = step.to[0] - feet[0];
-                let dz = step.to[2] - feet[2];
-                let len = dx.hypot(dz);
-                if len > 0.05 {
-                    goal[0] = step.to[0] + dx / len * 0.35;
-                    goal[2] = step.to[2] + dz / len * 0.35;
+            let feet_cell = [
+                feet[0].floor() as i32,
+                feet[1].floor() as i32,
+                feet[2].floor() as i32,
+            ];
+            let in_water =
+                world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+            if feet[1] > step.to[1] + 0.6 {
+                if in_water {
+                    // Stay on the landing column and let drive sneak down.
+                    goal = step.to;
+                } else if horizontal(feet, step.to) <= 1.2 {
+                    // The landing sits under the current floor. Walking to
+                    // that xz keeps the player on the planks. Step to a
+                    // neighbour that is actually lower.
+                    if let Some(lip) = drop_lip(world, feet, step.to) {
+                        goal = lip;
+                        goal[1] = feet[1];
+                    }
+                } else {
+                    // The observer stops when the work goal is within 0.7 m
+                    // and the goal Y is within 3 of the eye. A drop then
+                    // parks the player on the lip. Keep the goal at the
+                    // current height and a little past the landing so the
+                    // player walks off the edge.
+                    goal[1] = feet[1];
+                    let dx = step.to[0] - feet[0];
+                    let dz = step.to[2] - feet[2];
+                    let len = dx.hypot(dz);
+                    if len > 0.05 {
+                        goal[0] = step.to[0] + dx / len * 0.35;
+                        goal[2] = step.to[2] + dz / len * 0.35;
+                    }
                 }
             }
             gear.goal = Some(goal);
-            gear.note = match step.kind {
-                StepKind::Swim => "Pathfind: swimming",
-                StepKind::Jump => "Pathfind: jumping",
-                StepKind::Fall => "Pathfind: dropping",
-                _ => "Pathfind: walking",
+            gear.note = if feet[1] > step.to[1] + 0.6 {
+                "Pathfind: dropping"
+            } else {
+                match step.kind {
+                    StepKind::Swim => "Pathfind: swimming",
+                    StepKind::Jump => "Pathfind: jumping",
+                    StepKind::Fall => "Pathfind: dropping",
+                    _ => "Pathfind: walking",
+                }
             };
         }
     }
+}
+
+fn drop_lip(world: &LiveWorld<'_>, feet: [f32; 3], landing: [f32; 3]) -> Option<[f32; 3]> {
+    let bx = feet[0].floor() as i32;
+    let bz = feet[2].floor() as i32;
+    let mut best: Option<([f32; 3], f32)> = None;
+    for (dx, dz) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ] {
+        let Some((stand, _)) = super::standing_or_swim(
+            world,
+            (bx + dx) as f32 + 0.5,
+            (bz + dz) as f32 + 0.5,
+            feet[1] + 0.35,
+        ) else {
+            continue;
+        };
+        if stand[1] >= feet[1] - 0.6 {
+            continue;
+        }
+        let dist = horizontal(stand, landing);
+        if best.is_none_or(|(_, old)| dist < old) {
+            best = Some((stand, dist));
+        }
+    }
+    best.map(|(stand, _)| stand)
 }
 
 fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {

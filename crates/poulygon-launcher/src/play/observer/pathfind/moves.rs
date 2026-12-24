@@ -107,7 +107,16 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         {
             return;
         }
-        let kind = if swim { StepKind::Swim } else { StepKind::Walk };
+        let kind = if swim {
+            StepKind::Swim
+        } else if drop > 0.6 {
+            // Leaving the house pool onto a stand far below used to be a
+            // Walk. The player then swam on the surface above that stand
+            // and never dropped.
+            StepKind::Fall
+        } else {
+            StepKind::Walk
+        };
         out.push((
             Step {
                 kind,
