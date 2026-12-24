@@ -50,6 +50,7 @@ pub(super) struct Collector {
     scan_at: Option<Duration>,
     stand_cache: Option<(Cell, [f32; 3])>,
     stand_failed: Vec<(Cell, Duration)>,
+    leg_failed: Vec<(Cell, Duration)>,
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
@@ -59,7 +60,6 @@ pub(super) struct Collector {
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
     explore_failed: Vec<(Cell, Duration)>,
-    explore_own: bool,
     // Same-run starter chain after the first confirmed log: craft a
     // wooden pickaxe at a placed table, then mine cobblestone.
     chain: bool,
@@ -213,6 +213,8 @@ fn step_done(feet: [f32; 3], step: &Step, view: &View<'_>) -> bool {
 }
 
 fn scaffold_item(id: &str) -> bool {
+    // Mirrors the engine list: gravel, sand and planks no longer
+    // count, so a run carrying only those still fetches dirt first.
     matches!(
         id,
         "minecraft:dirt"
@@ -223,12 +225,10 @@ fn scaffold_item(id: &str) -> bool {
             | "minecraft:andesite"
             | "minecraft:diorite"
             | "minecraft:granite"
-            | "minecraft:sand"
-            | "minecraft:gravel"
             | "minecraft:netherrack"
             | "minecraft:deepslate"
             | "minecraft:cobbled_deepslate"
-    ) || (id.starts_with("minecraft:") && id.ends_with("_planks"))
+    )
 }
 
 fn log_count(player: &PlayerState) -> u32 {
@@ -345,12 +345,44 @@ impl Gear {
                 self.collect2.held_until = Some(now);
                 self.collect2.recover_pos = None;
                 self.collect2.recover_arrived_at = None;
-            } else if self.collect2.recover_pos.is_none()
-                && let (Some(pos), Some(until)) = (self.collect2.held_pos, self.collect2.held_until)
-                && now.saturating_sub(until) < Duration::from_secs(300)
-            {
-                tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
-                self.collect2.recover_pos = Some(pos);
+            } else if self.collect2.recover_pos.is_none() {
+                // Prefer the salvage loss record: it holds the exact
+                // death spot, while held_pos is only the last gather
+                // position and the death usually lands later, under
+                // another skill. The 2:50 PM pickaxe death sat about
+                // 58 blocks from home; a gather-picked recovery inside
+                // the window is the fallback when no loss is fresh.
+                let loss = self.loss_snapshot();
+                let salvage_pos = {
+                    let fresh = super::super::progress::stamp()
+                        .saturating_sub(loss["time"].as_u64().unwrap_or(0))
+                        < 300;
+                    let worth = loss["items"].as_object().is_some_and(|m| {
+                        m.iter().any(|(id, n)| {
+                            n.as_u64().unwrap_or(0) > 0
+                                && (id.ends_with("_pickaxe") || id.ends_with("crafting_table"))
+                        })
+                    });
+                    if fresh && worth {
+                        serde_json::from_value::<[f32; 3]>(loss["position"].clone())
+                            .ok()
+                            .filter(|p| p.iter().all(|v| v.is_finite()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pos) = salvage_pos {
+                    tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
+                    self.collect2.recover_pos = Some(pos);
+                    self.collect2.held_pos = Some(pos);
+                    self.collect2.held_until = Some(now);
+                } else if let (Some(pos), Some(until)) =
+                    (self.collect2.held_pos, self.collect2.held_until)
+                    && now.saturating_sub(until) < Duration::from_secs(300)
+                {
+                    tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
+                    self.collect2.recover_pos = Some(pos);
+                }
             }
             if let Some(pos) = self.collect2.recover_pos {
                 let expired = self
@@ -488,6 +520,23 @@ impl Gear {
             // let the engine prove the route. An elevated stand beside
             // the player with no blocks in hand still sends the run for
             // dirt first; engine failure on that leg bans the cell.
+            // Rank by route history: a trunk whose engine leg already
+            // failed (the west spruce across the pond, most runs) drops
+            // behind every trunk the engine has not failed on, so the
+            // south and east trees get their turn. The memory lasts
+            // ten minutes, past the three-minute tried ban.
+            self.collect2.leg_failed.retain(|(_, until)| *until > now);
+            if let Some(idx) = self
+                .collect2
+                .scan_cache
+                .iter()
+                .position(|cell| !self.collect2.leg_failed.iter().any(|(c, _)| c == cell))
+            {
+                if idx > 0 {
+                    let cell = self.collect2.scan_cache.remove(idx);
+                    self.collect2.scan_cache.insert(0, cell);
+                }
+            }
             let mut chosen: Option<(Cell, [f32; 3])> = None;
             let mut attempts = 0;
             while attempts < 2 {
@@ -548,21 +597,6 @@ impl Gear {
                     if let Some(goal) = self.collect2.explore_goal {
                         if horizontal(feet, goal) <= 2. {
                             self.collect2.explore_goal = None;
-                        } else if self.collect2.explore_own {
-                            // The engine cannot start from a canopy or
-                            // roof perch (its search expands a handful of
-                            // nodes there), so one explore leg per run
-                            // descends on collect2's own leaf-walking
-                            // search instead.
-                            match self.follow_plan(&view, feet, goal, player, now, &own) {
-                                PlanRun::Running | PlanRun::Arrived => return MenuOutcome::Active,
-                                PlanRun::Failed => {
-                                    self.collect2
-                                        .explore_failed
-                                        .push((cell_of(goal), now + Duration::from_secs(60)));
-                                    self.collect2.explore_goal = None;
-                                }
-                            }
                         } else {
                             match self.engine_travel(stream, collisions, player, feet, now, goal, 2.) {
                                 PlanRun::Running => return MenuOutcome::Active,
@@ -571,14 +605,14 @@ impl Gear {
                                 }
                                 PlanRun::Failed => {
                                     // Do not pick the same unreachable
-                                    // stand again next tick; rotate, and
-                                    // let the next leg descend on the
-                                    // canopy-capable search.
+                                    // stand again next tick; rotate. All
+                                    // travel runs on the engine now: the
+                                    // own-search walk stood in place for
+                                    // 30 s at [-106.3, 57, 13.5].
                                     self.collect2
                                         .explore_failed
                                         .push((cell_of(goal), now + Duration::from_secs(60)));
                                     self.collect2.explore_goal = None;
-                                    self.collect2.explore_own = true;
                                 }
                             }
                         }
@@ -604,8 +638,20 @@ impl Gear {
 
         // Mine when the trunk is in reach; otherwise walk the route.
         if let Some(target) = self.collect2.target {
+            // Mine only from the chosen stand. In-reach alone also
+            // fires from a ledge below the trunk (at [-121, 69, 22]
+            // the player swung from y 65, the drive walk-up walked
+            // it off the ledge to y 61, and no break landed in 20 s).
+            let at_stand = match self.collect2.stand_cache {
+                Some((cached, stand)) if cached == target => {
+                    cell_of(feet) == cell_of(stand)
+                        || (horizontal(feet, stand) <= 1.2 && (feet[1] - stand[1]).abs() <= 1.)
+                }
+                _ => true,
+            };
             if view.id(target).is_some_and(log)
                 && in_mine_reach(feet, target)
+                && at_stand
                 && !self
                     .collect2
                     .stand_failed
@@ -710,6 +756,7 @@ impl Gear {
                 }
                 PlanRun::Failed => {
                     self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.leg_failed.push((target, now + Duration::from_secs(600)));
                     self.collect2.target = None;
                     self.collect2.plan = None;
                     self.collect2.replans = 0;
