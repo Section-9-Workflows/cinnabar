@@ -707,7 +707,11 @@ impl Runner {
             .and_then(|plan| plan.steps.get(self.step_index))
             .is_some_and(|step| {
                 if step.kind == StepKind::Fall
-                    || (matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+                    // A swim may start with a planned drop into the water.
+                    || (matches!(
+                        step.kind,
+                        StepKind::Swim | StepKind::Dig | StepKind::BreakPlaced
+                    )
                         && step.to[1] < feet[1] - 0.4)
                 {
                     feet[1] < step.to[1] - 3.05 || feet[1] > step.to[1] + super::PATHFIND_DROP + 1.0
