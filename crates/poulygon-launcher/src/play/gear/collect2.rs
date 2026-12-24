@@ -53,6 +53,14 @@ pub(super) struct Collector {
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
+    // Same-run starter chain after the first confirmed log: craft a
+    // wooden pickaxe at a placed table, then mine cobblestone.
+    chain: bool,
+    chain_needs_log: bool,
+    chain_since: Option<Duration>,
+    chain_cobble_before: Option<u32>,
+    chain_stone: Option<Cell>,
+    chain_stone_broken_at: Option<Duration>,
 }
 
 impl Collector {
@@ -255,15 +263,21 @@ impl Gear {
         let view = View::open(stream, collisions);
         let own = self.own_structure_cells(stream.current_dimension());
 
-        // Server-confirmed success: the inventory ledger gained a log.
+        // Server-confirmed log: the inventory ledger gained one. The
+        // skill run does not end here; it continues into the starter
+        // chain (pickaxe, then cobblestone) before handing back.
         if log_count(player) >= self.collect2.before_logs + 1 {
-            tracing::info!(position = ?feet, "Collect2 confirmed a log in inventory");
-            self.collect2.reset();
-            let mut done = active;
-            done.succeeded = true;
-            let record = self.decision_record(&done, "succeeded", None, player);
-            self.active_decision = None;
-            return MenuOutcome::Finished(record);
+            if !self.collect2.chain {
+                tracing::info!(position = ?feet, "Collect2 confirmed a log in inventory");
+                self.collect2.chain = true;
+                self.collect2.chain_since = Some(now);
+                self.collect2.started_at = Some(now);
+            }
+            self.collect2.before_logs = log_count(player);
+            self.collect2.chain_needs_log = false;
+        }
+        if self.collect2.chain && !self.collect2.chain_needs_log {
+            return self.chain_tick(&view, &active, stream, collisions, player, feet, now, &own);
         }
         if self.collect2.started_at.is_some_and(|at| now.saturating_sub(at) > SKILL_TIMEOUT) {
             self.collect2.reset();
@@ -498,6 +512,155 @@ impl Gear {
         } else {
             MenuOutcome::Active
         }
+    }
+
+    fn finish_chain(&mut self, active: &super::menu::ActiveDecision, player: &PlayerState) -> MenuOutcome {
+        self.collect2.reset();
+        let mut done = active.clone();
+        done.succeeded = true;
+        let record = self.decision_record(&done, "succeeded", None, player);
+        self.active_decision = None;
+        MenuOutcome::Finished(record)
+    }
+
+    /// Drive one existing craft-executor step under a synthetic craft
+    /// decision pinned to this gather run, so its server confirmation
+    /// gates the chain exactly as a brain craft decision would.
+    fn drive_chain_craft(
+        &mut self,
+        active: &super::menu::ActiveDecision,
+        item: &str,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        let mut synth = active.clone();
+        synth.choice = "craft".to_string();
+        synth.params
+            .insert("item".to_string(), serde_json::Value::String(item.to_string()));
+        synth.decision_id = Some(format!(
+            "{}:collect2:{}",
+            active.decision_id.as_deref().unwrap_or("gather_wood"),
+            item
+        ));
+        self.execute_craft_choice(stream, collisions, player, feet, &synth, false, now)
+    }
+
+    /// After the first confirmed log: craft a wooden pickaxe at a
+    /// placed table, then mine the nearest exposed stone, each step
+    /// server-confirmed. Running out of logs sends the run back to
+    /// gathering instead of handing control back.
+    fn chain_tick(
+        &mut self,
+        view: &View<'_>,
+        active: &super::menu::ActiveDecision,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        own: &[Cell],
+    ) -> MenuOutcome {
+        if self.collect2.chain_since.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(240)) {
+            tracing::info!("Collect2 chain timed out after the confirmed log");
+            return self.finish_chain(active, player);
+        }
+        let count_of = |pred: &dyn Fn(&str) -> bool| items(player).filter(|(_, id, _)| pred(id)).map(|(_, _, n)| n).sum::<u32>();
+        let planks_n = count_of(&|id: &str| id.ends_with("_planks"));
+        let sticks = count_of(&|id: &str| id == "minecraft:stick");
+        let tables = count_of(&|id: &str| id == "minecraft:crafting_table");
+        let logs = log_count(player);
+        if count_of(&|id: &str| id.ends_with("_pickaxe")) == 0 {
+            let placed = self
+                .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+                .is_some();
+            let item = if tables == 0 && !placed && planks_n >= 4 {
+                "minecraft:crafting_table"
+            } else if tables == 0 && !placed && logs > 0 {
+                "minecraft:planks"
+            } else if sticks < 2 && planks_n >= 5 {
+                "minecraft:stick"
+            } else if sticks < 2 && logs > 0 {
+                "minecraft:planks"
+            } else if tables > 0 && !placed {
+                super::crafting::PLACE_TABLE_ITEM
+            } else if placed && sticks >= 2 && planks_n >= 3 {
+                "minecraft:wooden_pickaxe"
+            } else if logs > 0 {
+                "minecraft:planks"
+            } else {
+                // Out of wood: gather another log, then resume here.
+                // Crafting consumed logs, so the next gain is measured
+                // from the count as it stands now.
+                self.collect2.chain_needs_log = true;
+                self.collect2.before_logs = logs;
+                self.collect2.target = None;
+                self.collect2.plan = None;
+                self.note("Collect2: gathering another log for the pickaxe chain");
+                return MenuOutcome::Active;
+            };
+            return match self.drive_chain_craft(active, item, stream, collisions, player, feet, now) {
+                Ok(true) => {
+                    tracing::info!(item, "Collect2 chain step confirmed");
+                    MenuOutcome::Active
+                }
+                Ok(false) => MenuOutcome::Active,
+                Err(reason) => {
+                    tracing::info!(item, reason, "Collect2 chain step failed; log already confirmed");
+                    self.finish_chain(active, player)
+                }
+            };
+        }
+        // Wooden pickaxe carried: mine the nearest exposed stone.
+        let cobble = count_of(&|id: &str| id == "minecraft:cobblestone");
+        if self.collect2.chain_cobble_before.is_none() {
+            self.collect2.chain_cobble_before = Some(cobble);
+        }
+        if cobble > self.collect2.chain_cobble_before.unwrap_or(0) {
+            tracing::info!(position = ?feet, "Collect2 confirmed cobblestone in inventory");
+            return self.finish_chain(active, player);
+        }
+        if self.collect2.chain_stone.is_none() {
+            self.collect2.chain_stone = nearest_stone(view, feet);
+            if self.collect2.chain_stone.is_none() {
+                self.note("Collect2: no exposed stone in reach yet");
+                return MenuOutcome::Active;
+            }
+        }
+        let cell = self.collect2.chain_stone.unwrap();
+        if view.id(cell).is_some_and(|id| id == "minecraft:stone") {
+            if in_mine_reach(feet, cell) {
+                self.mine = Some(cell);
+                self.mine_exact = true;
+                self.pathfind_natural_cut = true;
+                select_tool(player, "_pickaxe");
+                self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                self.note("Collect2: mining stone for cobblestone");
+                return MenuOutcome::Active;
+            }
+            let goal = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+            return match self.follow_plan(view, feet, goal, player, now, own) {
+                PlanRun::Running => MenuOutcome::Active,
+                PlanRun::Failed => {
+                    self.collect2.chain_stone = None;
+                    self.collect2.plan = None;
+                    MenuOutcome::Active
+                }
+            };
+        }
+        // Stone broken: walk onto the drop until the cobble lands.
+        if self.collect2.chain_stone_broken_at.is_none() {
+            self.collect2.chain_stone_broken_at = Some(now);
+        }
+        if self.collect2.chain_stone_broken_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(10)) {
+            tracing::info!(?cell, "Collect2 stone broke without a cobblestone pickup");
+            return self.finish_chain(active, player);
+        }
+        self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+        self.note("Collect2: collecting the cobblestone drop");
+        MenuOutcome::Active
     }
 
     /// Follow the held plan one step, replanning on stall. Shared by the
@@ -742,6 +905,42 @@ fn nearest_dirt(view: &View<'_>, feet: [f32; 3], failed: &[(Cell, Duration)], no
                     }
                     if !passable(view.id([wx, y + 1, wz])) {
                         continue;
+                    }
+                    if terrain::threatens_structure(view.stream, view.collisions, cell, &[]) {
+                        continue;
+                    }
+                    let d = horizontal(feet, [wx as f32 + 0.5, y as f32, wz as f32 + 0.5]);
+                    if best.is_none_or(|(_, old)| d < old) {
+                        best = Some((cell, d));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+fn nearest_stone(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
+    let base = cell_of(feet);
+    let mut best: Option<(Cell, f32)> = None;
+    for radius in 1_i32..=24 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + dx;
+                let wz = base[2] + dz;
+                for y in (base[1] - 8)..=(base[1] + 8) {
+                    let cell = [wx, y, wz];
+                    if view.id(cell) != Some("minecraft:stone") {
+                        continue;
+                    }
+                    if !passable(view.id([wx, y + 1, wz])) {
+                        continue; // not exposed
                     }
                     if terrain::threatens_structure(view.stream, view.collisions, cell, &[]) {
                         continue;
