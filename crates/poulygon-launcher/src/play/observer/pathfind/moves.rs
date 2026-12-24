@@ -29,6 +29,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     for (dx, dz) in DIRS {
         walk_or_swim(ctx, dx, dz, out);
         if dx == 0 || dz == 0 {
+            try_enter_ladder(ctx, dx, dz, out);
             jump_gap(ctx, dx, dz, out);
             try_dig(ctx, dx, dz, out);
             if ctx.scaffold {
@@ -495,6 +496,52 @@ fn ladder_body_clear(world: &LiveWorld<'_>, cell: Cell) -> bool {
         Some("minecraft:air" | "minecraft:ladder" | "minecraft:vine") => true,
         Some(id) if id.ends_with("_leaves") => true,
         _ => false,
+    }
+}
+
+fn try_enter_ladder(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let fx = ctx.from[0].floor() as i32;
+    let fy = ctx.from[1].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
+    let nx = fx + dx;
+    let nz = fz + dz;
+    // Step into the open top of a ladder shaft from an adjacent floor or roof.
+    if climbable(ctx.world.identifier([nx, fy - 1, nz]))
+        && ladder_body_clear(ctx.world, [nx, fy - 1, nz])
+        && ladder_body_clear(ctx.world, [nx, fy, nz])
+        && ladder_body_clear(ctx.world, [nx, fy + 1, nz])
+    {
+        let to = [nx as f32 + 0.5, (fy - 1) as f32, nz as f32 + 0.5];
+        out.push((
+            Step {
+                kind: StepKind::Climb,
+                to,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, to, 2),
+        ));
+    }
+    // Step horizontally onto a ladder at the current height.
+    if climbable(ctx.world.identifier([nx, fy, nz]))
+        && ladder_body_clear(ctx.world, [nx, fy, nz])
+        && ladder_body_clear(ctx.world, [nx, fy + 1, nz])
+    {
+        let to = [nx as f32 + 0.5, fy as f32, nz as f32 + 0.5];
+        out.push((
+            Step {
+                kind: StepKind::Climb,
+                to,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, to, 2),
+        ));
     }
 }
 
