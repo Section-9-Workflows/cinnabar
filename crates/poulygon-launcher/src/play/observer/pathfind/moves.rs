@@ -526,7 +526,9 @@ fn try_enter_ladder(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
             cost_of(ctx.world, to, 2),
         ));
     }
-    // Step horizontally onto a ladder at the current height.
+    // Step horizontally onto a ladder at the current height. Higher cost than
+    // walking so weighted A* does not climb dead-end house tower ladders as a
+    // partial-path shortcut to higher outdoor goals.
     if climbable(ctx.world.identifier([nx, fy, nz]))
         && ladder_body_clear(ctx.world, [nx, fy, nz])
         && ladder_body_clear(ctx.world, [nx, fy + 1, nz])
@@ -540,7 +542,7 @@ fn try_enter_ladder(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
                 place_against: None,
                 place_at: None,
             },
-            cost_of(ctx.world, to, 2),
+            cost_of(ctx.world, to, 10),
         ));
     }
 }
@@ -568,7 +570,7 @@ fn try_ladder(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
                 place_against: None,
                 place_at: None,
             },
-            cost_of(ctx.world, to, 2),
+            cost_of(ctx.world, to, 5),
         ));
     }
     let down_y = y - 1.0;
