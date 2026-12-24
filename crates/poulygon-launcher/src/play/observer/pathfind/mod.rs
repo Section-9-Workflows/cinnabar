@@ -5,6 +5,7 @@
 //! `collect`, `flee_to_safety`, `go_home`, `explore`) report a
 //! server-confirmed result or a named failure.
 
+mod explore;
 mod moves;
 mod search;
 mod skills;
