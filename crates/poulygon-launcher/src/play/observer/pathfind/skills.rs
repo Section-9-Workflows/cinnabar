@@ -70,30 +70,40 @@ impl Runner {
 
     #[allow(dead_code)]
     pub fn start_go_to(&mut self, goal: [f32; 3], radius: f32, now: Duration) {
+        if matches!(self.skill, Some(Skill::GoTo { goal: g, radius: r }) if g == goal && r == radius)
+        {
+            return;
+        }
         self.reset();
         self.skill = Some(Skill::GoTo { goal, radius });
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
     }
 
-    #[allow(dead_code)]
     pub fn start_go_home(&mut self, home: [f32; 3], now: Duration) {
+        if matches!(self.skill, Some(Skill::GoHome { home: h }) if h == home) {
+            return;
+        }
         self.reset();
         self.skill = Some(Skill::GoHome { home });
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
     }
 
-    #[allow(dead_code)]
     pub fn start_flee(&mut self, now: Duration) {
+        if matches!(self.skill, Some(Skill::FleeToSafety)) {
+            return;
+        }
         self.reset();
         self.skill = Some(Skill::FleeToSafety);
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
     }
 
-    #[allow(dead_code)]
     pub fn start_explore(&mut self, now: Duration) {
+        if matches!(self.skill, Some(Skill::Explore)) {
+            return;
+        }
         self.reset();
         self.skill = Some(Skill::Explore);
         self.started_at = Some(now);

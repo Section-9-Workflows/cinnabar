@@ -1894,12 +1894,14 @@ impl Gear {
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive
-            && self
-                .active_decision
-                .as_ref()
-                .is_some_and(|active| active.choice == "gather_wood")
+            && self.active_decision.as_ref().is_some_and(|active| {
+                matches!(
+                    active.choice.as_str(),
+                    "gather_wood" | "go_home" | "flee" | "explore"
+                )
+            })
         {
-            match self.pathfind_gather_wood(stream, collisions, player, feet, now) {
+            match self.pathfind_brain_choice(stream, collisions, player, feet, now) {
                 menu::MenuOutcome::Finished(record) => {
                     self.menu_outcomes.push(record);
                     return;

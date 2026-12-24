@@ -1,4 +1,4 @@
-//! Small hook: a brain gather_wood choice runs collect(log) on the pathfind engine.
+//! Brain choices that run on the live-world pathfind engine.
 
 use super::menu::MenuOutcome;
 use super::Gear;
@@ -9,7 +9,7 @@ use player_state::PlayerState;
 use std::time::Duration;
 
 impl Gear {
-    pub(super) fn pathfind_gather_wood(
+    pub(super) fn pathfind_brain_choice(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -20,10 +20,44 @@ impl Gear {
         let Some(active) = self.active_decision.clone() else {
             return MenuOutcome::None;
         };
-        if active.choice != "gather_wood" {
-            return MenuOutcome::None;
-        }
-        self.pathfind.start_collect_logs(1, player, now);
+        let (note, objective, reason) = match active.choice.as_str() {
+            "gather_wood" => {
+                self.pathfind.start_collect_logs(1, player, now);
+                (
+                    "Pathfind: collecting a log",
+                    super::Objective::EquipWeapon,
+                    "Brain choice: gather wood",
+                )
+            }
+            "go_home" => {
+                let Some(home) = self.home_entrance().or_else(|| self.home_center()) else {
+                    return MenuOutcome::None;
+                };
+                self.pathfind.start_go_home(home, now);
+                (
+                    "Pathfind: going home",
+                    super::Objective::SecureShelter,
+                    "Brain choice: go home to adopted house",
+                )
+            }
+            "flee" => {
+                self.pathfind.start_flee(now);
+                (
+                    "Pathfind: fleeing",
+                    super::Objective::Escape,
+                    "Brain choice: fleeing",
+                )
+            }
+            "explore" => {
+                self.pathfind.start_explore(now);
+                (
+                    "Pathfind: exploring",
+                    super::Objective::EquipWeapon,
+                    "Brain choice: explore",
+                )
+            }
+            _ => return MenuOutcome::None,
+        };
         let mut drive = SkillDrive {
             now,
             goal: None,
@@ -32,7 +66,7 @@ impl Gear {
             use_block: None,
             use_face: None,
             need_scaffold: false,
-            note: "Pathfind: collecting a log",
+            note,
         };
         let outcome = self
             .pathfind
@@ -64,12 +98,12 @@ impl Gear {
             self.use_block = Some(use_block);
             self.use_face = drive.use_face;
         }
-        self.pursue(super::Objective::EquipWeapon, "Brain choice: gather wood");
+        self.pursue(objective, reason);
         self.note(drive.note);
         match outcome {
             SkillOutcome::Active => MenuOutcome::Active,
             SkillOutcome::Succeeded { detail } => {
-                tracing::info!(%detail, position = ?feet, "Pathfind collect finished");
+                tracing::info!(%detail, choice = %active.choice, position = ?feet, "Pathfind skill finished");
                 self.pathfind.reset();
                 self.pathfind_natural_cut = false;
                 self.pathfind_placed_cut = false;
@@ -81,7 +115,7 @@ impl Gear {
                 MenuOutcome::Finished(record)
             }
             SkillOutcome::Failed { reason } => {
-                tracing::info!(%reason, position = ?feet, "Pathfind collect failed");
+                tracing::info!(%reason, choice = %active.choice, position = ?feet, "Pathfind skill failed");
                 self.pathfind.reset();
                 self.pathfind_natural_cut = false;
                 self.pathfind_placed_cut = false;
