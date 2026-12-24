@@ -49,6 +49,7 @@ pub(super) struct Collector {
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
+    search_at: Option<Duration>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
@@ -528,6 +529,17 @@ impl Gear {
             if stalled && self.collect2.replans >= 3 {
                 return PlanRun::Failed;
             }
+            // One-step partial plans finish instantly and used to make
+            // this search run every tick on the canopy. Space searches
+            // out; the walk keeps heading at the goal meanwhile.
+            if !stalled
+                && self.collect2.search_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_millis(500))
+            {
+                self.goal = Some(goal);
+                self.note("Collect2: walking");
+                return PlanRun::Running;
+            }
+            self.collect2.search_at = Some(now);
             if stalled {
                 self.collect2.replans += 1;
                 // Ban the step the walk could not execute, so the new
