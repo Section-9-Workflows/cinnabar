@@ -702,8 +702,9 @@ impl Runner {
         let Some((index, distance)) = route.nearest(feet) else {
             return false;
         };
-        // A partial route that has been walked to its end has nothing left.
-        if index + 1 >= route.steps.len() && distance <= 1. && !route.reached {
+        // A route walked to its end has nothing left. The frame search covers
+        // the last blocks to a goal that moved.
+        if index + 1 >= route.steps.len() && distance <= 1. {
             self.deep.forget_route();
             return false;
         }
