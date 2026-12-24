@@ -1040,14 +1040,22 @@ pub(in crate::play) fn offer(
             None,
         );
     }
-    if home_dist.is_some_and(|d| d > 3.) {
+    let waits_inside = gear.dark && gear.flee_refuge(stream, feet).is_some();
+    // By day a trip home from the house's own grounds changes nothing, and it
+    // took over hunts that had only just stepped outside.
+    let already_home = if gear.dark {
+        gear.home_trip_done(feet)
+    } else {
+        gear.at_home(feet)
+    };
+    if home_dist.is_some_and(|d| d > 3.) && (waits_inside || !already_home) {
         add(
             "go_home",
             "Remembered refuge away from current position",
             json!({}),
             state.home,
         );
-    } else if gear.dark && gear.flee_refuge(stream, feet).is_some() {
+    } else if waits_inside {
         add(
             "go_home",
             "Stay inside our house until daylight",
@@ -1173,7 +1181,7 @@ pub(in crate::play) fn offer(
     }
     if let Some(site) = state
         .home
-        .filter(|_| home_dist.is_some_and(|d| d > 4.) && !dark)
+        .filter(|_| home_dist.is_some_and(|d| d > 4.) && !dark && !gear.at_home(feet))
     {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }

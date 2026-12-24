@@ -3,7 +3,7 @@
 use super::menu::MenuOutcome;
 use super::Gear;
 use crate::play::observer::pathfind::{
-    scaffold_item, tool_suffix_for, Runner, SkillDrive, SkillOutcome,
+    home_reached, scaffold_item, tool_suffix_for, Runner, SkillDrive, SkillOutcome,
 };
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -187,6 +187,15 @@ impl Gear {
             crate::play::observer::hostile(actor) && (near(home) || near(feet))
         });
         (!intruder).then_some(home)
+    }
+
+    /// Whether a trip to the doorway would end where the player already stands.
+    /// The trip ends at the doorway, which can be more than three blocks from
+    /// the middle of the house.
+    pub(super) fn home_trip_done(&self, feet: [f32; 3]) -> bool {
+        self.home_entrance()
+            .or_else(|| self.home_center())
+            .is_some_and(|home| home_reached(feet, home))
     }
 
     /// Seconds the running go_home choice has waited indoors for daylight. The

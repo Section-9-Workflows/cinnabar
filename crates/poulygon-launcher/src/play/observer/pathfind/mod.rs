@@ -13,7 +13,7 @@ mod skills;
 mod terrain_cache;
 mod world;
 
-pub(in crate::play) use skills::{boxed_in, Runner, SkillDrive, SkillOutcome};
+pub(in crate::play) use skills::{boxed_in, home_reached, Runner, SkillDrive, SkillOutcome};
 pub(in crate::play) use world::swim_toward;
 
 use super::navigation::passage_with_drop;

@@ -350,7 +350,7 @@ impl Runner {
                 }
             }
             Skill::GoHome { home } => {
-                if horizontal(feet, home) <= 2.5 && (feet[1] - home[1]).abs() <= 2.5 {
+                if home_reached(feet, home) {
                     SkillOutcome::Succeeded {
                         detail: format!("home {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
                     }
@@ -359,7 +359,7 @@ impl Runner {
                         &world,
                         feet,
                         home,
-                        move |p| horizontal(p, home) <= 2.5 && (p[1] - home[1]).abs() <= 2.5,
+                        move |p| home_reached(p, home),
                         gear,
                         player,
                     )
@@ -2647,6 +2647,11 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
 fn skipped_trunk(skip: &[Cell], cell: Cell) -> bool {
     skip.iter()
         .any(|held| held[0] == cell[0] && held[2] == cell[2])
+}
+
+/// Where a trip home ends: close to `home` on the same floor.
+pub(in crate::play) fn home_reached(feet: [f32; 3], home: [f32; 3]) -> bool {
+    horizontal(feet, home) <= 2.5 && (feet[1] - home[1]).abs() <= 2.5
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
