@@ -380,7 +380,23 @@ impl Runner {
                 self.step_index += 1;
                 continue;
             }
+            let ahead = matches!(
+                step.kind,
+                StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall
+            )
+            .then(|| {
+                plan.steps[self.step_index + 1..]
+                    .iter()
+                    .find(|later| horizontal(feet, later.to) > 2.0)
+                    .map(|later| later.to)
+            })
+            .flatten();
             apply_step(gear, player, world, feet, &step, self);
+            if gear.goal.is_some_and(|g| horizontal(feet, g) <= 1.0) {
+                if let Some(to) = ahead {
+                    gear.goal = Some(to);
+                }
+            }
             return SkillOutcome::Active;
         }
         self.plan = None;
@@ -389,7 +405,7 @@ impl Runner {
 
     fn note_progress(&mut self, feet: [f32; 3], now: Duration) {
         if self.last_feet.is_none_or(|prev| {
-            horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 0.4
+            horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 1.2
         }) {
             self.last_feet = Some(feet);
             self.last_progress_at = Some(now);
@@ -494,7 +510,18 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     // The observer treats a work goal within 0.7 m as reached and stops.
     // A tighter finish radius leaves the player standing on that goal
     // while this step never completes.
-    horizontal(feet, step.to) <= 0.85 && (feet[1] - step.to[1]).abs() <= 1.1
+    if horizontal(feet, step.to) > 0.85 {
+        return false;
+    }
+    if (feet[1] - step.to[1]).abs() <= 1.1 {
+        return true;
+    }
+    let feet_cell = [
+        feet[0].floor() as i32,
+        feet[1].floor() as i32,
+        feet[2].floor() as i32,
+    ];
+    world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
 }
 
 fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option<Cell> {

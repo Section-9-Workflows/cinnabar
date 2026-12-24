@@ -27,9 +27,19 @@ pub(in crate::play) fn plan_to(
     scaffold: bool,
     allow_placed_break: bool,
 ) -> Plan {
-    let start = standing_or_swim(world, feet[0], feet[2], feet[1] + 0.35)
-        .map(|(p, _)| p)
-        .unwrap_or(feet);
+    let feet_cell = [
+        feet[0].floor() as i32,
+        feet[1].floor() as i32,
+        feet[2].floor() as i32,
+    ];
+    let in_water = world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+    let start = if in_water {
+        world.swim_at(feet[0], feet[2], feet[1]).unwrap_or(feet)
+    } else {
+        standing_or_swim(world, feet[0], feet[2], feet[1] + 0.35)
+            .map(|(p, _)| p)
+            .unwrap_or(feet)
+    };
     if reached(start) {
         return Plan {
             steps: Vec::new(),
