@@ -8,6 +8,7 @@ mod fluid;
 mod math;
 mod prediction;
 mod simulator;
+mod verify;
 mod world;
 
 pub use aabb::{Aabb, PLAYER_HEIGHT, PLAYER_WIDTH, depenetrate_player};
@@ -23,6 +24,7 @@ pub use dismount::Dismount;
 pub use fluid::sample_actor_liquids;
 pub use math::{Vec3, minecraft_cos, minecraft_sin, normalize_direction, view_direction};
 pub use prediction::{MotionOverlay, PredictionError, PredictionHistory, ReplayResult};
+pub use verify::{MoveOutcome, MoveVerdict, SAFE_FALL_BLOCKS, VerifyOptions, fall_damage, verify_move};
 pub use simulator::{
     AxisCollisions, BoatBody, BoatBuoyancy, BoatFloat, BoatPaddles, BoatState, BoatTick,
     ControlledTickResult, DEFAULT_MOVEMENT_SPEED, JUMP_DELAY_TICKS, MAX_BLOCK_SAMPLES_PER_TICK,

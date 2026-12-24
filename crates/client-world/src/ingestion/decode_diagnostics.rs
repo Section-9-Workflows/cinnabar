@@ -48,6 +48,8 @@ impl Samples {
 pub(crate) struct DecodeDiagnostics {
     palette: Samples,
     unresolved: Samples,
+    unresolved_counts: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+    unresolved_total: AtomicUsize,
     invalid_persistent: AtomicUsize,
 }
 
@@ -100,12 +102,47 @@ impl DecodeDiagnostics {
                 resolved.map(|block| block.light_properties().emission()),
             );
         }
-        if !known && self.unresolved.retain(wire, MAX_UNRESOLVED_SAMPLES) {
-            eprintln!(
-                "UNRESOLVED_BLOCK_ID session={session} mode={mode:?} wire={wire:#010x} internal={internal:#010x} fallback_air={air:#010x} visual_count={}",
-                assets.visual_count(),
-            );
+        if !known {
+            let total = self.unresolved_total.fetch_add(1, Ordering::Relaxed) + 1;
+            let count = {
+                let mut counts = self
+                    .unresolved_counts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let entry = counts.entry(wire).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if self.unresolved.retain(wire, MAX_UNRESOLVED_SAMPLES) {
+                eprintln!(
+                    "UNRESOLVED_BLOCK_ID session={session} mode={mode:?} wire={wire:#010x} internal={internal:#010x} fallback_air={air:#010x} visual_count={}",
+                    assets.visual_count(),
+                );
+            }
+            if count == 1 || count.is_power_of_two() {
+                eprintln!(
+                    "UNRESOLVED_BLOCK_ID_COUNT session={session} mode={mode:?} wire={wire:#010x} count={count} total={total}"
+                );
+            }
         }
+    }
+
+    /// Total unresolved block observations in this session, counted per occurrence.
+    pub(crate) fn unresolved_total(&self) -> usize {
+        self.unresolved_total.load(Ordering::Relaxed)
+    }
+
+    /// Per-wire unresolved counts, sorted by wire id for stable reporting.
+    pub(crate) fn unresolved_counts(&self) -> Vec<(u32, u64)> {
+        let mut counts: Vec<(u32, u64)> = self
+            .unresolved_counts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|(wire, count)| (*wire, *count))
+            .collect();
+        counts.sort_unstable();
+        counts
     }
 }
 
