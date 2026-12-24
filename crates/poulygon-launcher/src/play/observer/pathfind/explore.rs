@@ -191,12 +191,92 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
                 break;
             }
         }
-        let (stand, _) = best?;
+        let Some((stand, _)) = best else {
+            // No flat goal in the height band. From a roof or cliff the
+            // ground can sit far below, and no single verified fall may
+            // cover it. Walk a chain of short verified drops instead.
+            return descent_goal(state, world, feet);
+        };
         if (stand[1] - feet[1]).abs() <= 1.0 || verified(world, feet, stand) {
             return Some(stand);
         }
         ruled_out.push(stand.map(|v| v.floor() as i32));
     }
+}
+
+/// End of a chain of short verified drops down from `feet`, if one exists.
+///
+/// Each hop lands at most three blocks below the last, so every fall is
+/// damage-free; a hop into water also passes, because the simulator
+/// clears the fall in water. The chain stops on flat ground, in water,
+/// or after eight hops. This is the way off a roof whose edges all drop
+/// further than one safe fall, without breaking placed blocks.
+fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let mut current = feet;
+    let mut end: Option<[f32; 3]> = None;
+    for _ in 0..8 {
+        let base = current.map(|v| v.floor() as i32);
+        let mut hop: Option<[f32; 3]> = None;
+        for radius in 1..=3 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs() != radius && dz.abs() != radius {
+                        continue;
+                    }
+                    let x = base[0] + dx;
+                    let z = base[2] + dz;
+                    let Some((stand, swim)) =
+                        standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, current[1] + 1.)
+                    else {
+                        continue;
+                    };
+                    if !swim && (stand[1] >= current[1] - 0.5 || stand[1] < current[1] - 3.05) {
+                        continue;
+                    }
+                    if swim || verified(world, current, stand) {
+                        hop = Some(stand);
+                        if swim {
+                            // A verified fall into water ends the descent.
+                            current = stand;
+                            end = Some(stand);
+                            tracing::info!(
+                                feet = ?feet,
+                                goal = ?stand,
+                                "Pathfind explore descent into water picked"
+                            );
+                            return end;
+                        }
+                        break;
+                    }
+                }
+                if hop.is_some() {
+                    break;
+                }
+            }
+            if hop.is_some() {
+                break;
+            }
+        }
+        let stand = hop?;
+        let dropped = current[1] - stand[1];
+        current = stand;
+        end = Some(stand);
+        let cell = stand.map(|v| v.floor() as i32);
+        if state.tried.contains(&cell) {
+            return None;
+        }
+        if dropped < 0.5 || flat_stand(world, stand) {
+            break;
+        }
+    }
+    if let Some(stand) = end {
+        tracing::info!(
+            feet = ?feet,
+            goal = ?stand,
+            "Pathfind explore descent chain picked"
+        );
+    }
+    end
 }
 
 /// What is in view at a candidate stopping point, for the result log.
