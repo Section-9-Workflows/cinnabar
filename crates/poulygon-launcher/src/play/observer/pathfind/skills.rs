@@ -1,5 +1,6 @@
 //! Skills that run on the live-world search and finish with a named result.
 
+use super::explore::ExploreState;
 use super::world::{scaffold_item, LiveWorld};
 use super::{plan_to, plan_to_budget, Cell, Plan, Step, StepKind};
 use crate::play::gear;
@@ -56,6 +57,7 @@ pub(in crate::play) struct Runner {
     step_log_at: Option<Duration>,
     last_step_dist: Option<f32>,
     collect_decision: Option<String>,
+    explore: ExploreState,
     pub natural_cut: bool,
     pub placed_cut: bool,
     pub pillar: bool,
@@ -238,19 +240,55 @@ impl Runner {
                 )
             }
             Skill::Explore => {
-                if let Some(goal) = explore_goal(&world, feet) {
-                    self.follow_or_plan(
-                        &world,
-                        feet,
-                        goal,
-                        |p| horizontal(p, goal) <= 2.,
-                        gear,
-                        player,
-                    )
-                } else {
-                    SkillOutcome::Failed {
-                        reason: "no_explore_goal".into(),
+                if self.explore.origin.is_none() {
+                    self.explore.origin = Some(feet);
+                }
+                let animal = passive_in_view(stream, feet);
+                if let Some(view) = super::explore::arrival(&self.explore, &world, feet, animal) {
+                    tracing::info!(
+                        feet = ?feet,
+                        view = %view,
+                        "Pathfind explore reached flat ground"
+                    );
+                    return SkillOutcome::Succeeded {
+                        detail: format!(
+                            "reached {:.1} {:.1} {:.1} view={view}",
+                            feet[0], feet[1], feet[2]
+                        ),
+                    };
+                }
+                if self.explore.goal.is_none() {
+                    match super::explore::pick_goal(&self.explore, &world, feet) {
+                        Some(goal) => {
+                            tracing::info!(goal = ?goal, feet = ?feet, "Pathfind explore goal picked");
+                            self.explore.goal = Some(goal);
+                        }
+                        None => {
+                            return SkillOutcome::Failed {
+                                reason: "no_verified_explore_goal".into(),
+                            };
+                        }
                     }
+                }
+                let goal = self.explore.goal.unwrap_or(feet);
+                match self.follow_or_plan(
+                    &world,
+                    feet,
+                    goal,
+                    |p| horizontal(p, goal) <= 2.,
+                    gear,
+                    player,
+                ) {
+                    SkillOutcome::Failed { reason } => {
+                        // Rule this goal out and pick another instead of
+                        // ending the whole explore on the first bad route.
+                        tracing::info!(goal = ?goal, %reason, "Pathfind explore goal ruled out");
+                        self.explore.tried.push(goal.map(|v| v.floor() as i32));
+                        self.explore.goal = None;
+                        self.plan = None;
+                        SkillOutcome::Active
+                    }
+                    other => other,
                 }
             }
         }
@@ -477,9 +515,15 @@ impl Runner {
         gear: &mut SkillDrive<'_>,
         player: &PlayerState,
     ) -> SkillOutcome {
-        let Some(goal) = explore_goal(world, feet) else {
+        if self.explore.origin.is_none() {
+            self.explore.origin = Some(feet);
+        }
+        if self.explore.goal.is_none() {
+            self.explore.goal = super::explore::pick_goal(&self.explore, world, feet);
+        }
+        let Some(goal) = self.explore.goal else {
             return SkillOutcome::Failed {
-                reason: "no_explore_goal".into(),
+                reason: "no_verified_explore_goal".into(),
             };
         };
         self.follow_or_plan(world, feet, goal, |p| horizontal(p, goal) <= 2., gear, player)
@@ -1532,23 +1576,6 @@ fn trunk_base(world: &LiveWorld<'_>, log: Cell) -> bool {
     solid_support(world, below)
 }
 
-fn explore_goal(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
-    let base = feet.map(|v| v.floor() as i32);
-    let mut best: Option<([f32; 3], f32)> = None;
-    for (dx, dz) in [(16, 0), (-16, 0), (0, 16), (0, -16), (12, 12), (-12, 12), (12, -12), (-12, -12)] {
-        let x = base[0] + dx;
-        let z = base[2] + dz;
-        if let Some((stand, _)) = super::standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 8.)
-        {
-            let score = stand[1] + horizontal(feet, stand) * 0.05;
-            if best.is_none_or(|(_, s)| score > s) {
-                best = Some((stand, score));
-            }
-        }
-    }
-    best.map(|(p, _)| p)
-}
-
 fn escape_better(plan: &Plan, escape: &Plan, feet: [f32; 3], goal: [f32; 3]) -> bool {
     if escape.reached {
         return true;
@@ -1596,6 +1623,35 @@ fn nearest_drop(stream: &WorldStream, feet: [f32; 3], kind: CollectKind) -> Opti
         .filter(|d| horizontal(d.position, feet) < 16. && (d.position[1] - feet[1]).abs() < 8.)
         .min_by(|a, b| horizontal(a.position, feet).total_cmp(&horizontal(b.position, feet)))
         .map(|d| d.position)
+}
+
+/// A passive animal within sight of the feet, named for the explore result.
+fn passive_in_view(stream: &WorldStream, feet: [f32; 3]) -> Option<String> {
+    stream
+        .authority()
+        .remote_actors()
+        .filter(|a| !a.life().dead)
+        .filter_map(|a| match &a.kind {
+            protocol::ActorKind::Entity { identifier } => Some((identifier, a.position)),
+            _ => None,
+        })
+        .filter(|(id, _)| {
+            matches!(
+                id.as_ref(),
+                "minecraft:cow"
+                    | "minecraft:pig"
+                    | "minecraft:sheep"
+                    | "minecraft:chicken"
+                    | "minecraft:rabbit"
+                    | "minecraft:horse"
+                    | "minecraft:llama"
+                    | "minecraft:goat"
+                    | "minecraft:mooshroom"
+            )
+        })
+        .filter(|(_, p)| p.iter().all(|v| v.is_finite()) && horizontal(*p, feet) <= 20.)
+        .min_by(|a, b| horizontal(a.1, feet).total_cmp(&horizontal(b.1, feet)))
+        .map(|(id, p)| format!("{id}@[{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
 }
 
 fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
