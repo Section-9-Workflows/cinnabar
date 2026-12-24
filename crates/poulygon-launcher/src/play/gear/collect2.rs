@@ -41,6 +41,7 @@ pub(super) struct Collector {
     scaffold_cell: Option<Cell>,
     scaffold_before: u32,
     scaffold_until: Option<Duration>,
+    scaffold_failed: Vec<(Cell, Duration)>,
     tried: Vec<(Cell, Duration)>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
@@ -310,6 +311,7 @@ impl Gear {
                 match self.follow_plan(&view, feet, stand, player, now, &own) {
                     PlanRun::Running => return MenuOutcome::Active,
                     PlanRun::Failed => {
+                        self.collect2.scaffold_failed.push((cell, now + Duration::from_secs(60)));
                         self.collect2.scaffold_cell = None;
                         self.collect2.plan = None;
                     }
@@ -350,7 +352,7 @@ impl Gear {
                 }
                 // Elevated trunk, no footing in reach, no blocks: get dirt.
                 if !has_scaffold(player) && self.collect2.scaffold_cell.is_none() {
-                    if let Some(dirt) = nearest_dirt(&view, feet) {
+                    if let Some(dirt) = nearest_dirt(&view, feet, &self.collect2.scaffold_failed, now) {
                         self.collect2.scaffold_cell = Some(dirt);
                         self.collect2.scaffold_before = dirt_count(player);
                         self.collect2.scaffold_until = None;
@@ -621,7 +623,7 @@ enum PlanRun {
     Failed,
 }
 
-fn nearest_dirt(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
+fn nearest_dirt(view: &View<'_>, feet: [f32; 3], failed: &[(Cell, Duration)], now: Duration) -> Option<Cell> {
     let base = cell_of(feet);
     let mut best: Option<(Cell, f32)> = None;
     for radius in 1_i32..=24 {
@@ -634,6 +636,9 @@ fn nearest_dirt(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
                 let wz = base[2] + dz;
                 for y in (base[1] - 8)..=(base[1] + 8) {
                     let cell = [wx, y, wz];
+                    if failed.iter().any(|(c, until)| *c == cell && *until > now) {
+                        continue;
+                    }
                     if !matches!(view.id(cell), Some("minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt")) {
                         continue;
                     }
