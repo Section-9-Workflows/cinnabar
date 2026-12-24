@@ -53,6 +53,7 @@ pub(super) struct Collector {
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
+    mining_target: Option<Cell>,
     search_at: Option<Duration>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
@@ -613,9 +614,14 @@ impl Gear {
             {
                 // A swing that never lands mines forever: from the
                 // water-edge stand at [-53.5, 64, -5.5] the player
-                // mined one log for two minutes with no break. Rule
-                // the trunk out and let the scan pick another.
-                if self.collect2.mined != Some(target) {
+                // mined one log for two minutes with no break. The
+                // timer keys on mining_target, not on mined: the
+                // pickup check above clears mined every tick while
+                // the block is still a log, which used to re-arm
+                // this clock each tick and let an 80 s mine at
+                // [-110, 73, -41] run past the 20 s watchdog.
+                if self.collect2.mining_target != Some(target) {
+                    self.collect2.mining_target = Some(target);
                     self.collect2.mining_since = Some(now);
                 }
                 if self.collect2.mining_since.is_some_and(|s| now.saturating_sub(s) > Duration::from_secs(20)) {
@@ -637,6 +643,7 @@ impl Gear {
                         self.collect2.stand_cache = None;
                         self.collect2.mined = None;
                         self.collect2.mining_since = None;
+                        self.collect2.mining_target = None;
                         self.collect2.plan = None;
                         self.mine = None;
                         self.mine_exact = false;
@@ -647,6 +654,7 @@ impl Gear {
                     self.collect2.target = None;
                     self.collect2.mined = None;
                     self.collect2.mining_since = None;
+                    self.collect2.mining_target = None;
                     self.collect2.plan = None;
                     self.mine = None;
                     self.mine_exact = false;
