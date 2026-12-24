@@ -70,7 +70,7 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
     let started = Instant::now();
     for dx in -SCAN_RADIUS..=SCAN_RADIUS {
         for dz in -SCAN_RADIUS..=SCAN_RADIUS {
-            if started.elapsed() >= Duration::from_millis(250) {
+            if started.elapsed() >= Duration::from_millis(20) {
                 return finish_logs(out);
             }
             let wx = base[0] + dx;

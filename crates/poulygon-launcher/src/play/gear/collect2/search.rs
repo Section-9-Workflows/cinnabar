@@ -15,8 +15,12 @@ use std::time::{Duration, Instant};
 /// past three blocks, and mineflayer's default allows four; three keeps
 /// every landing safe. Drops into water stay unlimited, as there.
 const MAX_DROP: i32 = 3;
-const MAX_NODES: usize = 8192;
-const PLAN_BUDGET: Duration = Duration::from_millis(200);
+const MAX_NODES: usize = 2500;
+// Gear gets well under 50 ms a frame: a search that hits this budget
+// returns its best partial plan and follow_plan re-searches at most
+// twice a second, so long routes spread across frames instead of
+// stalling one. At 200 ms a single search ate a whole frame.
+const PLAN_BUDGET: Duration = Duration::from_millis(15);
 
 const COST_WALK: u32 = 10;
 const COST_DIAG: u32 = 14;
