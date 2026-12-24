@@ -359,10 +359,11 @@ impl Runner {
             // after dirt 20 blocks away, through the house wall. Walk to
             // the tree first. Collect dirt only when already beside it,
             // or when the last search stopped below the stand.
-            if stand[1] > feet[1] + 1.2
-                && (horizontal(feet, stand) <= 8. || self.climb_blocked)
-                && !has_scaffold(player)
+            if !has_scaffold(player)
                 && !self.skip_scaffold
+                && (self.scaffold_cell.is_some()
+                    || (stand[1] > feet[1] + 1.2
+                        && (horizontal(feet, stand) <= 8. || self.climb_blocked)))
             {
                 if let Some(outcome) =
                     self.collect_scaffold(world, stream, player, feet, now, gear)
@@ -398,10 +399,11 @@ impl Runner {
             // ground beside the nearest trunk, then mine from that stand.
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
                 tracing::info!(?log, ?stand, "Pathfind collect target tree ground");
-                if stand[1] > feet[1] + 1.2
-                    && (horizontal(feet, stand) <= 8. || self.climb_blocked)
-                    && !has_scaffold(player)
+                if !has_scaffold(player)
                     && !self.skip_scaffold
+                    && (self.scaffold_cell.is_some()
+                        || (stand[1] > feet[1] + 1.2
+                            && (horizontal(feet, stand) <= 8. || self.climb_blocked)))
                 {
                     if let Some(outcome) =
                         self.collect_scaffold(world, stream, player, feet, now, gear)
@@ -538,7 +540,10 @@ impl Runner {
             self.plan = None;
             self.step_index = 0;
             self.last_step_dist = None;
-            self.climb_blocked = false;
+            // A dirt walk is a new goal at the same height. Clearing
+            // climb_blocked here sent collect back to the trunk, then
+            // the trunk search set it again, and the player never
+            // finished either walk.
         }
         let stalled = !mining_step
             && !goal_moved
@@ -601,7 +606,11 @@ impl Runner {
             // Live 16d2ec2e walked toward spruce [-121, 71, -3] and the
             // search stopped at y 62. The trunk column is stone to y 65
             // and dirt to y 70, so collect needs dirt for a pillar.
-            self.climb_blocked = !plan.reached && end[1] + 1.2 < goal[1];
+            // Live a3b8c4b7 then searched the dirt stand at the same
+            // height as the feet. That search must not clear the flag.
+            if goal[1] > feet[1] + 1.2 {
+                self.climb_blocked = !plan.reached && end[1] + 1.2 < goal[1];
+            }
             tracing::info!(
                 expanded = plan.expanded,
                 reached = plan.reached,
@@ -751,9 +760,12 @@ impl Runner {
         cell: Cell,
         gear: &mut SkillDrive<'_>,
     ) -> Option<SkillOutcome> {
+        // The dirt stand used to copy the live feet height. In the house
+        // pool that height jumped more than 1 m, so follow_or_plan threw
+        // the walk away before the player reached the dirt.
         let stand = [
             cell[0] as f32 + 0.5,
-            feet[1],
+            cell[1] as f32 + 1.0,
             cell[2] as f32 + 0.5,
         ];
         match self.follow_or_plan(
