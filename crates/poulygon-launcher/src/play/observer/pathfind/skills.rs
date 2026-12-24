@@ -425,8 +425,17 @@ impl Runner {
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
-            if !plan.reached && plan.steps.is_empty() {
-                plan = plan_to(world, feet, goal, &reached, scaffold, true);
+            if !plan.reached {
+                // A short walk on the house shelf used to hide the
+                // last-resort break. Retry with placed breaks when the
+                // first plan never reaches the goal.
+                let escape = plan_to(world, feet, goal, &reached, scaffold, true);
+                if escape.reached
+                    || escape.steps.len() > plan.steps.len()
+                    || plan.steps.is_empty()
+                {
+                    plan = escape;
+                }
             }
             tracing::info!(
                 expanded = plan.expanded,
@@ -563,14 +572,21 @@ fn apply_step(
             }
         }
         StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
-            gear.goal = Some(step.to);
+            let mut goal = step.to;
+            if step.kind == StepKind::Fall && feet[1] > step.to[1] + 0.4 {
+                // The observer stops when the work goal is within 0.7 m
+                // and the goal Y is within 3 of the eye. A one-block drop
+                // then parks the player on the lip. Keep the goal at the
+                // current height so the player walks off the edge.
+                goal[1] = feet[1];
+            }
+            gear.goal = Some(goal);
             gear.note = match step.kind {
                 StepKind::Swim => "Pathfind: swimming",
                 StepKind::Jump => "Pathfind: jumping",
                 StepKind::Fall => "Pathfind: dropping",
                 _ => "Pathfind: walking",
             };
-            let _ = feet;
         }
     }
 }
@@ -599,7 +615,11 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     if horizontal(feet, step.to) > 0.85 {
         return false;
     }
-    if (feet[1] - step.to[1]).abs() <= 1.1 {
+    // A Fall step is finished only after the player actually drops.
+    // The old 1.1 m Y slack marked a one-block drop done while the
+    // player was still standing on the shelf.
+    let y_slack = if step.kind == StepKind::Fall { 0.45 } else { 1.1 };
+    if (feet[1] - step.to[1]).abs() <= y_slack {
         return true;
     }
     let feet_cell = [
@@ -690,7 +710,7 @@ fn reachable_log(
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
         if best.is_some_and(|(_, _, d)| (radius as f32) >= d)
-            || started.elapsed() >= Duration::from_millis(40)
+            || started.elapsed() >= Duration::from_millis(80)
         {
             break;
         }
@@ -772,7 +792,7 @@ fn nearest_tree_ground(
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
         if best.is_some_and(|(_, d)| (radius as f32) >= d)
-            || started.elapsed() >= Duration::from_millis(40)
+            || started.elapsed() >= Duration::from_millis(80)
         {
             break;
         }

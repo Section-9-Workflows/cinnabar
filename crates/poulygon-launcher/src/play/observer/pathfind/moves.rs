@@ -101,8 +101,13 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         ));
         return;
     }
-    let Some(jump) = walk_ok(ctx.world, ctx.from, next) else {
-        return;
+    let jump = match walk_ok(ctx.world, ctx.from, next) {
+        Some(jump) => jump,
+        // passage_with_drop sweeps the body at the upper ledge height.
+        // The sweep hits the platform lip, so a real drop off the house
+        // shelf never becomes a Fall step.
+        None if drop > 0.6 && can_step_off(ctx.world, ctx.from, next) => false,
+        None => return,
     };
     let kind = if drop > 0.6 {
         StepKind::Fall
@@ -130,6 +135,32 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         },
         cost_of(ctx.world, next, base),
     ));
+}
+
+fn can_step_off(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3]) -> bool {
+    let nx = to[0].floor() as i32;
+    let nz = to[2].floor() as i32;
+    let feet_y = from[1].floor() as i32;
+    for y in [feet_y, feet_y + 1] {
+        let cell = [nx, y, nz];
+        if !world.loaded(cell) || world.lava_or_hazard(cell) {
+            return false;
+        }
+        match world.identifier(cell) {
+            Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => {}
+            Some(id)
+                if id.ends_with("_leaves")
+                    || matches!(
+                        id,
+                        "minecraft:short_grass"
+                            | "minecraft:tall_grass"
+                            | "minecraft:fern"
+                            | "minecraft:snow_layer"
+                    ) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
