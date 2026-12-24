@@ -82,8 +82,8 @@ pub struct MoveVerdict {
 /// The input each tick steers straight at the target on the horizontal
 /// plane. The caller's state is not modified; simulation runs on a clone.
 #[must_use]
-pub fn verify_move(
-    world: &impl CollisionWorld,
+pub fn verify_move<W: CollisionWorld>(
+    world: &W,
     start: &PlayerState,
     target: Vec3,
     options: VerifyOptions,
