@@ -68,6 +68,7 @@ impl Gear {
                 ))
             && !self.status.starts_with("Exploring")
             && !self.status.starts_with("Looking for clear ground")
+            && !self.status.starts_with("Pathfind:")
         {
             input.movement = [0.; 2];
             input.buttons = Default::default();

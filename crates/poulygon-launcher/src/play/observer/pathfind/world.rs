@@ -110,6 +110,11 @@ impl<'a> LiveWorld<'a> {
         self.identifier(cell)
             .is_some_and(gear::terrain::is_constructed)
     }
+
+    /// True when cutting this cell could damage a player build.
+    pub fn guarded(&self, cell: Cell) -> bool {
+        gear::terrain::first_constructed(self.stream, self.collisions, cell, &[]).is_some()
+    }
 }
 
 fn world_key(dimension: i32, cell: Cell) -> world::SubChunkKey {
@@ -185,7 +190,8 @@ pub(in crate::play) fn tool_suffix_for(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Steer a swimming player toward `goal` and hold jump so they rise in water.
+/// Steer a swimming player toward `goal`. Hold jump to rise, except when
+/// closing on a nearby drop: constant jump launches the player off the item.
 pub(in crate::play) fn swim_toward(
     input: &mut crate::play::input::Input,
     rotation: [f32; 2],
@@ -205,10 +211,17 @@ pub(in crate::play) fn swim_toward(
         forward: cos > 0.1,
         backward: cos < -0.1,
     };
-    *jumping = true;
-    input.jump = semantic_input::ActionPhase {
-        pressed: true,
-        held: true,
-        released: false,
+    let close_pickup = (goal[0] - feet[0]).hypot(goal[2] - feet[2]) <= 2.5
+        && (goal[1] - feet[1]).abs() <= 1.5;
+    let rise = !close_pickup || goal[1] > feet[1] + 0.4;
+    *jumping = rise;
+    input.jump = if rise {
+        semantic_input::ActionPhase {
+            pressed: true,
+            held: true,
+            released: false,
+        }
+    } else {
+        semantic_input::ActionPhase::default()
     };
 }

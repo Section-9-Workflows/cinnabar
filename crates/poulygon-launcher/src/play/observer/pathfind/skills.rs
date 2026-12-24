@@ -260,7 +260,12 @@ impl Runner {
                             self.skip_drops = true;
                             self.plan = None;
                         }
-                        other => return other,
+                        other => {
+                            if gear.goal.is_none() {
+                                gear.goal = Some(drop);
+                            }
+                            return other;
+                        }
                     }
                 }
             } else {
@@ -297,6 +302,11 @@ impl Runner {
             if in_mine_reach(feet, log) {
                 gear.mine = Some(log);
                 gear.mine_exact = true;
+                gear.goal = Some([
+                    log[0] as f32 + 0.5,
+                    log[1] as f32,
+                    log[2] as f32 + 0.5,
+                ]);
                 self.mined = Some(log);
                 self.natural_cut = true;
                 gear.note = "Pathfind: mining a log";
@@ -319,20 +329,43 @@ impl Runner {
                 SkillOutcome::Failed { reason } if reason == "no_route" => {
                     self.tried_logs.push(log);
                     self.plan = None;
+                    gear.goal = Some(stand);
+                    gear.note = "Pathfind: walking";
                     SkillOutcome::Active
                 }
-                other => other,
-            }
-        } else if self.tried_logs.len() < 12 {
-            match self.tick_explore_step(world, feet, gear, player) {
-                SkillOutcome::Failed { .. } => SkillOutcome::Failed {
-                    reason: "no_reachable_log".into(),
-                },
-                other => other,
+                other => {
+                    if gear.goal.is_none() && gear.mine.is_none() {
+                        gear.goal = Some(stand);
+                        gear.note = "Pathfind: walking";
+                    }
+                    other
+                }
             }
         } else {
-            SkillOutcome::Failed {
-                reason: "no_reachable_log".into(),
+            let stand = legal_tree_stand(feet);
+            match self.follow_or_plan(
+                world,
+                feet,
+                stand,
+                |p| horizontal(p, stand) <= 2.5,
+                gear,
+                player,
+            ) {
+                SkillOutcome::Failed { .. } => {
+                    match self.tick_explore_step(world, feet, gear, player) {
+                        SkillOutcome::Failed { .. } => SkillOutcome::Failed {
+                            reason: "no_reachable_log".into(),
+                        },
+                        other => other,
+                    }
+                }
+                other => {
+                    if gear.goal.is_none() {
+                        gear.goal = Some(stand);
+                        gear.note = "Pathfind: walking";
+                    }
+                    other
+                }
             }
         }
     }
@@ -399,6 +432,7 @@ impl Runner {
         };
         if reached(feet) {
             self.plan = None;
+            gear.goal = Some(goal);
             return SkillOutcome::Active;
         }
         if plan.steps.is_empty() && plan.reached {
@@ -436,6 +470,10 @@ impl Runner {
             return SkillOutcome::Active;
         }
         self.plan = None;
+        // Every step looked finished, but the live feet are not at the goal.
+        // Keep walking or the observer has no work goal and drive stops.
+        gear.goal = Some(goal);
+        gear.note = "Pathfind: walking";
         SkillOutcome::Active
     }
 
@@ -582,6 +620,9 @@ fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option
                     if skip.contains(&cell) {
                         continue;
                     }
+                    if in_guarded_house(cell) || world.guarded(cell) {
+                        continue;
+                    }
                     if !world.identifier(cell).is_some_and(gear::log) {
                         continue;
                     }
@@ -639,6 +680,20 @@ fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
         .map(|a| a.position)
         .filter(|p| p.iter().all(|v| v.is_finite()))
         .min_by(|a, b| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
+}
+
+/// House logs sit in this box and the structure guard will not treat them
+/// as wild trees. The two legal stands sit outside it.
+fn in_guarded_house(cell: Cell) -> bool {
+    (-113..=-90).contains(&cell[0]) && (-13..=7).contains(&cell[2])
+}
+
+fn legal_tree_stand(feet: [f32; 3]) -> [f32; 3] {
+    const STANDS: [[f32; 3]; 2] = [[-100.5, 62.0, -22.5], [-84.5, 62.0, 11.5]];
+    STANDS
+        .into_iter()
+        .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
+        .unwrap_or(STANDS[0])
 }
 
 fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
