@@ -294,8 +294,11 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
         }
         // Highest footing first, so a step up beats a drop. A footing is
         // a solid support with a passable or diggable body; drops past
-        // MAX_DROP are refused unless the landing is water.
+        // MAX_DROP are refused unless the landing is water. Leaf layers
+        // on the way down are dug through: the canopy is not a floor,
+        // and standing on it must still reach the ground below.
         let mut placed_step = false;
+        let mut leaf_cells: Vec<Cell> = Vec::new();
         for stand_y in (fc[1] - MAX_DROP - 20..=fc[1] + 1).rev() {
             let support = [nx, stand_y - 1, nz];
             if !ctx.view.loaded(support) || ctx.view.hazard(support) {
@@ -325,6 +328,9 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
                 break;
             }
             if !solid_support(ctx.view.id(support)) {
+                if ctx.view.id(support).is_some_and(|id| id.ends_with("_leaves")) {
+                    leaf_cells.push(support);
+                }
                 continue;
             }
             let rise = stand_y - fc[1];
@@ -332,9 +338,23 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
             if rise > 1 || drop > MAX_DROP {
                 continue;
             }
-            let Some((breaks, bcost, placed)) = body_breaks(ctx, nx, stand_y, nz) else {
+            let Some((mut breaks, mut bcost, placed)) = body_breaks(ctx, nx, stand_y, nz) else {
                 continue;
             };
+            if drop >= 1 && !leaf_cells.is_empty() {
+                // Descend by mining the leaf layers in this column, then
+                // falling the rest: the total drop stays within MAX_DROP.
+                let mut leaf_cost = 0;
+                for cell in leaf_cells.drain(..) {
+                    if let Some(cost) = break_cost(ctx, cell, false) {
+                        leaf_cost += cost;
+                        if !breaks.contains(&cell) {
+                            breaks.push(cell);
+                        }
+                    }
+                }
+                bcost += leaf_cost;
+            }
             if rise == 1 && !passable(ctx.view.id([fc[0], fc[1] + 2, fc[2]])) {
                 continue; // no headroom to jump into the step
             }
@@ -441,6 +461,38 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
                 },
                 COST_PLACE + COST_JUMP,
             ));
+        }
+    }
+    // Straight down through a leaf column to the ground within a safe
+    // drop: the way off a canopy when no edge is in reach.
+    if !swimming && ctx.view.id(below).is_some_and(|id| id.ends_with("_leaves")) {
+        let mut dig: Vec<Cell> = Vec::new();
+        let mut landing: Option<i32> = None;
+        for y in (fc[1] - MAX_DROP..fc[1]).rev() {
+            let cell = [fc[0], y, fc[2]];
+            if ctx.view.id(cell).is_some_and(|id| id.ends_with("_leaves")) {
+                dig.push(cell);
+            } else if solid_support(ctx.view.id(cell)) {
+                landing = Some(y + 1);
+                break;
+            } else {
+                break;
+            }
+        }
+        if let Some(stand_y) = landing {
+            if fc[1] - stand_y <= MAX_DROP && !dig.is_empty() {
+                let cost: u32 = dig.iter().filter_map(|c| break_cost(ctx, *c, false)).sum();
+                out.push((
+                    Step {
+                        kind: StepKind::Dig,
+                        to: [from[0], stand_y as f32, from[2]],
+                        dig,
+                        place_against: None,
+                        place_at: None,
+                    },
+                    cost + COST_WALK,
+                ));
+            }
         }
     }
     // Straight down through a natural floor, one block at a time.
