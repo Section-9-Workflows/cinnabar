@@ -269,7 +269,7 @@ impl Gear {
                     }));
                 }
             }
-            let blocker = (!allowed).then(|| {
+            let blocker = (!allowed && self.minimum_escape_mine != Some(target)).then(|| {
                 super::terrain::first_constructed(stream, collisions, target, &own_cells)
             }).flatten();
             if let Some((id, cell)) = blocker {

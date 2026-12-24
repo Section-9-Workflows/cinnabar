@@ -428,6 +428,11 @@ pub struct Gear {
     /// The committed wood route stays on the rim and needs no crater drop,
     /// so the landing hold must not veto its waypoints.
     wood_rim_route: bool,
+    /// A constructed cell the owner's minimum-escape rule allows breaking
+    /// while trapped, with no walking, swimming or natural-dig way out.
+    minimum_escape_mine: Option<[i32; 3]>,
+    /// Whether the minimum-escape reason line was already logged.
+    minimum_escape_logged: bool,
     /// Remaining leg waypoints of a crater-floor wood trip, from the
     /// south-ledge drop down to a decoded walkable tree stand.
     wood_route: Vec<[f32; 3]>,

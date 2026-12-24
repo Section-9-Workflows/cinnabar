@@ -1664,6 +1664,11 @@ pub(in crate::play) fn plan_rim_route(
     const HORIZON: i32 = 48;
     const MAX_NODES: usize = 4096;
     const MAX_DIGS: u32 = 8;
+    // Player-made stone-bricks and water basin where mobs collect. Routes
+    // must not enter it again after leaving; the landing hold already
+    // avoids the crater landing above it.
+    const BASIN_CENTER: [f32; 3] = [-105.0, 51.0, 6.5];
+    const BASIN_RADIUS: f32 = 6.0;
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
@@ -1678,9 +1683,14 @@ pub(in crate::play) fn plan_rim_route(
         super::super::gear::terrain::constructed_near(stream, collisions, cell, 2)
             || super::super::gear::terrain::threatens_structure(stream, collisions, cell, &[])
     };
+    let basin = |p: [f32; 3]| {
+        (p[0] - BASIN_CENTER[0]).hypot(p[2] - BASIN_CENTER[2]) <= BASIN_RADIUS
+            && (48.0..=54.0).contains(&p[1])
+    };
     let in_pit = |p: [f32; 3]| {
         p[1] < 60.
             || (p[0] + 104.5).hypot(p[2] - 7.5) < 6.
+            || basin(p)
     };
     let mut best: HashMap<[i32; 3], (u32, u32)> = HashMap::new();
     let mut parents: HashMap<[i32; 3], ([i32; 3], [f32; 3])> = HashMap::new();
@@ -1714,13 +1724,35 @@ pub(in crate::play) fn plan_rim_route(
             if (nx - start_cell[0]).abs() > HORIZON || (nz - start_cell[2]).abs() > HORIZON {
                 continue;
             }
-            let Some(next) = standing_with_drop(
+            // Walking and swimming legs may stand on, walk past and swim
+            // through placed blocks: constructed_near is too strict here,
+            // it vetoes every neighbour of the basin. The guard still
+            // forbids digging, breaking or placing near or into them.
+            let stand = standing_with_drop(
                 &world,
                 nx as f32 + 0.5,
                 nz as f32 + 0.5,
                 from[1] + 0.35,
                 PLANNED_DROP,
-            ) else {
+            );
+            let swim = stand.is_none().then(|| {
+                let cell = [nx, from[1].floor() as i32, nz];
+                let above = [cell[0], cell[1] + 1, cell[2]];
+                let id = |p: [i32; 3]| {
+                    super::super::gear::terrain::identifier(stream, collisions, p)
+                };
+                let clear = |p: [i32; 3]| {
+                    id(p).is_some_and(|v| {
+                        v == "minecraft:air"
+                            || v == "minecraft:water"
+                            || v == "minecraft:flowing_water"
+                    })
+                };
+                (clear(cell) && clear(above))
+                    .then_some([nx as f32 + 0.5, from[1], nz as f32 + 0.5])
+            }).flatten();
+            let is_swim = stand.is_none() && swim.is_some();
+            let Some(next) = stand.or(swim) else {
                 continue;
             };
             let rise = next[1] - from[1];
@@ -1732,10 +1764,8 @@ pub(in crate::play) fn plan_rim_route(
                 continue;
             }
             let next_cell = [nx, next[1].floor() as i32, nz];
-            if guarded(next_cell) {
-                continue;
-            }
-            let walk = passage_with_drop(&world, from, next, PLANNED_DROP).is_some();
+            let walk = is_swim
+                || passage_with_drop(&world, from, next, PLANNED_DROP).is_some();
             let cut = if walk {
                 None
             } else {
@@ -1767,7 +1797,9 @@ pub(in crate::play) fn plan_rim_route(
             {
                 continue;
             }
-            let step_cost = (1 + add_digs * 12) as u32;
+            // Prefer the west side of the basin: the mobs collect to the
+            // east of the frozen player.
+            let step_cost = (1 + add_digs * 12 + u32::from(dx > 0) * 4) as u32;
             let new_cost = cost + step_cost;
             let key = next_cell;
             if best.get(&key).is_some_and(|(c, d)| *c <= new_cost && *d <= new_digs) {
