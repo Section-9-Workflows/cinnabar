@@ -14,9 +14,9 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use scan::{
-    HUNT_SCAN_RADIUS, actor_kind_str, animal_vertical_limit, berry_stand_position,
+    HUNT_SCAN_RADIUS, actor_kind_str, animal_stand, animal_vertical_limit, berry_stand_position,
     best_edible_food, distance3, horizontal, is_underground, nearest_wild_drop,
-    nearest_wild_food_block, needs_bed_wool, outward_search_goal, pick_live_animal,
+    nearest_wild_food_block, needs_bed_wool, outward_search_goal, pick_live_animal, trip_leg,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -37,7 +37,7 @@ const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(120);
 /// Keep chasing the last known position if the actor drops out of tracking.
 const MISSING_GRACE: Duration = Duration::from_secs(5);
 /// Restart pathfind go_to when the live target has moved this far.
-const RETARGET_DISTANCE: f32 = 2.5;
+const RETARGET_DISTANCE: f32 = 6.0;
 /// Melee range where hunt stops pathfind and attacks.
 const MELEE_RANGE: f32 = 3.5;
 
@@ -98,6 +98,7 @@ impl HuntState {
         }
     }
 
+    #[allow(dead_code)]
     pub(self) fn is_avoided(&self, id: u64, now: Duration) -> bool {
         self.unreachable_animals
             .iter()
@@ -496,6 +497,7 @@ impl Gear {
             self.pathfind.reset();
         }
         self.hunt.reset_for_decision(active.decision_id.as_deref());
+        self.hunt.unreachable_animals.clear();
         match active.choice.as_str() {
             "eat" => self.execute_eat_choice(active, stream, player, now),
             "hunt_animals" => self.execute_hunt_or_forage(
@@ -858,13 +860,18 @@ impl Gear {
                 close(player);
                 if use_right_click {
                     let stand = berry_stand_position(stream, collisions, cell, feet);
+                    let approach = if horizontal(feet, stand) > 8. || (stand[1] - feet[1]).abs() > 2. {
+                        trip_leg(stream, collisions, feet, stand, &self.rejected, now).unwrap_or(stand)
+                    } else {
+                        stand
+                    };
                     match self.go_to_with_pathfind(
                         stream,
                         collisions,
                         player,
                         feet,
                         now,
-                        stand,
+                        approach,
                         1.5,
                         "Hunt pathfind: walking to wild berries",
                     ) {
@@ -873,13 +880,16 @@ impl Gear {
                             self.hunt.forage_block = None;
                             self.hunt.forage_block_since = None;
                         }
-                        HuntPath::Arrived => {
+                        HuntPath::Arrived
+                            if horizontal(feet, stand) <= 1.8
+                                && (feet[1] - stand[1]).abs() <= 2. =>
+                        {
                             self.use_block = Some((cell, false));
                             self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
                             self.note("Foraging: harvesting ripe wild berries");
                             return FoodChoiceStep::Active;
                         }
-                        HuntPath::Active => {
+                        HuntPath::Arrived | HuntPath::Active => {
                             self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
                             self.note("Foraging: walking to ripe wild berries");
                             return FoodChoiceStep::Active;
@@ -887,13 +897,18 @@ impl Gear {
                     }
                 } else {
                     let stand = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    let approach = if horizontal(feet, stand) > 8. || (stand[1] - feet[1]).abs() > 2. {
+                        trip_leg(stream, collisions, feet, stand, &self.rejected, now).unwrap_or(stand)
+                    } else {
+                        stand
+                    };
                     match self.go_to_with_pathfind(
                         stream,
                         collisions,
                         player,
                         feet,
                         now,
-                        stand,
+                        approach,
                         2.5,
                         "Hunt pathfind: walking to wild melon",
                     ) {
@@ -902,7 +917,10 @@ impl Gear {
                             self.hunt.forage_block = None;
                             self.hunt.forage_block_since = None;
                         }
-                        HuntPath::Arrived => {
+                        HuntPath::Arrived
+                            if horizontal(feet, stand) <= 2.5
+                                && (feet[1] - stand[1]).abs() <= 2. =>
+                        {
                             select_tool(player, "_axe");
                             self.mine = Some(cell);
                             self.mine_exact = true;
@@ -910,7 +928,7 @@ impl Gear {
                             self.note("Foraging: harvesting wild melon");
                             return FoodChoiceStep::Active;
                         }
-                        HuntPath::Active => {
+                        HuntPath::Arrived | HuntPath::Active => {
                             self.pursue(Objective::StockFood, "Brain choice: harvest wild melon");
                             self.note("Foraging: walking to wild melon");
                             return FoodChoiceStep::Active;
@@ -1063,6 +1081,40 @@ impl Gear {
                                 t.was_close = true;
                             }
                         }
+                        // Keep this animal unless a loaded sheep, or a
+                        // reachable stand, is a better food or wool target.
+                        if let Some(better) = pick_live_animal(
+                            stream, collisions, self, player, feet, home, now, hunt_mode,
+                        ) && better.runtime_id != actor.runtime_id
+                        {
+                            let better_kind = actor_kind_str(better);
+                            let sheep_now = better_kind == "minecraft:sheep"
+                                && tracked.kind != "minecraft:sheep";
+                            let current_stand = health::relocation_standing_cell(
+                                stream,
+                                collisions,
+                                actor.position,
+                            );
+                            let better_stand = health::relocation_standing_cell(
+                                stream,
+                                collisions,
+                                better.position,
+                            );
+                            if sheep_now || (current_stand.is_none() && better_stand.is_some()) {
+                                self.hunt.target = Some(TrackedPrey {
+                                    runtime_id: better.runtime_id,
+                                    kind: better_kind.to_owned(),
+                                    last_pos: better.position,
+                                    was_close: horizontal(feet, better.position) <= 6.,
+                                    missing_since: None,
+                                });
+                                self.hunt.approach =
+                                    Some((better.runtime_id, horizontal(feet, better.position), now));
+                                self.hunt.approach_leg = None;
+                                self.hunt.route_blocked_since = None;
+                                self.reset_hunt_pathfind();
+                            }
+                        }
                     }
                 }
             }
@@ -1129,24 +1181,38 @@ impl Gear {
                 select_best_weapon(player, stream);
             } else {
                 self.hunt_target = None;
+                let stand = animal_stand(stream, collisions, actor.position);
+                let approach = if horizontal(feet, stand) > 8. || (stand[1] - feet[1]).abs() > 2. {
+                    trip_leg(
+                        stream,
+                        collisions,
+                        feet,
+                        stand,
+                        &self.rejected,
+                        now,
+                    )
+                    .unwrap_or(stand)
+                } else {
+                    stand
+                };
                 match self.go_to_with_pathfind(
                     stream,
                     collisions,
                     player,
                     feet,
                     now,
-                    actor.position,
+                    approach,
                     MELEE_RANGE,
                     "Hunt pathfind: approaching wild animal",
                 ) {
                     HuntPath::Failed(_) => {
                         // Keep the tracked animal. Pathfind can fail a hillside
                         // climb while the mob is still loaded and in range.
-                        self.goal = Some(actor.position);
+                        self.goal = Some(approach);
                     }
                     HuntPath::Arrived => {
                         close(player);
-                        self.goal = Some(actor.position);
+                        self.goal = Some(stand);
                         select_best_weapon(player, stream);
                     }
                     HuntPath::Active => {}
@@ -1253,10 +1319,19 @@ impl Gear {
                 let live_food = pick_live_animal(
                     stream, collisions, self, player, feet, home, now, hunt_mode,
                 )
+                .is_some()
+                    || stream.authority().remote_actors().any(|actor| {
+                        wild_animal_allowed(stream, collisions, actor)
+                            && horizontal(feet, actor.position) <= HUNT_SCAN_RADIUS
+                    });
+                let visible_block = nearest_wild_food_block(
+                    stream,
+                    collisions,
+                    feet,
+                    &self.rejected,
+                    now,
+                )
                 .is_some();
-                let visible_block = !hunt_mode
-                    && nearest_wild_food_block(stream, collisions, feet, &self.rejected, now)
-                        .is_some();
                 let visible_drop = nearest_wild_drop(
                     stream,
                     collisions,

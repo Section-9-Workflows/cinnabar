@@ -381,21 +381,23 @@ pub(super) fn outward_search_goal(
 pub(super) fn pick_live_animal<'a>(
     stream: &'a WorldStream,
     collisions: &PhysicsCollisionRegistries,
-    gear: &Gear,
+    _gear: &Gear,
     player: &PlayerState,
     feet: [f32; 3],
     home: Option<[f32; 3]>,
-    now: Duration,
+    _now: Duration,
     _prioritize_wool: bool,
 ) -> Option<&'a client_world::ActorSnapshot> {
     let dy_limit = animal_vertical_limit(home, feet);
     let want_leather = super::super::outfit::needs_leather(player);
-    // Sheep first for food and wool, then the nearest other tracked passive.
-    let mut best: Option<(u8, f32, &'a client_world::ActorSnapshot)> = None;
+    // Sheep first for food and wool, then a passive with a standing cell,
+    // then the nearest remaining tracked animal.
+    let mut best: Option<(u8, u8, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
-        if !wild_animal_allowed(stream, collisions, actor)
-            || gear.hunt.is_avoided(actor.runtime_id, now)
-        {
+        // Keep a still-loaded animal eligible. A pathfind miss used to hide
+        // the same rabbit from forage, which then walked to a remembered
+        // sighting and failed no_food_source while the animal was in view.
+        if !wild_animal_allowed(stream, collisions, actor) {
             continue;
         }
         let hdist = horizontal(feet, actor.position);
@@ -405,6 +407,9 @@ pub(super) fn pick_live_animal<'a>(
         }
         let kind = actor_kind_str(actor);
         let sheep_rank = u8::from(kind != "minecraft:sheep");
+        let stand_rank = u8::from(
+            health::relocation_standing_cell(stream, collisions, actor.position).is_none(),
+        );
         let cow_bonus = if want_leather && kind == "minecraft:cow" {
             -6.0
         } else {
@@ -416,11 +421,21 @@ pub(super) fn pick_live_animal<'a>(
             _ => 12.0,
         };
         let score = hdist + dy * 2.5 + species_cost + cow_bonus;
-        if best.is_none_or(|(rank, b, _)| (sheep_rank, score) < (rank, b)) {
-            best = Some((sheep_rank, score, actor));
+        if best.is_none_or(|(sheep, stand, b, _)| (sheep_rank, stand_rank, score) < (sheep, stand, b))
+        {
+            best = Some((sheep_rank, stand_rank, score, actor));
         }
     }
-    best.map(|(_, _, a)| a)
+    best.map(|(_, _, _, a)| a)
+}
+
+/// Standing cell beside a live animal, or the animal position if no stand is loaded.
+pub(super) fn animal_stand(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    pos: [f32; 3],
+) -> [f32; 3] {
+    health::relocation_standing_cell(stream, collisions, pos).unwrap_or(pos)
 }
 
 #[allow(clippy::too_many_arguments)]
