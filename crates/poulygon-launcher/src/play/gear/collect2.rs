@@ -50,6 +50,7 @@ pub(super) struct Collector {
     scan_at: Option<Duration>,
     stand_cache: Option<(Cell, [f32; 3])>,
     stand_failed: Vec<(Cell, Duration)>,
+    leg_failed: Vec<(Cell, Duration)>,
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
@@ -488,6 +489,23 @@ impl Gear {
             // let the engine prove the route. An elevated stand beside
             // the player with no blocks in hand still sends the run for
             // dirt first; engine failure on that leg bans the cell.
+            // Rank by route history: a trunk whose engine leg already
+            // failed (the west spruce across the pond, most runs) drops
+            // behind every trunk the engine has not failed on, so the
+            // south and east trees get their turn. The memory lasts
+            // ten minutes, past the three-minute tried ban.
+            self.collect2.leg_failed.retain(|(_, until)| *until > now);
+            if let Some(idx) = self
+                .collect2
+                .scan_cache
+                .iter()
+                .position(|cell| !self.collect2.leg_failed.iter().any(|(c, _)| c == cell))
+            {
+                if idx > 0 {
+                    let cell = self.collect2.scan_cache.remove(idx);
+                    self.collect2.scan_cache.insert(0, cell);
+                }
+            }
             let mut chosen: Option<(Cell, [f32; 3])> = None;
             let mut attempts = 0;
             while attempts < 2 {
@@ -710,6 +728,7 @@ impl Gear {
                 }
                 PlanRun::Failed => {
                     self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.leg_failed.push((target, now + Duration::from_secs(600)));
                     self.collect2.target = None;
                     self.collect2.plan = None;
                     self.collect2.replans = 0;
