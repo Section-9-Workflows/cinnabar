@@ -18,6 +18,8 @@ pub struct ExploreState {
     pub goal: Option<[f32; 3]>,
     pub origin: Option<[f32; 3]>,
     pub tried: Vec<Cell>,
+    /// Ticks since the last arrival trunk scan; scans are throttled.
+    pub scan_age: u32,
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -178,8 +180,9 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
                 if !flat_stand(world, stand) {
                     continue;
                 }
-                let trunk = grounded_trunk_near(world, stand, 10).is_some();
-                let score = horizontal(feet, stand) - if trunk { 12. } else { 0. };
+                // No trunk scan per candidate: it made goal picking take
+                // seconds. The arrival check scans once, throttled.
+                let score = horizontal(feet, stand);
                 if best.is_none_or(|(_, s)| score < s) {
                     best = Some((stand, score));
                 }
@@ -205,7 +208,7 @@ pub fn view_of(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<String> {
 /// Success check: far enough from the start, on flat ground, with a
 /// grounded trunk or a caller-supplied animal sighting in view.
 pub fn arrival(
-    state: &ExploreState,
+    state: &mut ExploreState,
     world: &LiveWorld<'_>,
     feet: [f32; 3],
     animal: Option<String>,
@@ -217,8 +220,15 @@ pub fn arrival(
     if !flat_stand(world, feet) {
         return None;
     }
-    if let Some(trunk) = view_of(world, feet) {
-        return Some(trunk);
+    if animal.is_some() {
+        return animal;
     }
-    animal
+    // The trunk scan reads thousands of cells; run it at most every
+    // twentieth tick instead of on every flat tick.
+    state.scan_age = state.scan_age.saturating_add(1);
+    if state.scan_age < 20 {
+        return None;
+    }
+    state.scan_age = 0;
+    view_of(world, feet)
 }
