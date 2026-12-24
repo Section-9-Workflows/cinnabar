@@ -372,7 +372,10 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             match ctx.world.identifier(cell) {
                 Some("minecraft:air") | None => {}
                 Some(id) if natural_breakable(id) => {
-                    if ctx.world.constructed(cell) || guarded_leaf(ctx.world, cell) {
+                    if ctx.world.constructed(cell)
+                        || guarded_leaf(ctx.world, cell)
+                        || guarded_log(ctx.world, cell)
+                    {
                         blocked = true;
                         break;
                     }
@@ -871,6 +874,11 @@ fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         ));
         return;
     }
+}
+
+/// A log beside placed blocks may be part of a house frame.
+fn guarded_log(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    world.identifier(cell).is_some_and(crate::play::gear::log) && world.guarded(cell)
 }
 
 fn guarded_leaf(world: &LiveWorld<'_>, cell: Cell) -> bool {

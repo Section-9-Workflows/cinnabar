@@ -2262,8 +2262,6 @@ fn in_guarded_house(cell: Cell) -> bool {
     (-113..=-90).contains(&cell[0]) && (-13..=7).contains(&cell[2])
 }
 
-/// True when every loaded side of the feet cell is blocked. An open air
-/// neighbor means the player can walk or drop without breaking a wall.
 /// Whether the player can reach no more than [`STUCK_CELLS`] cells from
 /// `feet` without breaking a placed block. A search that runs out of time
 /// proves nothing, so it counts as not boxed in.
@@ -2296,6 +2294,8 @@ pub(in crate::play) fn boxed_in(
     !plan.reached && started.elapsed() < BUDGET
 }
 
+/// True when every loaded side of the feet cell is blocked. An open air
+/// neighbor means the player can walk or drop without breaking a wall.
 fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
     let fx = feet[0].floor() as i32;
     let fy = feet[1].floor() as i32;
