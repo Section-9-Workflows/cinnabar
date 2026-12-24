@@ -1188,7 +1188,16 @@ fn nearest_dirt(view: &View<'_>, feet: [f32; 3], failed: &[(Cell, Duration)], no
                 let wz = base[2] + dz;
                 for y in (base[1] - 8)..=(base[1] + 8) {
                     let cell = [wx, y, wz];
-                    if failed.iter().any(|(c, until)| *c == cell && *until > now) {
+                    // A failed dirt stand bans its bank, not just the
+                    // cell: the picker otherwise cycles through the
+                    // neighbouring cells of one unreachable bank (the
+                    // pond's far side at 2:01 PM) every few seconds.
+                    if failed.iter().any(|(c, until)| {
+                        *until > now
+                            && (c[0] - cell[0]).abs() <= 3
+                            && (c[2] - cell[2]).abs() <= 3
+                            && (c[1] - cell[1]).abs() <= 2
+                    }) {
                         continue;
                     }
                     if !matches!(view.id(cell), Some("minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt")) {
