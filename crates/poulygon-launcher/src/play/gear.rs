@@ -534,6 +534,8 @@ pub struct Gear {
     collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.
     pub pathfind_natural_cut: bool,
+    /// The brain's go_home choice is waiting inside the house for daylight.
+    pub(super) staying_home: bool,
     /// Pathfind asked to break a placed block as the last way out.
     pub pathfind_placed_cut: bool,
     /// Pathfind is pillaring: keep jump held while the scaffold is placed.
@@ -1832,6 +1834,7 @@ impl Gear {
         self.use_block = None;
         self.use_face = None;
         self.pathfind_natural_cut = false;
+        self.staying_home = false;
         self.pathfind_placed_cut = false;
         self.pathfind_pillar = false;
         self.pathfind_close = false;

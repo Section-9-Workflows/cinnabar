@@ -10,6 +10,14 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
+/// One turn of waiting indoors. The brain drops a choice that gains nothing for
+/// longer than this, so each turn ends well and is offered again until dawn.
+const NIGHT_STAY: Duration = Duration::from_secs(60);
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
 impl Gear {
     pub(super) fn apply_pathfind_drive(
         &mut self,
@@ -200,6 +208,26 @@ impl Gear {
         let Some(active) = self.active_decision.clone() else {
             return MenuOutcome::None;
         };
+        // A trip home after dark ends inside, not at the doorway.
+        let indoors = (self.dark && active.choice == "go_home")
+            .then(|| self.flee_refuge(stream, feet))
+            .flatten();
+        if let Some(home) = indoors
+            && horizontal(feet, home) <= 2.5
+            && (feet[1] - home[1]).abs() <= 2.5
+            && now.saturating_sub(active.started_at) < NIGHT_STAY
+        {
+            self.clear_pathfind_flags();
+            self.goal = None;
+            self.staying_home = true;
+            self.holding_now = true;
+            self.pursue(
+                super::Objective::SecureShelter,
+                "Brain choice: stay in the house until daylight",
+            );
+            self.note("Staying in the house until daylight");
+            return MenuOutcome::Active;
+        }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
                 self.pathfind
@@ -211,7 +239,10 @@ impl Gear {
                 )
             }
             "go_home" => {
-                let Some(home) = self.home_entrance().or_else(|| self.home_center()) else {
+                let Some(home) = indoors
+                    .or_else(|| self.home_entrance())
+                    .or_else(|| self.home_center())
+                else {
                     return MenuOutcome::None;
                 };
                 self.pathfind.start_go_home(home, now);

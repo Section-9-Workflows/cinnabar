@@ -549,7 +549,7 @@ pub fn run(
                         retaliation_target,
                         game.gear.hidden(),
                         game.gear.unsafe_area(),
-                        game.gear.covered(),
+                        game.gear.covered() || game.gear.staying_home,
                     );
                     survival_ms = survival_started.elapsed().as_secs_f64() * 1000.;
                 }

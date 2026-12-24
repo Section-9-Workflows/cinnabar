@@ -191,8 +191,12 @@ impl Gear {
             .find(|(_, name, count)| *name == "minecraft:cobblestone" && *count > 0)
             .map(|(slot, _, _)| slot);
         let Some(slot) = slot else {
-            // No plug in the pack: mine a natural stone or dirt cell near the
-            // house for one. Never cut a placed block or anything guarded.
+            // No plug in the pack: mine a natural stone cell near the house for
+            // one, which only a pickaxe yields. Never cut a placed block or
+            // anything guarded.
+            if !items(player).any(|(_, id, n)| n > 0 && id.ends_with("_pickaxe")) {
+                return;
+            }
             let base = feet.map(|v| v.floor() as i32);
             for dy in -2..=3 {
                 for dx in -4..=4 {
@@ -202,8 +206,6 @@ impl Gear {
                             .is_some_and(|id| {
                                 id == "minecraft:stone"
                                     || id == "minecraft:cobblestone"
-                                    || id == "minecraft:dirt"
-                                    || id == "minecraft:grass_block"
                             })
                             && !super::terrain::constructed_near(stream, collisions, cell, 3)
                             && !super::terrain::threatens_structure(

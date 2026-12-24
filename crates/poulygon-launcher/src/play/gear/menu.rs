@@ -1045,6 +1045,13 @@ pub(in crate::play) fn offer(
             json!({}),
             state.home,
         );
+    } else if gear.dark && gear.flee_refuge(stream, feet).is_some() {
+        add(
+            "go_home",
+            "Stay inside our house until daylight",
+            json!({}),
+            state.home,
+        );
     }
     let tree_goal = state.nearest.get("trees").copied();
     // Wool for a bed without the wood to finish it. Three planks make the bed;
