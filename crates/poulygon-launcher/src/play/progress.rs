@@ -168,6 +168,16 @@ impl Progress {
         if let Ok(camp) = serde_json::from_value(self.data["camp"].clone()) {
             gear.camp = camp;
         }
+        if self.data["campaign"].is_object() {
+            let num = |key: &str| self.data["campaign"][key].as_u64().unwrap_or(0) as usize;
+            gear.seed_campaign(
+                num("kit"),
+                num("home"),
+                num("outfit"),
+                num("placed"),
+                num("total"),
+            );
+        }
         if self.home_not_ours() {
             gear.set_home_revoked();
             return;
@@ -451,6 +461,19 @@ impl Progress {
                 add(&mut self.data["strategies"]["craft"]["craft_outputs"], 1.);
             }
             self.event(event)?;
+        }
+        if gear.campaign.chapter_total > 0 {
+            let saved = json!({
+                "kit": gear.campaign.kit_done,
+                "home": gear.campaign.home_done,
+                "outfit": gear.campaign.outfit_worn,
+                "placed": gear.campaign.monument_placed,
+                "total": gear.campaign.monument_total,
+            });
+            if self.data["campaign"] != saved {
+                self.data["campaign"] = saved;
+                self.dirty_save = true;
+            }
         }
         if self.alive != Some(alive) {
             if !alive {
