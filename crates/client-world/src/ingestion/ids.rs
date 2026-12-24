@@ -144,9 +144,16 @@ impl BlockIds for DecodeIds {
                     .then(|| assets::pinned_block_sequential_id(hash).map(internal_id))
                     .flatten()
             });
+        // In hashed mode the hash itself is the collision-registry key, so an
+        // unlisted state keeps its identity (as in `resolve`) instead of
+        // collapsing to air; sequential mode has no free id to preserve it in.
+        let fallback = match self.mode {
+            NetworkIdMode::Hashed => hash,
+            NetworkIdMode::Sequential => self.air,
+        };
         self.diagnostics
-            .observe(hash, internal.unwrap_or(self.air), self, internal.is_some());
-        internal.unwrap_or(self.air)
+            .observe(hash, internal.unwrap_or(fallback), self, internal.is_some());
+        internal.unwrap_or(fallback)
     }
 }
 
@@ -443,7 +450,12 @@ mod tests {
             assert_eq!(decoded.runtime_id(0, 0, 0, 0), Some(expected));
             let mut unknown = entry.clone();
             unknown.insert("name", NbtValue::String("example:absent".into()));
-            assert_eq!(ids.resolve_persistent(&unknown), ids.air);
+            let unknown_hash = persistent_hash(&unknown).unwrap();
+            let expected_unknown = match mode {
+                NetworkIdMode::Hashed => unknown_hash,
+                NetworkIdMode::Sequential => ids.air,
+            };
+            assert_eq!(ids.resolve_persistent(&unknown), expected_unknown);
         }
     }
 }
