@@ -1654,6 +1654,10 @@ fn natural_scaffold_item(id: &str) -> bool {
 fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cell> {
     let base = feet.map(|v| v.floor() as i32);
     let mut best: Option<(Cell, f32)> = None;
+    // Live 38adaaa2 stood at y 56 and took dirt at y 48. The scan stopped
+    // at the first ring, so grass beside the spruce at y 64 to 70 never
+    // entered the choice. A cell more than 3 blocks down also needs a
+    // drop the landing cap refuses.
     for radius in 1_i32..=24 {
         for x in -radius..=radius {
             for z in -radius..=radius {
@@ -1662,7 +1666,7 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
                 }
                 let wx = base[0] + x;
                 let wz = base[2] + z;
-                for y in (base[1] - 8)..=(base[1] + 8) {
+                for y in (base[1] - 3)..=(base[1] + 16) {
                     let cell = [wx, y, wz];
                     if world.guarded(cell) || world.constructed(cell) {
                         continue;
@@ -1670,20 +1674,20 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
                     if !world.identifier(cell).is_some_and(natural_scaffold_block) {
                         continue;
                     }
+                    if feet[1] - (y as f32) > 3.05 {
+                        continue;
+                    }
                     let stand = [
                         wx as f32 + 0.5,
-                        y as f32,
+                        y as f32 + 1.0,
                         wz as f32 + 0.5,
                     ];
-                    let dist = horizontal(feet, stand) + (feet[1] - y as f32).abs();
+                    let dist = horizontal(feet, stand) + (feet[1] - stand[1]).abs() * 2.0;
                     if best.is_none_or(|(_, d)| dist < d) {
                         best = Some((cell, dist));
                     }
                 }
             }
-        }
-        if best.is_some() {
-            break;
         }
     }
     best.map(|(cell, _)| cell)
