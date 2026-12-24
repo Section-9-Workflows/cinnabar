@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// every landing safe. Drops into water stay unlimited, as there.
 const MAX_DROP: i32 = 3;
 const MAX_NODES: usize = 8192;
-const PLAN_BUDGET: Duration = Duration::from_millis(300);
+const PLAN_BUDGET: Duration = Duration::from_millis(200);
 
 const COST_WALK: u32 = 10;
 const COST_DIAG: u32 = 14;
@@ -513,6 +513,7 @@ pub(super) fn plan_to(
     scaffold: bool,
     allow_placed_break: bool,
     own: &[Cell],
+    extra_banned: &[(Cell, Cell)],
 ) -> Plan {
     let start = column_stand(view, feet[0].floor() as i32, feet[2].floor() as i32, feet[1].floor() as i32 + 1)
         .map(|(p, _)| p)
@@ -520,10 +521,11 @@ pub(super) fn plan_to(
     if reached(start) {
         return Plan { steps: Vec::new(), reached: true };
     }
-    let mut banned: std::collections::HashSet<(Cell, Cell)> = std::collections::HashSet::new();
+    let mut banned: std::collections::HashSet<(Cell, Cell)> =
+        extra_banned.iter().copied().collect();
     let mut verdicts: HashMap<(Cell, Cell, bool), bool> = HashMap::new();
     let mut plan = search_once(view, start, goal, &reached, scaffold, allow_placed_break, own, &banned);
-    for _ in 0..3 {
+    for _ in 0..2 {
         let mut from = start;
         let mut bad: Option<(Cell, Cell)> = None;
         for step in &plan.steps {

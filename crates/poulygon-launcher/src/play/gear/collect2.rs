@@ -43,6 +43,11 @@ pub(super) struct Collector {
     scaffold_until: Option<Duration>,
     scaffold_failed: Vec<(Cell, Duration)>,
     tried: Vec<(Cell, Duration)>,
+    scan_cache: Vec<Cell>,
+    scan_at: Option<Duration>,
+    stand_cache: Option<(Cell, [f32; 3])>,
+    blocked_edges: Vec<(Cell, Cell)>,
+    step_log_at: Option<Duration>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
@@ -328,25 +333,41 @@ impl Gear {
             }
         }
 
-        // Choose a grounded trunk and a stand beside it.
+        // Choose a grounded trunk and a stand beside it. The scan and
+        // each stand are cached, and one tick prices at most two trunks:
+        // pricing six in one tick held autonomy frames at seconds.
         if self.collect2.target.is_none() {
             self.collect2.tried.retain(|(_, until)| *until > now);
-            let candidates = grounded_logs(&view, self, feet, &self.collect2.tried, now);
-            tracing::info!(count = candidates.len(), "Collect2 grounded trunk scan");
+            if self.collect2.scan_cache.is_empty()
+                && self.collect2.scan_at.is_none_or(|at| now.saturating_sub(at) > Duration::from_secs(5))
+            {
+                self.collect2.scan_cache = grounded_logs(&view, self, feet, &self.collect2.tried, now);
+                self.collect2.scan_at = Some(now);
+                tracing::info!(count = self.collect2.scan_cache.len(), "Collect2 grounded trunk scan");
+            }
             let mut chosen: Option<(Cell, [f32; 3], Plan)> = None;
-            for log_cell in candidates.iter().take(6) {
-                let Some(stand) = best_stand(&view, *log_cell, feet) else {
+            let mut attempts = 0;
+            while attempts < 2 {
+                let Some(&log_cell) = self.collect2.scan_cache.first() else {
+                    break;
+                };
+                attempts += 1;
+                let Some(stand) = best_stand(&view, log_cell, feet) else {
+                    self.collect2.scan_cache.remove(0);
+                    self.collect2.tried.push((log_cell, now + Duration::from_secs(180)));
                     continue;
                 };
-                let target = *log_cell;
-                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own);
+                self.collect2.stand_cache = Some((log_cell, stand));
+                let target = log_cell;
+                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own, &self.collect2.blocked_edges);
                 if !plan.reached && enclosed(&view, feet) {
-                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own);
+                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own, &self.collect2.blocked_edges);
                     if escape.reached || !escape.steps.is_empty() {
                         plan = escape;
                     }
                 }
                 if plan.reached {
+                    self.collect2.scan_cache.remove(0);
                     chosen = Some((target, stand, plan));
                     break;
                 }
@@ -361,7 +382,8 @@ impl Gear {
                         return MenuOutcome::Active;
                     }
                 }
-                self.collect2.tried.push((*log_cell, now + Duration::from_secs(180)));
+                self.collect2.scan_cache.remove(0);
+                self.collect2.tried.push((log_cell, now + Duration::from_secs(180)));
             }
             match chosen {
                 Some((target, stand, plan)) => {
@@ -422,8 +444,10 @@ impl Gear {
                 self.mine_exact = true;
                 self.pathfind_natural_cut = true;
                 select_tool(player, "_axe");
-                if let Some(stand) = best_stand(&view, target, feet) {
-                    self.goal = Some(stand);
+                if let Some((cached, stand)) = self.collect2.stand_cache {
+                    if cached == target {
+                        self.goal = Some(stand);
+                    }
                 }
                 self.collect2.mined = Some(target);
                 self.note("Collect2: mining a log");
@@ -435,7 +459,11 @@ impl Gear {
                 self.collect2.plan = None;
                 return MenuOutcome::Active;
             }
-            let goal = best_stand(&view, target, feet).unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
+            let goal = match self.collect2.stand_cache {
+                Some((cached, stand)) if cached == target => Some(stand),
+                _ => best_stand(&view, target, feet),
+            }
+            .unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
             match self.follow_plan(&view, feet, goal, player, now, &own) {
                 PlanRun::Running => MenuOutcome::Active,
                 PlanRun::Failed => {
@@ -483,15 +511,24 @@ impl Gear {
             }
             if stalled {
                 self.collect2.replans += 1;
+                // Ban the step the walk could not execute, so the new
+                // search routes around it instead of repeating it.
+                if let Some(step) = self.collect2.plan.as_ref().and_then(|p| p.steps.get(self.collect2.step_index)) {
+                    let edge = (cell_of(feet), cell_of(step.to));
+                    if !self.collect2.blocked_edges.contains(&edge) && self.collect2.blocked_edges.len() < 32 {
+                        self.collect2.blocked_edges.push(edge);
+                        tracing::info!(?edge, kind = ?step.kind, "Collect2 blocked step edge");
+                    }
+                }
             }
             let target = self.collect2.target;
             let mut plan = plan_to(view, feet, goal, |p| {
                 target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
-            }, has_scaffold(player), false, own);
+            }, has_scaffold(player), false, own, &self.collect2.blocked_edges);
             if !plan.reached && enclosed(view, feet) {
                 let escape = plan_to(view, feet, goal, |p| {
                     target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
-                }, has_scaffold(player), true, own);
+                }, has_scaffold(player), true, own, &self.collect2.blocked_edges);
                 if escape.reached || !escape.steps.is_empty() {
                     plan = escape;
                 }
@@ -525,6 +562,10 @@ impl Gear {
                 self.collect2.step_index += 1;
                 self.collect2.last_step_dist = None;
                 continue;
+            }
+            if self.collect2.step_log_at.is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(2)) {
+                self.collect2.step_log_at = Some(now);
+                tracing::info!(index = self.collect2.step_index, kind = ?step.kind, to = ?step.to, feet = ?feet, "Collect2 following step");
             }
             self.apply_step(view, feet, step, player);
             return PlanRun::Running;
@@ -595,6 +636,12 @@ impl Gear {
             }
             StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
                 let mut goal = step.to;
+                if step.kind == StepKind::Swim {
+                    // Hold jump so the drive swims up instead of walking
+                    // the pool floor: it jumps when the goal sits above
+                    // the feet, and a surface step alone is too low.
+                    goal[1] = goal[1].max(feet[1] + 0.65);
+                }
                 if feet[1] > step.to[1] + 0.6 {
                     goal[1] = feet[1];
                     let dx = step.to[0] - feet[0];
