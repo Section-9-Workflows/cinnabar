@@ -87,6 +87,20 @@ impl Gear {
                     "Brain choice: go home to adopted house",
                 )
             }
+            // The route home is the same trip as go_home, on the same search.
+            "follow_route"
+                if active.params.get("site").and_then(|v| v.as_str()) == Some("home") =>
+            {
+                let Some(home) = self.home_entrance().or_else(|| self.home_center()) else {
+                    return MenuOutcome::None;
+                };
+                self.pathfind.start_go_home(home, now);
+                (
+                    "Pathfind: following the route home",
+                    super::Objective::Escape,
+                    "Brain choice: follow route",
+                )
+            }
             "flee" => {
                 self.pathfind.start_flee(now);
                 (

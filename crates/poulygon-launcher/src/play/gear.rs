@@ -1935,7 +1935,7 @@ impl Gear {
             && self.active_decision.as_ref().is_some_and(|active| {
                 matches!(
                     active.choice.as_str(),
-                    "gather_wood" | "go_home" | "flee" | "explore"
+                    "gather_wood" | "go_home" | "follow_route" | "flee" | "explore"
                 )
             })
         {
