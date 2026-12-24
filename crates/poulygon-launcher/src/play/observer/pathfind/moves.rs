@@ -117,9 +117,6 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         } else {
             StepKind::Walk
         };
-        if kind == StepKind::Fall && !verify_planned_move(ctx.world, ctx.from, next, false) {
-            return;
-        }
         out.push((
             Step {
                 kind,
@@ -147,11 +144,6 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     } else {
         StepKind::Walk
     };
-    if matches!(kind, StepKind::Fall | StepKind::Jump)
-        && !verify_planned_move(ctx.world, ctx.from, next, kind == StepKind::Jump)
-    {
-        return;
-    }
     let mut base = match kind {
         StepKind::Walk => 1,
         StepKind::Jump => 3,
@@ -276,9 +268,6 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
-    if !verify_planned_move(ctx.world, ctx.from, next, true) {
-        return;
-    }
     out.push((
         Step {
             kind: StepKind::Jump,
@@ -336,9 +325,6 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             continue;
         }
         let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
-        if feet_y > ctx.from[1] + 0.4 && !verify_planned_move(ctx.world, ctx.from, to, true) {
-            continue;
-        }
         // Live 38adaaa2 walked to y 62 under spruce [-121, 71, -3] and
         // the 800 ms search returned 0 digs. Keep a climb dig cheaper
         // than a long walk around the cliff so the staircase appears
@@ -462,9 +448,6 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         landing[2].floor() as i32,
     ]);
     if drop < 1.2 || !drop_ok(ctx.world, ctx.from, landing, swim) {
-        return;
-    }
-    if !verify_planned_move(ctx.world, ctx.from, landing, false) {
         return;
     }
     out.push((
