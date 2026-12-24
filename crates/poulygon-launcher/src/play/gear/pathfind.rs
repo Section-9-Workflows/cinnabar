@@ -77,7 +77,7 @@ impl Gear {
         now: Duration,
         retreating: bool,
     ) {
-        self.reflex_drives = false;
+        let was_driving = std::mem::take(&mut self.reflex_drives);
         let trip = self.active_decision.as_ref().is_some_and(|active| {
             matches!(
                 active.choice.as_str(),
@@ -110,7 +110,9 @@ impl Gear {
             .reflex
             .tick(stream, collisions, player, feet, now, &mut drive);
         if !matches!(outcome, SkillOutcome::Active) {
-            tracing::info!(?outcome, position = ?feet, "Pathfind retreat finished");
+            if was_driving {
+                tracing::info!(?outcome, position = ?feet, "Pathfind retreat finished");
+            }
             self.reflex.reset();
             return;
         }
