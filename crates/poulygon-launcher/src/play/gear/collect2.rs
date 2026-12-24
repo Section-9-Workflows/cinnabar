@@ -128,8 +128,11 @@ fn finish_logs(mut logs: Vec<(Cell, f32)>) -> Vec<Cell> {
 }
 
 /// Best ground stand near `target_log` from which it is in mine reach.
+/// Level, cardinal stands come first: from a diagonal or lower stand
+/// the aim ray to the log centre crosses the log above it, and the
+/// drive then walks up without ever swinging.
 fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32; 3]> {
-    let mut best: Option<([f32; 3], f32)> = None;
+    let mut best: Option<([f32; 3], (bool, f32, f32))> = None;
     for dx in -2..=2 {
         for dz in -2..=2 {
             if dx == 0 && dz == 0 {
@@ -141,9 +144,16 @@ fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32;
             if !in_mine_reach(stand, target_log) {
                 continue;
             }
-            let d = horizontal(feet, stand);
-            if best.is_none_or(|(_, old)| d < old) {
-                best = Some((stand, d));
+            let cell = cell_of(stand);
+            let cardinal = (cell[0] - target_log[0]).abs() + (cell[2] - target_log[2]).abs() == 1;
+            let level = (stand[1] - target_log[1] as f32).abs();
+            let key = (!cardinal, level, horizontal(feet, stand));
+            if best.is_none_or(|(_, old)| {
+                key.0 != old.0 && !key.0
+                    || key.0 == old.0 && (key.1.total_cmp(&old.1) == std::cmp::Ordering::Less
+                        || key.1 == old.1 && key.2 < old.2)
+            }) {
+                best = Some((stand, key));
             }
         }
     }
@@ -489,6 +499,24 @@ impl Gear {
         // Mine when the trunk is in reach; otherwise walk the route.
         if let Some(target) = self.collect2.target {
             if view.id(target).is_some_and(log) && in_mine_reach(feet, target) {
+                // A swing that never lands mines forever: from the
+                // water-edge stand at [-53.5, 64, -5.5] the player
+                // mined one log for two minutes with no break. Rule
+                // the trunk out and let the scan pick another.
+                if self.collect2.mined != Some(target) {
+                    self.collect2.mining_since = Some(now);
+                }
+                if self.collect2.mining_since.is_some_and(|s| now.saturating_sub(s) > Duration::from_secs(20)) {
+                    tracing::info!(?target, "Collect2 mining made no break in 20s; ruling the trunk out");
+                    self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.target = None;
+                    self.collect2.mined = None;
+                    self.collect2.mining_since = None;
+                    self.collect2.plan = None;
+                    self.mine = None;
+                    self.mine_exact = false;
+                    return MenuOutcome::Active;
+                }
                 self.mine = Some(target);
                 self.mine_exact = true;
                 self.pathfind_natural_cut = true;
