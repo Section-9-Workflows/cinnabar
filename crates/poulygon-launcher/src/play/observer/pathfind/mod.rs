@@ -9,6 +9,7 @@ mod explore;
 mod moves;
 mod search;
 mod skills;
+mod terrain_cache;
 mod world;
 
 pub(in crate::play) use skills::{Runner, SkillDrive, SkillOutcome};
@@ -85,7 +86,7 @@ pub(in crate::play) fn walk_ok(
 ) -> Option<bool> {
     // The landing must match `to`, so nothing below it can change the answer.
     let max_drop = (from[1] - to[1]).max(0.) + 0.2;
-    passage_with_drop(world.collision(), from, to, max_drop)
+    passage_with_drop(world.terrain(), from, to, max_drop)
 }
 
 pub(in crate::play) fn navigation_standing_from(
