@@ -1,8 +1,8 @@
 //! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
 
 use super::world::{natural_breakable, LiveWorld};
-use super::{standing_or_swim, walk_ok, Step, StepKind};
-use crate::play::observer::navigation::{diagonal_pit, standing_with_drop, PLANNED_DROP};
+use super::{standing_or_swim, walk_ok, Step, StepKind, PATHFIND_DROP};
+use crate::play::observer::navigation::{diagonal_pit, standing_with_drop};
 
 const DIRS: [(i32, i32); 8] = [
     (1, 0),
@@ -60,7 +60,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     };
     let rise = next[1] - ctx.from[1];
     let drop = ctx.from[1] - next[1];
-    if drop > PLANNED_DROP + 0.05 {
+    if drop > PATHFIND_DROP + 0.05 {
         return;
     }
     if rise > 1.25 && !swim {
@@ -156,7 +156,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         nx as f32 + 0.5,
         nz as f32 + 0.5,
         ctx.from[1] + 0.2,
-        PLANNED_DROP,
+        PATHFIND_DROP,
     ) else {
         return;
     };
@@ -228,7 +228,7 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             continue;
         }
         let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
-        let extra = 8 + breaks.len() as u32 * 10;
+        let extra = 4 + breaks.len() as u32 * 5;
         out.push((
             Step {
                 kind: StepKind::Dig,
@@ -286,7 +286,7 @@ fn try_bridge(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             place_against: Some((against, face)),
             place_at: Some(dest),
         },
-        cost_of(ctx.world, to, 14),
+        cost_of(ctx.world, to, 8),
     ));
 }
 
@@ -318,7 +318,7 @@ fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
             place_against: Some((support, 1)),
             place_at: Some(feet_cell),
         },
-        cost_of(ctx.world, to, 16),
+        cost_of(ctx.world, to, 8),
     ));
 }
 
@@ -333,12 +333,12 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         x,
         z,
         ctx.from[1] - 0.2,
-        PLANNED_DROP,
+        PATHFIND_DROP,
     ) else {
         return;
     };
     let drop = ctx.from[1] - landing[1];
-    if drop < 1.2 || drop > PLANNED_DROP + 0.05 {
+    if drop < 1.2 || drop > PATHFIND_DROP + 0.05 {
         return;
     }
     out.push((

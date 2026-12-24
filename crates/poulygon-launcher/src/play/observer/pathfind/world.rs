@@ -2,7 +2,6 @@
 
 use super::Cell;
 use crate::play::gear;
-use crate::play::observer::survival::hostile;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use sim::{BlockPhysicsFlags, CollisionWorld, PaletteWorld};
@@ -99,57 +98,17 @@ impl<'a> LiveWorld<'a> {
         None
     }
 
-    pub fn light_penalty(&self, point: [f32; 3]) -> u32 {
-        match self
-            .stream
-            .solved_light_at([point[0], point[1] + 1., point[2]])
-        {
-            Some((block, sky)) => {
-                let light = block.max(sky);
-                if light >= 8 {
-                    0
-                } else {
-                    u32::from(8 - light) * 4
-                }
-            }
-            None => 6,
-        }
+    pub fn light_penalty(&self, _point: [f32; 3]) -> u32 {
+        0
     }
 
-    pub fn mob_penalty(&self, point: [f32; 3]) -> u32 {
-        let mut penalty = 0;
-        for actor in self.stream.authority().remote_actors() {
-            if !hostile(actor) || !actor.position.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let dx = actor.position[0] - point[0];
-            let dy = actor.position[1] - point[1];
-            let dz = actor.position[2] - point[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist < 8. {
-                penalty += ((8. - dist) * 20.) as u32;
-            }
-        }
-        penalty
+    pub fn mob_penalty(&self, _point: [f32; 3]) -> u32 {
+        0
     }
 
     pub fn constructed(&self, cell: Cell) -> bool {
         self.identifier(cell)
             .is_some_and(gear::terrain::is_constructed)
-    }
-
-    pub fn touches_constructed(&self, cell: Cell) -> bool {
-        const DIRS: [Cell; 6] = [
-            [1, 0, 0],
-            [-1, 0, 0],
-            [0, 1, 0],
-            [0, -1, 0],
-            [0, 0, 1],
-            [0, 0, -1],
-        ];
-        DIRS.iter().any(|d| {
-            self.constructed([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]])
-        })
     }
 }
 

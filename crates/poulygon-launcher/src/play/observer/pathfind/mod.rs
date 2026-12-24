@@ -13,7 +13,10 @@ mod world;
 pub(in crate::play) use skills::{Runner, SkillDrive, SkillOutcome};
 pub(in crate::play) use world::swim_toward;
 
-use super::navigation::{passage_with_drop, standing_with_drop, PLANNED_DROP};
+use super::navigation::{passage_with_drop, standing_with_drop};
+
+/// Largest planned fall for this search. Longer drops cost health.
+pub(in crate::play) const PATHFIND_DROP: f32 = 8.;
 
 pub(in crate::play) type Cell = [i32; 3];
 
@@ -56,7 +59,7 @@ pub(in crate::play) fn standing_or_swim(
     z: f32,
     from_y: f32,
 ) -> Option<([f32; 3], bool)> {
-    if let Some(stand) = standing_with_drop(world.collision(), x, z, from_y, PLANNED_DROP) {
+    if let Some(stand) = standing_with_drop(world.collision(), x, z, from_y, PATHFIND_DROP) {
         return Some((stand, false));
     }
     world.swim_at(x, z, from_y).map(|p| (p, true))
@@ -67,14 +70,14 @@ pub(in crate::play) fn walk_ok(
     from: [f32; 3],
     to: [f32; 3],
 ) -> Option<bool> {
-    passage_with_drop(world.collision(), from, to, PLANNED_DROP)
+    passage_with_drop(world.collision(), from, to, PATHFIND_DROP)
 }
 
 pub(in crate::play) fn navigation_standing(
     world: &world::LiveWorld<'_>,
     feet: [f32; 3],
 ) -> Option<[f32; 3]> {
-    standing_with_drop(world.collision(), feet[0], feet[2], feet[1], PLANNED_DROP)
+    standing_with_drop(world.collision(), feet[0], feet[2], feet[1], PATHFIND_DROP)
 }
 
 pub(in crate::play) use search::plan_to;

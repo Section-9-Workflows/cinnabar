@@ -509,9 +509,6 @@ fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option
                     if !world.identifier(cell).is_some_and(gear::log) {
                         continue;
                     }
-                    if world.touches_constructed(cell) {
-                        continue;
-                    }
                     let dist = horizontal(
                         feet,
                         [wx as f32 + 0.5, y as f32, wz as f32 + 0.5],
