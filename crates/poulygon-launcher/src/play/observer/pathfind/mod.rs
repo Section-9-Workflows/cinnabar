@@ -91,5 +91,5 @@ pub(in crate::play) fn navigation_standing_from(
     standing_with_drop(world.collision(), x, z, from_y, max_drop)
 }
 
-pub(in crate::play) use search::plan_to;
+pub(in crate::play) use search::{plan_to, plan_to_budget};
 pub(in crate::play) use world::{natural_breakable, scaffold_item, tool_suffix_for};

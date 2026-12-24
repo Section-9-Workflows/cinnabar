@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const MAX_NODES: usize = 8192;
 const HORIZON: i32 = 72;
-const SEARCH_BUDGET: Duration = Duration::from_millis(100);
+const SEARCH_BUDGET: Duration = Duration::from_millis(800);
 
 struct Node {
     point: [f32; 3],
@@ -26,6 +26,26 @@ pub(in crate::play) fn plan_to(
     reached: impl Fn([f32; 3]) -> bool,
     scaffold: bool,
     allow_placed_break: bool,
+) -> Plan {
+    plan_to_budget(
+        world,
+        feet,
+        goal,
+        reached,
+        scaffold,
+        allow_placed_break,
+        SEARCH_BUDGET,
+    )
+}
+
+pub(in crate::play) fn plan_to_budget(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+    scaffold: bool,
+    allow_placed_break: bool,
+    budget: Duration,
 ) -> Plan {
     let feet_cell = [
         feet[0].floor() as i32,
@@ -71,7 +91,7 @@ pub(in crate::play) fn plan_to(
     let mut best_h = heuristic(start, goal);
 
     while let Some(Reverse((_, index))) = open.pop() {
-        if expanded >= MAX_NODES || started.elapsed() >= SEARCH_BUDGET {
+        if expanded >= MAX_NODES || started.elapsed() >= budget {
             break;
         }
         expanded += 1;

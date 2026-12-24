@@ -1,7 +1,7 @@
 //! Skills that run on the live-world search and finish with a named result.
 
 use super::world::{scaffold_item, LiveWorld};
-use super::{plan_to, Cell, Plan, Step, StepKind};
+use super::{plan_to, plan_to_budget, Cell, Plan, Step, StepKind};
 use crate::play::gear;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -429,7 +429,15 @@ impl Runner {
                 // A short walk on the house shelf used to hide the
                 // last-resort break. Retry with placed breaks when the
                 // first plan never reaches the goal.
-                let escape = plan_to(world, feet, goal, &reached, scaffold, true);
+                let escape = plan_to_budget(
+                    world,
+                    feet,
+                    goal,
+                    &reached,
+                    scaffold,
+                    true,
+                    Duration::from_millis(250),
+                );
                 if escape.reached
                     || escape.steps.len() > plan.steps.len()
                     || plan.steps.is_empty()
