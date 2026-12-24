@@ -83,7 +83,7 @@ pub struct MoveVerdict {
 /// plane. The caller's state is not modified; simulation runs on a clone.
 #[must_use]
 pub fn verify_move(
-    world: &(impl CollisionWorld + ?Sized),
+    world: &impl CollisionWorld,
     start: &PlayerState,
     target: Vec3,
     options: VerifyOptions,
