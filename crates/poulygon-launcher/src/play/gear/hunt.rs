@@ -248,6 +248,27 @@ fn is_bed_trip_drop(id: &str) -> bool {
     is_hunt_drop(id) || super::planks(id)
 }
 
+/// Whether the straight walk from `feet` to `to` crosses open air more than
+/// three blocks deep. Such a fall hurts, and the walk itself never looks down.
+fn drop_ahead(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    to: [f32; 3],
+) -> bool {
+    let (dx, dz) = (to[0] - feet[0], to[2] - feet[2]);
+    let floor = (feet[1] + 0.1).floor() as i32;
+    let steps = (dx.hypot(dz) / 0.4).ceil().max(1.) as i32;
+    (1..=steps).any(|i| {
+        let part = i as f32 / steps as f32;
+        let x = (feet[0] + dx * part).floor() as i32;
+        let z = (feet[2] + dz * part).floor() as i32;
+        (floor - 4..=floor).all(|y| {
+            terrain::identifier(stream, collisions, [x, y, z]) == Some("minecraft:air")
+        })
+    })
+}
+
 /// True when a hostile stands close enough to hit a player who stops to eat.
 fn eating_under_attack(gear: &Gear, stream: &WorldStream, feet: [f32; 3]) -> bool {
     !gear.in_closed_refuge
@@ -713,6 +734,7 @@ impl Gear {
     ) -> HuntPath {
         if horizontal(feet, goal) <= radius && (feet[1] - goal[1]).abs() <= 2. {
             self.reset_hunt_pathfind();
+            self.cut_bush_ahead(stream, collisions, feet, goal);
             return HuntPath::Arrived;
         }
         let retarget = self.hunt.exploring
@@ -724,7 +746,56 @@ impl Gear {
             self.hunt.pathfind_goal = Some(goal);
             self.hunt.exploring = false;
         }
-        self.tick_hunt_pathfind(stream, collisions, player, feet, now, note)
+        let path = self.tick_hunt_pathfind(stream, collisions, player, feet, now, note);
+        if !matches!(path, HuntPath::Failed(_)) {
+            let toward = self.goal.unwrap_or(goal);
+            self.cut_bush_ahead(stream, collisions, feet, toward);
+        }
+        path
+    }
+
+    /// Cut a wild berry bush the next steps would walk through. A bush hurts
+    /// only a moving player and breaks in one hit, so cutting costs less than
+    /// crossing. Bushes near a build may be planted and are left alone.
+    fn cut_bush_ahead(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        toward: [f32; 3],
+    ) {
+        if self.mine.is_some() || self.use_block.is_some() {
+            return;
+        }
+        let (dx, dz) = (toward[0] - feet[0], toward[2] - feet[2]);
+        let length = dx.hypot(dz);
+        let (dx, dz) = if length > 0.05 {
+            (dx / length, dz / length)
+        } else {
+            (0., 0.)
+        };
+        let floor = (feet[1] + 0.1).floor() as i32;
+        let bush = [0., 0.5, 1., 1.5]
+            .into_iter()
+            .filter(|step| *step <= length + 0.5)
+            .flat_map(|step| [0., -0.35, 0.35].map(|side| (step, side)))
+            .flat_map(|(step, side)| {
+                let x = (feet[0] + dx * step - dz * side).floor() as i32;
+                let z = (feet[2] + dz * step + dx * side).floor() as i32;
+                [0, 1, -1].map(|up| [x, floor + up, z])
+            })
+            .find(|cell| {
+                terrain::identifier(stream, collisions, *cell)
+                    == Some("minecraft:sweet_berry_bush")
+                    && !terrain::constructed_near(stream, collisions, *cell, 3)
+            });
+        if let Some(cell) = bush {
+            tracing::info!(?cell, ?feet, "Hunt cuts a berry bush in the way");
+            self.mine = Some(cell);
+            self.mine_exact = true;
+            self.pathfind_natural_cut = true;
+            self.pathfind_placed_cut = false;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1551,10 +1622,29 @@ impl Gear {
 
             if close_to_prey {
                 self.hunt_target = Some(actor.runtime_id);
-                self.reset_hunt_pathfind();
                 close(player);
-                self.goal = Some(actor.position);
-                self.pathfind_close = swim_to_prey;
+                if !swim_to_prey && drop_ahead(stream, collisions, feet, actor.position) {
+                    // Straight at the animal would step into a hole. Take a
+                    // planned route round it, or stand still and swing.
+                    let stand = animal_stand(stream, collisions, actor.position);
+                    if let HuntPath::Failed(_) = self.go_to_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        stand,
+                        1.5,
+                        "Hunt pathfind: walking round a drop to the animal",
+                    ) {
+                        self.goal = Some(feet);
+                    }
+                } else {
+                    self.reset_hunt_pathfind();
+                    self.goal = Some(actor.position);
+                    self.pathfind_close = swim_to_prey;
+                    self.cut_bush_ahead(stream, collisions, feet, actor.position);
+                }
                 select_best_weapon(player, stream);
             } else {
                 self.hunt_target = None;
