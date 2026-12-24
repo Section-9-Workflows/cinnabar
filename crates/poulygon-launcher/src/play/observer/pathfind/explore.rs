@@ -195,7 +195,9 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
             // No flat goal in the height band. From a roof or cliff the
             // ground can sit far below, and no single verified fall may
             // cover it. Walk a chain of short verified drops instead.
-            return descent_goal(state, world, feet);
+            // From a pit the loaded stands sit above that band, and a
+            // drop search finds nothing. Climb out in short verified hops.
+            return descent_goal(state, world, feet).or_else(|| ascent_goal(state, world, feet));
         };
         if (stand[1] - feet[1]).abs() <= 1.0 || verified(world, feet, stand) {
             return Some(stand);
@@ -274,6 +276,74 @@ fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> 
             feet = ?feet,
             goal = ?stand,
             "Pathfind explore descent chain picked"
+        );
+    }
+    end
+}
+
+/// End of a chain of short verified climbs out of a pit, if one exists.
+///
+/// Live 8777080d hunt from y 50 failed `no_verified_explore_goal` because
+/// `standing_or_swim` started only three blocks above the feet and the
+/// height band rejected the surface. Each hop rises at most three blocks
+/// so the runner can jump, dig, or pillar to the next stand.
+fn ascent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let mut current = feet;
+    let mut end: Option<[f32; 3]> = None;
+    for _ in 0..8 {
+        let base = current.map(|v| v.floor() as i32);
+        let mut hop: Option<[f32; 3]> = None;
+        for radius in 1..=4_i32 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs() != radius && dz.abs() != radius {
+                        continue;
+                    }
+                    let x = base[0] + dx;
+                    let z = base[2] + dz;
+                    let Some((stand, swim)) =
+                        standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, current[1] + 4.)
+                    else {
+                        continue;
+                    };
+                    if swim || stand[1] <= current[1] + 0.5 || stand[1] > current[1] + 3.05 {
+                        continue;
+                    }
+                    let cell = stand.map(|v| v.floor() as i32);
+                    if in_guarded_house(cell) || world.constructed([cell[0], cell[1] - 1, cell[2]]) {
+                        continue;
+                    }
+                    if verified(world, current, stand) {
+                        hop = Some(stand);
+                        break;
+                    }
+                }
+                if hop.is_some() {
+                    break;
+                }
+            }
+            if hop.is_some() {
+                break;
+            }
+        }
+        let Some(stand) = hop else {
+            break;
+        };
+        current = stand;
+        end = Some(stand);
+        let cell = stand.map(|v| v.floor() as i32);
+        if state.tried.contains(&cell) {
+            return None;
+        }
+        if flat_stand(world, stand) {
+            break;
+        }
+    }
+    if let Some(stand) = end {
+        tracing::info!(
+            feet = ?feet,
+            goal = ?stand,
+            "Pathfind explore ascent chain picked"
         );
     }
     end

@@ -275,7 +275,7 @@ impl Runner {
                     &world,
                     feet,
                     goal,
-                    |p| horizontal(p, goal) <= 2.,
+                    |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
                     gear,
                     player,
                 ) {
@@ -526,7 +526,14 @@ impl Runner {
                 reason: "no_verified_explore_goal".into(),
             };
         };
-        self.follow_or_plan(world, feet, goal, |p| horizontal(p, goal) <= 2., gear, player)
+        self.follow_or_plan(
+            world,
+            feet,
+            goal,
+            |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
+            gear,
+            player,
+        )
     }
 
     fn follow_or_plan(
@@ -1074,28 +1081,27 @@ fn apply_step(
                 if in_water && !solid_floor {
                     // Deep water: stay on the landing column and dive.
                     goal = step.to;
-                } else if solid_floor || horizontal(feet, step.to) <= 1.2 {
-                    // Shallow water over planks is still a floor. Walking
-                    // to the landing xz keeps the player on that floor.
-                    if let Some(lip) = drop_lip(world, feet, step.to) {
-                        goal = lip;
-                        goal[1] = feet[1];
-                    } else if in_water && !solid_floor {
-                        goal = step.to;
-                    }
                 } else {
                     // The observer stops when the work goal is within 0.7 m
-                    // and the goal Y is within 3 of the eye. A drop then
-                    // parks the player on the lip. Keep the goal at the
-                    // current height and a little past the landing so the
-                    // player walks off the edge.
+                    // and the goal Y is within 3 of the eye. Live 98bac3fc
+                    // parked at [-68.5, 69.0, -24.3] on Fall to
+                    // [-68.5, 68.0, -23.5] because the lip sat 0.8 m away.
+                    // Aim past the lip at the current height so the player
+                    // walks off instead of stopping on the shelf.
+                    let lip = if solid_floor || horizontal(feet, step.to) <= 1.2 {
+                        drop_lip(world, feet, step.to).unwrap_or(step.to)
+                    } else {
+                        step.to
+                    };
+                    goal[0] = lip[0];
                     goal[1] = feet[1];
-                    let dx = step.to[0] - feet[0];
-                    let dz = step.to[2] - feet[2];
+                    goal[2] = lip[2];
+                    let dx = lip[0] - feet[0];
+                    let dz = lip[2] - feet[2];
                     let len = dx.hypot(dz);
                     if len > 0.05 {
-                        goal[0] = step.to[0] + dx / len * 0.35;
-                        goal[2] = step.to[2] + dz / len * 0.35;
+                        goal[0] = lip[0] + dx / len * 0.9;
+                        goal[2] = lip[2] + dz / len * 0.9;
                     }
                 }
             }
