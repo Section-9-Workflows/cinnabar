@@ -17,7 +17,7 @@ use scan::{
     HUNT_SCAN_RADIUS, LAST_KNOWN_SHEEP, actor_kind_str, animal_stand, animal_vertical_limit,
     berry_stand_position, best_edible_food, distance3, horizontal, is_underground,
     loaded_food_animal_present, loaded_sheep_present, nearest_wild_drop, nearest_wild_food_block,
-    needs_bed_wool, outward_search_goal, pick_live_animal, trip_leg, wool_travel_goal,
+    needs_bed_wool, outward_search_goal, pick_live_animal, still_roaming, trip_leg, wool_travel_goal,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -82,6 +82,8 @@ pub(super) struct HuntState {
     kill_site: Option<KillSite>,
     search_trip: Option<([f32; 3], [f32; 3], Duration)>,
     unreachable_animals: Vec<(u64, Duration)>,
+    /// Animals hunt has targeted, each seen roaming wild at the time.
+    wild_seen: Vec<u64>,
     approach: Option<(u64, f32, Duration)>,
     route_blocked_since: Option<Duration>,
     forage_block: Option<[i32; 3]>,
@@ -108,12 +110,14 @@ impl HuntState {
     fn reset_for_decision(&mut self, key: Option<&str>) {
         if self.decision_key.as_deref() != key {
             let avoid = std::mem::take(&mut self.unreachable_animals);
+            let wild_seen = std::mem::take(&mut self.wild_seen);
             let last_sheep = self.last_sheep;
             let last_sheep_cleared = self.last_sheep_cleared;
             let last_sheep_backoff_until = self.last_sheep_backoff_until;
             let lost_wool = self.lost_wool;
             *self = Self {
                 unreachable_animals: avoid,
+                wild_seen,
                 last_sheep,
                 last_sheep_cleared,
                 last_sheep_backoff_until,
@@ -122,6 +126,19 @@ impl HuntState {
                 ..Self::default()
             };
         }
+    }
+
+    fn note_wild(&mut self, id: u64) {
+        if !self.seen_wild(id) {
+            if self.wild_seen.len() >= 64 {
+                self.wild_seen.remove(0);
+            }
+            self.wild_seen.push(id);
+        }
+    }
+
+    fn seen_wild(&self, id: u64) -> bool {
+        self.wild_seen.contains(&id)
     }
 
     /// Remember where a death dropped wool, from the recorded loss.
@@ -1243,12 +1260,19 @@ impl Gear {
                 Some(actor) => {
                     let hdist = horizontal(feet, actor.position);
                     let dy = (actor.position[1] - feet[1]).abs();
-                    let still_allowed = wild_animal_allowed(stream, collisions, actor)
+                    let still_allowed = still_roaming(stream, collisions, actor)
                         && hdist <= HUNT_SCAN_RADIUS + 8.
                         && dy <= animal_vertical_limit(home, feet) + 4.;
                     if !still_allowed {
                         // Drop a target that left the hunt rules, but do not
                         // hide a still-loaded animal from the next scan.
+                        tracing::info!(
+                            kind = %tracked.kind,
+                            position = ?actor.position,
+                            hdist,
+                            dy,
+                            "Hunt target left the hunt rules"
+                        );
                         self.hunt.target = None;
                         self.hunt.approach_leg = None;
                         self.hunt.approach = None;
@@ -1311,6 +1335,7 @@ impl Gear {
                                 better.position,
                             );
                             if sheep_now || (current_stand.is_none() && better_stand.is_some()) {
+                                self.hunt.note_wild(better.runtime_id);
                                 self.hunt.target = Some(TrackedPrey {
                                     runtime_id: better.runtime_id,
                                     kind: better_kind.to_owned(),
@@ -1336,6 +1361,7 @@ impl Gear {
                     pick_live_animal(stream, collisions, self, player, feet, home, now, want_wool)
             {
                 let hdist = horizontal(feet, animal.position);
+                self.hunt.note_wild(animal.runtime_id);
                 self.hunt.target = Some(TrackedPrey {
                     runtime_id: animal.runtime_id,
                     kind: actor_kind_str(animal).to_owned(),
@@ -1356,7 +1382,18 @@ impl Gear {
             };
             let hdist = horizontal(feet, actor.position);
             let dy = (actor.position[1] - feet[1]).abs();
-            let close_to_prey = hdist <= MELEE_RANGE && dy <= 2.;
+            // In water the route ends at the surface above the animal, so
+            // swim straight down to it.
+            let in_water = |p: [f32; 3]| {
+                terrain::identifier(stream, collisions, p.map(|v| v.floor() as i32))
+                    .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"))
+            };
+            let swim_to_prey = hdist <= MELEE_RANGE
+                && dy > 1.
+                && dy <= 6.
+                && in_water(feet)
+                && in_water(actor.position);
+            let close_to_prey = (hdist <= MELEE_RANGE && dy <= 2.) || swim_to_prey;
             select_best_weapon(player, stream);
 
             if self.home_adopted
@@ -1392,6 +1429,7 @@ impl Gear {
                 self.reset_hunt_pathfind();
                 close(player);
                 self.goal = Some(actor.position);
+                self.pathfind_close = swim_to_prey;
                 select_best_weapon(player, stream);
             } else {
                 self.hunt_target = None;

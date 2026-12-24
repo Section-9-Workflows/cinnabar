@@ -102,6 +102,22 @@ pub(in super::super) fn wild_animal_allowed(
     true
 }
 
+/// True for an animal hunt already saw roaming wild that is still not fenced
+/// in. Walking past a placed block does not make it someone's animal.
+pub(super) fn still_roaming(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    actor: &client_world::ActorSnapshot,
+) -> bool {
+    health::prey(actor)
+        && actor.position.iter().all(|v| v.is_finite())
+        && !enclosed_by_constructed(
+            stream,
+            collisions,
+            actor.position.map(|v| v.floor() as i32),
+        )
+}
+
 /// True when a dropped item lies on natural unguarded ground outside player builds.
 pub(super) fn wild_drop_allowed(
     stream: &WorldStream,
@@ -499,7 +515,9 @@ pub(super) fn pick_live_animal<'a>(
     // wool colour is already held.
     let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
-        if !wild_animal_allowed(stream, collisions, actor) {
+        let roaming =
+            gear.hunt.seen_wild(actor.runtime_id) && still_roaming(stream, collisions, actor);
+        if !roaming && !wild_animal_allowed(stream, collisions, actor) {
             continue;
         }
         if gear.food_animal_avoided(actor.runtime_id, now) {
