@@ -465,7 +465,12 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
     }
     // Straight down through a leaf column to the ground within a safe
     // drop: the way off a canopy when no edge is in reach.
-    if !swimming && ctx.view.id(below).is_some_and(|id| id.ends_with("_leaves")) {
+    if !swimming
+        && ctx
+            .view
+            .id([fc[0], fc[1] - 1, fc[2]])
+            .is_some_and(|id| id.ends_with("_leaves"))
+    {
         let mut dig: Vec<Cell> = Vec::new();
         let mut landing: Option<i32> = None;
         for y in (fc[1] - MAX_DROP..fc[1]).rev() {
