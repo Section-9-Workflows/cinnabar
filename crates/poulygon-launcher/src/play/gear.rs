@@ -1,6 +1,7 @@
 //! Optional starter equipment through normal gathering, recipe and inventory actions.
 mod bed;
 mod camp;
+mod collect2;
 pub(super) mod campaign;
 pub(in crate::play) mod contract_v3;
 mod crafting;
@@ -534,6 +535,8 @@ pub struct Gear {
     /// for a short window after that so the brain can leave the pocket.
     pub(super) last_unreachable_failure_at: Option<Duration>,
     pathfind: crate::play::observer::pathfind::Runner,
+    /// Ported movement-and-collect executor for brain `gather_wood`.
+    collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.
     pub pathfind_natural_cut: bool,
     /// Pathfind asked to break a placed block as the last way out.
@@ -1901,6 +1904,21 @@ impl Gear {
             self.watch_prey(stream, collisions, feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "gather_wood")
+        {
+            match self.collect2_choice(stream, collisions, player, feet, now) {
+                menu::MenuOutcome::Finished(record) => {
+                    self.menu_outcomes.push(record);
+                    return;
+                }
+                menu::MenuOutcome::Active => return,
+                menu::MenuOutcome::None => {}
+            }
+        }
         if alive
             && self.active_decision.as_ref().is_some_and(|active| {
                 matches!(

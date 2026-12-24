@@ -1,0 +1,671 @@
+//! Movement and log collection ported from two MIT designs:
+//! mineflayer-pathfinder (movement cost model, safe drops, pillaring,
+//! parkour) and mineflayer-collectblock (nearest block, stand beside it,
+//! best tool, break, walk onto the drop). Copyright (c) PrismarineJS
+//! contributors, MIT License. This is a Rust/Bedrock rewrite of the
+//! design, not a copy of their code. It executes brain `gather_wood`
+//! decisions only; the brain still chooses every action.
+
+use super::menu::MenuOutcome;
+use super::{equip, items, log, select_tool, terrain, Gear};
+use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
+use std::time::{Duration, Instant};
+
+mod search;
+use search::{
+    cell_of, dig_seconds, ground_stand, passable, plan_to, solid_support, Plan, Step, StepKind,
+    View,
+};
+
+type Cell = [i32; 3];
+
+const SCAN_RADIUS: i32 = 48;
+const SKILL_TIMEOUT: Duration = Duration::from_secs(240);
+
+
+#[derive(Default)]
+pub(super) struct Collector {
+    decision: Option<String>,
+    started_at: Option<Duration>,
+    before_logs: u32,
+    target: Option<Cell>,
+    plan: Option<Plan>,
+    plan_goal: Option<[f32; 3]>,
+    step_index: usize,
+    last_progress_at: Option<Duration>,
+    last_step_dist: Option<f32>,
+    mined: Option<Cell>,
+    pickup_until: Option<Duration>,
+    scaffold_cell: Option<Cell>,
+    scaffold_before: u32,
+    scaffold_until: Option<Duration>,
+    tried: Vec<(Cell, Duration)>,
+    replans: u8,
+    placed_breaks_logged: Vec<Cell>,
+    explore_goal: Option<[f32; 3]>,
+}
+
+impl Collector {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A wild trunk base: lowest log of its column, on solid ground, away
+/// from any player build. Canopy logs over air never qualify.
+fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, Duration)], now: Duration) -> Vec<Cell> {
+    let base = cell_of(feet);
+    let own = gear.own_structure_cells(view.stream.current_dimension());
+    let mut out: Vec<(Cell, f32)> = Vec::new();
+    let started = Instant::now();
+    for dx in -SCAN_RADIUS..=SCAN_RADIUS {
+        for dz in -SCAN_RADIUS..=SCAN_RADIUS {
+            if started.elapsed() >= Duration::from_millis(250) {
+                return finish_logs(out);
+            }
+            let wx = base[0] + dx;
+            let wz = base[2] + dz;
+            for y in (base[1] - 12)..=(base[1] + 16) {
+                let cell = [wx, y, wz];
+                if !view.id(cell).is_some_and(log) {
+                    continue;
+                }
+                if view.id([wx, y - 1, wz]).is_some_and(log) {
+                    break; // only the column base is a candidate
+                }
+                if !solid_support(view.id([wx, y - 1, wz])) {
+                    break;
+                }
+                if tried.iter().any(|(c, until)| *c == cell && *until > now) {
+                    break;
+                }
+                if terrain::constructed_near(view.stream, view.collisions, cell, 3)
+                    || terrain::threatens_structure(view.stream, view.collisions, cell, &own)
+                {
+                    break;
+                }
+                let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
+                out.push((cell, d));
+                break;
+            }
+        }
+    }
+    finish_logs(out)
+}
+
+fn finish_logs(mut logs: Vec<(Cell, f32)>) -> Vec<Cell> {
+    logs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    logs.into_iter().map(|(c, _)| c).collect()
+}
+
+/// Best ground stand near `target_log` from which it is in mine reach.
+fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let mut best: Option<([f32; 3], f32)> = None;
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let Some(stand) = ground_stand(view, target_log[0] + dx, target_log[2] + dz, target_log[1] + 2) else {
+                continue;
+            };
+            if !in_mine_reach(stand, target_log) {
+                continue;
+            }
+            let d = horizontal(feet, stand);
+            if best.is_none_or(|(_, old)| d < old) {
+                best = Some((stand, d));
+            }
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn enclosed(view: &View<'_>, feet: [f32; 3]) -> bool {
+    let fc = cell_of(feet);
+    [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dz)| {
+        !passable(view.id([fc[0] + dx, fc[1], fc[2] + dz]))
+            || !passable(view.id([fc[0] + dx, fc[1] + 1, fc[2] + dz]))
+    })
+}
+
+fn nearest_log_drop(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let mut drops = Vec::new();
+    stream.authority().dropped_items_into(0., &mut drops);
+    drops
+        .into_iter()
+        .filter(|d| d.item.identifier.as_deref().is_some_and(log))
+        .filter(|d| horizontal(d.position, feet) < 16. && (d.position[1] - feet[1]).abs() < 8.)
+        .min_by(|a, b| horizontal(a.position, feet).total_cmp(&horizontal(b.position, feet)))
+        .map(|d| d.position)
+}
+
+fn step_done(feet: [f32; 3], step: &Step, view: &View<'_>) -> bool {
+    if matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+        && step.dig.iter().any(|c| view.id(*c).is_some_and(|id| id != "minecraft:air"))
+    {
+        return false;
+    }
+    if let Some(at) = step.place_at {
+        if view.id(at).is_none_or(|id| id == "minecraft:air" || id == "minecraft:water") {
+            return false;
+        }
+    }
+    if horizontal(feet, step.to) > 0.85 {
+        return false;
+    }
+    let dropping = step.kind == StepKind::Fall || step.to[1] < feet[1] - 0.4;
+    let slack = if dropping || step.to[1] > feet[1] + 0.4 { 0.45 } else { 1.1 };
+    (feet[1] - step.to[1]).abs() <= slack
+}
+
+fn scaffold_item(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:dirt"
+            | "minecraft:grass_block"
+            | "minecraft:coarse_dirt"
+            | "minecraft:cobblestone"
+            | "minecraft:stone"
+            | "minecraft:andesite"
+            | "minecraft:diorite"
+            | "minecraft:granite"
+            | "minecraft:sand"
+            | "minecraft:gravel"
+            | "minecraft:netherrack"
+            | "minecraft:deepslate"
+            | "minecraft:cobbled_deepslate"
+    ) || (id.starts_with("minecraft:") && id.ends_with("_planks"))
+}
+
+fn log_count(player: &PlayerState) -> u32 {
+    items(player).filter(|(_, id, _)| log(id)).map(|(_, _, n)| n).sum()
+}
+
+fn dirt_count(player: &PlayerState) -> u32 {
+    items(player)
+        .filter(|(_, id, _)| scaffold_item(id))
+        .map(|(_, _, n)| n)
+        .sum()
+}
+
+fn has_scaffold(player: &PlayerState) -> bool {
+    items(player).any(|(_, id, n)| *n > 0 && scaffold_item(id))
+}
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
+    let eye = [feet[0], feet[1] + 1.62, feet[2]];
+    let aim = [cell[0] as f32 + 0.5, cell[1] as f32 + 0.5, cell[2] as f32 + 0.5];
+    let d = (aim[0] - eye[0]).powi(2) + (aim[1] - eye[1]).powi(2) + (aim[2] - eye[2]).powi(2);
+    d.sqrt() <= super::INTERACTION_DISTANCE
+}
+
+
+impl Gear {
+    /// Execute one brain `gather_wood` decision with the ported
+    /// movement-and-collect design. Mirrors the pathfind call site's
+    /// outcome handling so decision records stay identical.
+    pub(super) fn collect2_choice(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> MenuOutcome {
+        let Some(active) = self.active_decision.clone() else {
+            return MenuOutcome::None;
+        };
+        if self.collect2.decision != active.decision_id {
+            self.collect2.reset();
+            self.collect2.decision = active.decision_id.clone();
+            self.collect2.started_at = Some(now);
+            self.collect2.before_logs = log_count(player);
+            self.collect2.last_progress_at = Some(now);
+        }
+        self.pathfind_natural_cut = false;
+        self.pathfind_placed_cut = false;
+        self.pathfind_pillar = false;
+        self.pathfind_close = false;
+        let view = View { stream, collisions };
+        let own = self.own_structure_cells(stream.current_dimension());
+
+        // Server-confirmed success: the inventory ledger gained a log.
+        if log_count(player) >= self.collect2.before_logs + 1 {
+            tracing::info!(position = ?feet, "Collect2 confirmed a log in inventory");
+            self.collect2.reset();
+            let mut done = active;
+            done.succeeded = true;
+            let record = self.decision_record(&done, "succeeded", None, player);
+            self.active_decision = None;
+            return MenuOutcome::Finished(record);
+        }
+        if self.collect2.started_at.is_some_and(|at| now.saturating_sub(at) > SKILL_TIMEOUT) {
+            self.collect2.reset();
+            return self.finish_decision("collect2_timeout", now, stream, player, feet);
+        }
+        self.pursue(super::Objective::EquipWeapon, "Brain choice: gather wood");
+
+        // After a break, walk onto the drop and wait for the pickup.
+        if let Some(cell) = self.collect2.mined {
+            if view.id(cell).is_some_and(log) {
+                self.collect2.mined = None;
+            } else if self.collect2.pickup_until.is_none() {
+                self.collect2.pickup_until = Some(now + Duration::from_secs(8));
+                self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                self.note("Collect2: waiting for the drop");
+                return MenuOutcome::Active;
+            } else if self.collect2.pickup_until.is_some_and(|until| now < until) {
+                if let Some(drop) = nearest_log_drop(stream, feet) {
+                    self.goal = Some(drop);
+                } else {
+                    self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                }
+                self.note("Collect2: collecting the drop");
+                return MenuOutcome::Active;
+            } else {
+                // Block is gone, no drop, no log: do not credit it.
+                self.collect2.tried.push((cell, now + Duration::from_secs(180)));
+                self.collect2.mined = None;
+                self.collect2.pickup_until = None;
+                self.collect2.plan = None;
+                self.collect2.target = None;
+            }
+        }
+        if let Some(drop) = nearest_log_drop(stream, feet) {
+            if horizontal(feet, drop) > 1.2 || (feet[1] - drop[1]).abs() > 2. {
+                match self.follow_plan(&view, feet, drop, player, now, &own) {
+                    PlanRun::Running => return MenuOutcome::Active,
+                    PlanRun::Failed => {}
+                }
+            }
+            self.goal = Some(drop);
+            self.note("Collect2: picking up a log drop");
+            return MenuOutcome::Active;
+        }
+
+        // Scaffold first when a climb is already chosen: mine the dirt,
+        // pick it up, then return to the trunk with blocks in hand.
+        if let Some(cell) = self.collect2.scaffold_cell {
+            if dirt_count(player) >= self.collect2.scaffold_before + 1 {
+                self.collect2.scaffold_cell = None;
+                self.collect2.plan = None;
+            } else if view.id(cell).is_some_and(|id| dig_seconds(id).is_some()) {
+                if in_mine_reach(feet, cell) {
+                    self.mine = Some(cell);
+                    self.mine_exact = true;
+                    self.pathfind_natural_cut = true;
+                    select_tool(player, "_shovel");
+                    self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                    self.note("Collect2: mining dirt for a pillar");
+                    return MenuOutcome::Active;
+                }
+                let stand = [cell[0] as f32 + 0.5, cell[1] as f32 + 1., cell[2] as f32 + 0.5];
+                match self.follow_plan(&view, feet, stand, player, now, &own) {
+                    PlanRun::Running => return MenuOutcome::Active,
+                    PlanRun::Failed => {
+                        self.collect2.scaffold_cell = None;
+                        self.collect2.plan = None;
+                    }
+                }
+            } else if self.collect2.scaffold_until.is_none() {
+                self.collect2.scaffold_until = Some(now + Duration::from_secs(6));
+                return MenuOutcome::Active;
+            } else if self.collect2.scaffold_until.is_some_and(|until| now < until) {
+                return MenuOutcome::Active;
+            } else {
+                self.collect2.scaffold_cell = None;
+                self.collect2.scaffold_until = None;
+                self.collect2.plan = None;
+            }
+        }
+
+        // Choose a grounded trunk and a stand beside it.
+        if self.collect2.target.is_none() {
+            self.collect2.tried.retain(|(_, until)| *until > now);
+            let candidates = grounded_logs(&view, self, feet, &self.collect2.tried, now);
+            tracing::info!(count = candidates.len(), "Collect2 grounded trunk scan");
+            let mut chosen: Option<(Cell, [f32; 3], Plan)> = None;
+            for log_cell in candidates.iter().take(6) {
+                let Some(stand) = best_stand(&view, *log_cell, feet) else {
+                    continue;
+                };
+                let target = *log_cell;
+                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own);
+                if !plan.reached && enclosed(&view, feet) {
+                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own);
+                    if escape.reached || !escape.steps.is_empty() {
+                        plan = escape;
+                    }
+                }
+                if plan.reached {
+                    chosen = Some((target, stand, plan));
+                    break;
+                }
+                // Elevated trunk, no footing in reach, no blocks: get dirt.
+                if !has_scaffold(player) && self.collect2.scaffold_cell.is_none() {
+                    if let Some(dirt) = nearest_dirt(&view, feet) {
+                        self.collect2.scaffold_cell = Some(dirt);
+                        self.collect2.scaffold_before = dirt_count(player);
+                        self.collect2.scaffold_until = None;
+                        self.collect2.plan = None;
+                        tracing::info!(?dirt, "Collect2 collecting natural scaffold");
+                        return MenuOutcome::Active;
+                    }
+                }
+                self.collect2.tried.push((*log_cell, now + Duration::from_secs(180)));
+            }
+            match chosen {
+                Some((target, stand, plan)) => {
+                    for step in &plan.steps {
+                        if step.kind == StepKind::BreakPlaced {
+                            for cell in &step.dig {
+                                if !self.collect2.placed_breaks_logged.contains(cell) {
+                                    tracing::info!(?cell, id = view.id(*cell).unwrap_or("unresolved"), "Collect2 breaking a placed block to get unstuck");
+                                    self.collect2.placed_breaks_logged.push(*cell);
+                                }
+                            }
+                        }
+                    }
+                    tracing::info!(?target, legs = plan.steps.len(), "Collect2 route to trunk stand");
+                    self.collect2.target = Some(target);
+                    self.collect2.plan = Some(plan);
+                    self.collect2.plan_goal = Some(stand);
+                    self.collect2.step_index = 0;
+                    self.collect2.last_step_dist = None;
+                    self.collect2.last_progress_at = Some(now);
+                    self.collect2.replans = 0;
+                }
+                None => {
+                    // No reachable trunk in the loaded chunks: walk to a
+                    // fresh stand and scan again from there.
+                    if let Some(goal) = self.collect2.explore_goal {
+                        if horizontal(feet, goal) <= 2. {
+                            self.collect2.explore_goal = None;
+                        } else {
+                            match self.follow_plan(&view, feet, goal, player, now, &own) {
+                                PlanRun::Running => return MenuOutcome::Active,
+                                PlanRun::Failed => self.collect2.explore_goal = None,
+                            }
+                        }
+                    }
+                    if self.collect2.explore_goal.is_none() {
+                        match explore_stand(&view, feet) {
+                            Some(goal) => {
+                                self.collect2.explore_goal = Some(goal);
+                                self.goal = Some(goal);
+                                self.note("Collect2: exploring for a grounded trunk");
+                                return MenuOutcome::Active;
+                            }
+                            None => {
+                                self.collect2.reset();
+                                return self.finish_decision("collect2_no_log", now, stream, player, feet);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mine when the trunk is in reach; otherwise walk the route.
+        if let Some(target) = self.collect2.target {
+            if view.id(target).is_some_and(log) && in_mine_reach(feet, target) {
+                self.mine = Some(target);
+                self.mine_exact = true;
+                self.pathfind_natural_cut = true;
+                select_tool(player, "_axe");
+                if let Some(stand) = best_stand(&view, target, feet) {
+                    self.goal = Some(stand);
+                }
+                self.collect2.mined = Some(target);
+                self.note("Collect2: mining a log");
+                tracing::info!(?target, "Collect2 mining a grounded log");
+                return MenuOutcome::Active;
+            }
+            if !view.id(target).is_some_and(log) {
+                self.collect2.target = None;
+                self.collect2.plan = None;
+                return MenuOutcome::Active;
+            }
+            let goal = best_stand(&view, target, feet).unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
+            match self.follow_plan(&view, feet, goal, player, now, &own) {
+                PlanRun::Running => MenuOutcome::Active,
+                PlanRun::Failed => {
+                    self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.target = None;
+                    self.collect2.plan = None;
+                    self.collect2.replans = 0;
+                    MenuOutcome::Active
+                }
+            }
+        } else {
+            MenuOutcome::Active
+        }
+    }
+
+    /// Follow the held plan one step, replanning on stall. Shared by the
+    /// trunk route, drop chase, scaffold walk and explore leg.
+    fn follow_plan(
+        &mut self,
+        view: &View<'_>,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        player: &mut PlayerState,
+        now: Duration,
+        own: &[Cell],
+    ) -> PlanRun {
+        // Progress means closing on the current step, not just moving.
+        if let Some(step) = self.collect2.plan.as_ref().and_then(|p| p.steps.get(self.collect2.step_index)) {
+            let dist = horizontal(feet, step.to) + (feet[1] - step.to[1]).abs();
+            if self.collect2.last_step_dist.is_none_or(|prev| dist + 0.25 < prev) {
+                self.collect2.last_step_dist = Some(dist);
+                self.collect2.last_progress_at = Some(now);
+            }
+        }
+        let stalled = self.collect2.last_progress_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(6));
+        let goal_moved = self.collect2.plan_goal.is_some_and(|held| horizontal(held, goal) > 1. || (held[1] - goal[1]).abs() > 1.);
+        if goal_moved {
+            self.collect2.plan = None;
+            self.collect2.plan_goal = None;
+            self.collect2.step_index = 0;
+        }
+        if self.collect2.plan.is_none() || stalled {
+            if stalled && self.collect2.replans >= 3 {
+                return PlanRun::Failed;
+            }
+            if stalled {
+                self.collect2.replans += 1;
+            }
+            let target = self.collect2.target;
+            let mut plan = plan_to(view, feet, goal, |p| {
+                target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
+            }, has_scaffold(player), false, own);
+            if !plan.reached && enclosed(view, feet) {
+                let escape = plan_to(view, feet, goal, |p| {
+                    target.is_some_and(|t| in_mine_reach(p, t)) || horizontal(p, goal) <= 1.4 && (p[1] - goal[1]).abs() <= 2.
+                }, has_scaffold(player), true, own);
+                if escape.reached || !escape.steps.is_empty() {
+                    plan = escape;
+                }
+            }
+            tracing::info!(reached = plan.reached, legs = plan.steps.len(), feet = ?feet, goal = ?goal, "Collect2 search finished");
+            if plan.steps.is_empty() && !plan.reached {
+                return PlanRun::Failed;
+            }
+            for step in &plan.steps {
+                if step.kind == StepKind::BreakPlaced {
+                    for cell in &step.dig {
+                        if !self.collect2.placed_breaks_logged.contains(cell) {
+                            tracing::info!(?cell, id = view.id(*cell).unwrap_or("unresolved"), "Collect2 breaking a placed block to get unstuck");
+                            self.collect2.placed_breaks_logged.push(*cell);
+                        }
+                    }
+                }
+            }
+            self.collect2.plan = Some(plan);
+            self.collect2.plan_goal = Some(goal);
+            self.collect2.step_index = 0;
+            self.collect2.last_step_dist = None;
+            self.collect2.last_progress_at = Some(now);
+        }
+        let Some(plan) = self.collect2.plan.clone() else {
+            return PlanRun::Running;
+        };
+        while self.collect2.step_index < plan.steps.len() {
+            let step = &plan.steps[self.collect2.step_index];
+            if step_done(feet, step, view) {
+                self.collect2.step_index += 1;
+                self.collect2.last_step_dist = None;
+                continue;
+            }
+            self.apply_step(view, feet, step, player);
+            return PlanRun::Running;
+        }
+        self.collect2.plan = None;
+        self.goal = Some(goal);
+        self.note("Collect2: walking");
+        PlanRun::Running
+    }
+
+    fn apply_step(&mut self, view: &View<'_>, feet: [f32; 3], step: &Step, player: &mut PlayerState) {
+        match step.kind {
+            StepKind::Dig | StepKind::BreakPlaced => {
+                if let Some(cell) = step.dig.iter().copied().find(|c| view.id(*c).is_some_and(|id| id != "minecraft:air")) {
+                    if !in_mine_reach(feet, cell) {
+                        self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                        self.note("Collect2: walking");
+                        return;
+                    }
+                    self.mine = Some(cell);
+                    self.mine_exact = true;
+                    self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                    if step.kind == StepKind::BreakPlaced {
+                        self.pathfind_placed_cut = true;
+                        self.note("Collect2: breaking a placed block to get unstuck");
+                    } else {
+                        self.pathfind_natural_cut = true;
+                        if let Some(id) = view.id(cell) {
+                            if log(id) || id.ends_with("_leaves") {
+                                select_tool(player, "_axe");
+                            } else if dig_seconds(id).is_some_and(|s| s < 1.) {
+                                select_tool(player, "_shovel");
+                            } else {
+                                select_tool(player, "_pickaxe");
+                            }
+                        }
+                        self.note("Collect2: mining a natural block on the route");
+                    }
+                    return;
+                }
+                self.goal = Some(step.to);
+                self.note("Collect2: walking");
+            }
+            StepKind::Pillar | StepKind::Bridge => {
+                if let Some(at) = step.place_at {
+                    if view.id(at).is_some_and(|id| id != "minecraft:air") {
+                        self.goal = Some(step.to);
+                        return;
+                    }
+                }
+                if !has_scaffold(player) {
+                    self.note("Collect2: no scaffold block in inventory");
+                    self.goal = Some(step.to);
+                    return;
+                }
+                if let Some((slot, _, _)) = items(player).find(|(_, id, n)| *n > 0 && scaffold_item(id)) {
+                    equip(player, slot, view.stream.local_player_runtime_id());
+                }
+                self.pathfind_pillar = step.kind == StepKind::Pillar;
+                if let Some((against, face)) = step.place_against {
+                    self.use_block = Some((against, true));
+                    self.use_face = Some(face);
+                    self.note(if self.pathfind_pillar { "Collect2: pillaring up" } else { "Collect2: bridging a gap" });
+                }
+            }
+            StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
+                let mut goal = step.to;
+                if feet[1] > step.to[1] + 0.6 {
+                    goal[1] = feet[1];
+                    let dx = step.to[0] - feet[0];
+                    let dz = step.to[2] - feet[2];
+                    let len = dx.hypot(dz);
+                    if len > 0.05 {
+                        goal[0] = step.to[0] + dx / len * 0.35;
+                        goal[2] = step.to[2] + dz / len * 0.35;
+                    }
+                }
+                self.goal = Some(goal);
+                self.pathfind_close = true;
+                self.note(match step.kind {
+                    StepKind::Swim => "Collect2: swimming",
+                    StepKind::Jump => "Collect2: jumping",
+                    StepKind::Fall => "Collect2: dropping",
+                    _ => "Collect2: walking",
+                });
+            }
+        }
+    }
+}
+
+enum PlanRun {
+    Running,
+    Failed,
+}
+
+fn nearest_dirt(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
+    let base = cell_of(feet);
+    let mut best: Option<(Cell, f32)> = None;
+    for radius in 1..=24 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + dx;
+                let wz = base[2] + dz;
+                for y in (base[1] - 8)..=(base[1] + 8) {
+                    let cell = [wx, y, wz];
+                    if !matches!(view.id(cell), Some("minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt")) {
+                        continue;
+                    }
+                    if !passable(view.id([wx, y + 1, wz])) {
+                        continue;
+                    }
+                    if terrain::threatens_structure(view.stream, view.collisions, cell, &[]) {
+                        continue;
+                    }
+                    let d = horizontal(feet, [wx as f32 + 0.5, y as f32, wz as f32 + 0.5]);
+                    if best.is_none_or(|(_, old)| d < old) {
+                        best = Some((cell, d));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+fn explore_stand(view: &View<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let base = cell_of(feet);
+    let mut best: Option<([f32; 3], f32)> = None;
+    for (dx, dz) in [(16, 0), (-16, 0), (0, 16), (0, -16), (12, 12), (-12, 12), (12, -12), (-12, -12)] {
+        let Some(stand) = ground_stand(view, base[0] + dx, base[2] + dz, base[1] + 8) else {
+            continue;
+        };
+        let score = stand[1] + horizontal(feet, stand) * 0.05;
+        if best.is_none_or(|(_, s)| score > s) {
+            best = Some((stand, score));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
