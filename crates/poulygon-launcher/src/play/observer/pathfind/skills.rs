@@ -3,7 +3,7 @@
 use super::deep::DeepSearch;
 use super::explore::ExploreState;
 use super::world::{replaceable_for_place, scaffold_item, LiveWorld};
-use super::{plan_to, plan_to_budget, plan_to_drop_budget, Cell, Plan, Step, StepKind};
+use super::{plan_on_foot, plan_to, plan_to_budget, plan_to_drop_budget, Cell, Plan, Step, StepKind};
 use crate::play::gear;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -930,18 +930,40 @@ impl Runner {
             let scaffold = scaffold_count(player).min(24);
             let pickaxe = has_pickaxe(player);
             let search_started = Instant::now();
-            let mut plan = plan_to(
-                world,
-                feet,
-                goal,
-                &reached,
-                scaffold,
-                false,
-                pickaxe,
-                &self.blocked_steps,
-            );
+            // A flight that dug and pillared let two mobs catch the player.
+            // Run on foot whenever that gains ground, and dig only otherwise.
+            let on_foot = matches!(self.skill, Some(Skill::FleeToSafety))
+                .then(|| {
+                    plan_on_foot(
+                        world,
+                        feet,
+                        goal,
+                        &reached,
+                        &self.blocked_steps,
+                        Duration::from_millis(40),
+                    )
+                })
+                .filter(|plan| {
+                    plan.steps.last().is_some_and(|step| {
+                        plan.reached || horizontal(step.to, goal) + 3. <= horizontal(feet, goal)
+                    })
+                });
+            let running = on_foot.is_some();
+            let mut plan = on_foot.unwrap_or_else(|| {
+                plan_to(
+                    world,
+                    feet,
+                    goal,
+                    &reached,
+                    scaffold,
+                    false,
+                    pickaxe,
+                    &self.blocked_steps,
+                )
+            });
             // A frame search that ran out of time leaves the rest to a worker.
-            let deep_pending = !plan.reached
+            let deep_pending = !running
+                && !plan.reached
                 && plan.expanded < super::search::MAX_NODES
                 && self.deep.request(
                     world,
@@ -953,7 +975,7 @@ impl Runner {
                     &self.blocked_steps,
                     gear.now,
                 );
-            if !plan.reached && plan.expanded <= 128 {
+            if !running && !plan.reached && plan.expanded <= 128 {
                 // Live 3888b810 respawned on the 7-block roof arch at y 69..71.5
                 // whose only exits are 6-block dry drops to y 63. When the
                 // damage-free search cannot leave a tiny isolated ledge, retry
@@ -985,7 +1007,7 @@ impl Runner {
                     plan = ledge_drop;
                 }
             }
-            if !plan.reached || stalled {
+            if !running && (!plan.reached || stalled) {
                 // The house is ringed by worked stone, and the ground
                 // outside drops away. A 250 ms retry never reached that
                 // wall. Search again with placed breaks and keep the
@@ -1034,7 +1056,7 @@ impl Runner {
             // needs the y 71 rabbit from this pit. If the first search
             // stays more than 1.2 below a higher goal, walk to a nearby
             // higher stand and search again from there.
-            if goal[1] > feet[1] + 1.2 && end[1] + 1.2 < goal[1] {
+            if !running && goal[1] > feet[1] + 1.2 && end[1] + 1.2 < goal[1] {
                 if let Some(high) = nearest_higher_stand(world, feet, goal, &self.tried_climbs) {
                     let climb = plan_to_budget(
                         world,

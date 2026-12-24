@@ -21,6 +21,7 @@ pub(super) struct Expand<'a> {
     pub swimming: bool,
     pub scaffold_left: u16,
     pub placed_support: Option<Cell>,
+    pub allow_dig: bool,
     pub allow_placed_break: bool,
     pub has_pickaxe: bool,
     pub max_dry_drop: f32,
@@ -32,7 +33,9 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         if dx == 0 || dz == 0 {
             try_enter_ladder(ctx, dx, dz, out);
             jump_gap(ctx, dx, dz, out);
-            try_dig(ctx, dx, dz, out);
+            if ctx.allow_dig {
+                try_dig(ctx, dx, dz, out);
+            }
             if ctx.scaffold_left > 0 {
                 try_bridge(ctx, dx, dz, out);
             }
@@ -42,7 +45,9 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         }
     }
     try_fall_column(ctx, out);
-    try_dig_down_leaves(ctx, out);
+    if ctx.allow_dig {
+        try_dig_down_leaves(ctx, out);
+    }
     try_ladder(ctx, out);
     if ctx.scaffold_left > 0 {
         try_pillar(ctx, out);
