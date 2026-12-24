@@ -195,7 +195,7 @@ impl Gear {
     ) -> Option<([f32; 3], &'static str, Value)> {
         let lost = self.hunt.lost.as_ref().filter(|l| l.open(dimension))?;
         let nearest = lost.hostiles.iter().min_by(|a, b| a.1.total_cmp(&b.1));
-        let distance = (distance3(feet, lost.position) * 10.).round() / 10.;
+        let distance = f64::from((distance3(feet, lost.position) * 10.).round()) / 10.;
         Some((
             lost.position,
             "Return for the items dropped at the last death",

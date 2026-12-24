@@ -1265,12 +1265,29 @@ pub(in crate::play) fn offer(
         .copied()
         .filter(|p| !in_guarded_house(*p))
         .or(nearest_legal);
+    // Wool for a bed without the wood to finish it. Three planks make the bed;
+    // four more make a table when none is close enough to use.
+    let bed_wool = !gear.camp.bed_registered
+        && gear.camp.bed_cell().is_none()
+        && super::count(player, super::crafting::is_bed) == 0
+        && super::health::wool_of_one_colour(player) >= 3;
+    let has_table = super::count(player, |id| id == "minecraft:crafting_table") > 0
+        || gear
+            .known_crafting_table(stream, collisions, feet, state.home, now)
+            .is_some();
+    let boards = super::count(player, super::planks) + super::count(player, super::log) * 4;
+    let bed_needs_wood = bed_wool && boards < if has_table { 3 } else { 7 };
     if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
         || gear.surface_reached(now)
+        || bed_needs_wood
     {
         add(
             "gather_wood",
-            "Tree within scan range or wood trip after reaching the surface",
+            if bed_needs_wood {
+                "Wood trip for the bed: the wool is carried and planks are short"
+            } else {
+                "Tree within scan range or wood trip after reaching the surface"
+            },
             json!({}),
             tree_goal,
         );
