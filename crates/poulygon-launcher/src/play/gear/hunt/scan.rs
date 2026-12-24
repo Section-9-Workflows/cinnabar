@@ -494,7 +494,7 @@ fn fresh_ground_goal(
         .filter(|(_, until)| *until > time)
         .map(|(place, _)| *place)
         .collect();
-    let mut places: Vec<(f32, [f32; 3])> = [48_f32, 40., 32.]
+    let mut places: Vec<(f32, [f32; 3])> = [56_f32, 48., 40., 32.]
         .into_iter()
         .flat_map(|distance| {
             (0..16_u8).map(move |turn| {
@@ -513,13 +513,13 @@ fn fresh_ground_goal(
                 .fold(96., f32::min);
             (clear, place)
         })
-        .filter(|(clear, _)| *clear >= SEARCHED_RADII[1])
+        .filter(|(clear, _)| *clear >= 10.)
         .collect();
     places.sort_by(|a, b| b.0.total_cmp(&a.0));
     let base_y = feet[1].floor() as i32;
-    places.into_iter().find_map(|(_, place)| {
+    let found = places.into_iter().find_map(|(clear, place)| {
         let (x, z) = (place[0].floor() as i32, place[2].floor() as i32);
-        (base_y - 8..=base_y + 8).rev().find_map(|y| {
+        (base_y - 20..=base_y + 20).rev().find_map(|y| {
             let cell = [x, y, z];
             // Cheap test first: the full check also looks for builds nearby.
             (terrain::identifier(stream, collisions, cell) == Some("minecraft:air")
@@ -530,9 +530,12 @@ fn fresh_ground_goal(
                     .rejected
                     .iter()
                     .any(|(done, until)| *until > now && *done == cell))
-            .then_some([place[0], y as f32, place[2]])
+            .then_some((clear, [place[0], y as f32, place[2]]))
         })
-    })
+    });
+    let (clear, goal) = found?;
+    tracing::debug!(clear, ?goal, "Hunt picked fresh ground");
+    Some(goal)
 }
 
 /// Natural open-ground destination for roaming outward to locate wild sheep
