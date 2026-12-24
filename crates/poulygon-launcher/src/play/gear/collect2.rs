@@ -900,7 +900,15 @@ impl Gear {
                     goal[1] = goal[1].max(feet[1] + 0.65);
                 }
                 if feet[1] > step.to[1] + 0.6 {
-                    goal[1] = feet[1];
+                    // Small drops keep the goal at feet height so the
+                    // walk crosses the lip before it falls. A big drop
+                    // (a cliff into water) froze at the lip with that
+                    // goal, so aim at the landing itself, overshot past
+                    // the edge, and let the fall happen.
+                    let big_drop = step.kind == StepKind::Fall && feet[1] - step.to[1] > 4.0;
+                    if !big_drop {
+                        goal[1] = feet[1];
+                    }
                     let dx = step.to[0] - feet[0];
                     let dz = step.to[2] - feet[2];
                     let len = dx.hypot(dz);

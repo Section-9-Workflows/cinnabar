@@ -630,8 +630,13 @@ pub(super) fn plan_to(
     own: &[Cell],
     extra_banned: &[(Cell, Cell)],
 ) -> Plan {
+    // The snapped stand must be the stand the player is actually on.
+    // A leaf or log top is not a solid support for column_stand, so the
+    // scan used to fall through to water far below and plan routes
+    // whose first steps started underwater.
     let start = column_stand(view, feet[0].floor() as i32, feet[2].floor() as i32, feet[1].floor() as i32 + 1)
         .map(|(p, _)| p)
+        .filter(|p| (p[1] - feet[1]).abs() <= (MAX_DROP + 1) as f32)
         .unwrap_or(feet);
     if reached(start) {
         return Plan { steps: Vec::new(), reached: true };
