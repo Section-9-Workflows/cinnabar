@@ -88,6 +88,19 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         if ctx.world.lava_or_hazard([nx, next[1].floor() as i32, nz]) {
             return;
         }
+        // A swimming node used to step onto any neighbour stand or water
+        // cell with no body sweep. The house pool then planned a walk
+        // through the worked-stone wall, reported reached, and never
+        // opened a placed break.
+        if swim {
+            if !swim_open(ctx, nx, nz, next, dx, dz) {
+                return;
+            }
+        } else if walk_ok(ctx.world, ctx.from, next).is_none()
+            && !(drop > 0.6 && can_step_off(ctx.world, ctx.from, next))
+        {
+            return;
+        }
         let kind = if swim { StepKind::Swim } else { StepKind::Walk };
         out.push((
             Step {
@@ -413,7 +426,10 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
             place_against: None,
             place_at: None,
         },
-        cost_of(ctx.world, to, 80 + breaks.len() as u32 * 40),
+        // This move is already the last resort. A cost of 80 kept the
+        // break off the open set until after the 800 ms budget, so the
+        // search returned a walk that stayed inside the house.
+        cost_of(ctx.world, to, 12 + breaks.len() as u32 * 4),
     ));
 }
 
@@ -459,6 +475,41 @@ fn landing_after_break(
         return Some([nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5]);
     }
     None
+}
+
+fn swim_open(
+    ctx: &Expand<'_>,
+    nx: i32,
+    nz: i32,
+    next: [f32; 3],
+    dx: i32,
+    dz: i32,
+) -> bool {
+    let dest_y = next[1].floor() as i32;
+    let from_y = ctx.from[1].floor() as i32;
+    for y in [dest_y, dest_y + 1, from_y, from_y + 1] {
+        if !swim_cell_open(ctx.world, [nx, y, nz]) {
+            return false;
+        }
+    }
+    if dx != 0 && dz != 0 {
+        for (sx, sz) in [(dx, 0), (0, dz)] {
+            let cx = ctx.from[0].floor() as i32 + sx;
+            let cz = ctx.from[2].floor() as i32 + sz;
+            for y in [from_y, from_y + 1] {
+                if !swim_cell_open(ctx.world, [cx, y, cz]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn swim_cell_open(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    world.loaded(cell)
+        && !world.lava_or_hazard(cell)
+        && (open_cell(world, cell) || world.water_at(cell))
 }
 
 fn open_cell(world: &LiveWorld<'_>, cell: Cell) -> bool {

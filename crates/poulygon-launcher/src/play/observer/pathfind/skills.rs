@@ -434,11 +434,13 @@ impl Runner {
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
-            if !plan.reached {
+            if !plan.reached || stalled {
                 // The house is ringed by worked stone, and the ground
                 // outside drops away. A 250 ms retry never reached that
                 // wall. Search again with placed breaks and keep the
                 // plan that gets closer, or that opens a logged break.
+                // A stalled plan that claimed reached still needs this
+                // retry: the first search used to walk through the wall.
                 let escape = plan_to_budget(
                     world,
                     feet,
@@ -459,6 +461,7 @@ impl Runner {
                     plan = escape;
                 }
             }
+            let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
             tracing::info!(
                 expanded = plan.expanded,
                 reached = plan.reached,
@@ -466,6 +469,9 @@ impl Runner {
                 digs = plan.digs,
                 places = plan.places,
                 placed_breaks = plan.placed_breaks.len(),
+                feet = ?feet,
+                goal = ?goal,
+                end = ?end,
                 "Pathfind search finished"
             );
             for cell in &plan.placed_breaks {
@@ -1030,6 +1036,23 @@ fn legal_tree_stand(feet: [f32; 3]) -> [f32; 3] {
         .unwrap_or(STANDS[0])
 }
 
+fn shore_blocked(world: &LiveWorld<'_>, feet: [f32; 3], stand: [f32; 3]) -> bool {
+    let steps = horizontal(feet, stand).ceil() as i32 + 1;
+    let y = feet[1].floor() as i32;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let x = (feet[0] + (stand[0] - feet[0]) * t).floor() as i32;
+        let z = (feet[2] + (stand[2] - feet[2]) * t).floor() as i32;
+        for cy in [y, y + 1] {
+            let cell = [x, cy, z];
+            if world.constructed(cell) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn nearest_shore(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
     let bx = feet[0].floor() as i32;
     let bz = feet[2].floor() as i32;
@@ -1049,6 +1072,9 @@ fn nearest_shore(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
                     continue;
                 };
                 if swim || stand[1] + 0.2 < feet[1] {
+                    continue;
+                }
+                if shore_blocked(world, feet, stand) {
                     continue;
                 }
                 let dist = horizontal(feet, stand);

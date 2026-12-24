@@ -89,6 +89,7 @@ pub(in crate::play) fn plan_to_budget(
     let mut goal_index = None;
     let mut best_index = 0usize;
     let mut best_h = heuristic(start, goal);
+    let mut break_moves = 0usize;
 
     while let Some(Reverse((_, index))) = open.pop() {
         if expanded >= MAX_NODES || started.elapsed() >= budget {
@@ -118,6 +119,10 @@ pub(in crate::play) fn plan_to_budget(
         };
         let mut nexts = Vec::new();
         neighbors(&ctx, &mut nexts);
+        break_moves += nexts
+            .iter()
+            .filter(|(step, _)| step.kind == super::StepKind::BreakPlaced)
+            .count();
         for (step, cost) in nexts {
             let key = cell_of(step.to);
             if (key[0] - origin[0]).abs() > HORIZON || (key[2] - origin[2]).abs() > HORIZON {
@@ -167,14 +172,23 @@ pub(in crate::play) fn plan_to_budget(
         .filter(|s| s.kind == super::StepKind::BreakPlaced)
         .flat_map(|s| s.dig.iter().copied())
         .collect::<Vec<_>>();
-    Plan {
+    let plan = Plan {
         reached: goal_index.is_some(),
         steps,
         expanded,
         digs,
         places,
         placed_breaks,
+    };
+    if allow_placed_break {
+        tracing::info!(
+            expanded,
+            break_moves,
+            reached = goal_index.is_some(),
+            "Pathfind placed-break neighbors"
+        );
     }
+    plan
 }
 
 fn cell_of(p: [f32; 3]) -> Cell {
