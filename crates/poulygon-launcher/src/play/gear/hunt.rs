@@ -217,15 +217,15 @@ pub(super) fn offer_food_choices(
         is_hunt_drop,
     );
     // Below the natural regeneration threshold, commit to a whole food trip
-    // even with no animal in view. A short leg is enough to leave the built
-    // pocket and reach natural ground where animals and berries spawn.
-    let search_goal = if want_wool {
-        wool_travel_goal(stream, collisions, gear, feet, now)
-    } else {
-        starving
-            .then(|| outward_search_goal(stream, collisions, gear, feet, now))
-            .flatten()
-    };
+    // even with no animal in view. Keep wool-hunt travel separate from
+    // forage_food so full-hunger foraging does not advertise a wool waypoint
+    // it will not walk to.
+    let wool_goal = want_wool
+        .then(|| wool_travel_goal(stream, collisions, gear, feet, now))
+        .flatten();
+    let search_goal = starving
+        .then(|| outward_search_goal(stream, collisions, gear, feet, now))
+        .flatten();
 
     if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
@@ -243,7 +243,7 @@ pub(super) fn offer_food_choices(
             Some(drop_pos),
         );
     } else if want_wool {
-        if let Some(goal) = search_goal {
+        if let Some(goal) = wool_goal {
             let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
             let reason = if !gear.hunt.last_sheep_cleared && horizontal(goal, last) < 1. {
                 "Travel to last sheep sighting for bed wool"
@@ -535,23 +535,20 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<FoodChoiceStep> {
-        let home = self.craft_home_anchor(self.menu_state.home)?;
+        let home = self
+            .home_entrance()
+            .or_else(|| self.craft_home_anchor(self.menu_state.home))?;
         if horizontal(feet, home) <= 8. && (feet[1] - home[1]).abs() <= 4. {
             return None;
         }
-        let approach = if horizontal(feet, home) > 8. || (home[1] - feet[1]).abs() > 2. {
-            trip_leg(stream, collisions, feet, home, &self.rejected, now).unwrap_or(home)
-        } else {
-            home
-        };
         match self.go_to_with_pathfind(
             stream,
             collisions,
             player,
             feet,
             now,
-            approach,
-            4.,
+            home,
+            6.,
             "Hunt pathfind: carrying bed wool home",
         ) {
             HuntPath::Failed(_) => None,
@@ -736,6 +733,7 @@ impl Gear {
     ) -> FoodChoiceStep {
         let inv = menu::inventory_snapshot(player);
         let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
+        let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
         let drop_pred: fn(&str) -> bool = if hunt_mode { is_hunt_drop } else { is_forage_drop };
         let gained = gained_matching(&inv, &active.before_inventory, gain_pred);
@@ -743,16 +741,18 @@ impl Gear {
         // falling to starvation the brain's next choice may never be "eat".
         // Consuming the carried food here is the server-confirmed hunger
         // rise the food trip exists to produce.
-        if edible_count(&inv) < edible_count(&active.before_inventory) {
+        // During a wool hunt that still needs more wool, do not clear target
+        // or pathfind state on every tick after the first sheep's drops.
+        if !more_wool_needed && edible_count(&inv) < edible_count(&active.before_inventory) {
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
             self.reset_hunt_pathfind();
-            if !(want_wool && health::wool_of_one_colour(player) < 3) {
-                return FoodChoiceStep::Succeeded;
-            }
+            return FoodChoiceStep::Succeeded;
         }
         if gained
+            && self.hunt.kill_site.is_none()
+            && self.hunt_target.is_none()
             && player.facts.hunger().is_some_and(|h| {
                 u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
             })
@@ -762,7 +762,7 @@ impl Gear {
             return FoodChoiceStep::Active;
         }
 
-        if gained {
+        if gained && !more_wool_needed {
             let sibling_center = self.hunt.kill_site.map(|k| k.pos).unwrap_or(feet);
             let still_waiting = self
                 .hunt
@@ -815,9 +815,7 @@ impl Gear {
             self.hunt.target = None;
             self.hunt.approach_leg = None;
             self.reset_hunt_pathfind();
-            if !(want_wool && health::wool_of_one_colour(player) < 3) {
-                return FoodChoiceStep::Succeeded;
-            }
+            return FoodChoiceStep::Succeeded;
         }
 
         if let Some(site) = self.hunt.kill_site {
@@ -1304,26 +1302,13 @@ impl Gear {
             } else {
                 self.hunt_target = None;
                 let stand = animal_stand(stream, collisions, actor.position);
-                let approach = if horizontal(feet, stand) > 8. || (stand[1] - feet[1]).abs() > 2. {
-                    trip_leg(
-                        stream,
-                        collisions,
-                        feet,
-                        stand,
-                        &self.rejected,
-                        now,
-                    )
-                    .unwrap_or(stand)
-                } else {
-                    stand
-                };
                 match self.go_to_with_pathfind(
                     stream,
                     collisions,
                     player,
                     feet,
                     now,
-                    approach,
+                    stand,
                     MELEE_RANGE,
                     "Hunt pathfind: approaching wild animal",
                 ) {
@@ -1404,21 +1389,16 @@ impl Gear {
             }
             if let Some(goal) = wool_travel_goal(stream, collisions, self, feet, now) {
                 let last = self.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-                if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 8. {
+                if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 12. {
                     self.hunt.last_sheep_cleared = true;
                 } else {
-                    let approach = if horizontal(feet, goal) > 8. || (goal[1] - feet[1]).abs() > 2. {
-                        trip_leg(stream, collisions, feet, goal, &self.rejected, now).unwrap_or(goal)
-                    } else {
-                        goal
-                    };
                     match self.go_to_with_pathfind(
                         stream,
                         collisions,
                         player,
                         feet,
                         now,
-                        approach,
+                        goal,
                         6.,
                         if !self.hunt.last_sheep_cleared {
                             "Hunt pathfind: travelling to last sheep sighting"
@@ -1427,17 +1407,23 @@ impl Gear {
                         },
                     ) {
                         HuntPath::Failed(_) => {
-                            self.rejected.push((
-                                goal.map(|v| v.floor() as i32),
-                                now + Duration::from_secs(120),
-                            ));
-                            if !self.hunt.last_sheep_cleared {
+                            if self.hunt.last_sheep_cleared {
+                                self.rejected.push((
+                                    goal.map(|v| v.floor() as i32),
+                                    now + Duration::from_secs(120),
+                                ));
+                            } else if horizontal(feet, last) <= 14. {
                                 self.hunt.last_sheep_cleared = true;
                             }
                         }
                         HuntPath::Arrived => {
-                            if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 10. {
+                            if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 14. {
                                 self.hunt.last_sheep_cleared = true;
+                            } else if self.hunt.last_sheep_cleared {
+                                self.rejected.push((
+                                    goal.map(|v| v.floor() as i32),
+                                    now + Duration::from_secs(120),
+                                ));
                             }
                         }
                         HuntPath::Active => {
@@ -1459,7 +1445,10 @@ impl Gear {
         }
 
         if !want_wool
-            && let Some(pos) = self.sightings.nearest_sighting(stream, collisions, feet, now)
+            && let Some(pos) = self
+                .sightings
+                .nearest_sighting(stream, collisions, feet, now)
+                .or_else(|| outward_search_goal(stream, collisions, self, feet, now))
         {
             match self.go_to_with_pathfind(
                 stream,
@@ -1515,8 +1504,11 @@ impl Gear {
                     stream, collisions, self, player, feet, home, now, want_wool,
                 )
                 .is_some();
-                let loaded_food =
-                    loaded_food_animal_present(stream, collisions, feet, home);
+                let loaded_food = if want_wool {
+                    loaded_sheep_present(stream, collisions, player, feet, home)
+                } else {
+                    loaded_food_animal_present(stream, collisions, feet, home)
+                };
                 let visible_block = nearest_wild_food_block(
                     stream,
                     collisions,

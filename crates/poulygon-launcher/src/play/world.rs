@@ -866,6 +866,7 @@ pub fn run(
                         ("home_distance", serde_json::json!(state.home_distance)),
                         ("bed", serde_json::json!(state.bed)),
                         ("bed_distance", serde_json::json!(state.bed_distance)),
+                        ("sleeping", serde_json::json!(game.gear.sleeping())),
                     ] {
                         observation[key] = value;
                     }

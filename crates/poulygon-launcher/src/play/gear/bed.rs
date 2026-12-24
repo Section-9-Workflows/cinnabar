@@ -47,6 +47,7 @@ pub(super) struct BedState {
     register_attempts: u8,
     aim_wait_since: Option<Duration>,
     position_wait_since: Option<Duration>,
+    best_approach_dist: Option<f32>,
     route_blocked_since: Option<Duration>,
     stepping_to_stand: bool,
     /// UI FIFO sequence at the latest bed click so only fresh server refusals match.
@@ -446,11 +447,52 @@ impl Gear {
     fn sync_bed_decision(&mut self, active: &ActiveDecision) {
         if self.bed_state.decision_id != active.decision_id {
             let last_refusal_log = self.bed_state.last_refusal_log;
+            self.clear_pathfind_flags();
             self.bed_state = BedState {
                 decision_id: active.decision_id.clone(),
                 last_refusal_log,
                 ..Default::default()
             };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bed_walk_with_pathfind(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        radius: f32,
+        now: Duration,
+        note: &'static str,
+    ) -> bool {
+        self.pathfind.start_go_to(goal, radius, now);
+        let mut drive = crate::play::observer::pathfind::SkillDrive {
+            now,
+            goal: None,
+            mine: None,
+            mine_exact: false,
+            use_block: None,
+            use_face: None,
+            need_scaffold: false,
+            note,
+        };
+        let outcome = self
+            .pathfind
+            .tick(stream, collisions, player, feet, now, &mut drive);
+        self.apply_pathfind_drive(stream, collisions, player, drive);
+        match outcome {
+            crate::play::observer::pathfind::SkillOutcome::Failed { .. } => {
+                self.clear_pathfind_flags();
+                false
+            }
+            crate::play::observer::pathfind::SkillOutcome::Succeeded { .. } => {
+                self.clear_pathfind_flags();
+                true
+            }
+            crate::play::observer::pathfind::SkillOutcome::Active => true,
         }
     }
 
@@ -641,8 +683,10 @@ impl Gear {
             .find(|&cell| can_interact_block(stream, collisions, feet, cell))
         {
             close(player);
+            self.clear_pathfind_flags();
             self.bed_state.route_blocked_since = None;
             self.bed_state.position_wait_since = None;
+            self.bed_state.best_approach_dist = None;
             self.goal = None;
             if now >= self.next_action {
                 let aim_since = *self.bed_state.aim_wait_since.get_or_insert(now);
@@ -674,15 +718,25 @@ impl Gear {
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand =
             horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+        let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
+        if self
+            .bed_state
+            .best_approach_dist
+            .is_none_or(|best| dist + 0.5 < best)
+        {
+            self.bed_state.best_approach_dist = Some(dist);
+            self.bed_state.position_wait_since = Some(now);
+            self.bed_state.route_blocked_since = None;
+        }
         let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
-        let timed_out = if route_blocked {
+        let timed_out = if route_blocked && close_to_stand {
             let blocked_at = *self.bed_state.route_blocked_since.get_or_insert(now);
             now.saturating_sub(blocked_at) >= BED_POSITION_STALL_TIMEOUT
         } else {
-            self.bed_state.route_blocked_since = None;
             now.saturating_sub(stall_since) >= BED_APPROACH_STALL_TIMEOUT
         };
         if timed_out {
+            self.clear_pathfind_flags();
             self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
             self.events.push(json!({
                 "kind": "sleep_refused",
@@ -694,8 +748,22 @@ impl Gear {
             return Err("bed_unreachable");
         }
         close(player);
-        self.goal = Some(stand);
-        self.bed_state.stepping_to_stand = close_to_stand;
+        if close_to_stand {
+            self.clear_pathfind_flags();
+            self.goal = Some(stand);
+            self.bed_state.stepping_to_stand = true;
+        } else if !self.bed_walk_with_pathfind(
+            stream,
+            collisions,
+            player,
+            feet,
+            stand,
+            1.5,
+            now,
+            "Pathfind: walking to registered bed for sleep",
+        ) {
+            self.goal = Some(stand);
+        }
         self.note("Walking to registered bed for sleep");
         Ok(false)
     }

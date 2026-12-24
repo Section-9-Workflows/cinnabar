@@ -346,22 +346,42 @@ impl Gear {
             && horizontal_dist(feet, home) <= HOME_BED_DIST
             && (feet[1] - home[1]).abs() <= HOME_BED_DY;
         if !inside_home_band {
-            if route_blocked {
-                let blocked_at = *self.bed_state.route_blocked_since.get_or_insert(now);
-                if now.saturating_sub(blocked_at) >= BED_APPROACH_STALL_TIMEOUT {
-                    self.events.push(json!({
-                        "kind": "bed_place_failed",
-                        "reason": "home_unreachable",
-                        "home": home,
-                        "position": feet,
-                    }));
-                    return Err("home_unreachable");
-                }
-            } else {
+            let target_home = self.home_entrance().unwrap_or(home);
+            let dist = horizontal_dist(feet, target_home) + (feet[1] - target_home[1]).abs();
+            if self
+                .bed_state
+                .best_approach_dist
+                .is_none_or(|best| dist + 0.5 < best)
+            {
+                self.bed_state.best_approach_dist = Some(dist);
+                self.bed_state.position_wait_since = Some(now);
                 self.bed_state.route_blocked_since = None;
             }
             close(player);
-            self.goal = Some(home);
+            let walked = self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                target_home,
+                3.0,
+                now,
+                "Pathfind: returning to adopted house to place bed",
+            );
+            let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
+            if !walked && now.saturating_sub(stall_since) >= BED_APPROACH_STALL_TIMEOUT {
+                self.clear_pathfind_flags();
+                self.events.push(json!({
+                    "kind": "bed_place_failed",
+                    "reason": "home_unreachable",
+                    "home": home,
+                    "position": feet,
+                }));
+                return Err("home_unreachable");
+            }
+            if !walked {
+                self.goal = Some(target_home);
+            }
             self.note("Returning to the adopted house to place our bed");
             return Ok(false);
         }
@@ -393,8 +413,18 @@ impl Gear {
             self.bed_state.aim_wait_since = None;
             let close_to_stand =
                 horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+            let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
+            if self
+                .bed_state
+                .best_approach_dist
+                .is_none_or(|best| dist + 0.5 < best)
+            {
+                self.bed_state.best_approach_dist = Some(dist);
+                self.bed_state.position_wait_since = Some(now);
+                self.bed_state.route_blocked_since = None;
+            }
             let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
-            let timed_out = if route_blocked {
+            let timed_out = if route_blocked && close_to_stand {
                 let blocked_at = *self.bed_state.route_blocked_since.get_or_insert(now);
                 now.saturating_sub(blocked_at) >= BED_POSITION_STALL_TIMEOUT
             } else {
@@ -402,11 +432,13 @@ impl Gear {
                 now.saturating_sub(stall_since) >= Duration::from_secs(12)
             };
             if timed_out {
+                self.clear_pathfind_flags();
                 self.rejected.push((foot, now + Duration::from_secs(60)));
                 self.rejected.push((head, now + Duration::from_secs(60)));
                 self.bed_state.place_target = None;
                 self.bed_state.route_blocked_since = None;
                 self.bed_state.position_wait_since = None;
+                self.bed_state.best_approach_dist = None;
                 self.bed_state.place_attempts = self.bed_state.place_attempts.saturating_add(1);
                 if self.bed_state.place_attempts >= MAX_BED_PLACE_ATTEMPTS {
                     close(player);
@@ -420,14 +452,30 @@ impl Gear {
                 return Ok(false);
             }
             close(player);
-            self.goal = Some(stand);
-            self.bed_state.stepping_to_stand = close_to_stand;
+            if close_to_stand {
+                self.clear_pathfind_flags();
+                self.goal = Some(stand);
+                self.bed_state.stepping_to_stand = true;
+            } else if !self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                stand,
+                0.85,
+                now,
+                "Pathfind: stepping to bed placement spot",
+            ) {
+                self.goal = Some(stand);
+            }
             self.note("Stepping behind the chosen floor spot to place our bed");
             return Ok(false);
         }
 
+        self.clear_pathfind_flags();
         self.bed_state.route_blocked_since = None;
         self.bed_state.position_wait_since = None;
+        self.bed_state.best_approach_dist = None;
         if !equip(player, slot, stream.local_player_runtime_id()) {
             self.bed_state.aim_wait_since = None;
             self.goal = None;
@@ -535,8 +583,10 @@ impl Gear {
             .find(|&cell| can_interact_block(stream, collisions, feet, cell))
         {
             close(player);
+            self.clear_pathfind_flags();
             self.bed_state.route_blocked_since = None;
             self.bed_state.position_wait_since = None;
+            self.bed_state.best_approach_dist = None;
             self.goal = None;
             if now >= self.next_action {
                 let aim_since = *self.bed_state.aim_wait_since.get_or_insert(now);
@@ -566,15 +616,25 @@ impl Gear {
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand =
             horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+        let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
+        if self
+            .bed_state
+            .best_approach_dist
+            .is_none_or(|best| dist + 0.5 < best)
+        {
+            self.bed_state.best_approach_dist = Some(dist);
+            self.bed_state.position_wait_since = Some(now);
+            self.bed_state.route_blocked_since = None;
+        }
         let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
-        let timed_out = if route_blocked {
+        let timed_out = if route_blocked && close_to_stand {
             let blocked_at = *self.bed_state.route_blocked_since.get_or_insert(now);
             now.saturating_sub(blocked_at) >= BED_POSITION_STALL_TIMEOUT
         } else {
-            self.bed_state.route_blocked_since = None;
             now.saturating_sub(stall_since) >= BED_APPROACH_STALL_TIMEOUT
         };
         if timed_out {
+            self.clear_pathfind_flags();
             self.events.push(json!({
                 "kind": "bed_register_failed",
                 "reason": "bed_unreachable",
@@ -584,8 +644,22 @@ impl Gear {
             return Err("bed_unreachable");
         }
         close(player);
-        self.goal = Some(stand);
-        self.bed_state.stepping_to_stand = close_to_stand;
+        if close_to_stand {
+            self.clear_pathfind_flags();
+            self.goal = Some(stand);
+            self.bed_state.stepping_to_stand = true;
+        } else if !self.bed_walk_with_pathfind(
+            stream,
+            collisions,
+            player,
+            feet,
+            stand,
+            1.5,
+            now,
+            "Pathfind: walking to bed to set respawn point",
+        ) {
+            self.goal = Some(stand);
+        }
         self.note("Walking up to our bed to set the respawn point");
         Ok(false)
     }
@@ -707,23 +781,24 @@ impl Gear {
                         ) {
                             continue;
                         }
-                        let stand_cell = [foot[0] - dir_x, foot[1], foot[2] - dir_z];
-                        let Some(stand) = super::super::super::observer::navigation::standing(
-                            &world,
-                            stand_cell[0] as f32 + 0.5,
-                            stand_cell[2] as f32 + 0.5,
-                            foot[1] as f32 + 0.35,
-                        ) else {
+                        let Some(stand) = [1_i32, 2].into_iter().find_map(|back| {
+                            let stand_cell =
+                                [foot[0] - dir_x * back, foot[1], foot[2] - dir_z * back];
+                            let stand = super::super::super::observer::navigation::standing(
+                                &world,
+                                stand_cell[0] as f32 + 0.5,
+                                stand_cell[2] as f32 + 0.5,
+                                foot[1] as f32 + 0.35,
+                            )?;
+                            ((stand[1] - foot[1] as f32).abs() <= 0.5
+                                && !overlaps_player(stand, foot)
+                                && !overlaps_player(stand, head)
+                                && Self::sees_top(stream, collisions, foot_ground, stand).0
+                                && facing_aligns_for_bed(stand, foot, head))
+                            .then_some(stand)
+                        }) else {
                             continue;
                         };
-                        if (stand[1] - foot[1] as f32).abs() > 0.5
-                            || overlaps_player(stand, foot)
-                            || overlaps_player(stand, head)
-                            || !Self::sees_top(stream, collisions, foot_ground, stand).0
-                            || !facing_aligns_for_bed(stand, foot, head)
-                        {
-                            continue;
-                        }
                         let built_floor = terrain::identifier(stream, collisions, foot_ground)
                             .is_some_and(terrain::is_constructed)
                             && terrain::identifier(

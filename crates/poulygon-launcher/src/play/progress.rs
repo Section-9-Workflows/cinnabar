@@ -184,9 +184,38 @@ impl Progress {
         }
         // A shelter the bot has actually closed itself inside is its
         // learned home; planned candidates in the shelters map are not.
-        if self.data["home_site"].is_object() {
+        // Guard against a corrupted non-cavity dirt site stored in home_site
+        // by preferring a valid adopted shelter with a real interior cavity.
+        let usable_home = |s: &serde_json::Value| {
+            s["complete"] == true
+                || (s["adopted"] == true
+                    && s["cavity"]
+                        .as_array()
+                        .is_some_and(|cells| !cells.is_empty()))
+        };
+        let best_adopted = || {
+            self.data["shelters"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter(|s| {
+                    s["adopted"] == true
+                        && s["cavity"]
+                            .as_array()
+                            .is_some_and(|cells| !cells.is_empty())
+                })
+                .max_by_key(|s| {
+                    let rooms = s["rooms_planned"].as_u64().unwrap_or(0);
+                    let cavity = s["cavity"].as_array().map_or(0, Vec::len) as u64;
+                    let clear = s["clear_cells"].as_u64().unwrap_or(0);
+                    (rooms, cavity, clear)
+                })
+        };
+        if self.data["home_site"].is_object() && usable_home(&self.data["home_site"]) {
             gear.restore_site(&self.data["home_site"]);
-        } else if self.data["site"].is_object() {
+        } else if let Some(adopted) = best_adopted() {
+            gear.restore_site(adopted);
+        } else if self.data["site"].is_object() && usable_home(&self.data["site"]) {
             gear.restore_site(&self.data["site"]);
         } else if let Some(best_shelter) = self.data["shelters"]
             .as_object()
@@ -733,10 +762,14 @@ impl Progress {
             }
         }
         // Record home from lived evidence, or from an owner-adopted built
-        // structure whose site is known. sites.home must agree with the
-        // home_center the observation reports for that adopted refuge.
+        // structure whose site has a real interior cavity. sites.home must
+        // agree with the home_center the observation reports for that refuge.
+        let adopted_with_cavity = gear.home_adopted_now()
+            && site["cavity"]
+                .as_array()
+                .is_some_and(|cells| !cells.is_empty());
         if site.is_object()
-            && (site["complete"] == true || gear.in_closed_refuge || gear.home_adopted_now())
+            && (site["complete"] == true || gear.in_closed_refuge || adopted_with_cavity)
             && self.data["home_site"] != site
         {
             self.dirty_save = true;

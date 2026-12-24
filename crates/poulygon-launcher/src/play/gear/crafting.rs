@@ -400,9 +400,11 @@ impl Gear {
         {
             return Some((CraftStep::CraftingTable, None));
         }
-        // 3. Planks -> sticks for wooden / stone / iron tools once the table is covered.
+        // 3. Planks -> sticks for wooden / stone / iron tools once the table is covered,
+        // keeping 3 planks reserved when 3 matching wool are ready for a bed.
+        let planks_for_sticks = if need_bed { 5 } else { 2 };
         if need_sticks_now
-            && boards >= 2
+            && boards >= planks_for_sticks
             && find_craftable_recipe(player, "minecraft:stick").is_some()
         {
             return Some((CraftStep::Sticks, None));
@@ -416,10 +418,10 @@ impl Gear {
             player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
                 || find_craftable_recipe(player, wanted).is_some()
         };
-        // 5-10. Arm first (2 logs -> sword; stone/iron when carried), then bed, pickaxe, and door.
+        // 5-10. Bed first when 3 matching wool are held, then sword, pickaxe, axe, and door.
         for (ready, step) in [
-            (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
             (need_bed && boards >= 3, CraftStep::Bed),
+            (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
             (need_pick && sticks >= 2 && (pick_boards == 0 || boards >= pick_boards), CraftStep::Tool(pick_id)),
             (need_axe && sticks >= 2 && (axe_boards == 0 || boards >= axe_boards), CraftStep::Tool(axe_id)),
             (need_door && boards >= 6, CraftStep::Door),

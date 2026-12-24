@@ -1111,7 +1111,7 @@ pub(in crate::play) fn timeout_for(
         "explore" => walk(18.) + 120,
         "hide" => if has_pickaxe { 90 } else { 150 },
         "build_shelter" => 180,
-        "place_bed" => 120,
+        "place_bed" | "sleep_in_bed" => 120,
         "work_on_monument" => 120,
         "mine" => walk(distance_to(
             state
@@ -1136,7 +1136,7 @@ pub(in crate::play) fn timeout_for(
         "flee" | "fight" => 90,
         "dig_out" => 300,
         "craft" => walk(distance_to(goal)) + 60,
-        "eat" | "heal" | "rest" | "sleep_in_bed" => 60,
+        "eat" | "heal" | "rest" => 60,
         _ => 90,
     };
     Duration::from_secs(seconds.clamp(30, 300))

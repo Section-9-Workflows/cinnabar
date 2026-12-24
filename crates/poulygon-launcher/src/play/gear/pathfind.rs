@@ -9,6 +9,52 @@ use player_state::PlayerState;
 use std::time::Duration;
 
 impl Gear {
+    pub(super) fn apply_pathfind_drive(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        drive: SkillDrive<'_>,
+    ) {
+        self.pathfind_natural_cut = self.pathfind.natural_cut;
+        self.pathfind_placed_cut = self.pathfind.placed_cut;
+        self.pathfind_pillar = self.pathfind.pillar;
+        if let Some(goal) = drive.goal {
+            self.goal = Some(goal);
+            self.pathfind_close = true;
+        }
+        if let Some(mine) = drive.mine {
+            self.mine = Some(mine);
+            self.mine_exact = drive.mine_exact;
+            if let Some(id) = super::terrain::identifier(stream, collisions, mine) {
+                if let Some(suffix) = tool_suffix_for(id) {
+                    super::select_tool(player, suffix);
+                }
+            }
+        }
+        if drive.need_scaffold {
+            let slot = super::items(player)
+                .find(|(_, id, n)| *n > 0 && scaffold_item(id))
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
+                super::equip(player, slot, stream.local_player_runtime_id());
+            }
+        }
+        if let Some(use_block) = drive.use_block {
+            self.use_block = Some(use_block);
+            self.use_face = drive.use_face;
+        }
+        self.note(drive.note);
+    }
+
+    pub(super) fn clear_pathfind_flags(&mut self) {
+        self.pathfind.reset();
+        self.pathfind_natural_cut = false;
+        self.pathfind_placed_cut = false;
+        self.pathfind_pillar = false;
+        self.pathfind_close = false;
+    }
+
     pub(super) fn pathfind_brain_choice(
         &mut self,
         stream: &WorldStream,

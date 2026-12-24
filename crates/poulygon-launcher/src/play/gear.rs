@@ -695,6 +695,12 @@ impl Gear {
             if !self.sleep.confirmed {
                 let bed = authority.local_sleeping_bed().map(|(cell, _)| cell);
                 let expected = self.sleep.pending_bed.or_else(|| self.camp.bed_cell());
+                if let Some(cell) = expected.or(bed) {
+                    if self.camp.bed_cell.is_none() {
+                        self.camp.bed_cell = Some(cell);
+                    }
+                    self.camp.bed_registered = true;
+                }
                 self.sleep.confirmed = true;
                 self.sleep.started_at = Some(now);
                 self.sleep.pending_bed = None;
