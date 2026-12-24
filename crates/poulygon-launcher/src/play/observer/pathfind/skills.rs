@@ -86,6 +86,9 @@ pub(in crate::play) struct Runner {
     pub placed_cut: bool,
     pub pillar: bool,
     pub dropping: bool,
+    /// The next steps run straight on level ground, so sprinting cannot carry
+    /// the player past an edge or a turn.
+    pub sprint: bool,
     pub night: bool,
     pub health_fraction: Option<f32>,
     /// Set while a retreat or fight owns movement and the plan cannot advance.
@@ -246,6 +249,7 @@ impl Runner {
         self.placed_cut = false;
         self.pillar = false;
         self.dropping = false;
+        self.sprint = false;
         let Some(skill) = self.skill.clone() else {
             return SkillOutcome::Failed {
                 reason: "no_skill".into(),
@@ -1150,7 +1154,9 @@ impl Runner {
             // Keep the current step as the work goal. Jumping the goal to a
             // later step more than 2 m away clears the observer route, and
             // gather wood then stands on the same plank shelf.
+            let level_run = level_run_ahead(feet, &plan.steps[self.step_index..]);
             apply_step(gear, player, world, feet, &step, self);
+            self.sprint = level_run && self.plan.is_some() && !world.in_water_at(feet);
             return SkillOutcome::Active;
         }
         // Live fd6553c9 hunt stood at [-119.7, 58.0, -9.78] and search
@@ -1333,6 +1339,24 @@ pub(in crate::play) struct SkillDrive<'a> {
     pub use_face: Option<u8>,
     pub need_scaffold: bool,
     pub note: &'a str,
+}
+
+/// Whether this step and the two after it are level walks in one direction.
+/// The third step leaves room to slow down.
+fn level_run_ahead(feet: [f32; 3], steps: &[Step]) -> bool {
+    let [now, next, after, ..] = steps else {
+        return false;
+    };
+    let leg = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[2] - a[2]];
+    let heading = leg(now.to, next.to);
+    let on_heading = |v: [f32; 2]| {
+        v[0] * heading[0] + v[1] * heading[1]
+            > 0.8 * v[0].hypot(v[1]) * heading[0].hypot(heading[1])
+    };
+    [now, next, after].iter().all(|step| {
+        step.kind == StepKind::Walk && (step.to[1] - feet[1]).abs() <= 0.3
+    }) && on_heading(leg(feet, now.to))
+        && on_heading(leg(next.to, after.to))
 }
 
 fn apply_step(

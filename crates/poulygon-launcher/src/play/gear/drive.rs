@@ -208,7 +208,9 @@ impl Gear {
                     input.buttons.right = false;
                     input.buttons.left = false;
                     input.buttons.backward = false;
+                    input.sprint.held = self.steering().sprint;
                 } else {
+                    input.sprint = Default::default();
                     // Defence keeps the camera on an attacker, so the step may
                     // never come ahead. Walk sideways or backward to it.
                     let (sin, cos) = (yaw - rotation[1] - input.look[0])
