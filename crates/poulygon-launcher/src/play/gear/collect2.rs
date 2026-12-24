@@ -192,7 +192,7 @@ fn dirt_count(player: &PlayerState) -> u32 {
 }
 
 fn has_scaffold(player: &PlayerState) -> bool {
-    items(player).any(|(_, id, n)| *n > 0 && scaffold_item(id))
+    items(player).any(|(_, id, n)| n > 0 && scaffold_item(id))
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -578,7 +578,10 @@ impl Gear {
                     self.goal = Some(step.to);
                     return;
                 }
-                if let Some((slot, _, _)) = items(player).find(|(_, id, n)| *n > 0 && scaffold_item(id)) {
+                let slot = items(player)
+                    .find(|(_, id, n)| n > 0 && scaffold_item(id))
+                    .map(|(slot, _, _)| slot);
+                if let Some(slot) = slot {
                     equip(player, slot, view.stream.local_player_runtime_id());
                 }
                 self.pathfind_pillar = step.kind == StepKind::Pillar;
@@ -621,7 +624,7 @@ enum PlanRun {
 fn nearest_dirt(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
     let base = cell_of(feet);
     let mut best: Option<(Cell, f32)> = None;
-    for radius in 1..=24 {
+    for radius in 1_i32..=24 {
         for dx in -radius..=radius {
             for dz in -radius..=radius {
                 if dx.abs() != radius && dz.abs() != radius {
