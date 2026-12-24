@@ -353,7 +353,14 @@ impl Runner {
                 tracing::info!(?log, "Pathfind mining a reachable log");
                 return SkillOutcome::Active;
             }
-            if stand[1] > feet[1] + 1.2 && !has_scaffold(player) && !self.skip_scaffold {
+            // A stand 2 blocks above the house roof used to send collect
+            // after dirt 20 blocks away, through the house wall. Walk to
+            // the tree first. Collect dirt only when already beside it.
+            if stand[1] > feet[1] + 1.2
+                && horizontal(feet, stand) <= 8.
+                && !has_scaffold(player)
+                && !self.skip_scaffold
+            {
                 if let Some(outcome) =
                     self.collect_scaffold(world, stream, player, feet, now, gear)
                 {
@@ -388,7 +395,11 @@ impl Runner {
             // ground beside the nearest trunk, then mine from that stand.
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
                 tracing::info!(?log, ?stand, "Pathfind collect target tree ground");
-                if stand[1] > feet[1] + 1.2 && !has_scaffold(player) && !self.skip_scaffold {
+                if stand[1] > feet[1] + 1.2
+                    && horizontal(feet, stand) <= 8.
+                    && !has_scaffold(player)
+                    && !self.skip_scaffold
+                {
                     if let Some(outcome) =
                         self.collect_scaffold(world, stream, player, feet, now, gear)
                     {
