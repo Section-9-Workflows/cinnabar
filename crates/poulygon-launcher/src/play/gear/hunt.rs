@@ -39,8 +39,9 @@ const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(180);
 const MISSING_GRACE: Duration = Duration::from_secs(5);
 /// Restart pathfind go_to when the live target has moved this far.
 const RETARGET_DISTANCE: f32 = 6.0;
-/// Dropped items despawn after five minutes; stop walking to them just before.
-const LOST_WOOL_TTL_SECONDS: u64 = 285;
+/// Dropped items despawn after five minutes in loaded ground, and ground far
+/// from every player does not age them. Arriving to find nothing ends the trip.
+const LOST_WOOL_TTL_SECONDS: u64 = 1200;
 /// A hostile this close interrupts a bite before it finishes.
 const EAT_THREAT_DISTANCE: f32 = 5.0;
 /// Melee range where hunt stops pathfind and attacks.
@@ -202,7 +203,7 @@ impl HuntState {
         }
     }
 
-    /// Where dropped wool still lies, until just before the five-minute despawn.
+    /// Where dropped wool may still lie.
     pub(super) fn lost_wool_goal(&self, dimension: i32) -> Option<[f32; 3]> {
         self.lost_wool
             .filter(|(at, _, time)| {
