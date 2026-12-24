@@ -114,7 +114,14 @@ impl BlockIds for DecodeIds {
             || (self.mode == NetworkIdMode::Hashed
                 && self.custom_identities.contains_key(&network_id));
         self.diagnostics.observe(wire_id, network_id, self, known);
-        if known { network_id } else { self.air }
+        // Keep the original wire identity for states the carrier registry
+        // does not list. Collapsing them to air made the collision store,
+        // voxel classes, planners and the structure guard disagree: an
+        // unrecognised (often newer-version or custom) block looked like
+        // passable air. Retaining the id lets PhysicsCollisionRegistries
+        // resolve dynamically admitted custom states; genuinely unknown
+        // states stay unknown rather than becoming air.
+        if known { network_id } else { wire_id }
     }
 
     fn resolve_persistent(&self, entry: &world::NbtCompound) -> u32 {
