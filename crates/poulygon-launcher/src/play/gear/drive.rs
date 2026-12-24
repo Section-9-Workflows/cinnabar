@@ -474,6 +474,36 @@ impl Gear {
                 }
             }
         }
+        // Low leaves can hide a whole trunk, and the player then stood beside it
+        // without a swing. Cut the wild leaf in the way first.
+        if self.mine == Some(target) && self.pathfind_natural_cut {
+            let hit_at = |point: [f32; 3]| {
+                let to = std::array::from_fn::<_, 3, _>(|i| f64::from(point[i] - eye[i]));
+                let length = to.iter().map(|v| v * v).sum::<f64>().sqrt().max(0.01);
+                world
+                    .block_interaction_ray_current(
+                        sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                        sim::Vec3::new(to[0] / length, to[1] / length, to[2] / length),
+                        f64::from(super::INTERACTION_DISTANCE),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|hit| hit.block_pos)
+            };
+            let first = hit_at(super::terrain::block_center(&world, target));
+            let hidden = first != Some(target)
+                && !(0..6)
+                    .any(|face| hit_at(super::terrain::face_center(target, face)) == Some(target));
+            if let Some(leaf) = first.filter(|_| hidden).filter(|cell| {
+                super::terrain::identifier(stream, collisions, *cell)
+                    .is_some_and(|id| id.ends_with("_leaves"))
+                    && super::terrain::first_constructed(stream, collisions, *cell, &[]).is_none()
+            }) {
+                self.mine = Some(leaf);
+                self.mine_exact = true;
+                target = leaf;
+            }
+        }
         let aim = if placing {
             let aim = match self.use_face {
                 Some(face) => Some(super::terrain::face_center(target, face)),
