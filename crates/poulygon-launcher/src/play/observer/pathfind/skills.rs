@@ -832,6 +832,7 @@ impl Runner {
             self.plan = None;
             return SkillOutcome::Active;
         }
+        let started_index = self.step_index;
         while self.step_index < plan.steps.len() {
             let step = plan.steps[self.step_index].clone();
             if step_done(feet, &step, world) {
@@ -845,7 +846,29 @@ impl Runner {
             apply_step(gear, player, world, feet, &step, self);
             return SkillOutcome::Active;
         }
+        // Live fd6553c9 hunt stood at [-119.7, 58.0, -9.78] and search
+        // kept returning one Walk to [-119.5, 58.0, -10.5]. That stand
+        // was already inside the 0.85 m finish radius, so the plan
+        // completed on the same frame and the next search returned it
+        // again. Live 6aa41841 flee then froze at [-122.06, 62.0, 5.23]
+        // with the same one-step plan to [-121.5, 62.0, 5.5]. Set those
+        // dest cells aside so the next search has to pick a farther step.
+        let finished_dests = if started_index == 0 {
+            plan.steps.iter().map(|step| step.to).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.plan = None;
+        if !finished_dests.is_empty() {
+            for to in finished_dests {
+                remember_blocked_step(&mut self.blocked_steps, to);
+            }
+            tracing::info!(
+                feet = ?feet,
+                goal = ?goal,
+                "Pathfind set aside a plan whose steps were already finished"
+            );
+        }
         // Every step looked finished, but the live feet are not at the goal.
         // Keep walking or the observer has no work goal and drive stops.
         gear.goal = Some(goal);
