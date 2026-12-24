@@ -307,8 +307,10 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
             let corner = [(fc[0] + dx, fc[2]), (fc[0], fc[2] + dz)]
                 .iter()
                 .all(|&(cx, cz)| {
-                    passable(ctx.view.id([cx, fc[1], cz]))
-                        && passable(ctx.view.id([cx, fc[1] + 1, cz]))
+                    [fc[1], fc[1] + 1].iter().all(|&cy| {
+                        let id = ctx.view.id([cx, cy, cz]);
+                        passable(id) && !id.is_some_and(|s| s.ends_with("_leaves"))
+                    })
                 });
             if !corner {
                 continue;
@@ -375,9 +377,28 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
             if rise > 1 && !(swimming && rise == 2) || drop > MAX_DROP {
                 continue;
             }
-            let Some((breaks, mut bcost, placed)) = body_breaks(ctx, nx, stand_y, nz) else {
+            let Some((mut breaks, mut bcost, mut placed)) = body_breaks(ctx, nx, stand_y, nz) else {
                 continue;
             };
+            if drop >= 1 {
+                // A drop enters the landing column at the higher feet
+                // first, so the body sweeps one cell above the landing
+                // head too. A leaf there wedges the straight walk and
+                // froze falls one step short of the edge; dig it as
+                // part of the step or do not generate the step.
+                let above_head = [nx, stand_y + 2, nz];
+                let id = ctx.view.id(above_head);
+                if !passable(id) || id.is_some_and(|s| s.ends_with("_leaves")) {
+                    let Some(extra) = break_cost(ctx, above_head, ctx.allow_placed_break) else {
+                        continue;
+                    };
+                    if extra > 0 {
+                        breaks.push(above_head);
+                        bcost += extra;
+                        placed = placed || extra >= COST_PLACED_BREAK;
+                    }
+                }
+            }
             if leaf_support {
                 bcost += 6; // prefer real ground; canopy is a crossing, not a home
             }
