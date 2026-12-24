@@ -1133,7 +1133,11 @@ fn explore_stand(
 ) -> Option<[f32; 3]> {
     let base = cell_of(feet);
     let mut best: Option<([f32; 3], f32)> = None;
-    for (dx, dz) in [(16, 0), (-16, 0), (0, 16), (0, -16), (12, 12), (-12, 12), (12, -12), (-12, -12)] {
+    // Short legs: the engine routes these reliably and the trunk scan
+    // refreshes at each stop. Sixteen-block legs kept failing from
+    // trap cells mid-route or crawling over canopy until the brain
+    // superseded the run.
+    for (dx, dz) in [(10, 0), (-10, 0), (0, 10), (0, -10), (7, 7), (-7, 7), (7, -7), (-7, -7)] {
         let Some(stand) = ground_stand(view, base[0] + dx, base[2] + dz, base[1] + 8) else {
             continue;
         };
