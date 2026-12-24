@@ -2,7 +2,7 @@
 
 use super::world::{natural_breakable, replaceable_for_place, tool_suffix_for, LiveWorld};
 use super::{standing_or_swim, walk_ok, Cell, Step, StepKind, PATHFIND_DROP};
-use crate::play::observer::navigation::diagonal_pit;
+use crate::play::observer::navigation::diagonal_pit_in;
 
 const DIRS: [(i32, i32); 8] = [
     (1, 0),
@@ -80,10 +80,9 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     }
     if dx != 0
         && dz != 0
-        && diagonal_pit(
+        && diagonal_pit_in(
             ctx.world.terrain(),
-            ctx.world.stream(),
-            ctx.world.collisions(),
+            |cell| ctx.world.identifier(cell),
             [
                 ctx.from[0].floor() as i32,
                 ctx.from[1].floor() as i32,

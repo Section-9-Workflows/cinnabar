@@ -255,8 +255,18 @@ pub(in super::super) fn first_constructed(
     p: [i32; 3],
     exempt: &[[i32; 3]],
 ) -> Option<(String, [i32; 3])> {
+    first_constructed_in(Blocks::of(stream), collisions, p, exempt)
+}
+
+/// [`first_constructed`] over any block data.
+pub(in super::super) fn first_constructed_in(
+    blocks: Blocks<'_>,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    exempt: &[[i32; 3]],
+) -> Option<(String, [i32; 3])> {
     if exempt.is_empty() {
-        let dimension = stream.current_dimension();
+        let dimension = blocks.dimension;
         if let Some(hit) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             cache.sync_dimension(dimension);
@@ -273,14 +283,14 @@ pub(in super::super) fn first_constructed(
                 if exempt.contains(&cell) {
                     return None;
                 }
-                identifier(stream, collisions, cell)
+                blocks.identifier(collisions, cell)
                     .filter(|id| is_constructed(id))
                     .map(|id| (id.to_owned(), cell))
             })
         })
     });
     if exempt.is_empty() {
-        let dimension = stream.current_dimension();
+        let dimension = blocks.dimension;
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.dimension == dimension {
@@ -430,17 +440,50 @@ pub(super) fn stand_for_fill_face(
     best.map(|(p, _)| p)
 }
 
+/// The block data of one dimension: the live stream's, or a retained copy.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Blocks<'a> {
+    pub store: &'a world::ChunkStore,
+    pub mode: assets::NetworkIdMode,
+    pub dimension: i32,
+}
+
+impl<'a> Blocks<'a> {
+    pub fn of(stream: &'a WorldStream) -> Self {
+        Self {
+            store: stream.collision_store(),
+            mode: stream.network_id_mode(),
+            dimension: stream.current_dimension(),
+        }
+    }
+
+    pub fn identifier<'c>(
+        self,
+        collisions: &'c PhysicsCollisionRegistries,
+        p: [i32; 3],
+    ) -> Option<&'c str> {
+        collisions.block_identifier(self.mode, self.runtime_id(p)?)
+    }
+
+    pub fn runtime_id(self, p: [i32; 3]) -> Option<u32> {
+        runtime_id_in(self.store, self.dimension, p)
+    }
+}
+
 pub fn identifier<'a>(
     stream: &WorldStream,
     collisions: &'a PhysicsCollisionRegistries,
     p: [i32; 3],
 ) -> Option<&'a str> {
-    collisions.block_identifier(stream.network_id_mode(), runtime_id(stream, p)?)
+    Blocks::of(stream).identifier(collisions, p)
 }
 
 pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
-    let dimension = stream.current_dimension();
-    let section = stream.collision_store().sub_chunk_ref(world::SubChunkKey::new(
+    Blocks::of(stream).runtime_id(p)
+}
+
+fn runtime_id_in(store: &world::ChunkStore, dimension: i32, p: [i32; 3]) -> Option<u32> {
+    let section = store.sub_chunk_ref(world::SubChunkKey::new(
         dimension,
         p[0] >> 4,
         p[1] >> 4,

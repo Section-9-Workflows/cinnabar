@@ -569,6 +569,8 @@ pub fn run(
                     .last_damage()
                     .map(|damage| (damage.source.clone(), damage.at));
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
+                game.gear.pathfind.yielded = (game.observer.escaping || game.observer.engaging)
+                    && !game.gear.emergency_work();
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
                 game.gear.finished_search = game.observer.navigation.finished().copied();
                 game.gear.night_hold_blocked = game.observer.night_hold_blocked();

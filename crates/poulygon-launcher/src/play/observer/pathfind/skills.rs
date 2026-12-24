@@ -1,5 +1,6 @@
 //! Skills that run on the live-world search and finish with a named result.
 
+use super::deep::DeepSearch;
 use super::explore::ExploreState;
 use super::world::{replaceable_for_place, scaffold_item, LiveWorld};
 use super::{plan_to, plan_to_budget, plan_to_drop_budget, Cell, Plan, Step, StepKind};
@@ -31,9 +32,18 @@ pub(in crate::play) enum SkillOutcome {
     Failed { reason: String },
 }
 
-/// The wide search holds the frame for up to 280 ms, so it may not repeat on
-/// every tick.
-const WIDE_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a flight keeps its direction before it looks at the mobs again.
+const FLEE_HOLD: Duration = Duration::from_secs(6);
+
+/// The mob a flight started from and the point it runs to.
+#[derive(Clone, Copy)]
+struct FleeRun {
+    threat: [f32; 3],
+    goal: [f32; 3],
+    since: Duration,
+}
+
+const PLANNING_LONGER: &str = "Pathfind: planning a longer route";
 
 #[derive(Default)]
 pub(in crate::play) struct Runner {
@@ -56,7 +66,10 @@ pub(in crate::play) struct Runner {
     tried_climbs: Vec<Cell>,
     goal_best_dist: Option<f32>,
     goal_progress_at: Option<Duration>,
-    wide_search_at: Option<Duration>,
+    deep: DeepSearch,
+    /// The frame search found no step, so the worker's answer comes first.
+    awaiting_deep: bool,
+    flee_run: Option<FleeRun>,
     tried_logs: Vec<Cell>,
     aim_log: Option<Cell>,
     aim_since: Option<Duration>,
@@ -75,17 +88,51 @@ pub(in crate::play) struct Runner {
     pub dropping: bool,
     pub night: bool,
     pub health_fraction: Option<f32>,
+    /// Set while a retreat or fight owns movement and the plan cannot advance.
+    pub yielded: bool,
+    was_yielded: bool,
 }
 
 impl Runner {
     pub fn reset(&mut self) {
         let night = self.night;
         let health_fraction = self.health_fraction;
-        let wide_search_at = self.wide_search_at;
+        let yielded = self.yielded;
+        // Routes are kept by goal, so a change of skill does not spoil them.
+        let deep = std::mem::take(&mut self.deep);
         *self = Self::default();
-        self.wide_search_at = wide_search_at;
         self.night = night;
         self.health_fraction = health_fraction;
+        self.yielded = yielded;
+        self.deep = deep;
+    }
+
+    /// Stops the stall clocks while another owner moves the player. A step it
+    /// never got to try is not blocked. If the player ends up away from the
+    /// current step, the next tick plans again from there.
+    fn pause_while_yielded(&mut self, feet: [f32; 3], now: Duration) {
+        if self.yielded {
+            self.was_yielded = true;
+            for clock in [
+                &mut self.last_progress_at,
+                &mut self.goal_progress_at,
+                &mut self.mine_hold_at,
+            ] {
+                if clock.is_some() {
+                    *clock = Some(now);
+                }
+            }
+        } else if std::mem::take(&mut self.was_yielded)
+            && self
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.steps.get(self.step_index))
+                .is_some_and(|step| horizontal(feet, step.to) > 2.5)
+        {
+            self.plan = None;
+            self.step_index = 0;
+            self.last_step_dist = None;
+        }
     }
 
     /// True when the active step is a Bridge that clicks `face` of `against`.
@@ -217,6 +264,7 @@ impl Runner {
             log_feet_neighbors(&world, feet);
         }
         self.note_progress(feet, now);
+        self.pause_while_yielded(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
             let mining_step = mining_in_reach(self, &world, feet, now);
@@ -241,7 +289,7 @@ impl Runner {
                         detail: format!("arrived {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
                     }
                 } else {
-                    self.follow_or_plan(&world, feet, goal, |p| {
+                    self.follow_or_plan(&world, feet, goal, move |p| {
                         horizontal(p, goal) <= radius && (p[1] - goal[1]).abs() <= 2.
                     }, gear, player)
                 }
@@ -256,7 +304,7 @@ impl Runner {
                         &world,
                         feet,
                         home,
-                        |p| horizontal(p, home) <= 2.5 && (p[1] - home[1]).abs() <= 2.5,
+                        move |p| horizontal(p, home) <= 2.5 && (p[1] - home[1]).abs() <= 2.5,
                         gear,
                         player,
                     )
@@ -273,19 +321,30 @@ impl Runner {
                         detail: format!("safe {:.1}", horizontal(feet, threat)),
                     };
                 }
-                let away = [
-                    feet[0] + (feet[0] - threat[0]),
-                    feet[1],
-                    feet[2] + (feet[2] - threat[2]),
-                ];
-                self.follow_or_plan(
+                // Two mobs at equal range swapped places as the nearest one, so
+                // the goal turned around on every tick and the feet stood still.
+                let held = self.flee_run.filter(|run| {
+                    now.saturating_sub(run.since) < FLEE_HOLD
+                        && horizontal(feet, run.threat) <= 16.
+                });
+                let run = held.unwrap_or_else(|| FleeRun {
+                    threat,
+                    goal: flee_goal(stream, feet, threat),
+                    since: now,
+                });
+                self.flee_run = Some(run);
+                let outcome = self.follow_or_plan(
                     &world,
                     feet,
-                    away,
-                    |p| horizontal(p, threat) > 16.,
+                    run.goal,
+                    move |p| horizontal(p, run.threat) > 16.,
                     gear,
                     player,
-                )
+                );
+                if !matches!(outcome, SkillOutcome::Active) {
+                    self.flee_run = None;
+                }
+                outcome
             }
             Skill::Explore => {
                 if self.explore.origin.is_none() {
@@ -352,7 +411,7 @@ impl Runner {
                     // reach, with stone bricks at z=-5 between the feet
                     // and the pool. Search reported reached with no legs
                     // and drive walked into the wall.
-                    |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
+                    move |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
                     gear,
                     player,
                 ) {
@@ -414,7 +473,7 @@ impl Runner {
                         world,
                         feet,
                         drop,
-                        |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
+                        move |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
                         gear,
                         player,
                     ) {
@@ -496,7 +555,7 @@ impl Runner {
                 world,
                 feet,
                 stand,
-                |p| in_mine_reach(p, log),
+                move |p| in_mine_reach(p, log),
                 gear,
                 player,
             ) {
@@ -551,7 +610,7 @@ impl Runner {
                     world,
                     feet,
                     stand,
-                    |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
+                    move |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
                     gear,
                     player,
                 ) {
@@ -620,10 +679,86 @@ impl Runner {
             world,
             feet,
             goal,
-            |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
+            move |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
             gear,
             player,
         )
+    }
+
+    /// Continues on the worker's route from the step nearest to the feet, after
+    /// a short frame search to reach it. The route outlives a dropped plan, so a
+    /// block change elsewhere does not cost another long search.
+    fn join_deep_route(
+        &mut self,
+        world: &LiveWorld<'_>,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        player: &PlayerState,
+        now: Duration,
+    ) -> bool {
+        let Some(route) = self.deep.route(goal, &self.blocked_steps, now) else {
+            return false;
+        };
+        let Some((index, distance)) = route.nearest(feet) else {
+            return false;
+        };
+        // A route walked to its end has nothing left. The frame search covers
+        // the last blocks to a goal that moved.
+        if index + 1 >= route.steps.len() && distance <= 1. {
+            self.deep.forget_route();
+            return false;
+        }
+        let rest = route.steps[index..].to_vec();
+        let route_reached = route.reached;
+        let mut steps = Vec::new();
+        if distance > 0.9 {
+            let entry = rest[0].to;
+            let link = plan_to_budget(
+                world,
+                feet,
+                entry,
+                move |p| horizontal(p, entry) <= 0.6 && (p[1] - entry[1]).abs() <= 0.6,
+                scaffold_count(player).min(24),
+                false,
+                has_pickaxe(player),
+                &self.blocked_steps,
+                Duration::from_millis(60),
+            );
+            if !link.reached {
+                tracing::info!(feet = ?feet, ?entry, "Pathfind could not join the deep route");
+                self.deep.forget_route();
+                return false;
+            }
+            steps = link.steps;
+            // The link ends on this stand, so its own step is already done.
+            steps.extend(rest.into_iter().skip(1));
+        } else {
+            steps.extend(rest);
+        }
+        tracing::info!(
+            feet = ?feet,
+            goal = ?goal,
+            index,
+            legs = steps.len(),
+            reached = route_reached,
+            "Pathfind joined the deep route"
+        );
+        self.plan = Some(Plan {
+            expanded: 0,
+            digs: steps.iter().map(|step| step.dig.len()).sum(),
+            places: steps.iter().filter(|step| step.place_at.is_some()).count(),
+            placed_breaks: Vec::new(),
+            reached: route_reached,
+            steps,
+        });
+        self.climb_blocked = false;
+        self.plan_goal = Some(goal);
+        self.step_index = 0;
+        self.last_step_dist = None;
+        self.mine_hold_cell = None;
+        self.mine_hold_at = None;
+        self.last_progress_at = Some(now);
+        true
     }
 
     fn follow_or_plan(
@@ -631,7 +766,7 @@ impl Runner {
         world: &LiveWorld<'_>,
         feet: [f32; 3],
         goal: [f32; 3],
-        reached: impl Fn([f32; 3]) -> bool,
+        reached: impl Fn([f32; 3]) -> bool + Copy + Send + 'static,
         gear: &mut SkillDrive<'_>,
         player: &PlayerState,
     ) -> SkillOutcome {
@@ -754,7 +889,15 @@ impl Runner {
         }
         let in_water = world.in_water_at(feet);
         let goal_in_water = world.in_water_at(goal);
-        if self.plan.is_none() || stalled {
+        let arrived = self.deep.poll(gear.now) && !mining_step;
+        let joined = (self.plan.is_none() || stalled || arrived)
+            && self.join_deep_route(world, feet, goal, player, gear.now);
+        if !joined && (self.plan.is_none() || stalled) {
+            if self.awaiting_deep && self.deep.searching(goal) {
+                gear.note = PLANNING_LONGER;
+                return SkillOutcome::Active;
+            }
+            self.awaiting_deep = false;
             if !reached(feet)
                 && self
                     .goal_progress_at
@@ -783,33 +926,19 @@ impl Runner {
                 pickaxe,
                 &self.blocked_steps,
             );
-            let wide_due = self
-                .wide_search_at
-                .is_none_or(|at| gear.now.saturating_sub(at) >= WIDE_SEARCH_INTERVAL);
-            if wide_due
-                && !plan.reached
-                && plan.steps.is_empty()
+            // A frame search that ran out of time leaves the rest to a worker.
+            let deep_pending = !plan.reached
                 && plan.expanded < super::search::MAX_NODES
-            {
-                self.wide_search_at = Some(gear.now);
-                // When the 80 ms budget runs out before finding a way around a
-                // wall or pond, give one wider search a chance to find a dry
-                // detour, swim crossing, or dirt bridge before failing no_route.
-                let wide = plan_to_budget(
+                && self.deep.request(
                     world,
                     feet,
                     goal,
-                    &reached,
+                    reached,
                     scaffold,
-                    false,
                     pickaxe,
                     &self.blocked_steps,
-                    Duration::from_millis(280),
+                    gear.now,
                 );
-                if wide.reached || !wide.steps.is_empty() {
-                    plan = wide;
-                }
-            }
             if !plan.reached && plan.expanded <= 128 {
                 // Live 3888b810 respawned on the 7-block roof arch at y 69..71.5
                 // whose only exits are 6-block dry drops to y 63. When the
@@ -953,6 +1082,11 @@ impl Runner {
                     self.placed_breaks_logged.push(*cell);
                 }
             }
+            if plan.steps.is_empty() && !plan.reached && deep_pending {
+                self.awaiting_deep = true;
+                gear.note = PLANNING_LONGER;
+                return SkillOutcome::Active;
+            }
             if plan.steps.is_empty() && !plan.reached {
                 if in_water
                     && !goal_in_water
@@ -1075,7 +1209,7 @@ impl Runner {
                     world,
                     feet,
                     drop,
-                    |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
+                    move |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
                     gear,
                     player,
                 ));
@@ -1128,7 +1262,7 @@ impl Runner {
             world,
             feet,
             stand,
-            |p| in_mine_reach(p, cell),
+            move |p| in_mine_reach(p, cell),
             gear,
             player,
         ) {
@@ -2033,6 +2167,33 @@ fn passive_in_view(stream: &WorldStream, feet: [f32; 3]) -> Option<String> {
         .filter(|(_, p)| p.iter().all(|v| v.is_finite()) && horizontal(*p, feet) <= 20.)
         .min_by(|a, b| horizontal(a.1, feet).total_cmp(&horizontal(b.1, feet)))
         .map(|(id, p)| format!("{id}@[{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
+}
+
+/// Sixteen blocks from `feet`, away from every hostile in range. The closest
+/// ones count most. Falls back to directly away from `threat`.
+fn flee_goal(stream: &WorldStream, feet: [f32; 3], threat: [f32; 3]) -> [f32; 3] {
+    let mut push = [0_f32; 2];
+    for actor in stream.authority().remote_actors() {
+        if actor.life().dead || !crate::play::observer::survival::hostile(actor) {
+            continue;
+        }
+        let (dx, dz) = (feet[0] - actor.position[0], feet[2] - actor.position[2]);
+        let distance = dx.hypot(dz);
+        if (0.1..=16.).contains(&distance) {
+            push[0] += dx / distance.powi(2);
+            push[1] += dz / distance.powi(2);
+        }
+    }
+    let mut length = push[0].hypot(push[1]);
+    if length < 0.02 {
+        push = [feet[0] - threat[0], feet[2] - threat[2]];
+        length = push[0].hypot(push[1]).max(0.1);
+    }
+    [
+        feet[0] + push[0] / length * 16.,
+        feet[1],
+        feet[2] + push[1] / length * 16.,
+    ]
 }
 
 fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
