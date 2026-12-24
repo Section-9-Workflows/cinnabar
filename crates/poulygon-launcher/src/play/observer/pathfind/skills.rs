@@ -99,6 +99,9 @@ pub(in crate::play) struct Runner {
     /// Feet and time of the last tick, and the speed since then.
     trail: Option<([f32; 3], Duration)>,
     velocity: [f32; 2],
+    /// When a step last only moved the feet, and the time of the last tick.
+    walked_at: Option<Duration>,
+    ticked_at: Duration,
     pub night: bool,
     pub health_fraction: Option<f32>,
     /// Set while a retreat or fight owns movement and the plan cannot advance.
@@ -164,6 +167,14 @@ impl Runner {
                         .place_against
                         .is_some_and(|(cell, side)| cell == against && Some(side) == face)
             })
+    }
+
+    /// Whether the route was on foot within the last second. A new search
+    /// between two walking steps does not count as a stop.
+    pub fn walked_lately(&self) -> bool {
+        self.walked_at.is_some_and(|at| {
+            self.ticked_at.saturating_sub(at) < Duration::from_secs(1)
+        })
     }
 
     fn note_velocity(&mut self, feet: [f32; 3], now: Duration) {
@@ -280,6 +291,7 @@ impl Runner {
         self.sprint = false;
         self.edge = false;
         self.note_velocity(feet, now);
+        self.ticked_at = now;
         let Some(skill) = self.skill.clone() else {
             return SkillOutcome::Failed {
                 reason: "no_skill".into(),
@@ -1213,6 +1225,12 @@ impl Runner {
             // gather wood then stands on the same plank shelf.
             let level_run = level_run_ahead(feet, &plan.steps[self.step_index..]);
             apply_step(gear, player, world, feet, &step, self);
+            if matches!(
+                step.kind,
+                StepKind::Walk | StepKind::Jump | StepKind::Fall | StepKind::Swim | StepKind::Climb
+            ) {
+                self.walked_at = Some(gear.now);
+            }
             self.edge = step.kind == StepKind::Walk
                 && (step.to[1] - feet[1]).abs() <= 0.3
                 && drop_ahead(world, feet, self.velocity);

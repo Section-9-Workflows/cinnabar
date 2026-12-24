@@ -148,6 +148,11 @@ impl Gear {
         }
     }
 
+    /// Whether the player walked a planned step for the brain's trip just now.
+    pub(in crate::play) fn trip_walking(&self) -> bool {
+        self.pathfind_close && self.pathfind.walked_lately()
+    }
+
     /// Whether the brain's own flee choice has a route under the feet.
     pub(in crate::play) fn brain_flee_drives(&self) -> bool {
         self.pathfind_close

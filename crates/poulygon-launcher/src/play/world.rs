@@ -1100,6 +1100,7 @@ pub fn run(
                     });
                 game.observer.hunt_trip = game.gear.hunting_active();
                 game.observer.flee_drives = game.gear.flee_drives();
+                game.observer.walking_trip = game.gear.trip_walking();
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,

@@ -57,6 +57,8 @@ pub struct Observer {
     /// The brain's flee choice is moving the player on a planned route. The
     /// retreat then only reports the threat, so one owner sets the direction.
     pub(super) flee_drives: bool,
+    /// The brain's trip is walking a planned route, with no digging or placing.
+    pub(super) walking_trip: bool,
     /// The current flee is driven by a ranged threat; serpentine the path.
     pub(super) ranged_pressure: bool,
     pub(super) engaging: bool,
@@ -126,6 +128,7 @@ impl Observer {
             recovery_action: false,
             escaping: false,
             flee_drives: false,
+            walking_trip: false,
             ranged_pressure: false,
             engaging: false,
             in_melee: false,
@@ -342,6 +345,7 @@ impl Observer {
             retaliation_target,
             desperate,
             covered,
+            self.walking_trip,
         );
         self.retreat_goal = response
             .as_ref()

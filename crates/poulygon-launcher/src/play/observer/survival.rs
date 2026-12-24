@@ -102,6 +102,9 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
         )
 }
 
+/// A shooter at least this far away does not stop a trip that is walking.
+const SHOOTER_KEEP_WALKING: f32 = 6.;
+
 fn ranged(actor: &client_world::ActorSnapshot) -> bool {
     matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
         if matches!(identifier.as_ref(), "minecraft:skeleton" | "minecraft:stray"
@@ -355,6 +358,7 @@ impl Survival {
         retaliation_target: Option<u64>,
         desperate: bool,
         covered: bool,
+        walking_trip: bool,
     ) -> Option<Response> {
         let mut hurt = self.health.zip(health).is_some_and(|(old, new)| new < old);
         self.health = health;
@@ -749,6 +753,31 @@ impl Survival {
                 ranged: ranged(actor),
                 path: Vec::new(),
             });
+        }
+        // A distant shooter cannot be out-walked in short legs: each retreat
+        // kept the player inside arrow range and stopped the trip that was
+        // leaving it. Let a trip that is already walking its route go on.
+        if walking_trip && ranged(actor) && distance >= SHOOTER_KEEP_WALKING {
+            if self.retreat_origin.is_some() || self.engaging {
+                tracing::info!(
+                    actor = actor.runtime_id,
+                    kind = ?actor.kind,
+                    distance,
+                    "Observer keeps the trip walking away from a distant shooter"
+                );
+            }
+            self.threat = None;
+            self.threat_memory = None;
+            self.set_goal(None, now);
+            self.engaging = false;
+            self.engage_target = None;
+            self.retreat_origin = None;
+            self.retreat_started = None;
+            self.clear_since = None;
+            self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
+            return None;
         }
         // Pocket break: a lone melee mob camping the only exit at arm's
         // length, with no retreat progress for 45 seconds, is ignored for
