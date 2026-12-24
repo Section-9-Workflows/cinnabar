@@ -1092,12 +1092,18 @@ fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
                     continue;
                 }
                 let below = world.identifier(below).unwrap_or("unresolved");
+                let grounded = trunk_base(world, [wx, log_y, wz]);
+                // Nearby canopy logs used to fill the 8-column log before
+                // a grounded wild trunk farther out.
+                if !grounded && logged >= 4 {
+                    continue;
+                }
                 tracing::info!(
                     x = wx,
                     z = wz,
                     log_y,
                     below,
-                    trunk_base = trunk_base(world, [wx, log_y, wz]),
+                    trunk_base = grounded,
                     "Pathfind log column"
                 );
                 for y in (log_y - 12)..=log_y {
@@ -1162,10 +1168,13 @@ fn reachable_log(
                     if skip.contains(&cell) {
                         continue;
                     }
-                    if in_guarded_house(cell) || world.guarded(cell) {
+                    // guarded() searches nearby constructed blocks. Calling
+                    // it on every cell kept the 350 ms scan from reaching
+                    // the grounded spruce at [-121, 71, -3].
+                    if !world.identifier(cell).is_some_and(gear::log) {
                         continue;
                     }
-                    if !world.identifier(cell).is_some_and(gear::log) {
+                    if in_guarded_house(cell) || world.guarded(cell) {
                         continue;
                     }
                     // Canopy logs over real air are not mine targets from
@@ -1186,7 +1195,21 @@ fn reachable_log(
             }
         }
     }
-    best.map(|(cell, stand, _)| (cell, stand))
+    if let Some((cell, stand, _)) = best {
+        tracing::info!(
+            ?cell,
+            ?stand,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Pathfind reachable log scan"
+        );
+        Some((cell, stand))
+    } else {
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Pathfind reachable log scan missed"
+        );
+        None
+    }
 }
 
 /// A ground stand beside `log` from which the log is inside mine reach.
@@ -1244,10 +1267,13 @@ fn nearest_tree_ground(
                 let wz = base[2] + z;
                 for y in (base[1] - 12)..=(base[1] + 20) {
                     let cell = [wx, y, wz];
-                    if skip.contains(&cell) || in_guarded_house(cell) || world.guarded(cell) {
+                    if skip.contains(&cell) {
                         continue;
                     }
                     if !world.identifier(cell).is_some_and(gear::log) {
+                        continue;
+                    }
+                    if in_guarded_house(cell) || world.guarded(cell) {
                         continue;
                     }
                     if !trunk_base(world, cell) {
@@ -1265,7 +1291,18 @@ fn nearest_tree_ground(
             }
         }
     }
-    let (log, _) = best?;
+    let Some((log, _)) = best else {
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Pathfind tree ground scan missed"
+        );
+        return None;
+    };
+    tracing::info!(
+        ?log,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Pathfind tree ground scan"
+    );
     let mut stand_best: Option<([f32; 3], f32)> = None;
     for radius in 1_i32..=3 {
         for dx in -radius..=radius {
