@@ -48,6 +48,7 @@ pub(super) struct Collector {
     stand_cache: Option<(Cell, [f32; 3])>,
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
+    mining_since: Option<Duration>,
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
@@ -491,11 +492,29 @@ impl Gear {
         own: &[Cell],
     ) -> PlanRun {
         // Progress means closing on the current step, not just moving.
+        // Mining in place is also progress: a hand dig leaves the feet
+        // still for seconds, and calling it a stall banned good digs.
         if let Some(step) = self.collect2.plan.as_ref().and_then(|p| p.steps.get(self.collect2.step_index)) {
             let dist = horizontal(feet, step.to) + (feet[1] - step.to[1]).abs();
             if self.collect2.last_step_dist.is_none_or(|prev| dist + 0.25 < prev) {
                 self.collect2.last_step_dist = Some(dist);
                 self.collect2.last_progress_at = Some(now);
+            }
+            let mining = matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+                && step.dig.iter().any(|c| {
+                    view.id(*c).is_some_and(|id| id != "minecraft:air") && in_mine_reach(feet, *c)
+                });
+            if mining {
+                if self.collect2.mining_since.is_none() {
+                    self.collect2.mining_since = Some(now);
+                }
+                // Thirty seconds covers the slowest hand dig; past it
+                // the mine is not happening and the stall may fire.
+                if self.collect2.mining_since.is_some_and(|s| now.saturating_sub(s) < Duration::from_secs(30)) {
+                    self.collect2.last_progress_at = Some(now);
+                }
+            } else {
+                self.collect2.mining_since = None;
             }
         }
         let stalled = self.collect2.last_progress_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(10));
