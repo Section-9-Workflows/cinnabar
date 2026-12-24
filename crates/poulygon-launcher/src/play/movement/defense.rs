@@ -210,7 +210,10 @@ impl super::Movement {
                 },
                 // Keep collision and rendering authoritative until the server publishes the break.
                 predict_break: |position| {
-                    tracing::info!(?position, "Block break sent; awaiting server terrain")
+                    let block = crate::play::gear::terrain::identifier(stream, collisions, position)
+                        .unwrap_or("unknown");
+                    let placed = crate::play::gear::terrain::is_constructed(block);
+                    tracing::info!(?position, block, placed, "Block break sent; awaiting server terrain")
                 },
             },
         );

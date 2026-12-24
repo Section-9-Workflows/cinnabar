@@ -1163,6 +1163,7 @@ pub fn run(
                     game.observer.waving(),
                     game.observer.dig_request,
                     !game.observer.navigation_route_empty() || game.observer.navigation.planning(),
+                    &game.player,
                 );
                 drive_ms = drive_started.elapsed().as_secs_f64() * 1000.;
             }

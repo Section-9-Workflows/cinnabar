@@ -4,6 +4,10 @@ use chunk_pipeline::WorldStream;
 use std::time::Duration;
 
 const STUCK_LEDGE: &str = "Dropping off a stuck ledge toward the goal";
+/// How far from the remembered house door a block still counts as the house.
+const HOME_REACH: i32 = 24;
+/// How long one answer about a placed cut holds before it is checked again.
+const PLACED_CUT_RECHECK: Duration = Duration::from_secs(2);
 const CHECKED_LANDING: &str = "Descending onto the checked landing";
 
 impl Gear {
@@ -49,6 +53,7 @@ impl Gear {
         waving: bool,
         dig_request: Option<[i32; 3]>,
         route_active: bool,
+        player: &player_state::PlayerState,
     ) {
         if !self.enabled || (in_water && self.mine.is_none() && !self.pathfind_close) {
             return;
@@ -314,6 +319,50 @@ impl Gear {
                             | "minecraft:barrel"
                     )
                 );
+            // Every way to cut a placed block meets here, whoever planned it.
+            // It needs a player who is boxed in. The old crater rule keeps
+            // its own test, except near the adopted house.
+            let minimum_escape = self.minimum_escape_mine == Some(target);
+            if let Some(id) = target_id
+                && super::terrain::is_constructed(id)
+                && !plug_allowed
+                && (pathfind_placed || minimum_escape)
+            {
+                let near_home = self.home_adopted_now()
+                    && self.shelter.as_ref().is_some_and(|site| {
+                        site.dimension == dimension
+                            && (site.mouth[0] - target[0]).abs() <= HOME_REACH
+                            && (site.mouth[2] - target[2]).abs() <= HOME_REACH
+                    });
+                let stand = feet.map(|v| v.floor() as i32);
+                let known = self
+                    .placed_cut_check
+                    .filter(|(cell, from, _, at)| {
+                        *cell == target && *from == stand && at.elapsed() < PLACED_CUT_RECHECK
+                    });
+                let cut = known.map_or_else(
+                    || {
+                        let world = crate::play::observer::pathfind::LiveWorld::open(
+                            stream, collisions,
+                        );
+                        (minimum_escape && !near_home)
+                            || crate::play::observer::pathfind::boxed_in(&world, feet, player)
+                    },
+                    |(_, _, cut, _)| cut,
+                );
+                if known.is_none() {
+                    self.placed_cut_check = Some((target, stand, cut, std::time::Instant::now()));
+                    tracing::info!(
+                        position = ?target, block = id, ?feet, allowed = cut, near_home,
+                        minimum_escape, "Placed block cut checked"
+                    );
+                }
+                if !cut {
+                    self.mine = None;
+                    self.mine_exact = false;
+                    return;
+                }
+            }
             let allowed = plug_allowed
                 || trapped.as_ref().is_some_and(|v| v.allowed)
                 || pathfind_natural
@@ -383,7 +432,8 @@ impl Gear {
         // A torch in the eye cell sits on the wall face. The ray then hits
         // the torch and never the planned stone, so the break never starts.
         // Break the torch first when a pathfind cut already owns the tick.
-        if self.mine == Some(target) && (self.pathfind_placed_cut || self.pathfind_natural_cut) {
+        // Only a checked placed cut may take the torch.
+        if self.mine == Some(target) && self.pathfind_placed_cut {
             let aim = super::terrain::block_center(&world, target);
             let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
                 .iter()
@@ -407,6 +457,8 @@ impl Gear {
                 {
                     tracing::info!(
                         occluder = ?hit.block_pos,
+                        block = super::terrain::identifier(stream, collisions, hit.block_pos)
+                            .unwrap_or("unknown"),
                         planned = ?target,
                         "Pathfind mining a torch that blocks the placed break"
                     );

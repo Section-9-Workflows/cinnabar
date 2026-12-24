@@ -363,6 +363,9 @@ pub struct Gear {
     /// Last cell the structure guard vetoed, so the journal
     /// records each protected spot once instead of every tick.
     structure_veto_cell: Option<[i32; 3]>,
+    /// The last placed block checked before a cut, the cell the player stood
+    /// in, whether the cut was allowed, and when.
+    placed_cut_check: Option<([i32; 3], [i32; 3], bool, std::time::Instant)>,
     /// Active repair of an excavation that broke beside
     /// another player's structure.
     pub(super) repair: Option<repair::Repair>,

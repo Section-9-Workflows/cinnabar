@@ -2264,6 +2264,38 @@ fn in_guarded_house(cell: Cell) -> bool {
 
 /// True when every loaded side of the feet cell is blocked. An open air
 /// neighbor means the player can walk or drop without breaking a wall.
+/// Whether the player can reach no more than [`STUCK_CELLS`] cells from
+/// `feet` without breaking a placed block. A search that runs out of time
+/// proves nothing, so it counts as not boxed in.
+pub(in crate::play) fn boxed_in(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    player: &PlayerState,
+) -> bool {
+    const BUDGET: Duration = Duration::from_millis(60);
+    if !enclosed(world, feet) {
+        return false;
+    }
+    let visited = std::cell::Cell::new(0usize);
+    let started = Instant::now();
+    let plan = plan_to_budget(
+        world,
+        feet,
+        feet,
+        |_| {
+            visited.set(visited.get() + 1);
+            // The start is tested once before the search and once inside it.
+            visited.get() > STUCK_CELLS + 1
+        },
+        scaffold_count(player).min(24),
+        false,
+        has_pickaxe(player),
+        &[],
+        BUDGET,
+    );
+    !plan.reached && started.elapsed() < BUDGET
+}
+
 fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
     let fx = feet[0].floor() as i32;
     let fy = feet[1].floor() as i32;
