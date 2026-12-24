@@ -3,6 +3,7 @@
 //! Keeps every animal, drop, and berry check behind the same guarded-build
 //! rules: players, tamed or named mobs, babies, and animals inside pens or
 //! constructed builds are never targeted.
+mod recover;
 mod scan;
 pub(super) use scan::{observe_animals, wild_animal_allowed};
 
@@ -39,9 +40,6 @@ const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(180);
 const MISSING_GRACE: Duration = Duration::from_secs(5);
 /// Restart pathfind go_to when the live target has moved this far.
 const RETARGET_DISTANCE: f32 = 6.0;
-/// Dropped items despawn after five minutes in loaded ground, and ground far
-/// from every player does not age them. Arriving to find nothing ends the trip.
-const LOST_WOOL_TTL_SECONDS: u64 = 1200;
 /// A hostile this close interrupts a bite before it finishes.
 const EAT_THREAT_DISTANCE: f32 = 5.0;
 /// Melee range where hunt stops pathfind and attacks.
@@ -123,9 +121,11 @@ pub(super) struct HuntState {
     /// Temporary backoff when routing to seen sheep ground fails so wool
     /// travel walks open-grass sweep waypoints instead of thrashing.
     sheep_backoff_until: Option<Duration>,
-    /// Dimension, position and epoch second of the last death that dropped
-    /// wool. A later death without wool leaves it alone.
-    lost_wool: Option<(i32, [f32; 3], u64)>,
+    /// What the last death dropped, until it is fetched or gone.
+    lost: Option<recover::LostDrops>,
+    recover: recover::RecoverWatch,
+    /// This decision has been fetching dropped items.
+    recovering: bool,
 }
 
 impl HuntState {
@@ -139,7 +139,7 @@ impl HuntState {
     }
 
     /// Take what outlives one decision and one life: sheep ground, searched
-    /// ground, animals out of reach and wool dropped at a death.
+    /// ground, animals out of reach and items dropped at a death.
     pub(super) fn take_memory(&mut self) -> Self {
         Self {
             unreachable_animals: std::mem::take(&mut self.unreachable_animals),
@@ -147,7 +147,8 @@ impl HuntState {
             sheep_seen: std::mem::take(&mut self.sheep_seen),
             sheep_backoff_until: self.sheep_backoff_until,
             searched: std::mem::take(&mut self.searched),
-            lost_wool: self.lost_wool,
+            lost: self.lost.take(),
+            recover: std::mem::take(&mut self.recover),
             ..Self::default()
         }
     }
@@ -184,33 +185,6 @@ impl HuntState {
 
     fn seen_wild(&self, id: u64) -> bool {
         self.wild_seen.contains(&id)
-    }
-
-    /// Remember where a death dropped wool, from the recorded loss.
-    pub(super) fn note_loss(&mut self, loss: &Value) {
-        let dropped_wool = loss["items"].as_object().is_some_and(|items| {
-            items
-                .iter()
-                .any(|(id, n)| is_wool(id) && n.as_u64().unwrap_or(0) > 0)
-        });
-        if let (true, Some(dimension), Ok(position), Some(time)) = (
-            dropped_wool,
-            loss["dimension"].as_i64(),
-            serde_json::from_value::<[f32; 3]>(loss["position"].clone()),
-            loss["time"].as_u64(),
-        ) {
-            self.lost_wool = Some((dimension as i32, position, time));
-        }
-    }
-
-    /// Where dropped wool may still lie.
-    pub(super) fn lost_wool_goal(&self, dimension: i32) -> Option<[f32; 3]> {
-        self.lost_wool
-            .filter(|(at, _, time)| {
-                *at == dimension
-                    && crate::play::progress::stamp().saturating_sub(*time) < LOST_WOOL_TTL_SECONDS
-            })
-            .map(|(_, position, _)| position)
     }
 
     pub(super) fn note_sheep(&mut self, pos: [f32; 3]) {
@@ -376,7 +350,11 @@ pub(super) fn offer_food_choices(
         .then(|| outward_search_goal(stream, collisions, gear, feet, now))
         .flatten();
 
-    if let Some(animal) = live_hunt {
+    if let Some((goal, reason, params)) =
+        gear.recover_drops_offer(stream.current_dimension(), feet)
+    {
+        add("hunt_animals", reason, params, Some(goal));
+    } else if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {
             "Wild sheep within range"
@@ -393,10 +371,7 @@ pub(super) fn offer_food_choices(
         );
     } else if want_wool {
         if let Some(goal) = wool_goal {
-            let lost = gear.hunt.lost_wool_goal(stream.current_dimension());
-            let reason = if lost == Some(goal) {
-                "Return for the bed wool dropped at the last death"
-            } else if gear
+            let reason = if gear
                 .hunt
                 .sheep_seen
                 .iter()
@@ -531,11 +506,11 @@ fn select_best_weapon(player: &mut PlayerState, stream: &WorldStream) {
 }
 
 impl Gear {
-    /// Sheep ground and dropped wool to keep across a client restart.
+    /// Sheep ground and dropped items to keep across a client restart.
     pub(in crate::play) fn hunt_memory(&self) -> Value {
         json!({
             "sheep_seen": self.hunt.sheep_seen,
-            "lost_wool": self.hunt.lost_wool,
+            "lost_drops": self.lost_drops_memory(),
         })
     }
 
@@ -549,11 +524,7 @@ impl Gear {
             // Saved by a client that kept only one sighting.
             self.hunt.note_sheep(position);
         }
-        if let Ok(lost) =
-            serde_json::from_value::<(i32, [f32; 3], u64)>(saved["lost_wool"].clone())
-        {
-            self.hunt.lost_wool = Some(lost);
-        }
+        self.restore_lost_drops(saved);
     }
 
     /// Search somewhere else for a while: this ground is done or has no route.
@@ -924,6 +895,11 @@ impl Gear {
         route_blocked: bool,
         hunt_mode: bool,
     ) -> FoodChoiceStep {
+        if hunt_mode
+            && let Some(step) = self.recover_drops(stream, collisions, player, feet, now)
+        {
+            return step;
+        }
         let inv = menu::inventory_snapshot(player);
         let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
@@ -1599,41 +1575,6 @@ impl Gear {
                     );
                     self.note("Hunting: leaving home to search open ground");
                     return FoodChoiceStep::Active;
-                }
-            }
-        }
-
-        // Drops in reach were collected above, so standing at the spot with none
-        // in view means they are gone.
-        if want_wool
-            && let Some(lost) = self.hunt.lost_wool_goal(stream.current_dimension())
-        {
-            if horizontal(feet, lost) <= 4. && (feet[1] - lost[1]).abs() <= 4. {
-                tracing::info!(?lost, "Hunt found no dropped wool at the last death");
-                self.hunt.lost_wool = None;
-            } else {
-                match self.go_to_with_pathfind(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    now,
-                    lost,
-                    3.,
-                    "Hunt pathfind: returning for dropped bed wool",
-                ) {
-                    HuntPath::Failed(reason) => {
-                        tracing::info!(?lost, reason, "Hunt gave up on the dropped wool");
-                        self.hunt.lost_wool = None;
-                    }
-                    HuntPath::Active | HuntPath::Arrived => {
-                        self.pursue(
-                            Objective::RecoverItems,
-                            "Brain choice: return for dropped bed wool",
-                        );
-                        self.note("Hunting: returning for dropped bed wool");
-                        return FoodChoiceStep::Active;
-                    }
                 }
             }
         }

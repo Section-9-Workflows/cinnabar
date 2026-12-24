@@ -83,7 +83,7 @@ fn player_killer(last: Option<&(Option<String>, Duration)>, now: Duration) -> bo
 
 impl Gear {
     pub fn remember_loss(&mut self, loss: &Value) {
-        self.hunt.note_loss(loss);
+        self.note_lost_drops(loss);
         self.salvage = Salvage {
             loss: loss.clone(),
             ..Default::default()

@@ -1926,6 +1926,8 @@ impl Gear {
         self.last_tick = tick;
         if alive {
             self.watch_prey(stream, collisions, feet, now);
+            self.watch_lost_drops(stream, player, feet, now);
+            self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive

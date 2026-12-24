@@ -1399,6 +1399,27 @@ impl Gear {
         false
     }
 
+    /// End an unsealed dig-in the player has walked away from. A trip can start
+    /// before the shaft reaches its floor, and the forgotten dig-in then held
+    /// the player still wherever that trip paused.
+    pub(in super::super) fn end_distant_hide(&mut self, feet: [f32; 3], now: Duration) {
+        let far = self
+            .hide_start_pos
+            .is_some_and(|start| (feet[0] - start[0]).hypot(feet[2] - start[2]) > 12.);
+        if self.hide.is_none() || self.hide_sealed || self.burrow_away.is_some() || !far {
+            return;
+        }
+        self.hide = None;
+        self.hide_at_floor = false;
+        self.hide_start_pos = None;
+        self.hide_seal_target = None;
+        self.hide_roof = None;
+        self.hide_retry_at = now + Duration::from_secs(3);
+        self.events.push(serde_json::json!({
+            "kind":"hide_ended", "reason":"walked_away", "position":feet,
+        }));
+    }
+
     /// Emergency dig-in under threat: an unarmed bot that is hurt, low
     /// in the spawn pit, or carrying supplies worth protecting digs down
     /// three blocks and holds in the shaft until the threat passes. A
