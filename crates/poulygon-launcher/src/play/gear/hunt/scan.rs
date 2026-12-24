@@ -138,17 +138,14 @@ pub(super) fn needs_bed_wool(player: &PlayerState, bed_registered: bool) -> bool
 }
 
 /// Wool item id of the colour currently held in the largest stack, if any.
-pub(super) fn held_wool_id(player: &PlayerState) -> Option<String> {
-    let mut best: Option<(u32, String)> = None;
+pub(super) fn held_wool_id(player: &PlayerState) -> Option<(String, u32)> {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for (_, id, count) in items(player) {
-        if !(id.ends_with("_wool") || id == "minecraft:wool") || count == 0 {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(n, _)| count > *n) {
-            best = Some((count, id.to_owned()));
+        if (id.ends_with("_wool") || id == "minecraft:wool") && count > 0 {
+            *counts.entry(id.to_owned()).or_default() += count;
         }
     }
-    best.map(|(_, id)| id)
+    counts.into_iter().max_by_key(|(_, n)| *n)
 }
 
 /// Wool item a sheep drops, from its colour metadata. Missing colour is white.
@@ -162,9 +159,19 @@ pub(super) fn sheep_wool_id(actor: &client_world::ActorSnapshot) -> &'static str
 }
 
 fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world::ActorSnapshot) -> bool {
-    match held_wool_id(player) {
-        Some(held) if held != "minecraft:wool" => sheep_wool_id(actor) == held,
-        _ => true,
+    let Some((best_id, best_count)) = held_wool_id(player) else {
+        return true;
+    };
+    if best_id == "minecraft:wool" {
+        return true;
+    }
+    let sheep_id = sheep_wool_id(actor);
+    if best_count >= 2 {
+        sheep_id == best_id
+    } else {
+        // With only 1 wool of a rare colour (e.g. 5% black), keep hunting
+        // white sheep (82% spawn rate) as well until one colour reaches 2.
+        sheep_id == best_id || sheep_id == "minecraft:white_wool"
     }
 }
 
