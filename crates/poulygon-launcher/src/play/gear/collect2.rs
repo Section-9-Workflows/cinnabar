@@ -426,10 +426,15 @@ impl Gear {
                     continue;
                 };
                 self.collect2.stand_cache = Some((log_cell, stand));
+                // Any elevated stand, near or far: the engine only
+                // generates pillar steps while a scaffold block is in
+                // hand, and a stone bank cannot be dug without a
+                // pickaxe, so a climb like the twelve-block rise from
+                // the south gully to the [-120.5, 70, 18.5] stand is
+                // no_route empty-handed. Get natural dirt first.
                 if !has_scaffold(player)
                     && self.collect2.scaffold_cell.is_none()
                     && stand[1] > feet[1] + 1.2
-                    && horizontal(feet, stand) <= 8.
                 {
                     if let Some(dirt) = nearest_dirt(&view, feet, &self.collect2.scaffold_failed, now) {
                         self.collect2.scaffold_cell = Some(dirt);
