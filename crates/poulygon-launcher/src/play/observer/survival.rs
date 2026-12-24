@@ -108,7 +108,7 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
 /// A shooter, or another mob, at least this far away does not stop a trip that
 /// is walking.
 const SHOOTER_KEEP_WALKING: f32 = 6.;
-const MOB_KEEP_WALKING: f32 = 12.;
+const MOB_KEEP_WALKING: f32 = 8.;
 /// How much nearer a mob being passed must come, or how much farther a mob
 /// being fled must be, before the answer changes.
 const PASSING_MARGIN: f32 = 2.;
