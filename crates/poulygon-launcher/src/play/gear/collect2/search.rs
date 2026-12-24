@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 /// past three blocks, and mineflayer's default allows four; three keeps
 /// every landing safe. Drops into water stay unlimited, as there.
 const MAX_DROP: i32 = 3;
-const MAX_NODES: usize = 16384;
-const PLAN_BUDGET: Duration = Duration::from_millis(900);
+const MAX_NODES: usize = 8192;
+const PLAN_BUDGET: Duration = Duration::from_millis(300);
 
 const COST_WALK: u32 = 10;
 const COST_DIAG: u32 = 14;
@@ -492,7 +492,7 @@ fn verified(view: &View<'_>, from: [f32; 3], step: &Step, cache: &mut HashMap<(C
         &view.palette,
         &state,
         sim::Vec3::new(f64::from(step.to[0]), f64::from(step.to[1]), f64::from(step.to[2])),
-        sim::VerifyOptions { max_ticks: 60, jump, reach_xz: 0.45 },
+        sim::VerifyOptions { max_ticks: 40, jump, reach_xz: 0.45 },
     );
     let ok = verdict.fall_damage == 0 && verdict.outcome == sim::MoveOutcome::Reached;
     cache.insert(key, ok);
@@ -501,6 +501,10 @@ fn verified(view: &View<'_>, from: [f32; 3], step: &Step, cache: &mut HashMap<(C
 
 /// Bounded A* to any footing that satisfies `reached`, the GoalNear /
 /// GoalLookAtBlock shape: arrive beside the work, not on a point.
+/// Drops and jumps on the chosen path are checked with the simulator
+/// afterwards; a failing edge is banned and the search runs again, at
+/// most three times. Checking every candidate edge instead froze the
+/// game tick for seconds and the walk crawled.
 pub(super) fn plan_to(
     view: &View<'_>,
     feet: [f32; 3],
@@ -516,6 +520,38 @@ pub(super) fn plan_to(
     if reached(start) {
         return Plan { steps: Vec::new(), reached: true };
     }
+    let mut banned: std::collections::HashSet<(Cell, Cell)> = std::collections::HashSet::new();
+    let mut verdicts: HashMap<(Cell, Cell, bool), bool> = HashMap::new();
+    let mut plan = search_once(view, start, goal, &reached, scaffold, allow_placed_break, own, &banned);
+    for _ in 0..3 {
+        let mut from = start;
+        let mut bad: Option<(Cell, Cell)> = None;
+        for step in &plan.steps {
+            if matches!(step.kind, StepKind::Fall | StepKind::Jump)
+                && !verified(view, from, step, &mut verdicts)
+            {
+                bad = Some((cell_of(from), cell_of(step.to)));
+                break;
+            }
+            from = step.to;
+        }
+        let Some(edge) = bad else { break };
+        banned.insert(edge);
+        plan = search_once(view, start, goal, &reached, scaffold, allow_placed_break, own, &banned);
+    }
+    plan
+}
+
+fn search_once(
+    view: &View<'_>,
+    start: [f32; 3],
+    goal: [f32; 3],
+    reached: &impl Fn([f32; 3]) -> bool,
+    scaffold: bool,
+    allow_placed_break: bool,
+    own: &[Cell],
+    banned: &std::collections::HashSet<(Cell, Cell)>,
+) -> Plan {
     let ctx = Ctx { view, scaffold, allow_placed_break, own: own.to_vec() };
     let mut nodes: Vec<Node> = vec![Node { point: start, parent: 0, step: None, g: 0 }];
     let mut best: HashMap<Cell, u32> = HashMap::new();
@@ -528,7 +564,6 @@ pub(super) fn plan_to(
     let mut best_index = 0usize;
     let mut best_h = heuristic(start, goal);
     let origin = cell_of(start);
-    let mut verdicts: HashMap<(Cell, Cell, bool), bool> = HashMap::new();
     while let Some(Reverse((_, index))) = open.pop() {
         if expanded >= MAX_NODES || started.elapsed() >= PLAN_BUDGET {
             break;
@@ -551,12 +586,10 @@ pub(super) fn plan_to(
         let mut nexts = Vec::new();
         neighbors(&ctx, point, &mut nexts);
         for (step, cost) in nexts {
-            if matches!(step.kind, StepKind::Fall | StepKind::Jump)
-                && !verified(view, point, &step, &mut verdicts)
-            {
+            let key = cell_of(step.to);
+            if banned.contains(&(cell_of(point), key)) {
                 continue;
             }
-            let key = cell_of(step.to);
             if (key[0] - origin[0]).abs() > 72 || (key[2] - origin[2]).abs() > 72 {
                 continue;
             }

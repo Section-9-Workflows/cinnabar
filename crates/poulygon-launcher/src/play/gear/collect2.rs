@@ -468,7 +468,7 @@ impl Gear {
                 self.collect2.last_progress_at = Some(now);
             }
         }
-        let stalled = self.collect2.last_progress_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(6));
+        let stalled = self.collect2.last_progress_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(10));
         let goal_moved = self.collect2.plan_goal.is_some_and(|held| horizontal(held, goal) > 1. || (held[1] - goal[1]).abs() > 1.);
         if goal_moved {
             self.collect2.plan = None;
