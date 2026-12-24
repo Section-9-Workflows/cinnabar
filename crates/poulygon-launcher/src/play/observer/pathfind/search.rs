@@ -126,7 +126,7 @@ pub(in crate::play) fn plan_to_drop_budget(
     let mut best: HashMap<Cell, u32> = HashMap::new();
     best.insert(cell_of(start), 0);
     let mut open = BinaryHeap::new();
-    open.push(Reverse((heuristic(start, goal), 0usize)));
+    open.push(Reverse((heuristic(start, goal).saturating_mul(2), 0usize)));
     let started = Instant::now();
     let mut expanded = 0usize;
     let origin = cell_of(start);
@@ -207,7 +207,7 @@ pub(in crate::play) fn plan_to_drop_budget(
                 swimming,
             });
             open.push(Reverse((
-                ng + heuristic(nodes[next_index].point, goal),
+                ng.saturating_add(heuristic(nodes[next_index].point, goal).saturating_mul(2)),
                 next_index,
             )));
         }

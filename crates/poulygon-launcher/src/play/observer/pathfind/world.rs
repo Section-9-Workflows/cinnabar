@@ -123,10 +123,10 @@ impl<'a> LiveWorld<'a> {
                 continue;
             }
             let d = (h[0] - point[0]).hypot(h[2] - point[2]);
-            if d <= 5.0 {
-                penalty = penalty.saturating_add(35);
-            } else if d <= 9.0 {
-                penalty = penalty.saturating_add(14);
+            if d <= 4.0 {
+                penalty = penalty.saturating_add(6);
+            } else if d <= 7.0 {
+                penalty = penalty.saturating_add(2);
             }
         }
         penalty

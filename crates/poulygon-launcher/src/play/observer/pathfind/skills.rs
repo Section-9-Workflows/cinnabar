@@ -49,6 +49,9 @@ pub(in crate::play) struct Runner {
     skip_scaffold: bool,
     climb_blocked: bool,
     blocked_steps: Vec<Cell>,
+    tried_climbs: Vec<Cell>,
+    goal_best_dist: Option<f32>,
+    goal_progress_at: Option<Duration>,
     tried_logs: Vec<Cell>,
     aim_log: Option<Cell>,
     aim_since: Option<Duration>,
@@ -659,10 +662,18 @@ impl Runner {
             self.last_step_dist = None;
             self.mine_hold_cell = None;
             self.mine_hold_at = None;
+            self.tried_climbs.clear();
+            self.goal_best_dist = None;
+            self.goal_progress_at = None;
             // A dirt walk is a new goal at the same height. Clearing
             // climb_blocked here sent collect back to the trunk, then
             // the trunk search set it again, and the player never
             // finished either walk.
+        }
+        let net_dist = horizontal(feet, goal) + (feet[1] - goal[1]).abs() * 1.5;
+        if self.goal_best_dist.is_none_or(|best| net_dist + 1.0 < best) {
+            self.goal_best_dist = Some(net_dist);
+            self.goal_progress_at = Some(gear.now);
         }
         // Live fe50e8f2 fell from y 63 to y 53 and kept following a Jump
         // whose stand was still at y 64. Clear that plan and search again,
@@ -722,6 +733,21 @@ impl Runner {
                 goal[2].floor() as i32,
             ]);
         if self.plan.is_none() || stalled {
+            if !reached(feet)
+                && self
+                    .goal_progress_at
+                    .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(24))
+            {
+                tracing::info!(
+                    feet = ?feet,
+                    goal = ?goal,
+                    best = ?self.goal_best_dist,
+                    "Pathfind replanning without net progress; ending leg"
+                );
+                return SkillOutcome::Failed {
+                    reason: "no_route".into(),
+                };
+            }
             let scaffold = has_scaffold(player);
             let pickaxe = has_pickaxe(player);
             let search_started = Instant::now();
@@ -812,7 +838,7 @@ impl Runner {
             // stays more than 1.2 below a higher goal, walk to a nearby
             // higher stand and search again from there.
             if goal[1] > feet[1] + 1.2 && end[1] + 1.2 < goal[1] {
-                if let Some(high) = nearest_higher_stand(world, feet, goal) {
+                if let Some(high) = nearest_higher_stand(world, feet, goal, &self.tried_climbs) {
                     let climb = plan_to_budget(
                         world,
                         feet,
@@ -843,6 +869,7 @@ impl Runner {
                     if climb_end[1] > end[1] + 0.8
                         || (plan.steps.is_empty() && !climb.steps.is_empty())
                     {
+                        self.tried_climbs.push(high.map(|v| v.floor() as i32));
                         plan = climb;
                         end = climb_end;
                     }
@@ -895,6 +922,9 @@ impl Runner {
                 return SkillOutcome::Failed {
                     reason: "no_route".into(),
                 };
+            }
+            if plan.reached {
+                self.goal_progress_at = Some(gear.now);
             }
             self.plan = Some(plan);
             self.plan_goal = Some(goal);
@@ -1803,7 +1833,12 @@ fn solid_support(world: &LiveWorld<'_>, cell: Cell) -> bool {
     })
 }
 
-fn nearest_higher_stand(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -> Option<[f32; 3]> {
+fn nearest_higher_stand(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    tried: &[Cell],
+) -> Option<[f32; 3]> {
     let base_x = feet[0].floor() as i32;
     let base_z = feet[2].floor() as i32;
     let mut best = None;
@@ -1825,6 +1860,10 @@ fn nearest_higher_stand(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -
                     continue;
                 }
                 if !ground_supported(world, stand) {
+                    continue;
+                }
+                let stand_cell = stand.map(|v| v.floor() as i32);
+                if tried.contains(&stand_cell) {
                     continue;
                 }
                 let score = horizontal(stand, goal) + (stand[1] - goal[1]).abs() * 2.0;
