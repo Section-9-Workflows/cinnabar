@@ -38,8 +38,10 @@ Built 2026-12-22T02:42:26Z from source `93838e1ab10681baab2eef0c0ff6e070b55a95ba
   satisfies its 10 GiB free-space reserve with room for the 3 GiB spool cap.
 - **Single active client:** the supervisor must hold the Kubernetes Lease
   `poulygon-realm-client` in `orca-workloads` before `bedrock-core` starts,
-  renews it at one third of its 30 s duration, stops the client if renewal is
-  lost, and holds it across every reconnect attempt. Deployment strategy is
+  renews it every 5 s and holds it across every reconnect attempt. A failed
+  renewal is logged and retried each second. The client is stopped after 22 s
+  without a confirmed renewal, before the 30 s lease can expire, and at once
+  if another holder has the lease. Deployment strategy is
   `Recreate`. The Role/RoleBinding in `k8s/poulygon-realm-client.yaml` needs
   an admin to apply (the deployer service account cannot create Roles); until
   then the client fails closed — verified by smoke test below.

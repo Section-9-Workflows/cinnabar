@@ -29,6 +29,12 @@ LEASE_NAME = os.environ.get("POULYGON_LEASE_NAME", "poulygon-realm-client")
 NAMESPACE = os.environ.get("POD_NAMESPACE", "orca-workloads")
 HOLDER = os.environ.get("POD_NAME", "poulygon-realm-client")
 LEASE_SECONDS = 30
+RENEW_EVERY = 5
+RENEW_TIMEOUT = 3
+# Without a confirmed renewal for this long the client is stopped. The rest of
+# the lease is left for the client to exit, so it is gone before expiry.
+STOP_AFTER = 22
+STOP_GRACE = 4
 HOLD_EXIT_CODE = 75
 
 heartbeat = {"at": 0.0, "phase": "starting", "client_running": False}
@@ -40,7 +46,7 @@ def log(message):
 
 # --- Kubernetes Lease (fail-closed: no lease, no sign-in) -------------------
 
-def api(path, method="GET", body=None):
+def api(path, method="GET", body=None, timeout=10):
     token = Path("/var/run/secrets/kubernetes.io/serviceaccount/token").read_text().strip()
     ca = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
     ctx = ssl.create_default_context(cafile=ca)
@@ -51,7 +57,7 @@ def api(path, method="GET", body=None):
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as err:
         return err.code, {}
@@ -93,12 +99,9 @@ def acquire_lease():
     return renew_lease(body, takeover=True)
 
 
-def renew_lease(lease=None, takeover=False):
+def renew_lease(lease, takeover=False):
+    """Write our claim onto the lease just read; a change since then is refused."""
     path = f"/apis/coordination.k8s.io/v1/namespaces/{NAMESPACE}/leases/{LEASE_NAME}"
-    if lease is None:
-        status, lease = api(path)
-        if status != 200:
-            return False
     lease.update(lease_body(HOLDER, True))
     status, _ = api(path, "PUT", lease)
     if status == 200:
@@ -107,6 +110,72 @@ def renew_lease(lease=None, takeover=False):
         return True
     log(f"lease renew failed ({status})")
     return False
+
+
+class LeaseKeeper:
+    """Renews the lease in the background and says whether the client may run.
+
+    The main loop reads `lost`, which depends only on the clock and the last
+    confirmed renewal, so a request that hangs cannot delay the stop.
+    """
+
+    def __init__(self, confirmed):
+        self.confirmed = confirmed
+        self.taken_by = None
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def lost(self):
+        """The reason the client must stop, or None while the lease is safe."""
+        if self.taken_by is not None:
+            return f"lease is held by {self.taken_by}"
+        age = time.monotonic() - self.confirmed
+        if age >= STOP_AFTER:
+            return f"no confirmed lease renewal for {int(age)}s"
+        return None
+
+    def renew_once(self):
+        """One attempt. Returns None on success, else why it failed."""
+        path = f"/apis/coordination.k8s.io/v1/namespaces/{NAMESPACE}/leases/{LEASE_NAME}"
+        # Counted from before the request, so it never outlives the real lease.
+        started = time.monotonic()
+        try:
+            status, lease = api(path, timeout=RENEW_TIMEOUT)
+            if status != 200:
+                return f"read status {status}"
+            holder = lease.get("spec", {}).get("holderIdentity", "")
+            if holder != HOLDER:
+                self.taken_by = holder or "nobody"
+                return f"held by {self.taken_by}"
+            lease.update(lease_body(HOLDER, True))
+            status, _ = api(path, "PUT", lease, timeout=RENEW_TIMEOUT)
+        except Exception as err:
+            return type(err).__name__
+        if status != 200:
+            return f"write status {status}"
+        self.confirmed = started
+        return None
+
+    def run(self):
+        failures = 0
+        while not self.stopping.wait(1 if failures else RENEW_EVERY):
+            if self.lost():
+                return
+            reason = self.renew_once()
+            if reason is None:
+                if failures:
+                    log(f"lease renewed after {failures} failed attempts")
+                failures = 0
+                continue
+            failures += 1
+            age = time.monotonic() - self.confirmed
+            log(f"lease renewal attempt {failures} failed ({reason}); "
+                f"last confirmed {age:.1f}s ago")
+
+    def close(self):
+        self.stopping.set()
+        self.thread.join(timeout=2 * RENEW_TIMEOUT + 1)
 
 
 def release_lease():
@@ -205,16 +274,36 @@ def wait_seconds(seconds, child=None):
         time.sleep(1)
 
 
+def stop_client(child, grace):
+    """End the client and return only once it is gone."""
+    if child is None or child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
 def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", 8080), Health).serve_forever(),
                      daemon=True).start()
     env = dict(os.environ)
-    if not acquire_lease():
+    confirmed = time.monotonic()
+    try:
+        acquired = acquire_lease()
+    except Exception as err:
+        log(f"lease request failed ({type(err).__name__}); refusing to start a client")
+        acquired = False
+    if not acquired:
         beat("fatal", False)
         log("exiting without starting a client (single-active-client guarantee)")
         return 1
+    keeper = LeaseKeeper(confirmed)
+    child = None
     try:
         if not seed_auth():
             beat("fatal", False)
@@ -225,26 +314,31 @@ def main():
             return 1
         delay = 15
         while not stop:
+            reason = keeper.lost()
+            if reason:
+                beat("lease-lost", False)
+                log(f"{reason}; not starting a client")
+                return 1
             beat("running", True)
             started = time.time()
             child = subprocess.Popen([str(ROOT / "poulygon-realms"), "observe"], env=env)
-            last_renew = time.time()
             while child.poll() is None and not stop:
+                reason = keeper.lost()
+                if reason:
+                    beat("lease-lost", True)
+                    log(f"{reason}; stopping the client")
+                    stop_client(child, STOP_GRACE)
+                    # A restarted container must win the lease again first.
+                    return 1
                 beat("running", True)
-                if time.time() - last_renew > LEASE_SECONDS / 3:
-                    if not renew_lease():
-                        beat("lease-lost", True)
-                        log("lease renewal lost; stopping the client")
-                        child.terminate()
-                        break
-                    last_renew = time.time()
                 time.sleep(1)
             if stop and child.poll() is None:
                 child.terminate()
-                try:
-                    child.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    child.kill()
+                patience = time.monotonic() + 20
+                while child.poll() is None and time.monotonic() < patience \
+                        and not keeper.lost():
+                    time.sleep(0.2)
+                stop_client(child, STOP_GRACE)
             code = child.poll()
             ran = time.time() - started
             beat("exited", False)
@@ -271,7 +365,13 @@ def main():
             wait_seconds(delay)
             delay = min(300, delay * 2)
     finally:
-        release_lease()
+        # Never give the lease up while a client may still be connected.
+        stop_client(child, STOP_GRACE)
+        keeper.close()
+        try:
+            release_lease()
+        except Exception as err:
+            log(f"lease release failed ({type(err).__name__}); it will expire")
     return 0
 
 
