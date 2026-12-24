@@ -840,9 +840,8 @@ impl Gear {
             // ours even after a log run walks out of its local range.
             // Crafting a fresh table from the first log at every new
             // tree burns logs that should go to planks and sticks.
-            if tables == 0 && !placed {
-                let distant = self
-                    .table
+            let distant_table = if tables == 0 && !placed {
+                self.table
                     .filter(|_| self.table_dimension == Some(stream.current_dimension()))
                     .into_iter()
                     .chain(
@@ -859,21 +858,34 @@ impl Gear {
                         let db = (feet[0] - (b[0] as f32 + 0.5))
                             .hypot(feet[2] - (b[2] as f32 + 0.5));
                         da.total_cmp(&db)
-                    });
-                if let Some(cell) = distant {
-                    let goal = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-                    self.note("Collect2: returning to the placed crafting table");
-                    return match self.engine_travel(stream, collisions, player, feet, now, goal, 2.2) {
-                        PlanRun::Running | PlanRun::Arrived => MenuOutcome::Active,
-                        PlanRun::Failed => {
-                            self.collect2.plan = None;
-                            self.note("Collect2: placed crafting table unreachable; not crafting a new one");
-                            MenuOutcome::Active
-                        }
-                    };
-                }
+                    })
+            } else {
+                None
+            };
+            // Walk back to that table only once the carried wood can
+            // finish the pickaxe (3 planks plus 2 sticks, i.e. 5
+            // plank-equivalents, or 3 when the sticks are already
+            // made). Going back with a single log cost two round
+            // trips inside the chain time limit.
+            let plank_equiv = logs * 4 + planks_n;
+            let table_trip_ready = if sticks >= 2 {
+                plank_equiv >= 3
+            } else {
+                plank_equiv >= 5
+            };
+            if let Some(cell) = distant_table.filter(|_| table_trip_ready) {
+                let goal = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                self.note("Collect2: returning to the placed crafting table");
+                return match self.engine_travel(stream, collisions, player, feet, now, goal, 2.2) {
+                    PlanRun::Running | PlanRun::Arrived => MenuOutcome::Active,
+                    PlanRun::Failed => {
+                        self.collect2.plan = None;
+                        self.note("Collect2: placed crafting table unreachable; not crafting a new one");
+                        MenuOutcome::Active
+                    }
+                };
             }
-            let item = if tables == 0 && !placed && planks_n >= 4 {
+            let item = if tables == 0 && !placed && distant_table.is_none() && planks_n >= 4 {
                 "minecraft:crafting_table"
             } else if tables == 0 && !placed && logs > 0 {
                 "minecraft:planks"
@@ -1378,6 +1390,13 @@ fn explore_stand(
             continue;
         };
         if failed.iter().any(|(c, until)| *c == cell_of(stand) && *until > now) {
+            continue;
+        }
+        // Never explore into a build: a stand inside the adopted
+        // house put the player on its ladder instead of finding a
+        // tree. The same constructed-near guard that keeps trunk
+        // targets wild applies to explore stands.
+        if terrain::constructed_near(view.stream, view.collisions, cell_of(stand), 3) {
             continue;
         }
         let score = stand[1] + horizontal(feet, stand) * 0.05;
