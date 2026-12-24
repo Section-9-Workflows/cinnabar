@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const MAX_NODES: usize = 8192;
 const HORIZON: i32 = 72;
-const SEARCH_BUDGET: Duration = Duration::from_millis(20);
+const SEARCH_BUDGET: Duration = Duration::from_millis(40);
 
 struct Node {
     point: [f32; 3],
