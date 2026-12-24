@@ -9,12 +9,7 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
 
 pub(in crate::play) const MENU_VERSION: u32 = 2;
 const SCAN_RADIUS: i32 = 12;
@@ -122,155 +117,62 @@ const GATHER_REACH: f32 = 4.5;
 /// Horizontal search for a standing cell beside a trunk.
 const GATHER_STAND_RADIUS: i32 = 4;
 
-#[derive(Clone, Copy)]
-struct RouteFront {
-    cost: f32,
-    point: [f32; 3],
-}
-
-impl PartialEq for RouteFront {
-    fn eq(&self, other: &Self) -> bool {
-        self.cost == other.cost && self.point == other.point
-    }
-}
-impl Eq for RouteFront {}
-impl PartialOrd for RouteFront {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for RouteFront {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .total_cmp(&self.cost)
-            .then_with(|| other.point[0].total_cmp(&self.point[0]))
-            .then_with(|| other.point[1].total_cmp(&self.point[1]))
-            .then_with(|| other.point[2].total_cmp(&self.point[2]))
-    }
-}
-
-struct StandCache {
-    standing: HashMap<(i32, i32, i32, i32), Option<[f32; 3]>>,
-}
-
-impl StandCache {
-    fn new() -> Self {
-        Self {
-            standing: HashMap::new(),
-        }
-    }
-
-    fn standing_with_drop(
-        &mut self,
-        world: &sim::PaletteWorld<'_>,
-        x: f32,
-        z: f32,
-        from_y: f32,
-        drop: f32,
-    ) -> Option<[f32; 3]> {
-        let key = (
-            x.floor() as i32,
-            z.floor() as i32,
-            (from_y * 20.).round() as i32,
-            (drop * 10.).round() as i32,
-        );
-        if let Some(hit) = self.standing.get(&key) {
-            return *hit;
-        }
-        let found = super::super::observer::navigation::standing_with_drop(
-            world, x, z, from_y, drop,
-        );
-        self.standing.insert(key, found);
-        found
-    }
-}
-
-/// Live 80c5c5b8 still spent about 490 ms in route_costs at y 54. Keep each
-/// frame's share of that search small, and reuse a finished graph while the
-/// feet cell stays the same.
-const ROUTE_SLICE: Duration = Duration::from_millis(30);
-
-struct RouteSearch {
-    dimension: i32,
-    feet_cell: [i32; 3],
-    start_cell: [i32; 3],
-    costs: BTreeMap<[i32; 3], f32>,
-    frontier: BinaryHeap<RouteFront>,
-    stands: StandCache,
-    expansions: usize,
-    done: bool,
-}
-
-struct RouteReady {
-    dimension: i32,
-    feet_cell: [i32; 3],
-    costs: BTreeMap<[i32; 3], f32>,
-}
-
-thread_local! {
-    static ROUTE_SEARCH: RefCell<Option<RouteSearch>> = RefCell::new(None);
-    static ROUTE_READY: RefCell<Option<RouteReady>> = RefCell::new(None);
-}
-
-fn expand_route_search(
-    search: &mut RouteSearch,
+/// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
+/// verified standing surface (water, sheer drops, enclosed pits) are absent,
+/// so target ranking uses actual route reachability and cost rather than
+/// straight-line distance.
+fn route_costs(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
-    budget: Option<Duration>,
-) {
-    if search.done {
-        return;
-    }
+    feet: [f32; 3],
+) -> BTreeMap<[i32; 3], f32> {
+    let mut costs = BTreeMap::new();
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
     use super::super::observer::navigation as nav;
+    let Some(start) = nav::standing(&world, feet[0], feet[2], feet[1] + 0.35) else {
+        return costs;
+    };
+    let start_cell = start.map(|v| v.floor() as i32);
+    costs.insert(start_cell, 0.);
+    let mut frontier: Vec<(f32, [f32; 3])> = vec![(0., start)];
     let dirs = [
         (1, 0, 1.), (-1, 0, 1.), (0, 1, 1.), (0, -1, 1.),
         (1, 1, std::f32::consts::SQRT_2), (1, -1, std::f32::consts::SQRT_2),
         (-1, 1, std::f32::consts::SQRT_2), (-1, -1, std::f32::consts::SQRT_2),
     ];
-    let started = Instant::now();
-    while let Some(front) = search.frontier.pop() {
-        if budget.is_some_and(|limit| started.elapsed() >= limit) {
-            search.frontier.push(front);
-            return;
+    let mut expansions = 0;
+    while let Some((cost, from)) = frontier
+        .iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(c, p)| (*c, *p))
+    {
+        if let Some(pos) = frontier.iter().position(|(c, p)| *c == cost && *p == from) {
+            frontier.remove(pos);
         }
-        let RouteFront { cost, point: from } = front;
-        let from_cell = from.map(|v| v.floor() as i32);
-        if search
-            .costs
-            .get(&from_cell)
-            .is_some_and(|&best| cost > best + 0.001)
-        {
-            continue;
+        if expansions >= ROUTE_EXPANSIONS {
+            break;
         }
-        if search.expansions >= ROUTE_EXPANSIONS {
-            search.done = true;
-            return;
-        }
-        search.expansions += 1;
-        let base = from_cell;
+        expansions += 1;
+        let base = from.map(|v| v.floor() as i32);
         for (dx, dz, step) in dirs {
             let nx = base[0] + dx;
             let nz = base[2] + dz;
-            if (nx - search.start_cell[0]).abs() > ROUTE_RADIUS
-                || (nz - search.start_cell[2]).abs() > ROUTE_RADIUS
+            if (nx - start_cell[0]).abs() > ROUTE_RADIUS
+                || (nz - start_cell[2]).abs() > ROUTE_RADIUS
             {
                 continue;
             }
             let drop = super::super::observer::navigation::PLANNED_DROP;
-            let walked = search
-                .stands
-                .standing_with_drop(
-                    &world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35, drop,
-                )
-                .filter(|to| {
-                    nav::passage_with_drop(&world, from, *to, drop).is_some()
-                });
+            let walked = nav::standing_with_drop(
+                &world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35, drop,
+            )
+            .filter(|to| {
+                nav::passage_with_drop(&world, from, *to, drop).is_some()
+            });
             let (to, dig_cost) = match walked {
                 Some(to) => (to, 0.),
                 None if dx == 0 || dz == 0 => {
@@ -300,91 +202,14 @@ fn expand_route_search(
             let next_cost = cost + step + dig_cost + dy.abs() * 0.8
                 + if dy < 0. { -dy * 0.4 } else { 0. };
             let cell = to.map(|v| v.floor() as i32);
-            if search.costs.get(&cell).is_some_and(|&best| best <= next_cost) {
+            if costs.get(&cell).is_some_and(|&best| best <= next_cost) {
                 continue;
             }
-            search.costs.insert(cell, next_cost);
-            search.frontier.push(RouteFront {
-                cost: next_cost,
-                point: to,
-            });
+            costs.insert(cell, next_cost);
+            frontier.push((next_cost, to));
         }
     }
-    search.done = true;
-}
-
-/// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
-/// verified standing surface (water, sheer drops, enclosed pits) are absent,
-/// so target ranking uses actual route reachability and cost rather than
-/// straight-line distance.
-fn route_costs(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    feet: [f32; 3],
-) -> BTreeMap<[i32; 3], f32> {
-    let dimension = stream.current_dimension();
-    let feet_cell = feet.map(|v| v.floor() as i32);
-    if let Some(costs) = ROUTE_READY.with(|ready| {
-        ready.borrow().as_ref().and_then(|ready| {
-            (ready.dimension == dimension && ready.feet_cell == feet_cell)
-                .then(|| ready.costs.clone())
-        })
-    }) {
-        return costs;
-    }
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(stream.network_id_mode()),
-        dimension,
-    );
-    use super::super::observer::navigation as nav;
-    let Some(start) = nav::standing(&world, feet[0], feet[2], feet[1] + 0.35) else {
-        return BTreeMap::new();
-    };
-    let start_cell = start.map(|v| v.floor() as i32);
-    ROUTE_SEARCH.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let restart = slot.as_ref().is_none_or(|search| {
-            search.dimension != dimension
-                || search.feet_cell != feet_cell
-                || search.start_cell != start_cell
-        });
-        if restart {
-            let mut costs = BTreeMap::new();
-            costs.insert(start_cell, 0.);
-            *slot = Some(RouteSearch {
-                dimension,
-                feet_cell,
-                start_cell,
-                costs,
-                frontier: BinaryHeap::from([RouteFront { cost: 0., point: start }]),
-                stands: StandCache::new(),
-                expansions: 0,
-                done: false,
-            });
-        }
-        let search = slot.as_mut().expect("route search");
-        expand_route_search(search, stream, collisions, Some(ROUTE_SLICE));
-        if search.done {
-            let costs = search.costs.clone();
-            ROUTE_READY.with(|ready| {
-                *ready.borrow_mut() = Some(RouteReady {
-                    dimension,
-                    feet_cell,
-                    costs: costs.clone(),
-                });
-            });
-            return costs;
-        }
-        ROUTE_READY.with(|ready| {
-            ready
-                .borrow()
-                .as_ref()
-                .filter(|ready| ready.dimension == dimension)
-                .map(|ready| ready.costs.clone())
-                .unwrap_or_else(|| search.costs.clone())
-        })
-    })
+    costs
 }
 
 /// A cardinal step whose one-block rise is blocked only by natural ground or
@@ -676,44 +501,21 @@ fn wood_trip_leg(
     None
 }
 
-fn index_route_costs(
-    costs: &BTreeMap<[i32; 3], f32>,
-) -> HashMap<(i32, i32), Vec<([i32; 3], f32)>> {
-    let mut index = HashMap::new();
-    for (cell, &cost) in costs {
-        index
-            .entry((cell[0], cell[2]))
-            .or_insert_with(Vec::new)
-            .push((*cell, cost));
-    }
-    index
-}
-
 /// Cheapest reachable standing cell adjacent to `target`, with its route cost.
-fn approach_cost(
-    index: &HashMap<(i32, i32), Vec<([i32; 3], f32)>>,
-    target: [i32; 3],
-) -> Option<([f32; 3], f32)> {
+fn approach_cost(costs: &BTreeMap<[i32; 3], f32>, target: [i32; 3]) -> Option<([f32; 3], f32)> {
     let mut best: Option<(f32, [f32; 3])> = None;
-    for dx in -2..=2 {
-        for dz in -2..=2 {
-            let Some(entries) = index.get(&(target[0] + dx, target[2] + dz)) else {
-                continue;
-            };
-            for &(cell, cost) in entries {
-                let dh = (cell[0] - target[0]).abs().max(cell[2] - target[2]);
-                let dv = (cell[1] - target[1]).abs();
-                if dh <= 2 && dv <= 2 {
-                    let pos = [
-                        cell[0] as f32 + 0.5,
-                        cell[1] as f32,
-                        cell[2] as f32 + 0.5,
-                    ];
-                    let total = cost + dh as f32 * 0.6 + dv as f32 * 1.2;
-                    if best.as_ref().is_none_or(|(b, _)| total < *b) {
-                        best = Some((total, pos));
-                    }
-                }
+    for (cell, &cost) in costs {
+        let dh = (cell[0] - target[0]).abs().max(cell[2] - target[2]).abs();
+        let dv = (cell[1] - target[1]).abs();
+        if dh <= 2 && dv <= 2 {
+            let pos = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32,
+                cell[2] as f32 + 0.5,
+            ];
+            let total = cost + dh as f32 * 0.6 + dv as f32 * 1.2;
+            if best.as_ref().is_none_or(|(b, _)| total < *b) {
+                best = Some((total, pos));
             }
         }
     }
@@ -731,8 +533,6 @@ fn choose_reachable(
     own: &[[i32; 3]],
     rejected: &[([i32; 3], Duration)],
     now: Duration,
-    local_fallback: bool,
-    already_guarded: bool,
 ) -> Option<([f32; 3], [i32; 3], f32)> {
     let mut best: Option<(f32, [f32; 3], [i32; 3])> = None;
     let world = sim::PaletteWorld::for_movement(
@@ -741,19 +541,17 @@ fn choose_reachable(
         stream.current_dimension(),
     );
     use super::super::observer::navigation as nav;
-    let index = index_route_costs(costs);
     for &cell in cells {
         if rejected.iter().any(|(c, until)| *until > now && *c == cell) {
             continue;
         }
-        if !already_guarded
-            && (terrain::constructed_near(stream, collisions, cell, 3)
-                || terrain::threatens_structure(stream, collisions, cell, own))
+        if terrain::constructed_near(stream, collisions, cell, 3)
+            || terrain::threatens_structure(stream, collisions, cell, own)
         {
             continue;
         }
-        let via_route = approach_cost(&index, cell);
-        let via_local = if local_fallback && via_route.is_none() {
+        let via_route = approach_cost(costs, cell);
+        let via_local = if via_route.is_none() {
             [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().find_map(|(dx, dz)| {
                 for dy in -1..=1 {
                     let x = cell[0] as f32 + 0.5 + dx as f32;
@@ -782,48 +580,6 @@ fn choose_reachable(
     best.map(|(cost, pos, cell)| (pos, cell, cost))
 }
 
-/// One constructed-cell set for the observation scan. Live 21fef2ad still
-/// spent 419 ms in the pit scan when the per-cell structure guard walked
-/// the collision store again for every stone block.
-fn observation_constructed(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    center: [i32; 3],
-) -> HashSet<[i32; 3]> {
-    let mut constructed = HashSet::new();
-    let radius = SCAN_RADIUS + 3;
-    for dy in -9..=18 {
-        for dx in -radius..=radius {
-            for dz in -radius..=radius {
-                let cell = [center[0] + dx, center[1] + dy, center[2] + dz];
-                if terrain::identifier(stream, collisions, cell)
-                    .is_some_and(terrain::is_constructed)
-                {
-                    constructed.insert(cell);
-                }
-            }
-        }
-    }
-    constructed
-}
-
-fn constructed_near_index(constructed: &HashSet<[i32; 3]>, p: [i32; 3], radius: i32) -> bool {
-    (p[0] - radius..=p[0] + radius).any(|x| {
-        (p[1] - 2..=p[1] + 4).any(|y| {
-            (p[2] - radius..=p[2] + radius).any(|z| constructed.contains(&[x, y, z]))
-        })
-    })
-}
-
-fn threatens_structure_index(constructed: &HashSet<[i32; 3]>, p: [i32; 3]) -> bool {
-    (-6..=12).any(|dy| {
-        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
-        (-radius..=radius).any(|x| {
-            (-radius..=radius).any(|z| constructed.contains(&[p[0] + x, p[1] + dy, p[2] + z]))
-        })
-    })
-}
-
 /// Snapshot of the state the trainer needs to choose well, built from live
 /// client facts rather than from the local objective.
 pub(in crate::play) fn observe_state(
@@ -842,8 +598,6 @@ pub(in crate::play) fn observe_state(
     in_combat: bool,
     shelter_closed: bool,
 ) -> MenuState {
-    let observe_started = Instant::now();
-    let actors_started = Instant::now();
     let dimension = stream.current_dimension();
     let authority = stream.authority();
     let mut threats = Vec::new();
@@ -893,7 +647,6 @@ pub(in crate::play) fn observe_state(
             .as_f64()
             .unwrap_or(f64::MAX).total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
     });
-    let actors_ms = actors_started.elapsed().as_secs_f64() * 1000.;
     let mut resources = BTreeMap::<String, u32>::new();
     let mut nearest = BTreeMap::<String, [f32; 3]>::new();
     let mut tree_cells = Vec::new();
@@ -902,10 +655,6 @@ pub(in crate::play) fn observe_state(
     let mut berry_cells = Vec::new();
     let mut drop_cells = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
-    let scan_started = Instant::now();
-    let constructed = observation_constructed(stream, collisions, center);
-    let mut guard_ms = 0.0;
-    let mut guard_checks = 0u32;
     for dy in -3..=6 {
         for dx in -SCAN_RADIUS..=SCAN_RADIUS {
             for dz in -SCAN_RADIUS..=SCAN_RADIUS {
@@ -917,19 +666,16 @@ pub(in crate::play) fn observe_state(
                 if let Some(cat) = cat {
                     if cat == "berries"
                         && (super::health::wild_food_block(stream, collisions, cell).is_none()
-                            || constructed_near_index(&constructed, cell, 3))
+                            || terrain::constructed_near(stream, collisions, cell, 3))
                     {
                         continue;
                     }
                     *resources.entry(cat.to_owned()).or_default() += 1;
                     match cat {
                         "trees" => {
-                            let guard_started = Instant::now();
-                            let blocked = constructed_near_index(&constructed, cell, 3)
-                                || threatens_structure_index(&constructed, cell);
-                            guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
-                            guard_checks += 1;
-                            if !blocked {
+                            if !terrain::constructed_near(stream, collisions, cell, 3)
+                                && !terrain::threatens_structure(stream, collisions, cell, &[])
+                            {
                                 tree_cells.push(cell);
                             }
                         }
@@ -944,15 +690,10 @@ pub(in crate::play) fn observe_state(
                                     | "minecraft:granite"
                                     | "minecraft:diorite"
                                     | "minecraft:tuff"
-                            ) {
-                                let guard_started = Instant::now();
-                                let blocked = constructed_near_index(&constructed, cell, 3)
-                                    || threatens_structure_index(&constructed, cell);
-                                guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
-                                guard_checks += 1;
-                                if !blocked {
-                                    stone_cells.push(cell);
-                                }
+                            ) && !terrain::constructed_near(stream, collisions, cell, 3)
+                                && !terrain::threatens_structure(stream, collisions, cell, &[])
+                            {
+                                stone_cells.push(cell);
                             }
                         }
                         "berries" => berry_cells.push(cell),
@@ -962,8 +703,6 @@ pub(in crate::play) fn observe_state(
             }
         }
     }
-    let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.;
-    let drops_started = Instant::now();
     for actor in authority.remote_actors() {
         if actor.life().dead {
             continue;
@@ -976,8 +715,6 @@ pub(in crate::play) fn observe_state(
             drop_cells.push(actor.position.map(|v| v.floor() as i32));
         }
     }
-    let drops_ms = drops_started.elapsed().as_secs_f64() * 1000.;
-    let animals_started = Instant::now();
     let animals = super::hunt::observe_animals(
         stream,
         collisions,
@@ -986,55 +723,18 @@ pub(in crate::play) fn observe_state(
         &mut resources,
         &mut nearest,
     );
-    let animals_ms = animals_started.elapsed().as_secs_f64() * 1000.;
-    let route_started = Instant::now();
     let costs = route_costs(stream, collisions, feet);
-    let route_ms = route_started.elapsed().as_secs_f64() * 1000.;
     let own: &[[i32; 3]] = &[];
-    let rank_started = Instant::now();
-    let mut rank = |cells: &[[i32; 3]], cat: &str, already_guarded: bool| {
-        // Ranking thousands of pit stone cells must not repeat a local
-        // standing search for every unreachable underground block.
-        if let Some((pos, _, _)) = choose_reachable(
-            stream,
-            collisions,
-            &costs,
-            feet,
-            cells,
-            own,
-            &[],
-            Duration::ZERO,
-            false,
-            already_guarded,
-        ) {
+    let mut rank = |cells: &[[i32; 3]], cat: &str| {
+        if let Some((pos, _, _)) = choose_reachable(stream, collisions, &costs, feet, cells, own, &[], Duration::ZERO) {
             nearest.insert(cat.to_owned(), pos);
         }
     };
-    rank(&tree_cells, "trees", true);
-    rank(&ore_cells, "ore", false);
-    rank(&stone_cells, "stone", true);
-    rank(&berry_cells, "berries", false);
-    rank(&drop_cells, "dropped_items", false);
-    let rank_ms = rank_started.elapsed().as_secs_f64() * 1000.;
-    let observe_ms = observe_started.elapsed().as_secs_f64() * 1000.;
-    if observe_ms >= 40. {
-        tracing::info!(
-            observe_ms,
-            actors_ms,
-            scan_ms,
-            guard_ms,
-            guard_checks,
-            drops_ms,
-            animals_ms,
-            route_ms,
-            rank_ms,
-            threats = threats.len(),
-            trees = tree_cells.len(),
-            stone = stone_cells.len(),
-            feet_y = feet[1],
-            "Observe state stages"
-        );
-    }
+    rank(&tree_cells, "trees");
+    rank(&ore_cells, "ore");
+    rank(&stone_cells, "stone");
+    rank(&berry_cells, "berries");
+    rank(&drop_cells, "dropped_items");
     MenuState {
         threats,
         animals,
@@ -3239,8 +2939,6 @@ impl Gear {
             &own,
             &self.unreachable_targets,
             now,
-            true,
-            false,
         )
     }
 
