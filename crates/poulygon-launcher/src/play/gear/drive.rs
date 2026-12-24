@@ -426,7 +426,31 @@ impl Gear {
             };
             aim
         } else {
-            super::terrain::block_center(&world, target)
+            // Right beside a trunk, the line to the centre of the bottom log
+            // passes through the log above it. A side of the block facing the
+            // player can still be in view, so aim there instead.
+            let center = super::terrain::block_center(&world, target);
+            let in_view = |point: [f32; 3]| {
+                let to = std::array::from_fn::<_, 3, _>(|i| f64::from(point[i] - eye[i]));
+                let length = to.iter().map(|v| v * v).sum::<f64>().sqrt().max(0.01);
+                world
+                    .block_interaction_ray_current(
+                        sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                        sim::Vec3::new(to[0] / length, to[1] / length, to[2] / length),
+                        f64::from(super::INTERACTION_DISTANCE),
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == target)
+            };
+            if self.mine.is_none() || in_view(center) {
+                center
+            } else {
+                (0..6)
+                    .map(|face| super::terrain::face_center(target, face))
+                    .find(|point| in_view(*point))
+                    .unwrap_or(center)
+            }
         };
         // Only an engine Bridge step may sneak to an edge. Bed placement and
         // refuge sealing also set `use_face` and must keep their stand.
