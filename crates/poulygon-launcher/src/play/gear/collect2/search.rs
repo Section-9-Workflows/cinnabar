@@ -331,17 +331,20 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
                 break;
             }
             if ctx.view.water([nx, stand_y, nz]) && passable(ctx.view.id([nx, stand_y + 1, nz])) {
-                // Water near the feet is a swim. Water far below open air
-                // is a drop into the pool, not a swim: aiming a swim at
-                // the deep cell froze the walk on the surface.
+                // Water near the feet is a swim. A fall into water past
+                // a safe drop is not generated at all: the drive will
+                // not walk off a high lip, so those steps froze on the
+                // shore and every replan re-derived them from a new
+                // approach cell. The route must dig down the bank, find
+                // a shallow entry, or walk around instead.
+                if fc[1] - stand_y > MAX_DROP {
+                    continue;
+                }
                 let kind = if stand_y >= fc[1] - 1 {
                     StepKind::Swim
                 } else {
                     StepKind::Fall
                 };
-                // A fall into water is priced by height: the drive
-                // will not walk off a high lip, so a cliff drop is a
-                // last resort behind digging down or walking around.
                 let cost = if kind == StepKind::Swim {
                     COST_SWIM
                 } else {
