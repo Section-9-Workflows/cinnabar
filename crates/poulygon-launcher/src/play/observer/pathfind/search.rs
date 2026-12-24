@@ -70,6 +70,19 @@ pub(in crate::play) fn plan_to_budget(
     )
 }
 
+/// A route that only walks, jumps, climbs, drops and swims. Digging and placing
+/// keep the player within reach of the mob it is running from.
+pub(in crate::play) fn plan_on_foot(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+    blocked: &[Cell],
+    budget: Duration,
+) -> Plan {
+    plan_with(world, feet, goal, reached, 0, false, false, false, blocked, 3.05, budget)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::play) fn plan_to_drop_budget(
     world: &LiveWorld<'_>,
@@ -77,6 +90,35 @@ pub(in crate::play) fn plan_to_drop_budget(
     goal: [f32; 3],
     reached: impl Fn([f32; 3]) -> bool,
     scaffold_count: u32,
+    allow_placed_break: bool,
+    has_pickaxe: bool,
+    blocked: &[Cell],
+    max_dry_drop: f32,
+    budget: Duration,
+) -> Plan {
+    plan_with(
+        world,
+        feet,
+        goal,
+        reached,
+        scaffold_count,
+        true,
+        allow_placed_break,
+        has_pickaxe,
+        blocked,
+        max_dry_drop,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+    scaffold_count: u32,
+    allow_dig: bool,
     allow_placed_break: bool,
     has_pickaxe: bool,
     blocked: &[Cell],
@@ -175,6 +217,7 @@ pub(in crate::play) fn plan_to_drop_budget(
             swimming: nodes[index].swimming,
             scaffold_left,
             placed_support: nodes[index].placed_support,
+            allow_dig,
             allow_placed_break,
             has_pickaxe,
             max_dry_drop,

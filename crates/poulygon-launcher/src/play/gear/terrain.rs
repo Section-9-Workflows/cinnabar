@@ -19,6 +19,7 @@ struct CachedRuntime {
 struct TerrainCache {
     dimension: i32,
     runtime: HashMap<[i32; 3], CachedRuntime>,
+    sections: HashMap<[i32; 3], usize>,
     constructed_near: HashMap<([i32; 3], i32), bool>,
     first_constructed: HashMap<[i32; 3], Option<(String, [i32; 3])>>,
 }
@@ -28,6 +29,7 @@ impl TerrainCache {
         Self {
             dimension: i32::MIN,
             runtime: HashMap::new(),
+            sections: HashMap::new(),
             constructed_near: HashMap::new(),
             first_constructed: HashMap::new(),
         }
@@ -37,6 +39,7 @@ impl TerrainCache {
         if self.dimension == dimension {
             if self.runtime.len() > 150_000 {
                 self.runtime.clear();
+                self.sections.clear();
                 self.constructed_near.clear();
                 self.first_constructed.clear();
             }
@@ -44,20 +47,58 @@ impl TerrainCache {
         }
         self.dimension = dimension;
         self.runtime.clear();
+        self.sections.clear();
         self.constructed_near.clear();
         self.first_constructed.clear();
     }
 
-    fn note_section_change(&mut self, cell: [i32; 3]) {
-        let sx = cell[0] >> 4;
-        let sy = cell[1] >> 4;
-        let sz = cell[2] >> 4;
-        self.constructed_near.retain(|(p, radius), _| {
-            !query_overlaps_section(*p, *radius, -2, 4, sx, sy, sz)
-        });
-        self.first_constructed.retain(|p, _| {
-            !query_overlaps_section(*p, 3, -6, 12, sx, sy, sz)
-        });
+    /// Record the block data now behind a sub-chunk. When it was replaced, read
+    /// every cached cell of it again and drop only the answers whose window
+    /// holds a cell that really changed. Every cell a cached answer relied on
+    /// was read through this cache.
+    fn sync_section(&mut self, cell: [i32; 3], ptr: usize, section: Option<&world::SubChunk>) {
+        let key = cell.map(|v| v >> 4);
+        if self.sections.insert(key, ptr).is_none_or(|old| old == ptr) {
+            return;
+        }
+        let mut changed = Vec::new();
+        for x in 0..16 {
+            for y in 0..16 {
+                for z in 0..16 {
+                    let p = [(key[0] << 4) + x, (key[1] << 4) + y, (key[2] << 4) + z];
+                    if let Some(cached) = self.runtime.get_mut(&p) {
+                        let id = section
+                            .and_then(|section| section.runtime_id(0, x as u8, y as u8, z as u8));
+                        if cached.id != id {
+                            changed.push(p);
+                        }
+                        *cached = CachedRuntime { section: ptr, id };
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        // A sub-chunk that loads or unloads changes everywhere at once.
+        if changed.len() > 64 {
+            self.constructed_near.retain(|(p, radius), _| {
+                !query_overlaps_section(*p, *radius, -2, 4, key[0], key[1], key[2])
+            });
+            self.first_constructed.retain(|p, _| {
+                !query_overlaps_section(*p, 3, -6, 12, key[0], key[1], key[2])
+            });
+            return;
+        }
+        let holds = |p: [i32; 3], radius: i32, low: i32, high: i32| {
+            changed.iter().any(|c| {
+                (c[0] - p[0]).abs() <= radius
+                    && (c[2] - p[2]).abs() <= radius
+                    && (low..=high).contains(&(c[1] - p[1]))
+            })
+        };
+        self.constructed_near.retain(|(p, radius), _| !holds(*p, *radius, -2, 4));
+        self.first_constructed.retain(|p, _| !holds(*p, 3, -6, 12));
     }
 }
 
@@ -509,14 +550,8 @@ fn runtime_id_in(store: &world::ChunkStore, dimension: i32, p: [i32; 3]) -> Opti
         if cache.dimension != dimension {
             return;
         }
-        let changed = cache
-            .runtime
-            .get(&p)
-            .is_some_and(|cached| cached.section != ptr);
+        cache.sync_section(p, ptr, section);
         cache.runtime.insert(p, CachedRuntime { section: ptr, id: value });
-        if changed {
-            cache.note_section_change(p);
-        }
     });
     value
 }
