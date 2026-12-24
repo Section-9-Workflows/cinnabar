@@ -49,6 +49,7 @@ pub(super) struct Collector {
     scan_cache: Vec<Cell>,
     scan_at: Option<Duration>,
     stand_cache: Option<(Cell, [f32; 3])>,
+    stand_failed: Vec<(Cell, Duration)>,
     blocked_edges: Vec<(Cell, Cell)>,
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
@@ -132,7 +133,7 @@ fn finish_logs(mut logs: Vec<(Cell, f32)>) -> Vec<Cell> {
 /// Level, cardinal stands come first: from a diagonal or lower stand
 /// the aim ray to the log centre crosses the log above it, and the
 /// drive then walks up without ever swinging.
-fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32; 3]> {
+fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3], failed: &[Cell]) -> Option<[f32; 3]> {
     let mut best: Option<([f32; 3], (bool, f32, f32))> = None;
     for dx in -2..=2 {
         for dz in -2..=2 {
@@ -142,6 +143,9 @@ fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32;
             let Some(stand) = ground_stand(view, target_log[0] + dx, target_log[2] + dz, target_log[1] + 2) else {
                 continue;
             };
+            if failed.contains(&cell_of(stand)) {
+                continue;
+            }
             if !in_mine_reach(stand, target_log) {
                 continue;
             }
@@ -420,7 +424,14 @@ impl Gear {
                     break;
                 };
                 attempts += 1;
-                let Some(stand) = best_stand(&view, log_cell, feet) else {
+                let failed_stands: Vec<Cell> = self
+                    .collect2
+                    .stand_failed
+                    .iter()
+                    .filter(|(_, until)| *until > now)
+                    .map(|(c, _)| *c)
+                    .collect();
+                let Some(stand) = best_stand(&view, log_cell, feet, &failed_stands) else {
                     self.collect2.scan_cache.remove(0);
                     self.collect2.tried.push((log_cell, now + Duration::from_secs(180)));
                     continue;
@@ -522,7 +533,14 @@ impl Gear {
 
         // Mine when the trunk is in reach; otherwise walk the route.
         if let Some(target) = self.collect2.target {
-            if view.id(target).is_some_and(log) && in_mine_reach(feet, target) {
+            if view.id(target).is_some_and(log)
+                && in_mine_reach(feet, target)
+                && !self
+                    .collect2
+                    .stand_failed
+                    .iter()
+                    .any(|(c, until)| *c == cell_of(feet) && *until > now)
+            {
                 // A swing that never lands mines forever: from the
                 // water-edge stand at [-53.5, 64, -5.5] the player
                 // mined one log for two minutes with no break. Rule
@@ -531,6 +549,29 @@ impl Gear {
                     self.collect2.mining_since = Some(now);
                 }
                 if self.collect2.mining_since.is_some_and(|s| now.saturating_sub(s) > Duration::from_secs(20)) {
+                    // First failure rules out this stand, not the
+                    // trunk: from [-53.5, 64, -5.5] the aim ray crosses
+                    // the log above the target, but another side of
+                    // the same trunk may aim clean. Only a second
+                    // stand failing rules the trunk out.
+                    let stand_cell = self
+                        .collect2
+                        .stand_cache
+                        .filter(|(cached, _)| *cached == target)
+                        .map(|(_, stand)| cell_of(stand));
+                    if let Some(cell) = stand_cell
+                        && !self.collect2.stand_failed.iter().any(|(c, _)| *c == cell)
+                    {
+                        tracing::info!(?target, ?cell, "Collect2 mining made no break in 20s; ruling the stand out");
+                        self.collect2.stand_failed.push((cell, now + Duration::from_secs(180)));
+                        self.collect2.stand_cache = None;
+                        self.collect2.mined = None;
+                        self.collect2.mining_since = None;
+                        self.collect2.plan = None;
+                        self.mine = None;
+                        self.mine_exact = false;
+                        return MenuOutcome::Active;
+                    }
                     tracing::info!(?target, "Collect2 mining made no break in 20s; ruling the trunk out");
                     self.collect2.tried.push((target, now + Duration::from_secs(180)));
                     self.collect2.target = None;
@@ -562,7 +603,16 @@ impl Gear {
             }
             let goal = match self.collect2.stand_cache {
                 Some((cached, stand)) if cached == target => Some(stand),
-                _ => best_stand(&view, target, feet),
+                _ => {
+                    let failed_stands: Vec<Cell> = self
+                        .collect2
+                        .stand_failed
+                        .iter()
+                        .filter(|(_, until)| *until > now)
+                        .map(|(c, _)| *c)
+                        .collect();
+                    best_stand(&view, target, feet, &failed_stands)
+                }
             }
             .unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
             match self.engine_travel(stream, collisions, player, feet, now, goal, 0.9) {
