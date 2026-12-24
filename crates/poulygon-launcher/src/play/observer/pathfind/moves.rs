@@ -53,6 +53,13 @@ fn cost_of(world: &LiveWorld<'_>, to: [f32; 3], base: u32) -> u32 {
     base + world.light_penalty(to) + world.mob_penalty(to)
 }
 
+/// Extra cost of a drop into water. It does no damage, but the player then has
+/// to climb back out: from the house these dives ended among the mobs of the pit
+/// below, so a longer walk around is the better route.
+fn dive_cost(drop: f32) -> u32 {
+    ((drop - 3.).max(0.) * 5.) as u32
+}
+
 fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     let nx = ctx.from[0].floor() as i32 + dx;
     let nz = ctx.from[2].floor() as i32 + dz;
@@ -134,7 +141,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
                 place_against: None,
                 place_at: None,
             },
-            cost_of(ctx.world, next, if swim { 5 } else { 2 }),
+            cost_of(ctx.world, next, if swim { 5 + dive_cost(drop) } else { 2 }),
         ));
         return;
     }
