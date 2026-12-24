@@ -342,6 +342,7 @@ impl Runner {
             }
         }
         if let Some((log, stand)) = reachable_log(world, feet, &self.tried_logs) {
+            tracing::info!(?log, ?stand, "Pathfind collect target reachable log");
             if in_mine_reach(feet, log) {
                 gear.mine = Some(log);
                 gear.mine_exact = true;
@@ -386,6 +387,7 @@ impl Runner {
             // Nearby canopy logs sit over real air. Walk or drop to the
             // ground beside the nearest trunk, then mine from that stand.
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
+                tracing::info!(?log, ?stand, "Pathfind collect target tree ground");
                 if stand[1] > feet[1] + 1.2 && !has_scaffold(player) && !self.skip_scaffold {
                     if let Some(outcome) =
                         self.collect_scaffold(world, stream, player, feet, now, gear)
@@ -429,6 +431,7 @@ impl Runner {
                 }
             } else {
                 let stand = legal_tree_stand(feet);
+                tracing::info!(?stand, "Pathfind collect target legal stand");
                 match self.follow_or_plan(
                     world,
                     feet,
@@ -522,6 +525,9 @@ impl Runner {
                     dist,
                     "Pathfind following step"
                 );
+                if feet[1] - step.to[1] > 3.05 {
+                    log_landing_column(world, step.to);
+                }
             }
         }
         let stalled = !mining_step
@@ -983,6 +989,28 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
 }
 
+/// Collision-store ids down a planned landing column. A drop longer than
+/// 3 blocks is judged from these ids, not from the voxel class alone.
+fn log_landing_column(world: &LiveWorld<'_>, landing: [f32; 3]) {
+    let x = landing[0].floor() as i32;
+    let z = landing[2].floor() as i32;
+    let top = landing[1].floor() as i32 + 2;
+    let bottom = landing[1].floor() as i32 - 4;
+    for y in (bottom..=top).rev() {
+        let cell = [x, y, z];
+        tracing::info!(
+            x,
+            y,
+            z,
+            loaded = world.loaded(cell),
+            runtime_id = ?world.runtime_id(cell),
+            id = world.identifier(cell).unwrap_or("unresolved"),
+            water = world.water_at(cell),
+            "Pathfind landing column"
+        );
+    }
+}
+
 /// Collision-store ids beside the feet. A drop or corner stall is judged
 /// from these ids, not from the voxel class alone.
 fn log_feet_neighbors(world: &LiveWorld<'_>, feet: [f32; 3]) {
@@ -1040,7 +1068,7 @@ fn log_feet_neighbors(world: &LiveWorld<'_>, feet: [f32; 3]) {
 fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
     let base = feet.map(|v| v.floor() as i32);
     let mut logged = 0_u32;
-    for radius in 1_i32..=16 {
+    for radius in 1_i32..=24 {
         for x in -radius..=radius {
             for z in -radius..=radius {
                 if x.abs() != radius && z.abs() != radius {
@@ -1115,7 +1143,7 @@ fn reachable_log(
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
         if best.is_some_and(|(_, _, d)| (radius as f32) >= d)
-            || started.elapsed() >= Duration::from_millis(80)
+            || started.elapsed() >= Duration::from_millis(350)
         {
             break;
         }
@@ -1203,7 +1231,7 @@ fn nearest_tree_ground(
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
         if best.is_some_and(|(_, d)| (radius as f32) >= d)
-            || started.elapsed() >= Duration::from_millis(80)
+            || started.elapsed() >= Duration::from_millis(350)
         {
             break;
         }
@@ -1527,7 +1555,7 @@ fn natural_scaffold_item(id: &str) -> bool {
 fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cell> {
     let base = feet.map(|v| v.floor() as i32);
     let mut best: Option<(Cell, f32)> = None;
-    for radius in 1_i32..=12 {
+    for radius in 1_i32..=24 {
         for x in -radius..=radius {
             for z in -radius..=radius {
                 if x.abs() != radius && z.abs() != radius {
@@ -1535,7 +1563,7 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
                 }
                 let wx = base[0] + x;
                 let wz = base[2] + z;
-                for y in (base[1] - 2)..=(base[1] + 2) {
+                for y in (base[1] - 8)..=(base[1] + 8) {
                     let cell = [wx, y, wz];
                     if world.guarded(cell) || world.constructed(cell) {
                         continue;

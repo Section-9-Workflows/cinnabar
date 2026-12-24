@@ -535,25 +535,12 @@ fn landing_after_break(
     None
 }
 
-/// A dry fall longer than 3 blocks deals damage. A planned 10-block drop
-/// from the house shelf killed the player. Water landings can still use
-/// the full search drop.
-fn drop_ok(world: &LiveWorld<'_>, from_y: f32, landing: [f32; 3], swim: bool) -> bool {
+/// A fall longer than 3 blocks deals damage. Live 918a68bf still planned
+/// a 13-block drop from the house shelf to y 50 because the landing cell
+/// was water. Cap every landing at 3 blocks.
+fn drop_ok(_world: &LiveWorld<'_>, from_y: f32, landing: [f32; 3], _swim: bool) -> bool {
     let drop = from_y - landing[1];
-    if drop <= 3.05 {
-        return true;
-    }
-    if drop > PATHFIND_DROP + 0.05 {
-        return false;
-    }
-    // swim_at scans four blocks below the stand. A dry cobble floor over
-    // the house pool then looked like a water landing, and a 13-block
-    // drop from y 63 to y 50 was planned.
-    swim || world.water_at([
-        landing[0].floor() as i32,
-        landing[1].floor() as i32,
-        landing[2].floor() as i32,
-    ])
+    drop <= 3.05
 }
 
 fn swim_open(
