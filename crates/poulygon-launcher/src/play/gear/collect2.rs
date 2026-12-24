@@ -936,14 +936,33 @@ impl Gear {
             return self.finish_chain(active, player);
         }
         if self.collect2.chain_stone.is_none() {
-            self.collect2.chain_stone = nearest_stone(view, feet);
+            self.collect2.chain_stone = dig_down_stone(view, feet)
+                .or_else(|| nearest_stone(view, feet));
             if self.collect2.chain_stone.is_none() {
-                self.note("Collect2: no exposed stone in reach yet");
+                self.note("Collect2: no stone in reach yet");
                 return MenuOutcome::Active;
             }
+            tracing::info!(target = ?self.collect2.chain_stone, "Collect2 chain stone target");
         }
         let cell = self.collect2.chain_stone.unwrap();
         if view.id(cell).is_some_and(|id| id == "minecraft:stone") {
+            // Buried target: break the natural ground above it from
+            // the top down, stepping into the hole as it deepens,
+            // instead of walking to a distant face.
+            if !passable(view.id([cell[0], cell[1] + 1, cell[2]])) {
+                let top = (cell[1] + 1..=cell_of(feet)[1] + 1)
+                    .rev()
+                    .map(|y| [cell[0], y, cell[2]])
+                    .find(|c| diggable_natural(view.id(*c)) && in_mine_reach(feet, *c));
+                if let Some(blocker) = top {
+                    self.mine = Some(blocker);
+                    self.mine_exact = true;
+                    self.pathfind_natural_cut = true;
+                    self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
+                    self.note("Collect2: digging down to stone");
+                    return MenuOutcome::Active;
+                }
+            }
             if in_mine_reach(feet, cell) {
                 self.mine = Some(cell);
                 self.mine_exact = true;
@@ -1324,6 +1343,75 @@ fn nearest_dirt(view: &View<'_>, feet: [f32; 3], failed: &[(Cell, Duration)], no
                         continue;
                     }
                     let d = horizontal(feet, [wx as f32 + 0.5, y as f32, wz as f32 + 0.5]);
+                    if best.is_none_or(|(_, old)| d < old) {
+                        best = Some((cell, d));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// Natural ground a short dig down may break. Anything placed
+/// (planks, bricks, wool, doors) is absent on purpose: the whitelist
+/// is the guard, so a dig never takes a built block.
+fn diggable_natural(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:coarse_dirt"
+                | "minecraft:sand"
+                | "minecraft:gravel"
+                | "minecraft:clay"
+                | "minecraft:stone"
+                | "minecraft:andesite"
+                | "minecraft:diorite"
+                | "minecraft:granite"
+        )
+    )
+}
+
+/// Stone within a few blocks under natural ground: reachable by
+/// digging straight down or a short staircase from the feet, with
+/// only whitelisted natural blocks above it and no build nearby.
+/// Walking to a distant exposed face is the fallback, not the plan;
+/// that walk took about two minutes and lost the brain choice.
+fn dig_down_stone(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
+    let base = cell_of(feet);
+    let mut best: Option<(Cell, f32)> = None;
+    for radius in 0_i32..=4 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if radius > 0 && dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + dx;
+                let wz = base[2] + dz;
+                for y in (base[1] - 6)..=(base[1] - 1) {
+                    let cell = [wx, y, wz];
+                    if view.id(cell) != Some("minecraft:stone") {
+                        continue;
+                    }
+                    if terrain::threatens_structure(view.stream, view.collisions, cell, &[])
+                        || terrain::constructed_near(view.stream, view.collisions, cell, 2)
+                    {
+                        continue;
+                    }
+                    let clear = (y + 1..=base[1] + 1).all(|above| {
+                        let c = [wx, above, wz];
+                        passable(view.id(c)) || diggable_natural(view.id(c))
+                    });
+                    if !clear {
+                        continue;
+                    }
+                    let d = horizontal(feet, [wx as f32 + 0.5, y as f32, wz as f32 + 0.5])
+                        + (base[1] - y) as f32 * 0.5;
                     if best.is_none_or(|(_, old)| d < old) {
                         best = Some((cell, d));
                     }
