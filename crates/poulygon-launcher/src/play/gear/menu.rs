@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap},
     time::{Duration, Instant},
 };
 
@@ -782,48 +782,6 @@ fn choose_reachable(
     best.map(|(cost, pos, cell)| (pos, cell, cost))
 }
 
-/// One constructed-cell set for the observation scan. Live 21fef2ad still
-/// spent 419 ms in the pit scan when the per-cell structure guard walked
-/// the collision store again for every stone block.
-fn observation_constructed(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    center: [i32; 3],
-) -> HashSet<[i32; 3]> {
-    let mut constructed = HashSet::new();
-    let radius = SCAN_RADIUS + 3;
-    for dy in -9..=18 {
-        for dx in -radius..=radius {
-            for dz in -radius..=radius {
-                let cell = [center[0] + dx, center[1] + dy, center[2] + dz];
-                if terrain::identifier(stream, collisions, cell)
-                    .is_some_and(terrain::is_constructed)
-                {
-                    constructed.insert(cell);
-                }
-            }
-        }
-    }
-    constructed
-}
-
-fn constructed_near_index(constructed: &HashSet<[i32; 3]>, p: [i32; 3], radius: i32) -> bool {
-    (p[0] - radius..=p[0] + radius).any(|x| {
-        (p[1] - 2..=p[1] + 4).any(|y| {
-            (p[2] - radius..=p[2] + radius).any(|z| constructed.contains(&[x, y, z]))
-        })
-    })
-}
-
-fn threatens_structure_index(constructed: &HashSet<[i32; 3]>, p: [i32; 3]) -> bool {
-    (-6..=12).any(|dy| {
-        let radius = if (-2..=2).contains(&dy) { 3 } else { 2 };
-        (-radius..=radius).any(|x| {
-            (-radius..=radius).any(|z| constructed.contains(&[p[0] + x, p[1] + dy, p[2] + z]))
-        })
-    })
-}
-
 /// Snapshot of the state the trainer needs to choose well, built from live
 /// client facts rather than from the local objective.
 pub(in crate::play) fn observe_state(
@@ -903,7 +861,6 @@ pub(in crate::play) fn observe_state(
     let mut drop_cells = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
     let scan_started = Instant::now();
-    let constructed = observation_constructed(stream, collisions, center);
     let mut guard_ms = 0.0;
     let mut guard_checks = 0u32;
     for dy in -3..=6 {
@@ -917,7 +874,7 @@ pub(in crate::play) fn observe_state(
                 if let Some(cat) = cat {
                     if cat == "berries"
                         && (super::health::wild_food_block(stream, collisions, cell).is_none()
-                            || constructed_near_index(&constructed, cell, 3))
+                            || terrain::constructed_near(stream, collisions, cell, 3))
                     {
                         continue;
                     }
@@ -925,8 +882,8 @@ pub(in crate::play) fn observe_state(
                     match cat {
                         "trees" => {
                             let guard_started = Instant::now();
-                            let blocked = constructed_near_index(&constructed, cell, 3)
-                                || threatens_structure_index(&constructed, cell);
+                            let blocked = terrain::constructed_near(stream, collisions, cell, 3)
+                                || terrain::threatens_structure(stream, collisions, cell, &[]);
                             guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
                             guard_checks += 1;
                             if !blocked {
@@ -946,8 +903,8 @@ pub(in crate::play) fn observe_state(
                                     | "minecraft:tuff"
                             ) {
                                 let guard_started = Instant::now();
-                                let blocked = constructed_near_index(&constructed, cell, 3)
-                                    || threatens_structure_index(&constructed, cell);
+                                let blocked = terrain::constructed_near(stream, collisions, cell, 3)
+                                    || terrain::threatens_structure(stream, collisions, cell, &[]);
                                 guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
                                 guard_checks += 1;
                                 if !blocked {
