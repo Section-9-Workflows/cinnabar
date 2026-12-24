@@ -87,6 +87,9 @@ pub struct BrainExecution {
 pub struct Gear {
     pub objective: Objective,
     pub campaign: campaign::CampaignPlan,
+    /// Saved campaign counters seeded at startup, held until the world scan catches up.
+    pub(super) campaign_seed: Option<(usize, usize, usize, usize, usize)>,
+    pub(super) campaign_seed_since: Option<Duration>,
     pub jobs: strategy::Jobs,
     pub camp: camp::Camp,
     pub objective_reason: &'static str,

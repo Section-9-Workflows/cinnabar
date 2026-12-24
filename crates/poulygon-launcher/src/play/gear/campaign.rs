@@ -170,6 +170,56 @@ fn compact_pause(status: &str, fallback: &str) -> String {
 }
 
 impl Gear {
+    /// Seeds the campaign counters from the saved state at startup.
+    ///
+    /// After a restart the world, inventory and monument scan take a
+    /// while to stream back in, and the first recomputes read as zeroes.
+    /// The seed keeps the saved counters on the summary until the first
+    /// refresh that can see the monument portal, or two minutes pass.
+    pub fn seed_campaign(
+        &mut self,
+        kit: usize,
+        home: usize,
+        outfit: usize,
+        placed: usize,
+        total: usize,
+    ) {
+        let tag = |done: usize, full: usize| {
+            if done >= full {
+                "OK".into()
+            } else {
+                format!("{done}/{full}")
+            }
+        };
+        let landmark = if total > 0 {
+            format!("{placed}/{total}")
+        } else {
+            "0/0".into()
+        };
+        self.campaign_seed = Some((kit, home, outfit, placed, total));
+        self.campaign_seed_since = None;
+        self.campaign = CampaignPlan {
+            summary: format!(
+                "KIT:{}  HOME:{}  OUTFIT:{}  MONUMENT:{}",
+                tag(kit, 4),
+                tag(home, 5),
+                tag(outfit, 5),
+                landmark
+            ),
+            kit_done: kit,
+            home_done: home,
+            outfit_worn: outfit,
+            monument_placed: placed,
+            monument_total: total,
+            // Provisional top chapter so the first real refresh does not
+            // announce a chapter advance for a restart.
+            chapter: Chapter::ExpandSanctuary,
+            chapter_index: Chapter::ExpandSanctuary.index(),
+            chapter_total: CHAPTER_TOTAL,
+            ..CampaignPlan::default()
+        };
+    }
+
     /// Recomputes the authoritative 6-chapter campaign state from observed world,
     /// inventory, outfit, sanctuary, and monument progress (throttled to 4 Hz with
     /// a 2-second monument scan cache to avoid per-frame terrain queries).
@@ -291,6 +341,23 @@ impl Gear {
 
         // Chapter 5: Hillside Monument (cached placed / total from portal.rs).
         let portal = cached_portal;
+        // Hold the seeded counters until this refresh can see the portal
+        // (world streamed in) or the seed ages out; see `seed_campaign`.
+        let (kit_done, home_done, outfit_worn) = if let Some(seed) = self.campaign_seed {
+            let since = *self.campaign_seed_since.get_or_insert(now);
+            if portal.is_none() && now.saturating_sub(since) < Duration::from_secs(120) {
+                (
+                    kit_done.max(seed.0),
+                    home_done.max(seed.1),
+                    outfit_worn.max(seed.2),
+                )
+            } else {
+                self.campaign_seed = None;
+                (kit_done, home_done, outfit_worn)
+            }
+        } else {
+            (kit_done, home_done, outfit_worn)
+        };
         let monument_pending = portal.is_some_and(|(_, placed, total, can_place_more)| {
             can_place_more && (total == 0 || placed < total)
         });
@@ -420,9 +487,17 @@ impl Gear {
         } else {
             format!("{outfit_worn}/5")
         };
+        let monument_seed = if portal.is_none() {
+            self.campaign_seed.map(|seed| (seed.3, seed.4))
+        } else {
+            None
+        };
         let landmark_tag = match portal {
             Some((_, placed, total, _)) if total > 0 => format!("{placed}/{total}"),
-            _ => "0/0".into(),
+            _ => match monument_seed {
+                Some((placed, total)) if total > 0 => format!("{placed}/{total}"),
+                _ => "0/0".into(),
+            },
         };
         let summary =
             format!("KIT:{kit_tag}  HOME:{home_tag}  OUTFIT:{outfit_tag}  MONUMENT:{landmark_tag}");
@@ -472,8 +547,8 @@ impl Gear {
             hearth_done,
             outfit_worn,
             monument_motif: portal.map(|(motif, _, _, _)| motif),
-            monument_placed: portal.map_or(0, |(_, placed, _, _)| placed),
-            monument_total: portal.map_or(0, |(_, _, total, _)| total),
+            monument_placed: portal.map_or(monument_seed.map_or(0, |(placed, _)| placed), |(_, placed, _, _)| placed),
+            monument_total: portal.map_or(monument_seed.map_or(0, |(_, total)| total), |(_, _, total, _)| total),
             next_refresh,
             last_objective: Some(self.objective),
             next_portal_scan,
