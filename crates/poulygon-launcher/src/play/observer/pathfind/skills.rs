@@ -43,6 +43,11 @@ struct FleeRun {
     since: Duration,
 }
 
+/// A search that ran out after this few cells means the player is boxed in.
+const STUCK_CELLS: usize = 48;
+/// Most placed blocks one way out may break. Longer cuts are damage to a build.
+const MAX_PLACED_BREAKS: usize = 4;
+
 const PLANNING_LONGER: &str = "Pathfind: planning a longer route";
 
 #[derive(Default)]
@@ -988,8 +993,10 @@ impl Runner {
                 // A stalled plan that claimed reached still needs this
                 // retry: the first search used to walk through the wall.
                 // The roof at y 69 is open on two sides. Breaking house
-                // blocks from there is not an unstuck break.
-                if enclosed(world, feet) {
+                // blocks from there is not an unstuck break. Neither is a
+                // break from the house ladder at y 71: its sides are walls,
+                // but the search still walked more than 300 cells from it.
+                if enclosed(world, feet) && plan.expanded <= STUCK_CELLS {
                     let escape = plan_to_budget(
                         world,
                         feet,
@@ -1008,13 +1015,16 @@ impl Runner {
                         placed_breaks = escape.placed_breaks.len(),
                         "Pathfind placed-break search finished"
                     );
-                    if escape_better(&plan, &escape, feet, goal) {
+                    if escape.placed_breaks.len() <= MAX_PLACED_BREAKS
+                        && escape_better(&plan, &escape, feet, goal)
+                    {
                         plan = escape;
                     }
                 } else {
                     tracing::info!(
                         feet = ?feet,
-                        "Pathfind skipped placed-break search because the player is not enclosed"
+                        expanded = plan.expanded,
+                        "Pathfind skipped placed-break search because the player is not stuck"
                     );
                 }
             }
