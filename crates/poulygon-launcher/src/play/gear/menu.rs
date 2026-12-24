@@ -1067,12 +1067,30 @@ pub(in crate::play) fn offer(
     // Explore stays admissible whenever a verified goal exists, not only
     // in the 90 s after a route failure. The brain still decides; this
     // adds no priority and forces nothing.
-    let verified_goal = crate::play::observer::pathfind::explore_pick_goal(
-        &crate::play::observer::pathfind::ExploreState::default(),
-        &crate::play::observer::pathfind::LiveWorld::open(stream, collisions),
-        feet,
-    )
-    .is_some();
+    // Computing a verified goal scans candidates and can run the
+    // simulator, so it is cached: recompute at most every ten seconds
+    // and only after the player has moved a few blocks.
+    let feet_cell = feet.map(|v| v.floor() as i32);
+    let verified_goal = match gear.explore_offer_cache.get() {
+        Some((at, cell, found))
+            if now.saturating_sub(at) < Duration::from_secs(10)
+                && (cell[0] - feet_cell[0]).abs() <= 4
+                && (cell[1] - feet_cell[1]).abs() <= 4
+                && (cell[2] - feet_cell[2]).abs() <= 4 =>
+        {
+            found
+        }
+        _ => {
+            let found = crate::play::observer::pathfind::explore_pick_goal(
+                &crate::play::observer::pathfind::ExploreState::default(),
+                &crate::play::observer::pathfind::LiveWorld::open(stream, collisions),
+                feet,
+            )
+            .is_some();
+            gear.explore_offer_cache.set(Some((now, feet_cell, found)));
+            found
+        }
+    };
     if safe_to_travel || after_unreachable || verified_goal {
         add(
             "explore",
