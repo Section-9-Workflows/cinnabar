@@ -81,7 +81,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     if dx != 0
         && dz != 0
         && diagonal_pit(
-            ctx.world.collision(),
+            ctx.world.terrain(),
             ctx.world.stream(),
             ctx.world.collisions(),
             [

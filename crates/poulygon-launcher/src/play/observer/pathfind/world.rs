@@ -1,11 +1,12 @@
 //! Live-world queries used by the path search. Missing chunks fail closed.
 
 use super::Cell;
+use super::terrain_cache::TerrainCache;
 use crate::play::gear;
 use crate::play::observer::navigation::standing_with_drop;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
-use sim::{BlockPhysicsFlags, CollisionWorld, PaletteWorld};
+use sim::{BlockPhysicsFlags, PaletteWorld};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -15,7 +16,7 @@ const SHALLOW_DROP: f32 = 2.;
 pub(in crate::play) struct LiveWorld<'a> {
     stream: &'a WorldStream,
     collisions: &'a PhysicsCollisionRegistries,
-    world: PaletteWorld<'a>,
+    terrain: TerrainCache<'a>,
     hostiles: Vec<[f32; 3]>,
     /// Answers for this view. The borrowed stream cannot change while it lives,
     /// and a search asks for the same column from each of its neighbours.
@@ -41,15 +42,21 @@ impl<'a> LiveWorld<'a> {
         Self {
             stream,
             collisions,
-            world,
+            terrain: TerrainCache::new(world),
             hostiles,
             stands: RefCell::default(),
             swims: RefCell::default(),
         }
     }
 
+    /// The uncached world, for the movement simulator.
     pub fn collision(&self) -> &PaletteWorld<'a> {
-        &self.world
+        self.terrain.live()
+    }
+
+    /// Cached terrain for box and standing checks.
+    pub fn terrain(&self) -> &TerrainCache<'a> {
+        &self.terrain
     }
 
     pub fn stream(&self) -> &WorldStream {
@@ -80,17 +87,14 @@ impl<'a> LiveWorld<'a> {
     }
 
     pub fn water_at(&self, cell: Cell) -> bool {
-        self.world.block_physics(cell).is_ok_and(|sample| {
-            sample
-                .layers
-                .iter()
-                .any(|layer| layer.fluid_height_blocks > 0.)
-        })
+        self.terrain
+            .layers(cell)
+            .is_ok_and(|layers| layers.iter().any(|layer| layer.fluid_height_blocks > 0.))
     }
 
     pub fn lava_or_hazard(&self, cell: Cell) -> bool {
-        self.world.block_physics(cell).is_ok_and(|sample| {
-            sample.layers.iter().any(|layer| {
+        self.terrain.layers(cell).is_ok_and(|layers| {
+            layers.iter().any(|layer| {
                 layer.flags.contains(BlockPhysicsFlags::LAVA)
                     || layer.flags.contains(BlockPhysicsFlags::POWDER_SNOW)
                     || layer.flags.contains(BlockPhysicsFlags::COBWEB)
@@ -116,9 +120,9 @@ impl<'a> LiveWorld<'a> {
             return *known;
         }
         let shallow = max_drop.min(SHALLOW_DROP);
-        let found = standing_with_drop(&self.world, x, z, from_y, shallow).or_else(|| {
+        let found = standing_with_drop(&self.terrain, x, z, from_y, shallow).or_else(|| {
             (max_drop > shallow)
-                .then(|| standing_with_drop(&self.world, x, z, from_y, max_drop))
+                .then(|| standing_with_drop(&self.terrain, x, z, from_y, max_drop))
                 .flatten()
         });
         self.stands.borrow_mut().insert(key, found);
