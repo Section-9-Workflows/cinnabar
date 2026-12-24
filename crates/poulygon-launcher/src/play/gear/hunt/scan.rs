@@ -185,11 +185,11 @@ pub(super) fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world
     best_count < 2 || sheep_id == best_id
 }
 
-/// 0 for a sheep likely to complete a bed: the held colour, or white, which is
+/// 0 for a sheep likely to complete a bed: a colour held, or white, which is
 /// far the most common. 1 for any other colour.
 fn sheep_colour_rank(player: &PlayerState, actor: &client_world::ActorSnapshot) -> u8 {
     let wool = sheep_wool_id(actor);
-    let held = held_wool_id(player).is_some_and(|(id, _)| id == wool);
+    let held = super::super::count(player, |id| id == wool) > 0;
     u8::from(!held && wool != "minecraft:white_wool")
 }
 

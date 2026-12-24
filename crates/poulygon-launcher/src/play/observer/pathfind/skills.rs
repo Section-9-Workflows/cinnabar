@@ -1472,11 +1472,7 @@ fn apply_step(
 ) {
     match step.kind {
         StepKind::Dig | StepKind::BreakPlaced => {
-            if let Some(cell) = step.dig.iter().copied().find(|c| {
-                world
-                    .identifier(*c)
-                    .is_some_and(|id| id != "minecraft:air")
-            }) {
+            if let Some(cell) = next_dig_cell(world, feet, step) {
                 // A planned break 13 blocks below the shelf is not in
                 // mine reach. Walk toward the opening instead of standing
                 // on a mine that drive cannot start.
@@ -2493,22 +2489,19 @@ fn mining_in_reach(
     now: Duration,
 ) -> bool {
     let Some(cell) = runner.plan.as_ref().and_then(|plan| {
-        plan.steps.get(runner.step_index).and_then(|step| {
-            if !matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced) {
-                return None;
-            }
-            step.dig.iter().copied().find(|cell| {
-                world
-                    .identifier(*cell)
-                    .is_some_and(|id| id != "minecraft:air")
-                    && in_mine_reach(feet, *cell)
-            })
-        })
+        plan.steps
+            .get(runner.step_index)
+            .and_then(|step| next_dig_cell(world, feet, step))
     }) else {
         runner.mine_hold_cell = None;
         runner.mine_hold_at = None;
         return false;
     };
+    // A jump can take the block out of reach for a moment. Clearing the hold
+    // here restarted its clock on every jump, and the step never timed out.
+    if !in_mine_reach(feet, cell) {
+        return false;
+    }
     if runner.mine_hold_cell != Some(cell) {
         runner.mine_hold_cell = Some(cell);
         runner.mine_hold_at = Some(now);
@@ -2524,6 +2517,30 @@ fn mining_in_reach(
         return false;
     }
     true
+}
+
+/// The block of a dig step to cut next: the one nearest the eye. The planner
+/// lists a column from the bottom up, and on a step down the lowest block is
+/// hidden behind the one above it, so mining it first never started.
+fn next_dig_cell(world: &LiveWorld<'_>, feet: [f32; 3], step: &Step) -> Option<Cell> {
+    if !matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced) {
+        return None;
+    }
+    let eye = [feet[0], feet[1] + 1.62, feet[2]];
+    let distance = |cell: &Cell| -> f32 {
+        (0..3)
+            .map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2))
+            .sum()
+    };
+    step.dig
+        .iter()
+        .copied()
+        .filter(|cell| {
+            world
+                .identifier(*cell)
+                .is_some_and(|id| id != "minecraft:air")
+        })
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
