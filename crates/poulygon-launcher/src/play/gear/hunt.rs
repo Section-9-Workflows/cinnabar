@@ -65,8 +65,11 @@ const SEARCHED_PLACES: usize = 256;
 const CROSSED_SPACING: f32 = 12.;
 /// How many separate sheep grounds to remember.
 const SHEEP_GROUNDS: usize = 8;
-/// Sheep wander, so ground that was empty is worth another look after this.
-const SHEEP_RECHECK_SECONDS: u64 = 600;
+/// Sheep wander, so a place that once had one is worth another look after this.
+/// At ten minutes the search left new ground to go back to the same empty hill.
+const SHEEP_RECHECK_SECONDS: u64 = 2400;
+/// How long searched ground counts as searched.
+const SEARCHED_SECONDS: u64 = 1500;
 
 /// A place a sheep was seen.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -162,7 +165,7 @@ impl HuntState {
         if self.searched.len() >= SEARCHED_PLACES {
             self.searched.remove(0);
         }
-        self.searched.push((ground, time + SHEEP_RECHECK_SECONDS));
+        self.searched.push((ground, time + SEARCHED_SECONDS));
     }
 
     /// Count the ground underfoot as searched, one place every few blocks.
