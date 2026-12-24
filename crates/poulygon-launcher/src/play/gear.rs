@@ -534,6 +534,9 @@ pub struct Gear {
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
     pub(super) last_unreachable_failure_at: Option<Duration>,
+    /// Cached verified-explore-goal check for the menu: (when, feet cell, found).
+    pub(super) explore_offer_cache:
+        std::cell::Cell<Option<(Duration, [i32; 3], bool)>>,
     pathfind: crate::play::observer::pathfind::Runner,
     /// Ported movement-and-collect executor for brain `gather_wood`.
     collect2: collect2::Collector,
