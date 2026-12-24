@@ -19,6 +19,9 @@ const HOME_STRUCTURE_CELLS: usize = 12;
 /// How long a revoked area is kept out of the trip's candidate set.
 const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 
+/// A doorway plug is placed only from this close, without walking to it.
+const PLUG_REACH: f32 = 3.5;
+
 fn constructed_id(id: Option<&str>) -> bool {
     id.is_some_and(super::terrain::is_constructed)
 }
@@ -143,7 +146,7 @@ impl Gear {
     /// Closes the adopted house doorway at night with a cobblestone from our
     /// pack (never breaking placed blocks), and reopens our own plug by day.
     /// Only acts while the player is inside the house and has no other owned
-    /// placement or mining job.
+    /// placement or mining job. It never takes the feet from a trip or a flight.
     pub(in crate::play) fn seal_home_opening(
         &mut self,
         stream: &WorldStream,
@@ -156,6 +159,8 @@ impl Gear {
             || self.mine.is_some()
             || self.use_block.is_some()
             || self.tunnel_out.is_some()
+            || self.pathfind_close
+            || self.active_decision.as_ref().is_some_and(|active| active.choice == "flee")
             || !self.shelter.as_ref().is_some_and(|site| site.contains(feet))
         {
             return;
@@ -176,7 +181,10 @@ impl Gear {
             }
             return;
         }
-        if !id.is_some_and(|v| v == "minecraft:air") {
+        if !id.is_some_and(|v| v == "minecraft:air")
+            || (opening[0] as f32 + 0.5 - feet[0]).hypot(opening[2] as f32 + 0.5 - feet[2])
+                > PLUG_REACH
+        {
             return;
         }
         let slot = items(player)
@@ -214,12 +222,13 @@ impl Gear {
         };
         if equip(player, slot, stream.local_player_runtime_id()) {
             self.use_block = Some((opening, true));
-            self.own_plugs.retain(|(_, p)| *p != opening);
-            self.own_plugs.push((stream.current_dimension(), opening));
-            self.events.push(json!({
-                "kind": "home_opening_sealed", "position": opening,
-                "at": now.as_secs_f64(),
-            }));
+            if !own_plug {
+                self.own_plugs.push((stream.current_dimension(), opening));
+                self.events.push(json!({
+                    "kind": "home_opening_seal_started", "position": opening,
+                    "at": now.as_secs_f64(),
+                }));
+            }
             self.note("Closing the house doorway for the night");
         }
     }
