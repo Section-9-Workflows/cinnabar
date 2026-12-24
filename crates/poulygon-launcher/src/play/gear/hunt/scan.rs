@@ -455,8 +455,8 @@ pub(super) fn loaded_sheep_present(
     })
 }
 
-/// Walk goal when wool is needed and no matching sheep is loaded: last sheep
-/// sighting first, then open-grass sweep waypoints.
+/// Walk goal when wool is needed and no matching sheep is loaded: wool dropped
+/// at a recent death first, then the last sheep sighting, then open-grass sweep waypoints.
 pub(super) fn wool_travel_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -464,6 +464,9 @@ pub(super) fn wool_travel_goal(
     feet: [f32; 3],
     now: Duration,
 ) -> Option<[f32; 3]> {
+    if let Some(lost) = gear.hunt.lost_wool_goal(stream.current_dimension()) {
+        return Some(lost);
+    }
     let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
     let last_backed_off = gear
         .hunt
