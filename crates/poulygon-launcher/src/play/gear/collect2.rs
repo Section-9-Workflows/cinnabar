@@ -214,6 +214,8 @@ fn step_done(feet: [f32; 3], step: &Step, view: &View<'_>) -> bool {
 }
 
 fn scaffold_item(id: &str) -> bool {
+    // Mirrors the engine list: gravel, sand and planks no longer
+    // count, so a run carrying only those still fetches dirt first.
     matches!(
         id,
         "minecraft:dirt"
@@ -224,12 +226,10 @@ fn scaffold_item(id: &str) -> bool {
             | "minecraft:andesite"
             | "minecraft:diorite"
             | "minecraft:granite"
-            | "minecraft:sand"
-            | "minecraft:gravel"
             | "minecraft:netherrack"
             | "minecraft:deepslate"
             | "minecraft:cobbled_deepslate"
-    ) || (id.starts_with("minecraft:") && id.ends_with("_planks"))
+    )
 }
 
 fn log_count(player: &PlayerState) -> u32 {
@@ -346,12 +346,44 @@ impl Gear {
                 self.collect2.held_until = Some(now);
                 self.collect2.recover_pos = None;
                 self.collect2.recover_arrived_at = None;
-            } else if self.collect2.recover_pos.is_none()
-                && let (Some(pos), Some(until)) = (self.collect2.held_pos, self.collect2.held_until)
-                && now.saturating_sub(until) < Duration::from_secs(300)
-            {
-                tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
-                self.collect2.recover_pos = Some(pos);
+            } else if self.collect2.recover_pos.is_none() {
+                // Prefer the salvage loss record: it holds the exact
+                // death spot, while held_pos is only the last gather
+                // position and the death usually lands later, under
+                // another skill. The 2:50 PM pickaxe death sat about
+                // 58 blocks from home; a gather-picked recovery inside
+                // the window is the fallback when no loss is fresh.
+                let loss = self.loss_snapshot();
+                let salvage_pos = {
+                    let fresh = super::super::progress::stamp()
+                        .saturating_sub(loss["time"].as_u64().unwrap_or(0))
+                        < 300;
+                    let worth = loss["items"].as_object().is_some_and(|m| {
+                        m.iter().any(|(id, n)| {
+                            n.as_u64().unwrap_or(0) > 0
+                                && (id.ends_with("_pickaxe") || id.ends_with("crafting_table"))
+                        })
+                    });
+                    if fresh && worth {
+                        serde_json::from_value::<[f32; 3]>(loss["position"].clone())
+                            .ok()
+                            .filter(|p| p.iter().all(|v| v.is_finite()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pos) = salvage_pos {
+                    tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
+                    self.collect2.recover_pos = Some(pos);
+                    self.collect2.held_pos = Some(pos);
+                    self.collect2.held_until = Some(now);
+                } else if let (Some(pos), Some(until)) =
+                    (self.collect2.held_pos, self.collect2.held_until)
+                    && now.saturating_sub(until) < Duration::from_secs(300)
+                {
+                    tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
+                    self.collect2.recover_pos = Some(pos);
+                }
             }
             if let Some(pos) = self.collect2.recover_pos {
                 let expired = self
