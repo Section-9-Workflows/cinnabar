@@ -62,10 +62,20 @@ pub(in crate::play) fn standing_or_swim(
     z: f32,
     from_y: f32,
 ) -> Option<([f32; 3], bool)> {
-    if let Some(stand) = standing_with_drop(world.collision(), x, z, from_y, PATHFIND_DROP) {
-        return Some((stand, false));
+    let stand = standing_with_drop(world.collision(), x, z, from_y, PATHFIND_DROP);
+    let swim = world.swim_at(x, z, from_y);
+    match (stand, swim) {
+        (Some(s), Some(w)) => {
+            if w[1] >= s[1] {
+                Some((w, true))
+            } else {
+                Some((s, false))
+            }
+        }
+        (Some(s), None) => Some((s, false)),
+        (None, Some(w)) => Some((w, true)),
+        (None, None) => None,
     }
-    world.swim_at(x, z, from_y).map(|p| (p, true))
 }
 
 pub(in crate::play) fn walk_ok(
@@ -74,13 +84,6 @@ pub(in crate::play) fn walk_ok(
     to: [f32; 3],
 ) -> Option<bool> {
     passage_with_drop(world.collision(), from, to, PATHFIND_DROP)
-}
-
-pub(in crate::play) fn navigation_standing(
-    world: &world::LiveWorld<'_>,
-    feet: [f32; 3],
-) -> Option<[f32; 3]> {
-    standing_with_drop(world.collision(), feet[0], feet[2], feet[1], PATHFIND_DROP)
 }
 
 pub(in crate::play) fn navigation_standing_from(

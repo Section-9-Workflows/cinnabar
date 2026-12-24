@@ -86,28 +86,64 @@ impl<'a> LiveWorld<'a> {
         })
     }
 
+    pub fn in_water_at(&self, feet: [f32; 3]) -> bool {
+        let cell = [
+            feet[0].floor() as i32,
+            feet[1].floor() as i32,
+            feet[2].floor() as i32,
+        ];
+        self.water_at(cell)
+            || (self.water_at([cell[0], cell[1] - 1, cell[2]])
+                && feet[1] - feet[1].floor() < 0.25)
+    }
+
     pub fn swim_at(&self, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
         let bx = x.floor() as i32;
         let bz = z.floor() as i32;
-        let top = from_y.floor() as i32 + 2;
-        let bottom = from_y.floor() as i32 - 4;
-        for y in (bottom..=top).rev() {
-            let cell = [bx, y, bz];
-            if !self.loaded(cell) {
-                return None;
+        let fy = from_y.floor() as i32;
+        // Check water at or one block above `fy` (pond surface or waterfall
+        // climb), stopping at any solid roof or hazard.
+        let mut water_y = None;
+        for dy in 0..=1 {
+            let cell = [bx, fy + dy, bz];
+            if !self.loaded(cell) || self.lava_or_hazard(cell) {
+                break;
             }
-            if self.lava_or_hazard(cell) {
-                return None;
+            if self.water_at(cell) {
+                water_y = Some(fy + dy);
+            } else if dy > 0 && water_y.is_some() {
+                break;
+            } else if !self.identifier(cell).is_none_or(non_solid_passable) {
+                break;
             }
-            if !self.water_at(cell) {
-                continue;
-            }
+        }
+        if let Some(y) = water_y {
             let head = [bx, y + 1, bz];
-            if self.lava_or_hazard(head) {
+            if !self.loaded(head) || self.lava_or_hazard(head) {
                 return None;
             }
-            let feet_y = y as f32 + 0.4;
-            return Some([x, feet_y, z]);
+            return Some([x, y as f32 + 0.4, z]);
+        }
+        // Otherwise scan down through open air for a pond or stream below
+        // (up to PATHFIND_DROP), stopping at the first solid floor so dry
+        // bridges and roofs never look like water.
+        let max_drop = super::PATHFIND_DROP as i32;
+        for dy in 1..=max_drop {
+            let y = fy - dy;
+            let cell = [bx, y, bz];
+            if !self.loaded(cell) || self.lava_or_hazard(cell) {
+                return None;
+            }
+            if self.water_at(cell) {
+                let head = [bx, y + 1, bz];
+                if !self.loaded(head) || self.lava_or_hazard(head) {
+                    return None;
+                }
+                return Some([x, y as f32 + 0.4, z]);
+            }
+            if !self.identifier(cell).is_none_or(non_solid_passable) {
+                return None;
+            }
         }
         None
     }
@@ -149,6 +185,37 @@ impl<'a> LiveWorld<'a> {
     }
 }
 
+fn non_solid_passable(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:snow_layer"
+            | "minecraft:ladder"
+            | "minecraft:vine"
+    )
+}
+
+/// Cells a placed scaffold block can replace (air, water, or low foliage).
+pub(in crate::play) fn replaceable_for_place(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:water"
+            | "minecraft:flowing_water"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:snow_layer"
+    )
+}
+
 fn world_key(dimension: i32, cell: Cell) -> world::SubChunkKey {
     ::world::SubChunkKey::new(dimension, cell[0] >> 4, cell[1] >> 4, cell[2] >> 4)
 }
@@ -180,6 +247,8 @@ pub(in crate::play) fn natural_breakable(id: &str) -> bool {
         )
 }
 
+/// Blocks the engine may place on a route. Sand and gravel are left out because
+/// they fall when bridged over water. Planks are kept for the bed and tools.
 pub(in crate::play) fn scaffold_item(id: &str) -> bool {
     matches!(
         id,
@@ -191,12 +260,10 @@ pub(in crate::play) fn scaffold_item(id: &str) -> bool {
             | "minecraft:andesite"
             | "minecraft:diorite"
             | "minecraft:granite"
-            | "minecraft:sand"
-            | "minecraft:gravel"
             | "minecraft:netherrack"
             | "minecraft:deepslate"
             | "minecraft:cobbled_deepslate"
-    ) || (id.starts_with("minecraft:") && id.ends_with("_planks"))
+    )
 }
 
 pub(in crate::play) fn tool_suffix_for(id: &str) -> Option<&'static str> {

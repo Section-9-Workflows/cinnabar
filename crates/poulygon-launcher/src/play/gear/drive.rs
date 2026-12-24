@@ -418,6 +418,9 @@ impl Gear {
         } else {
             super::terrain::block_center(&world, target)
         };
+        // Only an engine Bridge step may sneak to an edge. Bed placement and
+        // refuge sealing also set `use_face` and must keep their stand.
+        let bridge_placing = placing && self.pathfind.bridging(target, self.use_face);
         let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
             .iter()
             .map(|v| v * v)
@@ -425,6 +428,7 @@ impl Gear {
             .sqrt();
         if distance > super::INTERACTION_DISTANCE
             && !(self.mine.is_some() && distance <= super::INTERACTION_DISTANCE + 2.5)
+            && !(bridge_placing && distance <= super::INTERACTION_DISTANCE + 2.0)
         {
             return;
         }
@@ -458,6 +462,38 @@ impl Gear {
                             .is_some_and(|id| id.ends_with("_leaves")))
             });
         if !visible {
+            // Side-face bridging (and shallow top-face fills) need the player
+            // to sneak to the block edge so the target face clears the top of
+            // the supporting block without falling off.
+            if bridge_placing {
+                let (fdx, fdz) = match self.use_face {
+                    Some(2) => (0.0_f32, -1.0_f32),
+                    Some(3) => (0.0, 1.0),
+                    Some(4) => (-1.0, 0.0),
+                    Some(5) => (1.0, 0.0),
+                    _ => (0.0, 0.0),
+                };
+                let ex = target[0] as f32 + 0.5 + fdx * 0.72;
+                let ez = target[2] as f32 + 0.5 + fdz * 0.72;
+                let (mx, mz) = (ex - eye[0], ez - eye[2]);
+                crate::play::observer::steer(input, rotation, eye, aim, delta);
+                let yaw = (-mx).atan2(mz).to_degrees();
+                let (sin, cos) = (yaw - rotation[1] - input.look[0]).to_radians().sin_cos();
+                input.movement = [sin, cos];
+                input.buttons = semantic_input::MovementButtons {
+                    right: sin > 0.1,
+                    left: sin < -0.1,
+                    forward: cos > 0.1,
+                    backward: cos < -0.1,
+                };
+                input.jump = Default::default();
+                input.sneak = semantic_input::ActionPhase {
+                    pressed: true,
+                    held: true,
+                    released: false,
+                };
+                return;
+            }
             // A route dig step whose block cannot be aimed at from
             // the current cell froze the bot for minutes: the
             // observer waits for the dig, the dig waits for a clear
@@ -483,6 +519,13 @@ impl Gear {
             input.movement = [0.; 2];
             input.buttons = Default::default();
             input.jump = Default::default();
+        }
+        if bridge_placing {
+            input.sneak = semantic_input::ActionPhase {
+                pressed: true,
+                held: true,
+                released: false,
+            };
         }
         if self.pathfind_pillar && placing {
             input.jump = semantic_input::ActionPhase {

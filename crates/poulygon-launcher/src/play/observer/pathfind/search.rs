@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
-const MAX_NODES: usize = 8192;
+pub(super) const MAX_NODES: usize = 8192;
 const HORIZON: i32 = 72;
 const SEARCH_BUDGET: Duration = Duration::from_millis(80);
 
@@ -17,6 +17,8 @@ struct Node {
     step: Option<Step>,
     g: u32,
     swimming: bool,
+    scaffold_left: u16,
+    placed_support: Option<Cell>,
 }
 
 pub(in crate::play) fn plan_to(
@@ -24,7 +26,7 @@ pub(in crate::play) fn plan_to(
     feet: [f32; 3],
     goal: [f32; 3],
     reached: impl Fn([f32; 3]) -> bool,
-    scaffold: bool,
+    scaffold_count: u32,
     allow_placed_break: bool,
     has_pickaxe: bool,
     blocked: &[Cell],
@@ -34,7 +36,7 @@ pub(in crate::play) fn plan_to(
         feet,
         goal,
         reached,
-        scaffold,
+        scaffold_count,
         allow_placed_break,
         has_pickaxe,
         blocked,
@@ -42,12 +44,13 @@ pub(in crate::play) fn plan_to(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::play) fn plan_to_budget(
     world: &LiveWorld<'_>,
     feet: [f32; 3],
     goal: [f32; 3],
     reached: impl Fn([f32; 3]) -> bool,
-    scaffold: bool,
+    scaffold_count: u32,
     allow_placed_break: bool,
     has_pickaxe: bool,
     blocked: &[Cell],
@@ -58,7 +61,7 @@ pub(in crate::play) fn plan_to_budget(
         feet,
         goal,
         reached,
-        scaffold,
+        scaffold_count,
         allow_placed_break,
         has_pickaxe,
         blocked,
@@ -73,7 +76,7 @@ pub(in crate::play) fn plan_to_drop_budget(
     feet: [f32; 3],
     goal: [f32; 3],
     reached: impl Fn([f32; 3]) -> bool,
-    scaffold: bool,
+    scaffold_count: u32,
     allow_placed_break: bool,
     has_pickaxe: bool,
     blocked: &[Cell],
@@ -85,7 +88,7 @@ pub(in crate::play) fn plan_to_drop_budget(
         feet[1].floor() as i32,
         feet[2].floor() as i32,
     ];
-    let in_water = world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+    let in_water = world.in_water_at(feet);
     let on_ladder = matches!(
         world.identifier(feet_cell),
         Some("minecraft:ladder" | "minecraft:vine")
@@ -114,14 +117,15 @@ pub(in crate::play) fn plan_to_drop_budget(
             placed_breaks: Vec::new(),
         };
     }
-    let start_swim = world.swim_at(start[0], start[2], start[1]).is_some()
-        && super::navigation_standing(world, start).is_none();
+    let start_swim = in_water;
     let mut nodes = vec![Node {
         point: start,
         parent: 0,
         step: None,
         g: 0,
         swimming: start_swim,
+        scaffold_left: scaffold_count.min(u16::MAX as u32) as u16,
+        placed_support: None,
     }];
     let mut best: HashMap<Cell, u32> = HashMap::new();
     best.insert(cell_of(start), 0);
@@ -164,11 +168,13 @@ pub(in crate::play) fn plan_to_drop_budget(
             partial_h = h;
             partial_index = index;
         }
+        let scaffold_left = nodes[index].scaffold_left;
         let ctx = Expand {
             world,
             from: point,
             swimming: nodes[index].swimming,
-            scaffold,
+            scaffold_left,
+            placed_support: nodes[index].placed_support,
             allow_placed_break,
             has_pickaxe,
             max_dry_drop,
@@ -198,6 +204,13 @@ pub(in crate::play) fn plan_to_drop_budget(
             }
             best.insert(key, ng);
             let swimming = step.kind == super::StepKind::Swim;
+            let placed = matches!(step.kind, super::StepKind::Bridge | super::StepKind::Pillar);
+            let next_scaffold = if placed {
+                scaffold_left.saturating_sub(1)
+            } else {
+                scaffold_left
+            };
+            let placed_support = if placed { step.place_at } else { None };
             let next_index = nodes.len();
             nodes.push(Node {
                 point: step.to,
@@ -205,6 +218,8 @@ pub(in crate::play) fn plan_to_drop_budget(
                 step: Some(step),
                 g: ng,
                 swimming,
+                scaffold_left: next_scaffold,
+                placed_support,
             });
             open.push(Reverse((
                 ng.saturating_add(heuristic(nodes[next_index].point, goal).saturating_mul(2)),
