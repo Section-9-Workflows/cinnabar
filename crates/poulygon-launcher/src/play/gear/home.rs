@@ -19,8 +19,134 @@ const HOME_STRUCTURE_CELLS: usize = 12;
 /// How long a revoked area is kept out of the trip's candidate set.
 const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 
-/// A doorway plug is placed only from this close, without walking to it.
-const PLUG_REACH: f32 = 3.5;
+/// Status while walling in, which also steers the feet to the middle of the cell.
+pub(super) const NIGHT_WALL: &str = "Walling in for the night";
+/// Farther than this from the middle of the cell, the body overlaps a wall.
+const CENTERED: f32 = 0.15;
+/// Longest one stay works on its walls before it waits without them.
+const WALLING_LIMIT: Duration = Duration::from_secs(45);
+/// Each side of a cell, with the face of the block beyond it that looks back.
+const SIDES: [([i32; 2], u8); 4] = [([1, 0], 4), ([-1, 0], 5), ([0, 1], 2), ([0, -1], 3)];
+
+/// The walls of one night stay: the go_home choice they belong to, when work on
+/// them began, and the cell to stand in, if one near the player can be closed.
+#[derive(Clone, Copy)]
+pub(super) struct NightWalls {
+    trip: Duration,
+    began: Duration,
+    stand: Option<[i32; 3]>,
+}
+
+fn cell_of(feet: [f32; 3]) -> [i32; 3] {
+    [feet[0], feet[1] + 0.1, feet[2]].map(|v| v.floor() as i32)
+}
+
+/// The eight cells around a standing player, feet height first, each with the
+/// face of the block beyond it that looks back.
+fn side_cells(base: [i32; 3]) -> Vec<([i32; 3], u8)> {
+    (0..2)
+        .flat_map(|dy| {
+            SIDES.map(|([dx, dz], face)| ([base[0] + dx, base[1] + dy, base[2] + dz], face))
+        })
+        .collect()
+}
+
+/// Whether a body cannot pass through `cell`.
+fn blocked(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+) -> bool {
+    use sim::CollisionWorld;
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let [x, y, z] = cell.map(f64::from);
+    world
+        .collision_boxes(sim::Aabb::new(
+            sim::Vec3::new(x + 0.05, y + 0.05, z + 0.05),
+            sim::Vec3::new(x + 0.95, y + 0.95, z + 0.95),
+        ))
+        .is_ok_and(|boxes| !boxes.value.is_empty())
+}
+
+/// A full block that a wall block can be placed against. Blocks that open or
+/// hold items are left out, because a click would use them.
+fn support(id: Option<&str>) -> bool {
+    id.is_some_and(|id| {
+        super::terrain::natural_solid(id)
+            || super::escape::is_own_plug_block(id)
+            || super::planks(id)
+            || id.ends_with("_bricks")
+            || id.ends_with("_log")
+    })
+}
+
+/// The block and face to click so that a block lands in `cell`, a side cell of
+/// `base`: the block below it, the one beyond it, or one next to it.
+fn wall_support(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    base: [i32; 3],
+    (cell, back): ([i32; 3], u8),
+) -> Option<([i32; 3], u8)> {
+    std::iter::once(([0, -1, 0], 1))
+        .chain(SIDES.map(|([dx, dz], face)| ([dx, 0, dz], face)))
+        .filter(|(_, face)| *face == 1 || *face == back || face / 2 != back / 2)
+        .map(|(d, face)| ([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]], face))
+        .find(|(p, _)| {
+            (p[0], p[2]) != (base[0], base[2])
+                && support(super::terrain::identifier(stream, collisions, *p))
+        })
+}
+
+/// How many blocks it takes to close every side of `base`, or nothing when the
+/// player cannot stand there or a side cannot be closed.
+fn walls_needed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    base: [i32; 3],
+) -> Option<usize> {
+    let id = |cell| super::terrain::identifier(stream, collisions, cell);
+    let [x, y, z] = base;
+    if !support(id([x, y - 1, z])) || !air_id(id(base)) || !air_id(id([x, y + 1, z])) {
+        return None;
+    }
+    let mut needed = 0;
+    let mut filled = Vec::new();
+    for side in side_cells(base) {
+        let cell = side.0;
+        if blocked(stream, collisions, cell) {
+            continue;
+        }
+        let on_new_wall = filled.contains(&[cell[0], cell[1] - 1, cell[2]]);
+        if !air_id(id(cell))
+            || (!on_new_wall && wall_support(stream, collisions, base, side).is_none())
+        {
+            return None;
+        }
+        filled.push(cell);
+        needed += 1;
+    }
+    Some(needed)
+}
+
+/// The next open side of `base`, with the block and face to click.
+fn next_wall(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    base: [i32; 3],
+) -> Option<([i32; 3], [i32; 3], u8)> {
+    side_cells(base)
+        .into_iter()
+        .filter(|(cell, _)| !blocked(stream, collisions, *cell))
+        .find_map(|side| {
+            wall_support(stream, collisions, base, side)
+                .map(|(support, face)| (side.0, support, face))
+        })
+}
 
 fn constructed_id(id: Option<&str>) -> bool {
     id.is_some_and(super::terrain::is_constructed)
@@ -103,136 +229,142 @@ impl Gear {
         self.home_entrance
     }
 
-    /// Finds the wall opening (doorway) between the interior and the outside:
-    /// an air cell with constructed blocks on two opposite sides.
-    fn home_opening(
+    /// Whether `cell` holds a block this player placed around itself at home.
+    pub(super) fn own_home_wall(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
-        feet: [f32; 3],
-    ) -> Option<[i32; 3]> {
-        let base = feet.map(|v| v.floor() as i32);
-        for radius in 2..=7_i32 {
-            for dx in -radius..=radius {
-                for dz in -radius..=radius {
-                    if dx.abs().max(dz.abs()) != radius {
-                        continue;
-                    }
-                    let cell = [base[0] + dx, base[1], base[2] + dz];
-                    if !air_id(super::terrain::identifier(stream, collisions, cell))
-                        || !air_id(super::terrain::identifier(
-                            stream, collisions, [cell[0], cell[1] + 1, cell[2]],
-                        ))
-                    {
-                        continue;
-                    }
-                    let built = |p: [i32; 3]| {
-                        super::terrain::identifier(stream, collisions, p)
-                            .is_some_and(super::terrain::is_constructed)
-                    };
-                    if (built([cell[0] + 1, cell[1], cell[2]])
-                        && built([cell[0] - 1, cell[1], cell[2]]))
-                        || (built([cell[0], cell[1], cell[2] + 1])
-                            && built([cell[0], cell[1], cell[2] - 1]))
-                    {
-                        return Some(cell);
-                    }
-                }
-            }
-        }
-        None
+        cell: [i32; 3],
+    ) -> bool {
+        self.home_adopted
+            && !self.home_revoked
+            && self.at_home(cell.map(|v| v as f32 + 0.5))
+            && self
+                .own_plugs
+                .iter()
+                .any(|(dim, own)| *dim == stream.current_dimension() && *own == cell)
+            && super::terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                super::escape::is_own_plug_block(id) || id == "minecraft:grass_block"
+            })
     }
 
-    /// Closes the adopted house doorway at night with a cobblestone from our
-    /// pack (never breaking placed blocks), and reopens our own plug by day.
-    /// Only acts while the player is inside the house and has no other owned
-    /// placement or mining job. It never takes the feet from a trip or a flight.
-    pub(in crate::play) fn seal_home_opening(
+    /// Walls the player in for the night with its own dirt or cobblestone. The
+    /// house has more openings than the player can close, so mobs walk in; two
+    /// blocks on each side of the feet keep them off. Returns true while it
+    /// needs the tick. Breaks nothing.
+    pub(super) fn wall_in_for_night(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
         feet: [f32; 3],
+        trip: Duration,
         now: Duration,
-    ) {
-        if self.home_revoked
-            || self.mine.is_some()
-            || self.use_block.is_some()
-            || self.tunnel_out.is_some()
-            || self.pathfind_close
-            || self.active_decision.as_ref().is_some_and(|active| active.choice == "flee")
-            || !self.shelter.as_ref().is_some_and(|site| site.contains(feet))
-        {
-            return;
-        }
-        let Some(opening) = self.home_opening(stream, collisions, feet) else {
-            return;
-        };
-        let id = super::terrain::identifier(stream, collisions, opening);
-        let own_plug = self
-            .own_plugs
-            .iter()
-            .any(|(dim, cell)| *dim == stream.current_dimension() && *cell == opening);
-        if !self.dark {
-            if own_plug {
-                self.mine = Some(opening);
-                self.mine_exact = true;
-                self.note("Reopening the house doorway in daylight");
-            }
-            return;
-        }
-        if !id.is_some_and(|v| v == "minecraft:air")
-            || (opening[0] as f32 + 0.5 - feet[0]).hypot(opening[2] as f32 + 0.5 - feet[2])
-                > PLUG_REACH
-        {
-            return;
-        }
-        let slot = items(player)
-            .find(|(_, name, count)| *name == "minecraft:cobblestone" && *count > 0)
-            .map(|(slot, _, _)| slot);
-        let Some(slot) = slot else {
-            // No plug in the pack: mine a natural stone cell near the house for
-            // one, which only a pickaxe yields. Never cut a placed block or
-            // anything guarded.
-            if !items(player).any(|(_, id, n)| n > 0 && id.ends_with("_pickaxe")) {
-                return;
-            }
-            let base = feet.map(|v| v.floor() as i32);
-            for dy in -2..=3 {
-                for dx in -4..=4 {
-                    for dz in -4..=4 {
-                        let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
-                        if super::terrain::identifier(stream, collisions, cell)
-                            .is_some_and(|id| {
-                                id == "minecraft:stone"
-                                    || id == "minecraft:cobblestone"
-                            })
-                            && !super::terrain::constructed_near(stream, collisions, cell, 3)
-                            && !super::terrain::threatens_structure(
-                                stream, collisions, cell, &[],
-                            )
-                        {
-                            self.mine = Some(cell);
-                            self.mine_exact = true;
-                            self.note("Mining natural stone for the doorway plug");
-                            return;
-                        }
-                    }
-                }
-            }
-            return;
-        };
-        if equip(player, slot, stream.local_player_runtime_id()) {
-            self.use_block = Some((opening, true));
-            if !own_plug {
-                self.own_plugs.push((stream.current_dimension(), opening));
+    ) -> bool {
+        let base = cell_of(feet);
+        let carried: usize = items(player)
+            .filter(|(_, id, _)| super::escape::is_own_plug_block(id))
+            .map(|(_, _, count)| count as usize)
+            .sum();
+        let walls = match self.night_walls.filter(|walls| walls.trip == trip) {
+            Some(walls) => walls,
+            None => {
+                let stand = std::iter::once([0, 0])
+                    .chain(SIDES.map(|(side, _)| side))
+                    .map(|[dx, dz]| [base[0] + dx, base[1], base[2] + dz])
+                    .find(|cell| {
+                        walls_needed(stream, collisions, *cell).is_some_and(|n| n <= carried)
+                    });
+                let walls = NightWalls { trip, began: now, stand };
+                self.night_walls = Some(walls);
                 self.events.push(json!({
-                    "kind": "home_opening_seal_started", "position": opening,
-                    "at": now.as_secs_f64(),
+                    "kind": "night_walls_planned", "stand": stand, "carried": carried,
                 }));
+                walls
             }
-            self.note("Closing the house doorway for the night");
+        };
+        let Some(stand) = walls.stand else {
+            return false;
+        };
+        if self.walled_in || now.saturating_sub(walls.began) > WALLING_LIMIT {
+            return false;
         }
+        let center = [stand[0] as f32 + 0.5, feet[1], stand[2] as f32 + 0.5];
+        if (feet[0] - center[0]).abs().max((feet[2] - center[2]).abs()) > CENTERED {
+            self.goal = Some(center);
+            self.note(NIGHT_WALL);
+            return true;
+        }
+        let Some((cell, support, face)) = next_wall(stream, collisions, stand) else {
+            return false;
+        };
+        let Some(slot) = items(player)
+            .find(|(_, id, count)| *count > 0 && super::escape::is_own_plug_block(id))
+            .map(|(slot, _, _)| slot)
+        else {
+            return false;
+        };
+        self.note(NIGHT_WALL);
+        if equip(player, slot, stream.local_player_runtime_id()) {
+            super::close(player);
+            self.use_block = Some((support, true));
+            self.use_face = Some(face);
+            let own = (stream.current_dimension(), cell);
+            if !self.own_plugs.contains(&own) {
+                self.own_plugs.push(own);
+                self.events
+                    .push(json!({"kind": "night_wall_placing", "position": cell}));
+            }
+        }
+        true
+    }
+
+    /// Notes whether the player is walled in at home, and takes its own walls
+    /// down by day or when the brain chooses to leave. Only blocks the player
+    /// placed itself come out.
+    pub(in crate::play) fn tend_night_walls(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) {
+        self.walled_in = false;
+        if !self.home_adopted || self.home_revoked || !self.at_home(feet) {
+            return;
+        }
+        let base = cell_of(feet);
+        let own: Vec<_> = side_cells(base)
+            .into_iter()
+            .map(|(cell, _)| cell)
+            .filter(|cell| self.own_home_wall(stream, collisions, *cell))
+            .collect();
+        if own.is_empty() {
+            return;
+        }
+        self.walled_in = side_cells(base)
+            .into_iter()
+            .all(|(cell, _)| blocked(stream, collisions, cell));
+        let staying = self.dark
+            && self.active_decision.as_ref().is_none_or(|active| {
+                matches!(active.choice.as_str(), "go_home" | "heal" | "rest" | "flee")
+            });
+        if staying {
+            return;
+        }
+        // Head height last in `side_cells`, first to come out.
+        let Some(cell) = own.last().copied() else {
+            return;
+        };
+        self.goal = None;
+        self.use_block = None;
+        self.use_face = None;
+        self.pathfind_close = false;
+        self.pathfind_natural_cut = false;
+        self.pathfind_placed_cut = false;
+        self.pathfind_pillar = false;
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        self.note("Taking our own night walls down");
     }
 
     /// Nearest outside air cell reachable from `feet` through a straight

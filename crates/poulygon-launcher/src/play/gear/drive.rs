@@ -84,7 +84,7 @@ impl Gear {
         }
         // Back off from the gap without turning away from it. The walker counts
         // a goal 0.7 blocks away as reached, so it would not move at all.
-        if self.status == super::escape::SEALING {
+        if self.status == super::escape::SEALING || self.status == super::home::NIGHT_WALL {
             input.movement = [0.; 2];
             input.buttons = Default::default();
             input.jump = Default::default();
@@ -302,7 +302,7 @@ impl Gear {
                 target,
                 &self.own_plugs,
                 dimension,
-            );
+            ) || self.own_home_wall(stream, collisions, target);
             let feet = [eye[0], eye[1] - 1.62, eye[2]];
             let allow_trapped = self.dig_out_active || self.trapped_climb(stream, collisions, feet);
             let trapped = allow_trapped.then(|| {

@@ -186,7 +186,7 @@ impl Gear {
             };
             crate::play::observer::hostile(actor) && (near(home) || near(feet))
         });
-        (!intruder).then_some(home)
+        (!intruder || self.walled_in).then_some(home)
     }
 
     /// Whether a trip to the doorway would end where the player already stands.
@@ -229,8 +229,7 @@ impl Gear {
             .then(|| self.flee_refuge(stream, feet))
             .flatten();
         if let Some(home) = indoors
-            && horizontal(feet, home) <= 2.5
-            && (feet[1] - home[1]).abs() <= 2.5
+            && (self.walled_in || home_reached(feet, home))
             && now.saturating_sub(active.started_at) < NIGHT_STAY
         {
             self.clear_pathfind_flags();
@@ -244,7 +243,9 @@ impl Gear {
                 super::Objective::SecureShelter,
                 "Brain choice: stay in the house until daylight",
             );
-            self.note("Staying in the house until daylight");
+            if !self.wall_in_for_night(stream, collisions, player, feet, active.started_at, now) {
+                self.note("Staying in the house until daylight");
+            }
             return MenuOutcome::Active;
         }
         let (note, objective, reason) = match active.choice.as_str() {

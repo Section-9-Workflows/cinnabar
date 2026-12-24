@@ -549,7 +549,7 @@ pub fn run(
                         retaliation_target,
                         game.gear.hidden(),
                         game.gear.unsafe_area(),
-                        game.gear.covered() || game.gear.staying_home,
+                        game.gear.covered() || game.gear.staying_home || game.gear.walled_in,
                     );
                     survival_ms = survival_started.elapsed().as_secs_f64() * 1000.;
                 }
@@ -1075,12 +1075,10 @@ pub fn run(
                     }
                 }
                 if alive {
-                    game.gear.seal_home_opening(
+                    game.gear.tend_night_walls(
                         &game.stream,
                         &resources.collisions,
-                        &mut game.player,
                         game.movement.feet().unwrap_or(game.position),
-                        started.elapsed(),
                     );
                     game.gear.access_doors(
                         &game.stream,

@@ -1015,7 +1015,7 @@ pub(in crate::play) fn offer(
             "Threat or recent damage"
         };
         // Already under cover in the house: fleeing has nowhere better to go.
-        if refuge.is_none_or(|home| horizontal(feet, home) > 2.) {
+        if !gear.walled_in && refuge.is_none_or(|home| horizontal(feet, home) > 2.) {
             add("flee", reason, json!({}), refuge.or(away));
         }
     }

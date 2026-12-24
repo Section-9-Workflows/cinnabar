@@ -534,6 +534,10 @@ pub struct Gear {
     collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.
     pub pathfind_natural_cut: bool,
+    /// The walls the player builds around itself for a night at home.
+    night_walls: Option<home::NightWalls>,
+    /// Every side is closed, at home, at least partly with the player's own blocks.
+    pub(super) walled_in: bool,
     /// The brain's go_home choice is waiting inside the house for daylight.
     pub(super) staying_home: bool,
     /// Start of that go_home choice, and since when it has waited indoors.
