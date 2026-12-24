@@ -217,7 +217,7 @@ fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> 
     for _ in 0..8 {
         let base = current.map(|v| v.floor() as i32);
         let mut hop: Option<[f32; 3]> = None;
-        for radius in 1..=3 {
+        for radius in 1..=3_i32 {
             for dx in -radius..=radius {
                 for dz in -radius..=radius {
                     if dx.abs() != radius && dz.abs() != radius {
