@@ -1,6 +1,6 @@
 //! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
 
-use super::world::{natural_breakable, LiveWorld};
+use super::world::{natural_breakable, tool_suffix_for, LiveWorld};
 use super::{standing_or_swim, walk_ok, Cell, Step, StepKind, PATHFIND_DROP};
 use crate::play::observer::navigation::{diagonal_pit, standing_with_drop};
 
@@ -21,6 +21,7 @@ pub(super) struct Expand<'a> {
     pub swimming: bool,
     pub scaffold: bool,
     pub allow_placed_break: bool,
+    pub has_pickaxe: bool,
 }
 
 pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
@@ -38,6 +39,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         }
     }
     try_fall_column(ctx, out);
+    try_ladder(ctx, out);
     if ctx.scaffold {
         try_pillar(ctx, out);
     }
@@ -179,6 +181,8 @@ fn body_open(world: &LiveWorld<'_>, cell: [i32; 3]) -> bool {
                         | "minecraft:tall_grass"
                         | "minecraft:fern"
                         | "minecraft:snow_layer"
+                        | "minecraft:ladder"
+                        | "minecraft:vine"
                 ) =>
         {
             true
@@ -220,6 +224,8 @@ fn can_step_off(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3]) -> bool {
                             | "minecraft:tall_grass"
                             | "minecraft:fern"
                             | "minecraft:snow_layer"
+                            | "minecraft:ladder"
+                            | "minecraft:vine"
                     ) => {}
             _ => return false,
         }
@@ -334,6 +340,19 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         } else {
             4 + breaks.len() as u32 * 5
         };
+        // Live c1b5783d hunt started by hand-mining stone at [-121, 63, -10]
+        // with an empty inventory. Keep dirt cheap and make stone expensive
+        // until a pickaxe is in the pack.
+        let extra = if !ctx.has_pickaxe
+            && breaks.iter().any(|cell| {
+                ctx.world
+                    .identifier(*cell)
+                    .is_some_and(|id| tool_suffix_for(id) == Some("_pickaxe"))
+            }) {
+            extra.saturating_mul(10).saturating_add(40)
+        } else {
+            extra
+        };
         out.push((
             Step {
                 kind: StepKind::Dig,
@@ -424,6 +443,118 @@ fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         },
         cost_of(ctx.world, to, 8),
     ));
+}
+
+fn climbable(id: Option<&str>) -> bool {
+    matches!(id, Some("minecraft:ladder" | "minecraft:vine"))
+}
+
+fn on_ladder(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
+    let cell = [
+        feet[0].floor() as i32,
+        feet[1].floor() as i32,
+        feet[2].floor() as i32,
+    ];
+    climbable(world.identifier(cell)) || climbable(world.identifier([cell[0], cell[1] - 1, cell[2]]))
+}
+
+fn ladder_body_clear(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    if !world.loaded(cell) || world.lava_or_hazard(cell) {
+        return false;
+    }
+    match world.identifier(cell) {
+        Some("minecraft:air" | "minecraft:ladder" | "minecraft:vine") => true,
+        Some(id) if id.ends_with("_leaves") => true,
+        _ => false,
+    }
+}
+
+fn try_ladder(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming || !on_ladder(ctx.world, ctx.from) {
+        return;
+    }
+    let x = ctx.from[0].floor() as i32;
+    let z = ctx.from[2].floor() as i32;
+    let y = ctx.from[1];
+    let feet_cell = [x, y.floor() as i32, z];
+    let up_feet = [x, feet_cell[1] + 1, z];
+    let up_head = [x, feet_cell[1] + 2, z];
+    if (climbable(ctx.world.identifier(feet_cell)) || climbable(ctx.world.identifier(up_feet)))
+        && ladder_body_clear(ctx.world, up_feet)
+        && ladder_body_clear(ctx.world, up_head)
+    {
+        let to = [x as f32 + 0.5, y + 1.0, z as f32 + 0.5];
+        out.push((
+            Step {
+                kind: StepKind::Climb,
+                to,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, to, 2),
+        ));
+    }
+    let down_y = y - 1.0;
+    let down_feet = [x, down_y.floor() as i32, z];
+    if down_y > -60.
+        && (climbable(ctx.world.identifier(feet_cell))
+            || climbable(ctx.world.identifier(down_feet)))
+        && ladder_body_clear(ctx.world, down_feet)
+    {
+        let mut to = [x as f32 + 0.5, down_y, z as f32 + 0.5];
+        if let Some((stand, _)) =
+            super::standing_or_swim(ctx.world, to[0], to[2], down_y + 0.35)
+        {
+            if (stand[1] - down_y).abs() <= 1.1 {
+                to = stand;
+            }
+        }
+        out.push((
+            Step {
+                kind: StepKind::Climb,
+                to,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, to, 2),
+        ));
+    }
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let nx = x + dx;
+        let nz = z + dz;
+        let Some((stand, swim)) =
+            super::standing_or_swim(ctx.world, nx as f32 + 0.5, nz as f32 + 0.5, y + 0.35)
+        else {
+            continue;
+        };
+        if swim {
+            continue;
+        }
+        let rise = stand[1] - y;
+        let drop = y - stand[1];
+        if rise > 1.25 || !drop_ok(ctx.world, ctx.from, stand, false) {
+            continue;
+        }
+        if drop > 0.6 && !can_step_off(ctx.world, ctx.from, stand) {
+            continue;
+        }
+        out.push((
+            Step {
+                kind: if drop > 0.6 {
+                    StepKind::Fall
+                } else {
+                    StepKind::Climb
+                },
+                to: stand,
+                dig: Vec::new(),
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, stand, 3),
+        ));
+    }
 }
 
 fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
@@ -638,6 +769,8 @@ fn open_cell(world: &LiveWorld<'_>, cell: Cell) -> bool {
                     | "minecraft:snow_layer"
                     | "minecraft:red_mushroom"
                     | "minecraft:brown_mushroom"
+                    | "minecraft:ladder"
+                    | "minecraft:vine"
             )
     })
 }

@@ -95,6 +95,13 @@ impl Runner {
         {
             return;
         }
+        // Hunt retargets the approach as the animal or trip leg moves.
+        // A full reset threw away an in-progress Dig and logged the feet
+        // column again within 150 ms.
+        if matches!(self.skill, Some(Skill::GoTo { .. })) {
+            self.skill = Some(Skill::GoTo { goal, radius });
+            return;
+        }
         self.reset();
         self.skill = Some(Skill::GoTo { goal, radius });
         self.started_at = Some(now);
@@ -605,7 +612,7 @@ impl Runner {
         let goal_moved = self.plan_goal.is_some_and(|held| {
             horizontal(held, goal) > goal_slack || (held[1] - goal[1]).abs() > 1.0
         });
-        if goal_moved {
+        if goal_moved && !mining_step {
             self.plan = None;
             self.step_index = 0;
             self.last_step_dist = None;
@@ -651,8 +658,9 @@ impl Runner {
             ]);
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
+            let pickaxe = has_pickaxe(player);
             let search_started = Instant::now();
-            let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
+            let mut plan = plan_to(world, feet, goal, &reached, scaffold, false, pickaxe);
             if !plan.reached || stalled {
                 // The house is ringed by worked stone, and the ground
                 // outside drops away. A 250 ms retry never reached that
@@ -670,6 +678,7 @@ impl Runner {
                         &reached,
                         scaffold,
                         true,
+                        pickaxe,
                         Duration::from_millis(60),
                     );
                     tracing::info!(
@@ -706,6 +715,7 @@ impl Runner {
                         },
                         scaffold,
                         false,
+                        pickaxe,
                         Duration::from_millis(40),
                     );
                     let climb_end = climb.steps.last().map(|step| step.to).unwrap_or(feet);
@@ -718,7 +728,13 @@ impl Runner {
                         end = ?climb_end,
                         "Pathfind climb search finished"
                     );
-                    if climb_end[1] > end[1] + 0.8 {
+                    // Live c1b5783d hunt on the house ladder got an empty
+                    // first plan. The climb search then walked down to
+                    // y 64, and this check discarded that path because
+                    // the landing was lower than the ladder.
+                    if climb_end[1] > end[1] + 0.8
+                        || (plan.steps.is_empty() && !climb.steps.is_empty())
+                    {
                         plan = climb;
                         end = climb_end;
                     }
@@ -1034,6 +1050,16 @@ fn apply_step(
                     "Pathfind: bridging a gap"
                 };
             }
+        }
+        StepKind::Climb => {
+            gear.goal = Some(step.to);
+            gear.note = if step.to[1] > feet[1] + 0.3 {
+                "Pathfind: climbing"
+            } else if step.to[1] < feet[1] - 0.3 {
+                "Pathfind: climbing down"
+            } else {
+                "Pathfind: stepping off a ladder"
+            };
         }
         StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
             if matches!(step.kind, StepKind::Jump | StepKind::Fall)
@@ -1814,6 +1840,10 @@ fn log_count(player: &PlayerState) -> u32 {
 
 fn has_scaffold(player: &PlayerState) -> bool {
     gear::items(player).any(|(_, id, n)| n > 0 && scaffold_item(id))
+}
+
+fn has_pickaxe(player: &PlayerState) -> bool {
+    gear::items(player).any(|(_, id, n)| n > 0 && id.ends_with("_pickaxe"))
 }
 
 fn natural_scaffold_block(id: &str) -> bool {

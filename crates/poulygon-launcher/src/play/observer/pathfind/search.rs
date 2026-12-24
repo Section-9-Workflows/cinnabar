@@ -26,6 +26,7 @@ pub(in crate::play) fn plan_to(
     reached: impl Fn([f32; 3]) -> bool,
     scaffold: bool,
     allow_placed_break: bool,
+    has_pickaxe: bool,
 ) -> Plan {
     plan_to_budget(
         world,
@@ -34,6 +35,7 @@ pub(in crate::play) fn plan_to(
         reached,
         scaffold,
         allow_placed_break,
+        has_pickaxe,
         SEARCH_BUDGET,
     )
 }
@@ -45,6 +47,7 @@ pub(in crate::play) fn plan_to_budget(
     reached: impl Fn([f32; 3]) -> bool,
     scaffold: bool,
     allow_placed_break: bool,
+    has_pickaxe: bool,
     budget: Duration,
 ) -> Plan {
     let feet_cell = [
@@ -53,8 +56,19 @@ pub(in crate::play) fn plan_to_budget(
         feet[2].floor() as i32,
     ];
     let in_water = world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+    let on_ladder = matches!(
+        world.identifier(feet_cell),
+        Some("minecraft:ladder" | "minecraft:vine")
+    ) || matches!(
+        world.identifier([feet_cell[0], feet_cell[1] - 1, feet_cell[2]]),
+        Some("minecraft:ladder" | "minecraft:vine")
+    );
     let start = if in_water {
         world.swim_at(feet[0], feet[2], feet[1]).unwrap_or(feet)
+    } else if on_ladder {
+        // A ladder is not a standing surface. Snapping to the floor below
+        // would plan from a cell the player has not reached yet.
+        feet
     } else {
         standing_or_swim(world, feet[0], feet[2], feet[1] + 0.35)
             .map(|(p, _)| p)
@@ -89,6 +103,12 @@ pub(in crate::play) fn plan_to_budget(
     let mut goal_index = None;
     let mut best_index = 0usize;
     let mut best_h = heuristic(start, goal);
+    // Live c1b5783d hunt stood on the house ladder at [-109.7, 67.5, -9.5]
+    // while the outdoor goal sat west of the stone wall. The search
+    // expanded 89 house nodes, every one farther from that goal than the
+    // ladder, so best_index stayed at the start and hunt failed no_route.
+    let mut partial_index = 0usize;
+    let mut partial_h = u32::MAX;
     let mut break_moves = 0usize;
 
     while let Some(Reverse((_, index))) = open.pop() {
@@ -110,12 +130,17 @@ pub(in crate::play) fn plan_to_budget(
             best_h = h;
             best_index = index;
         }
+        if index != 0 && h < partial_h {
+            partial_h = h;
+            partial_index = index;
+        }
         let ctx = Expand {
             world,
             from: point,
             swimming: nodes[index].swimming,
             scaffold,
             allow_placed_break,
+            has_pickaxe,
         };
         let mut nexts = Vec::new();
         neighbors(&ctx, &mut nexts);
@@ -149,7 +174,11 @@ pub(in crate::play) fn plan_to_budget(
         }
     }
 
-    let end = goal_index.unwrap_or(best_index);
+    let end = goal_index.unwrap_or(if best_index != 0 {
+        best_index
+    } else {
+        partial_index
+    });
     let mut steps = Vec::new();
     let mut cursor = end;
     while cursor != 0 {
