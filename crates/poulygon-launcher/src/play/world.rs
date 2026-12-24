@@ -1068,9 +1068,10 @@ pub fn run(
                     game.gear.recovering(),
                     game.gear.descending(),
                     game.gear.emergency_work(),
-                    game.ui.hud().health().is_some_and(|h| {
-                        f32::from(h.current()) / f32::from(h.maximum()).max(1.) >= 0.8
-                    }),
+                    game.observer.wood_trip
+                        || game.ui.hud().health().is_some_and(|h| {
+                            f32::from(h.current()) / f32::from(h.maximum()).max(1.) >= 0.8
+                        }),
                 );
                 game.observer.hide_active = game.gear.hidden();
                 game.observer.holding_cover = game.gear.holding_cover(

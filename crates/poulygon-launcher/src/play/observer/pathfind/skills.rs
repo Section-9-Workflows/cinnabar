@@ -450,23 +450,10 @@ impl Runner {
                 self.step_index += 1;
                 continue;
             }
-            let ahead = matches!(
-                step.kind,
-                StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall
-            )
-            .then(|| {
-                plan.steps[self.step_index + 1..]
-                    .iter()
-                    .find(|later| horizontal(feet, later.to) > 2.0)
-                    .map(|later| later.to)
-            })
-            .flatten();
+            // Keep the current step as the work goal. Jumping the goal to a
+            // later step more than 2 m away clears the observer route, and
+            // gather wood then stands on the same plank shelf.
             apply_step(gear, player, world, feet, &step, self);
-            if gear.goal.is_some_and(|g| horizontal(feet, g) <= 1.0) {
-                if let Some(to) = ahead {
-                    gear.goal = Some(to);
-                }
-            }
             return SkillOutcome::Active;
         }
         self.plan = None;
@@ -604,7 +591,7 @@ fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
         if best.is_some_and(|(_, d)| (radius as f32) >= d)
-            || started.elapsed() >= Duration::from_millis(8)
+            || started.elapsed() >= Duration::from_millis(40)
         {
             break;
         }
