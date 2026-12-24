@@ -48,14 +48,47 @@ impl TerrainCache {
         self.first_constructed.clear();
     }
 
-    fn note_section_change(&mut self) {
-        self.constructed_near.clear();
-        self.first_constructed.clear();
+    fn note_section_change(&mut self, cell: [i32; 3]) {
+        let sx = cell[0] >> 4;
+        let sy = cell[1] >> 4;
+        let sz = cell[2] >> 4;
+        self.constructed_near.retain(|(p, radius), _| {
+            !query_overlaps_section(*p, *radius, -2, 4, sx, sy, sz)
+        });
+        self.first_constructed.retain(|p, _| {
+            !query_overlaps_section(*p, 3, -6, 12, sx, sy, sz)
+        });
     }
 }
 
 thread_local! {
     static CACHE: RefCell<TerrainCache> = RefCell::new(TerrainCache::new());
+}
+
+fn query_overlaps_section(
+    p: [i32; 3],
+    radius: i32,
+    dy_lo: i32,
+    dy_hi: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> bool {
+    let min_x = p[0] - radius;
+    let max_x = p[0] + radius;
+    let min_y = p[1] + dy_lo;
+    let max_y = p[1] + dy_hi;
+    let min_z = p[2] - radius;
+    let max_z = p[2] + radius;
+    let sec_min_x = sx << 4;
+    let sec_min_y = sy << 4;
+    let sec_min_z = sz << 4;
+    min_x <= sec_min_x + 15
+        && max_x >= sec_min_x
+        && min_y <= sec_min_y + 15
+        && max_y >= sec_min_y
+        && min_z <= sec_min_z + 15
+        && max_z >= sec_min_z
 }
 
 /// Solid natural terrain that can be excavated without dismantling a structure.
@@ -439,7 +472,7 @@ pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
             .is_some_and(|cached| cached.section != ptr);
         cache.runtime.insert(p, CachedRuntime { section: ptr, id: value });
         if changed {
-            cache.note_section_change();
+            cache.note_section_change(p);
         }
     });
     value
