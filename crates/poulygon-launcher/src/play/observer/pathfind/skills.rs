@@ -1584,7 +1584,7 @@ fn nearest_higher_stand(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -
     let base_z = feet[2].floor() as i32;
     let mut best = None;
     let mut best_score = f32::MAX;
-    for radius in 1..=12 {
+    for radius in 1i32..=12 {
         for dx in -radius..=radius {
             for dz in -radius..=radius {
                 if dx.abs() != radius && dz.abs() != radius {
