@@ -13,6 +13,8 @@ impl Gear {
             || self.status == CHECKED_LANDING
             || self.ledge_exit.is_some()
             || self.stepping_into_cover()
+            || (self.pathfind_close && self.pathfind.dropping)
+            || self.status == "Collect2: dropping"
     }
 
     /// Adopt a route-planned dig target when gear logic chose none this

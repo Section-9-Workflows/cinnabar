@@ -64,6 +64,7 @@ pub(in crate::play) struct Runner {
     pub natural_cut: bool,
     pub placed_cut: bool,
     pub pillar: bool,
+    pub dropping: bool,
 }
 
 impl Runner {
@@ -153,6 +154,7 @@ impl Runner {
         self.natural_cut = false;
         self.placed_cut = false;
         self.pillar = false;
+        self.dropping = false;
         let Some(skill) = self.skill.clone() else {
             return SkillOutcome::Failed {
                 reason: "no_skill".into(),
@@ -1257,6 +1259,8 @@ fn apply_step(
                 goal[1] = step.to[1].max(feet[1] + 1.0);
             }
             gear.goal = Some(goal);
+            let is_drop = feet[1] > step.to[1] + 0.6 || step.kind == StepKind::Fall;
+            runner.dropping = is_drop;
             gear.note = if feet[1] > step.to[1] + 0.6 {
                 "Pathfind: dropping"
             } else {
