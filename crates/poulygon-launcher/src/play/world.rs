@@ -476,6 +476,12 @@ pub fn run(
                 started.elapsed(),
             );
             timings.mark("progress");
+            let autonomy_started = Instant::now();
+            let mut survival_ms = 0.0;
+            let mut gear_ms = 0.0;
+            let mut observation_ms = 0.0;
+            let mut observer_ms = 0.0;
+            let mut drive_ms = 0.0;
             if game.life.update(
                 &game.ui,
                 game.stream.local_player_runtime_id(),
@@ -515,6 +521,7 @@ pub fn run(
                     game.ui.death_reason(),
                 );
                 if game.observer.enabled && alive {
+                    let survival_started = Instant::now();
                     game.observer.assess_survival(
                         &game.stream,
                         &resources.collisions,
@@ -539,6 +546,7 @@ pub fn run(
                         game.gear.unsafe_area(),
                         game.gear.covered(),
                     );
+                    survival_ms = survival_started.elapsed().as_secs_f64() * 1000.;
                 }
                 game.gear.seconds_until_dusk = game
                     .environment
@@ -596,6 +604,7 @@ pub fn run(
                     game.manders
                         .set_teacher_provenance(game.gear.teacher_provenance());
                 }
+                let gear_started = Instant::now();
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,
@@ -621,6 +630,7 @@ pub fn run(
                     Some(sequence),
                     &game.progress.map_sites(),
                 );
+                gear_ms = gear_started.elapsed().as_secs_f64() * 1000.;
                 if alive {
                     game.last_alive_inventory =
                         super::gear::menu::inventory_snapshot(&game.player);
@@ -656,6 +666,7 @@ pub fn run(
                     game.movement.feet().unwrap_or(game.position),
                     started.elapsed(),
                 );
+                let observation_started = Instant::now();
                 if game.manders.enabled() {
                     let objective = game.gear.objective.id();
                     let autonomy_active = alive && game.gear.enabled;
@@ -989,6 +1000,7 @@ pub fn run(
                         game.gear.brain_directive = None;
                     }
                 }
+                observation_ms = observation_started.elapsed().as_secs_f64() * 1000.;
                 // Personality (deferred): chapter announcements go through
                 // the normal player chat path, but chat stays OFF until the
                 // bot has actually built its monument. Announcements queued
@@ -1084,6 +1096,7 @@ pub fn run(
 
             if game.observer.enabled && game.playing && alive && !game.ui.chat_focused() {
                 if let Some(input) = &mut game.input {
+                    let observer_started = Instant::now();
                     game.observer.update(
                         &game.stream,
                         &resources.collisions,
@@ -1095,6 +1108,7 @@ pub fn run(
                         delta,
                         game.movement.in_water(),
                     );
+                    observer_ms = observer_started.elapsed().as_secs_f64() * 1000.;
                 }
             }
             let dig_pending = game.gear.adopt_dig_request(game.observer.dig_request);
@@ -1109,6 +1123,7 @@ pub fn run(
                 && (!game.observer.engaging || game.gear.emergency_work())
                 && let Some(input) = &mut game.input
             {
+                let drive_started = Instant::now();
                 game.gear.drive(
                     &game.stream,
                     &resources.collisions,
@@ -1121,6 +1136,7 @@ pub fn run(
                     game.observer.dig_request,
                     !game.observer.navigation_route_empty() || game.observer.navigation.planning(),
                 );
+                drive_ms = drive_started.elapsed().as_secs_f64() * 1000.;
             }
             if game.playing && !game.ui.chat_focused() {
                 let mode = game.player.facts.player_game_mode();
@@ -1143,6 +1159,18 @@ pub fn run(
                         .inventory
                         .queue_local_hotbar_selection(slot, mode);
                 }
+            }
+            let autonomy_ms = autonomy_started.elapsed().as_secs_f64() * 1000.;
+            if autonomy_ms >= 40. {
+                tracing::info!(
+                    autonomy_ms,
+                    survival_ms,
+                    observation_ms,
+                    gear_ms,
+                    observer_ms,
+                    drive_ms,
+                    "Autonomy frame stages"
+                );
             }
             timings.mark("autonomy");
             let previous_tick = game.movement.ticker.completed_tick();
