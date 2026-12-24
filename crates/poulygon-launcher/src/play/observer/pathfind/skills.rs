@@ -298,26 +298,17 @@ impl Runner {
                 self.pickup_until = None;
             }
         }
-        if let Some(log) = reachable_log(world, feet, &self.tried_logs) {
+        if let Some((log, stand)) = reachable_log(world, feet, &self.tried_logs) {
             if in_mine_reach(feet, log) {
                 gear.mine = Some(log);
                 gear.mine_exact = true;
-                gear.goal = Some([
-                    log[0] as f32 + 0.5,
-                    log[1] as f32,
-                    log[2] as f32 + 0.5,
-                ]);
+                gear.goal = Some(stand);
                 self.mined = Some(log);
                 self.natural_cut = true;
                 gear.note = "Pathfind: mining a log";
                 tracing::info!(?log, "Pathfind mining a reachable log");
                 return SkillOutcome::Active;
             }
-            let stand = [
-                log[0] as f32 + 0.5,
-                log[1] as f32,
-                log[2] as f32 + 0.5,
-            ];
             match self.follow_or_plan(
                 world,
                 feet,
@@ -404,13 +395,15 @@ impl Runner {
         ];
         let in_water =
             world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
-        let water_stalled = in_water
-            && self
-                .last_progress_at
-                .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(2));
-        if water_stalled {
+        let goal_in_water = world.swim_at(goal[0], goal[2], goal[1]).is_some()
+            || world.water_at([
+                goal[0].floor() as i32,
+                goal[1].floor() as i32,
+                goal[2].floor() as i32,
+            ]);
+        if in_water && !goal_in_water {
             if let Some(shore) = nearest_shore(world, feet) {
-                // Straight-line swimming toward a far tree pins the player
+                // Straight-line swimming toward a land tree pins the player
                 // in the house pool. Climb the nearest bank first.
                 self.plan = None;
                 gear.goal = Some(shore);
@@ -606,12 +599,16 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
 }
 
-fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option<Cell> {
+fn reachable_log(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    skip: &[Cell],
+) -> Option<(Cell, [f32; 3])> {
     let base = feet.map(|v| v.floor() as i32);
-    let mut best: Option<(Cell, f32)> = None;
+    let mut best: Option<(Cell, [f32; 3], f32)> = None;
     let started = std::time::Instant::now();
     for radius in 1_i32..=64 {
-        if best.is_some_and(|(_, d)| (radius as f32) >= d)
+        if best.is_some_and(|(_, _, d)| (radius as f32) >= d)
             || started.elapsed() >= Duration::from_millis(40)
         {
             break;
@@ -623,6 +620,9 @@ fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option
                 }
                 let wx = base[0] + x;
                 let wz = base[2] + z;
+                // Use the lowest log in the column. A canopy log with air
+                // under it is not a mine target from the house platform.
+                let mut lowest: Option<Cell> = None;
                 for y in (base[1] - 12)..=(base[1] + 20) {
                     let cell = [wx, y, wz];
                     if skip.contains(&cell) {
@@ -631,21 +631,61 @@ fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option
                     if in_guarded_house(cell) || world.guarded(cell) {
                         continue;
                     }
-                    if !world.identifier(cell).is_some_and(gear::log) {
-                        continue;
+                    if world.identifier(cell).is_some_and(gear::log) {
+                        lowest = Some(cell);
+                        break;
                     }
-                    let dist = horizontal(
-                        feet,
-                        [wx as f32 + 0.5, y as f32, wz as f32 + 0.5],
-                    );
-                    if best.is_none_or(|(_, d)| dist < d) {
-                        best = Some((cell, dist));
-                    }
+                }
+                let Some(cell) = lowest else {
+                    continue;
+                };
+                let Some(stand) = mine_stand(world, cell) else {
+                    continue;
+                };
+                let dist = horizontal(feet, stand);
+                if best.is_none_or(|(_, _, d)| dist < d) {
+                    best = Some((cell, stand, dist));
                 }
             }
         }
     }
-    best.map(|(cell, _)| cell)
+    best.map(|(cell, stand, _)| (cell, stand))
+}
+
+/// A stand beside `log` from which the log is inside mine reach.
+fn mine_stand(world: &LiveWorld<'_>, log: Cell) -> Option<[f32; 3]> {
+    let mut best: Option<([f32; 3], f32)> = None;
+    for radius in 0_i32..=3 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if radius > 0 && dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = (log[0] + dx) as f32 + 0.5;
+                let z = (log[2] + dz) as f32 + 0.5;
+                let Some(stand) = super::navigation_standing_from(
+                    world,
+                    x,
+                    z,
+                    log[1] as f32 + 2.0,
+                    24.0,
+                ) else {
+                    continue;
+                };
+                if !in_mine_reach(stand, log) {
+                    continue;
+                }
+                let dist = horizontal(stand, [log[0] as f32 + 0.5, stand[1], log[2] as f32 + 0.5]);
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((stand, dist));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(stand, _)| stand)
 }
 
 fn explore_goal(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {

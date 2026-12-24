@@ -15,8 +15,9 @@ pub(in crate::play) use world::swim_toward;
 
 use super::navigation::{passage_with_drop, standing_with_drop};
 
-/// Largest planned fall for this search. Longer drops cost health.
-pub(in crate::play) const PATHFIND_DROP: f32 = 8.;
+/// Largest planned fall for this search. The house platform sits above
+/// the trees, and an 8-block scan found no landing under those trunks.
+pub(in crate::play) const PATHFIND_DROP: f32 = 16.;
 
 pub(in crate::play) type Cell = [i32; 3];
 
@@ -78,6 +79,16 @@ pub(in crate::play) fn navigation_standing(
     feet: [f32; 3],
 ) -> Option<[f32; 3]> {
     standing_with_drop(world.collision(), feet[0], feet[2], feet[1], PATHFIND_DROP)
+}
+
+pub(in crate::play) fn navigation_standing_from(
+    world: &world::LiveWorld<'_>,
+    x: f32,
+    z: f32,
+    from_y: f32,
+    max_drop: f32,
+) -> Option<[f32; 3]> {
+    standing_with_drop(world.collision(), x, z, from_y, max_drop)
 }
 
 pub(in crate::play) use search::plan_to;
