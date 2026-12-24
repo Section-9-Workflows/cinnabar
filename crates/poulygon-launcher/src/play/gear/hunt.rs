@@ -275,6 +275,23 @@ fn is_forage_gain(id: &str) -> bool {
     health::safe_food(id) || id == "minecraft:chicken" || is_wool(id)
 }
 
+/// What a wool trip is for, so the brain can tell it from a hunt for food.
+fn bed_wool_params(
+    player: &PlayerState,
+    feet: [f32; 3],
+    source: &str,
+    goal: Option<[f32; 3]>,
+) -> Value {
+    json!({
+        "kind": "bed_wool",
+        "source": source,
+        "wool_held": health::wool_of_one_colour(player),
+        "wool_needed": 3,
+        "planks_held": super::count(player, |id| id.ends_with("_planks")),
+        "distance": goal.map(|goal| f64::from((horizontal(feet, goal) * 10.).round()) / 10.),
+    })
+}
+
 /// Offer `eat`, `forage_food`, and `hunt_animals` with honest preconditions
 /// derived strictly from executable world and inventory state.
 #[allow(clippy::too_many_arguments)]
@@ -361,7 +378,12 @@ pub(super) fn offer_food_choices(
         } else {
             "Wild food animal within range"
         };
-        add("hunt_animals", reason, json!({}), Some(animal.position));
+        let params = if want_wool && kind == "minecraft:sheep" {
+            bed_wool_params(player, feet, "sheep_in_sight", Some(animal.position))
+        } else {
+            json!({})
+        };
+        add("hunt_animals", reason, params, Some(animal.position));
     } else if let Some(drop_pos) = hunt_drop {
         add(
             "hunt_animals",
@@ -371,22 +393,23 @@ pub(super) fn offer_food_choices(
         );
     } else if want_wool {
         if let Some(goal) = wool_goal {
-            let reason = if gear
+            let seen = gear
                 .hunt
                 .sheep_seen
                 .iter()
-                .any(|seen| horizontal(goal, seen.pos) < 1.)
-            {
-                "Travel to last sheep sighting for bed wool"
+                .any(|seen| horizontal(goal, seen.pos) < 1.);
+            let (reason, source) = if seen {
+                ("Travel to last sheep sighting for bed wool", "sheep_sighting")
             } else {
-                "Search open grass for wild sheep for bed wool"
+                ("Search open grass for wild sheep for bed wool", "search")
             };
-            add("hunt_animals", reason, json!({}), Some(goal));
+            let params = bed_wool_params(player, feet, source, Some(goal));
+            add("hunt_animals", reason, params, Some(goal));
         } else {
             add(
                 "hunt_animals",
                 "Explore open grass for wild sheep for bed wool",
-                json!({}),
+                bed_wool_params(player, feet, "search", None),
                 None,
             );
         }
