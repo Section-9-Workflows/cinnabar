@@ -1820,6 +1820,11 @@ impl Gear {
                     return GatherStep::Travelling;
                 }
             }
+            if self.minimum_escape_mine.is_none()
+                && self.arm_minimum_escape(stream, collisions, feet)
+            {
+                return GatherStep::Travelling;
+            }
         }
         // An already armed rim tree must keep its work goal on every tick:
         // set_work_goal receives None whenever the hold block is skipped,
@@ -2507,6 +2512,75 @@ impl Gear {
         None
     }
 
+    /// Last resort while trapped inside a player-made basin with no walking,
+    /// swimming or natural-dig exit: break the fewest placed blocks needed.
+    /// Logs one minimum_escape reason and one event per broken block.
+    fn arm_minimum_escape(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let mut best: Option<(usize, [i32; 3], String)> = None;
+        for dx in -1..=1_i32 {
+            for dz in -1..=1_i32 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                for dy in 0..=2_i32 {
+                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let Some(id) = terrain::identifier(stream, collisions, cell) else {
+                        continue;
+                    };
+                    if !terrain::is_constructed(id) || id.contains("chest") || id.contains("barrel") {
+                        continue;
+                    }
+                    let neighbours = [
+                        [cell[0] + 1, cell[1], cell[2]],
+                        [cell[0] - 1, cell[1], cell[2]],
+                        [cell[0], cell[1] + 1, cell[2]],
+                        [cell[0], cell[1], cell[2] + 1],
+                        [cell[0], cell[1], cell[2] - 1],
+                    ]
+                    .iter()
+                    .filter(|p| {
+                        terrain::identifier(stream, collisions, **p)
+                            .is_some_and(terrain::is_constructed)
+                    })
+                    .count();
+                    if best.as_ref().is_none_or(|(n, _, _)| neighbours < *n) {
+                        best = Some((neighbours, cell, id.to_owned()));
+                    }
+                }
+            }
+        }
+        let Some((_, cell, id)) = best else {
+            return false;
+        };
+        if !self.minimum_escape_logged {
+            self.minimum_escape_logged = true;
+            tracing::info!(
+                position = ?feet,
+                "minimum_escape: walking, swimming and natural-dig searches found no route out of the constructed basin"
+            );
+            self.events.push(serde_json::json!({
+                "kind": "minimum_escape", "reason": "trapped_in_constructed_basin",
+                "position": feet,
+            }));
+        }
+        tracing::info!(?cell, %id, "minimum_escape broken block");
+        self.events.push(serde_json::json!({
+            "kind": "escape_block_broken", "position": cell, "block": id,
+        }));
+        self.minimum_escape_mine = Some(cell);
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        self.goal = Some([cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5]);
+        self.note("Escaping a trapped basin by the owner's minimum-escape rule");
+        true
+    }
+
     /// From the crater floor, plan a natural-ground climb to rim height
     /// toward a hint goal when the current retreat target is unreachable.
     /// Owns no strategy: the brain's choice stays active while the chain
@@ -2526,10 +2600,10 @@ impl Gear {
         let Some((chain, _)) =
             super::super::observer::navigation::plan_rim_route(stream, collisions, feet, reached)
         else {
-            return false;
+            return self.arm_minimum_escape(stream, collisions, feet);
         };
         if chain.len() < 2 {
-            return false;
+            return self.arm_minimum_escape(stream, collisions, feet);
         }
         self.wood_route = chain;
         self.wood_rim_route = true;
