@@ -93,4 +93,5 @@ pub(in crate::play) fn navigation_standing_from(
 }
 
 pub(in crate::play) use search::{plan_to, plan_to_budget};
-pub(in crate::play) use world::{natural_breakable, scaffold_item, tool_suffix_for};
+pub(in crate::play) use explore::{ExploreState, pick_goal as explore_pick_goal};
+pub(in crate::play) use world::{LiveWorld, natural_breakable, scaffold_item, tool_suffix_for};

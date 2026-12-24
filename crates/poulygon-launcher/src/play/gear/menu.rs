@@ -1064,11 +1064,22 @@ pub(in crate::play) fn offer(
     }
     let safe_to_travel = !threat_close && (!dark || state.shelter_closed);
     let after_unreachable = gear.explore_after_unreachable(now);
-    if safe_to_travel || after_unreachable {
+    // Explore stays admissible whenever a verified goal exists, not only
+    // in the 90 s after a route failure. The brain still decides; this
+    // adds no priority and forces nothing.
+    let verified_goal = crate::play::observer::pathfind::explore_pick_goal(
+        &crate::play::observer::pathfind::ExploreState::default(),
+        &crate::play::observer::pathfind::LiveWorld::open(stream, collisions),
+        feet,
+    )
+    .is_some();
+    if safe_to_travel || after_unreachable || verified_goal {
         add(
             "explore",
             if after_unreachable && !safe_to_travel {
                 "Recent choice could not reach a target"
+            } else if verified_goal && !safe_to_travel {
+                "Verified explore goal available"
             } else {
                 "Safe to travel to new ground"
             },
