@@ -418,31 +418,12 @@ pub struct Gear {
     hide_roof: Option<[i32; 3]>,
     pub goal: Option<[f32; 3]>,
     tree: Option<[i32; 3]>,
-    /// A gather_wood trip to a legal tree or natural ground beyond the
-    /// planner radius: final destination, current short leg and start time.
+    /// A gather_wood trip toward a scanned tree or natural ground: final
+    /// destination, current short leg and start time.
     wood_trip: Option<([f32; 3], [f32; 3], Duration)>,
-    /// Closest horizontal distance reached on the current wood trip.
-    wood_trip_best: f32,
-    /// Legal-tree stands whose route failed, with an expiry. A stand behind
-    /// another player's structure cannot be reached by walking or digging,
-    /// so the next trip must try the other decoded tree instead.
-    wood_stand_cooldowns: Vec<([f32; 3], Duration)>,
-    /// Anchor and time for the current crater waypoint leg, so a waypoint
-    /// that cannot be reached releases the wood trip instead of pinning it.
-    wood_leg_anchor: Option<([f32; 3], Duration)>,
-    /// Since when the crater landing was occupied and the rim hold began.
-    wood_landing_hold: Option<Duration>,
-    /// The committed wood route stays on the rim and needs no crater drop,
-    /// so the landing hold must not veto its waypoints.
-    wood_rim_route: bool,
     /// A constructed cell the owner's minimum-escape rule allows breaking
     /// while trapped, with no walking, swimming or natural-dig way out.
     minimum_escape_mine: Option<[i32; 3]>,
-    /// Whether the minimum-escape reason line was already logged.
-    minimum_escape_logged: bool,
-    /// Remaining leg waypoints of a crater-floor wood trip, from the
-    /// south-ledge drop down to a decoded walkable tree stand.
-    wood_route: Vec<[f32; 3]>,
     /// The built structure we adopted as our home, and the session flag that
     /// a claim revoked it for good.
     home_adopted: bool,
