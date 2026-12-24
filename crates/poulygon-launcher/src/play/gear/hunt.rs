@@ -61,7 +61,7 @@ enum HuntPath {
 /// Sightings this close together are the same ground.
 const SHEEP_GROUND_RADIUS: f32 = 16.;
 /// How many searched places to remember, and how far apart to note them on a walk.
-const SEARCHED_PLACES: usize = 64;
+const SEARCHED_PLACES: usize = 256;
 const CROSSED_SPACING: f32 = 12.;
 /// How many separate sheep grounds to remember.
 const SHEEP_GROUNDS: usize = 8;
@@ -115,9 +115,9 @@ pub(super) struct HuntState {
     sheep_seen: Vec<SheepSeen>,
     /// Sheep the hunt is leaving alone, each logged once.
     sheep_skipped: Vec<u64>,
-    /// Open ground this search already reached or could not reach, and until
-    /// when to look elsewhere.
-    searched: Vec<([f32; 3], Duration)>,
+    /// Ground searched for sheep, each with the epoch second it is worth
+    /// another look. Kept across a restart.
+    searched: Vec<([f32; 3], u64)>,
     /// Last open-grass scan: when, the feet cell and the ground it found.
     grass_scan: std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
     /// Temporary backoff when routing to seen sheep ground fails so wool
@@ -156,23 +156,24 @@ impl HuntState {
     }
 
     /// Remember ground this search reached, crossed or could not reach.
-    fn note_searched(&mut self, ground: [f32; 3], now: Duration) {
-        self.searched.retain(|(_, until)| *until > now);
+    fn note_searched(&mut self, ground: [f32; 3]) {
+        let time = crate::play::progress::stamp();
+        self.searched.retain(|(_, until)| *until > time);
         if self.searched.len() >= SEARCHED_PLACES {
             self.searched.remove(0);
         }
-        self.searched
-            .push((ground, now + Duration::from_secs(SHEEP_RECHECK_SECONDS)));
+        self.searched.push((ground, time + SHEEP_RECHECK_SECONDS));
     }
 
     /// Count the ground underfoot as searched, one place every few blocks.
-    fn note_crossed(&mut self, feet: [f32; 3], now: Duration) {
+    fn note_crossed(&mut self, feet: [f32; 3]) {
+        let time = crate::play::progress::stamp();
         if !self
             .searched
             .iter()
-            .any(|(place, until)| *until > now && horizontal(*place, feet) < CROSSED_SPACING)
+            .any(|(place, until)| *until > time && horizontal(*place, feet) < CROSSED_SPACING)
         {
-            self.note_searched(feet, now);
+            self.note_searched(feet);
         }
     }
 
@@ -535,6 +536,7 @@ impl Gear {
     pub(in crate::play) fn hunt_memory(&self) -> Value {
         json!({
             "sheep_seen": self.hunt.sheep_seen,
+            "searched": self.hunt.searched,
             "lost_drops": self.lost_drops_memory(),
         })
     }
@@ -549,6 +551,9 @@ impl Gear {
             // Saved by a client that kept only one sighting.
             self.hunt.note_sheep(position);
         }
+        if let Ok(searched) = serde_json::from_value(saved["searched"].clone()) {
+            self.hunt.searched = searched;
+        }
         self.restore_lost_drops(saved);
     }
 
@@ -556,7 +561,7 @@ impl Gear {
     fn leave_ground(&mut self, ground: [f32; 3], now: Duration) {
         self.rejected
             .push((ground.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
-        self.hunt.note_searched(ground, now);
+        self.hunt.note_searched(ground);
         self.hunt.grass_scan.set(None);
     }
 
@@ -1643,7 +1648,7 @@ impl Gear {
                 self.hunt.sweep_goal = None;
                 ground
             } else {
-                self.hunt.note_crossed(feet, now);
+                self.hunt.note_crossed(feet);
                 if let Some(prev) = self.hunt.sweep_goal
                     && horizontal(feet, prev) <= 6.5
                 {

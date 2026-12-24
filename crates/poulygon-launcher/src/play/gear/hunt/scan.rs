@@ -439,12 +439,13 @@ fn open_grass_goal(
         return found;
     }
     let steps = GRASS_SCAN_RADIUS / GRASS_SCAN_STEP;
+    let time = crate::play::progress::stamp();
     let searched = |x: i32, z: i32, radius: f32| {
         let place = [x as f32 + 0.5, feet[1], z as f32 + 0.5];
         gear.hunt
             .searched
             .iter()
-            .any(|(done, until)| *until > now && horizontal(*done, place) < radius)
+            .any(|(done, until)| *until > time && horizontal(*done, place) < radius)
     };
     let mut places: Vec<(f32, i32, i32)> = (-steps..=steps)
         .flat_map(|dx| (-steps..=steps).map(move |dz| (dx * GRASS_SCAN_STEP, dz * GRASS_SCAN_STEP)))
@@ -475,9 +476,69 @@ fn open_grass_goal(
     found
 }
 
+/// Loaded natural ground farthest from every place already searched. Without
+/// it, a search with no fresh grass in view walked back to the known wood site
+/// again and again.
+fn fresh_ground_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    gear: &Gear,
+    feet: [f32; 3],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    let time = crate::play::progress::stamp();
+    let searched: Vec<[f32; 3]> = gear
+        .hunt
+        .searched
+        .iter()
+        .filter(|(_, until)| *until > time)
+        .map(|(place, _)| *place)
+        .collect();
+    let mut places: Vec<(f32, [f32; 3])> = [48_f32, 40., 32.]
+        .into_iter()
+        .flat_map(|distance| {
+            (0..16_u8).map(move |turn| {
+                let angle = f32::from(turn) * std::f32::consts::TAU / 16.;
+                [
+                    (feet[0] + distance * angle.cos()).floor() + 0.5,
+                    feet[1],
+                    (feet[2] + distance * angle.sin()).floor() + 0.5,
+                ]
+            })
+        })
+        .map(|place| {
+            let clear = searched
+                .iter()
+                .map(|done| horizontal(*done, place))
+                .fold(96., f32::min);
+            (clear, place)
+        })
+        .filter(|(clear, _)| *clear >= SEARCHED_RADII[1])
+        .collect();
+    places.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let base_y = feet[1].floor() as i32;
+    places.into_iter().find_map(|(_, place)| {
+        let (x, z) = (place[0].floor() as i32, place[2].floor() as i32);
+        (base_y - 8..=base_y + 8).rev().find_map(|y| {
+            let cell = [x, y, z];
+            // Cheap test first: the full check also looks for builds nearby.
+            (terrain::identifier(stream, collisions, cell) == Some("minecraft:air")
+                && terrain::identifier(stream, collisions, [x, y - 1, z])
+                    .is_some_and(terrain::natural_solid)
+                && health::natural_standing(stream, collisions, cell)
+                && !gear
+                    .rejected
+                    .iter()
+                    .any(|(done, until)| *until > now && *done == cell))
+            .then_some([place[0], y as f32, place[2]])
+        })
+    })
+}
+
 /// Natural open-ground destination for roaming outward to locate wild sheep
 /// or wild food when none is currently loaded near the player: the nearest
-/// grassland not searched lately, or else ground learned earlier.
+/// grassland not searched lately, then the freshest other ground, or else
+/// ground learned earlier.
 pub(super) fn outward_search_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -487,6 +548,9 @@ pub(super) fn outward_search_goal(
 ) -> Option<[f32; 3]> {
     let dim = stream.current_dimension();
     if let Some(goal) = open_grass_goal(stream, collisions, gear, feet, now) {
+        return Some(goal);
+    }
+    if let Some(goal) = fresh_ground_goal(stream, collisions, gear, feet, now) {
         return Some(goal);
     }
     let safe_exit = gear
