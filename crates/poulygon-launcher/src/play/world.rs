@@ -1056,6 +1056,8 @@ pub fn run(
                         matches!(
                             active.choice.as_str(),
                             "gather_wood" | "go_home" | "flee" | "explore"
+                                | "hunt_animals"
+                                | "forage_food"
                         )
                     });
                 game.observer.hunt_trip = game.gear.hunting_active();
