@@ -540,7 +540,7 @@ pub struct Gear {
     /// Cached verified-explore-goal check for the menu: (when, feet cell, found).
     pub(super) explore_offer_cache:
         std::cell::Cell<Option<(Duration, [i32; 3], bool)>>,
-    pathfind: crate::play::observer::pathfind::Runner,
+    pub(in crate::play) pathfind: crate::play::observer::pathfind::Runner,
     /// Ported movement-and-collect executor for brain `gather_wood`.
     collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.

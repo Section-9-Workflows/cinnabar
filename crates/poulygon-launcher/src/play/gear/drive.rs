@@ -209,10 +209,18 @@ impl Gear {
                     input.buttons.left = false;
                     input.buttons.backward = false;
                 } else {
-                    // Observer A* may already have set a different walk.
-                    // Turn in place until the pathfind step is ahead.
-                    input.movement = [0., 0.];
-                    input.buttons = Default::default();
+                    // Defence keeps the camera on an attacker, so the step may
+                    // never come ahead. Walk sideways or backward to it.
+                    let (sin, cos) = (yaw - rotation[1] - input.look[0])
+                        .to_radians()
+                        .sin_cos();
+                    input.movement = [sin, cos];
+                    input.buttons = semantic_input::MovementButtons {
+                        right: sin > 0.1,
+                        left: sin < -0.1,
+                        forward: cos > 0.1,
+                        backward: cos < -0.1,
+                    };
                 }
                 if goal[1] > feet_y + 0.55 {
                     input.jump = semantic_input::ActionPhase {

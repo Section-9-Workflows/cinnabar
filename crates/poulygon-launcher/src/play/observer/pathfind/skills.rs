@@ -75,17 +75,50 @@ pub(in crate::play) struct Runner {
     pub dropping: bool,
     pub night: bool,
     pub health_fraction: Option<f32>,
+    /// Set while a retreat or fight owns movement and the plan cannot advance.
+    pub yielded: bool,
+    was_yielded: bool,
 }
 
 impl Runner {
     pub fn reset(&mut self) {
         let night = self.night;
         let health_fraction = self.health_fraction;
+        let yielded = self.yielded;
         let wide_search_at = self.wide_search_at;
         *self = Self::default();
         self.wide_search_at = wide_search_at;
         self.night = night;
         self.health_fraction = health_fraction;
+        self.yielded = yielded;
+    }
+
+    /// Stops the stall clocks while another owner moves the player. A step it
+    /// never got to try is not blocked. If the player ends up away from the
+    /// current step, the next tick plans again from there.
+    fn pause_while_yielded(&mut self, feet: [f32; 3], now: Duration) {
+        if self.yielded {
+            self.was_yielded = true;
+            for clock in [
+                &mut self.last_progress_at,
+                &mut self.goal_progress_at,
+                &mut self.mine_hold_at,
+            ] {
+                if clock.is_some() {
+                    *clock = Some(now);
+                }
+            }
+        } else if std::mem::take(&mut self.was_yielded)
+            && self
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.steps.get(self.step_index))
+                .is_some_and(|step| horizontal(feet, step.to) > 2.5)
+        {
+            self.plan = None;
+            self.step_index = 0;
+            self.last_step_dist = None;
+        }
     }
 
     /// True when the active step is a Bridge that clicks `face` of `against`.
@@ -217,6 +250,7 @@ impl Runner {
             log_feet_neighbors(&world, feet);
         }
         self.note_progress(feet, now);
+        self.pause_while_yielded(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
             let mining_step = mining_in_reach(self, &world, feet, now);
