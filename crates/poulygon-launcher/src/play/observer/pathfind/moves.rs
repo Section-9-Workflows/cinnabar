@@ -971,8 +971,9 @@ fn drop_ok(max_dry_drop: f32, from: [f32; 3], landing: [f32; 3], swim: bool) -> 
     swim && drop <= PATHFIND_DROP
 }
 
-/// True when a drop onto this water can miss its centre and still land wet. A
-/// single water cell in a stone floor cost 0.4 health on a 12 block drop.
+/// True when a drop onto this water can miss its centre and still land wet: a
+/// pool, not a stream one block wide or a single cell. Those two cost 0.3 and
+/// 0.4 health on drops of 8 and 12 blocks.
 fn soft_landing(ctx: &Expand<'_>, landing: [f32; 3]) -> bool {
     if ctx.from[1] - landing[1] <= 3.05 {
         return true;
@@ -982,7 +983,7 @@ fn soft_landing(ctx: &Expand<'_>, landing: [f32; 3]) -> bool {
         .into_iter()
         .filter(|(dx, dz)| ctx.world.water_at([x + dx, y, z + dz]))
         .count()
-        >= 2
+        >= 3
 }
 
 pub(super) fn verify_planned_move(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3], jump: bool) -> bool {
