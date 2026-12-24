@@ -246,7 +246,7 @@ impl Gear {
                 return;
             }
         }
-        let Some(target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
+        let Some(mut target) = self.mine.or(self.use_block.map(|(p, _)| p)) else {
             return;
         };
         // Final guard at the point of digging, covering every
@@ -352,6 +352,42 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        // A torch in the eye cell sits on the wall face. The ray then hits
+        // the torch and never the planned stone, so the break never starts.
+        // Break the torch first when a pathfind cut already owns the tick.
+        if self.mine == Some(target) && (self.pathfind_placed_cut || self.pathfind_natural_cut) {
+            let aim = super::terrain::block_center(&world, target);
+            let distance = std::array::from_fn::<_, 3, _>(|i| aim[i] - eye[i])
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt();
+            let toward = std::array::from_fn::<_, 3, _>(|i| (aim[i] - eye[i]) / distance.max(0.01));
+            if let Some(hit) = world
+                .block_interaction_ray_current(
+                    sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+                    sim::Vec3::new(toward[0].into(), toward[1].into(), toward[2].into()),
+                    f64::from(super::INTERACTION_DISTANCE),
+                )
+                .ok()
+                .flatten()
+            {
+                if hit.block_pos != target
+                    && super::terrain::identifier(stream, collisions, hit.block_pos).is_some_and(
+                        |id| id.contains("torch") && !id.contains("torchflower"),
+                    )
+                {
+                    tracing::info!(
+                        occluder = ?hit.block_pos,
+                        planned = ?target,
+                        "Pathfind mining a torch that blocks the placed break"
+                    );
+                    self.mine = Some(hit.block_pos);
+                    self.mine_exact = true;
+                    target = hit.block_pos;
+                }
+            }
+        }
         let aim = if placing {
             let aim = match self.use_face {
                 Some(face) => Some(super::terrain::face_center(target, face)),

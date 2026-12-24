@@ -719,6 +719,10 @@ fn log_feet_neighbors(world: &LiveWorld<'_>, feet: [f32; 3]) {
             .identifier([base[0], base[1] - 1, base[2]])
             .unwrap_or("unresolved"),
         below_runtime = ?world.runtime_id([base[0], base[1] - 1, base[2]]),
+        head_id = world
+            .identifier([base[0], base[1] + 1, base[2]])
+            .unwrap_or("unresolved"),
+        head_runtime = ?world.runtime_id([base[0], base[1] + 1, base[2]]),
         "Pathfind feet cell"
     );
     for (dx, dz) in [
