@@ -275,7 +275,7 @@ impl Runner {
                     &world,
                     feet,
                     goal,
-                    |p| horizontal(p, goal) <= 2.,
+                    |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
                     gear,
                     player,
                 ) {
@@ -526,7 +526,14 @@ impl Runner {
                 reason: "no_verified_explore_goal".into(),
             };
         };
-        self.follow_or_plan(world, feet, goal, |p| horizontal(p, goal) <= 2., gear, player)
+        self.follow_or_plan(
+            world,
+            feet,
+            goal,
+            |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
+            gear,
+            player,
+        )
     }
 
     fn follow_or_plan(
