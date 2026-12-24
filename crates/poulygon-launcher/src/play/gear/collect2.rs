@@ -57,6 +57,7 @@ pub(super) struct Collector {
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
     explore_failed: Vec<(Cell, Duration)>,
+    explore_own: bool,
     // Same-run starter chain after the first confirmed log: craft a
     // wooden pickaxe at a placed table, then mine cobblestone.
     chain: bool,
@@ -460,6 +461,21 @@ impl Gear {
                     if let Some(goal) = self.collect2.explore_goal {
                         if horizontal(feet, goal) <= 2. {
                             self.collect2.explore_goal = None;
+                        } else if self.collect2.explore_own {
+                            // The engine cannot start from a canopy or
+                            // roof perch (its search expands a handful of
+                            // nodes there), so one explore leg per run
+                            // descends on collect2's own leaf-walking
+                            // search instead.
+                            match self.follow_plan(&view, feet, goal, player, now, &own) {
+                                PlanRun::Running | PlanRun::Arrived => return MenuOutcome::Active,
+                                PlanRun::Failed => {
+                                    self.collect2
+                                        .explore_failed
+                                        .push((cell_of(goal), now + Duration::from_secs(60)));
+                                    self.collect2.explore_goal = None;
+                                }
+                            }
                         } else {
                             match self.engine_travel(stream, collisions, player, feet, now, goal, 2.) {
                                 PlanRun::Running => return MenuOutcome::Active,
@@ -468,11 +484,14 @@ impl Gear {
                                 }
                                 PlanRun::Failed => {
                                     // Do not pick the same unreachable
-                                    // stand again next tick; rotate.
+                                    // stand again next tick; rotate, and
+                                    // let the next leg descend on the
+                                    // canopy-capable search.
                                     self.collect2
                                         .explore_failed
                                         .push((cell_of(goal), now + Duration::from_secs(60)));
                                     self.collect2.explore_goal = None;
+                                    self.collect2.explore_own = true;
                                 }
                             }
                         }
