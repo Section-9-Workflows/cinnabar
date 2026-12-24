@@ -252,6 +252,18 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
+    // Live 26fa433d explore stood in a pit at [-118.5, 56.0, 8.3].
+    // jump_gap planned Jump to [-118.5, 57.0, 6.5] through stone at
+    // [-119, 56, 7] and [-119, 57, 7]. The old check only looked at
+    // the mid head cell two blocks up, so a two-block wall still
+    // produced a Jump. verify_move then rejected that Jump every
+    // frame and the player jumped in place for about 70 s.
+    let feet_y = ctx.from[1].floor() as i32;
+    if !body_open(ctx.world, [mid_x, feet_y, mid_z])
+        || !body_open(ctx.world, [mid_x, feet_y + 1, mid_z])
+    {
+        return;
+    }
     let Some(next) = standing_with_drop(
         ctx.world.collision(),
         nx as f32 + 0.5,
@@ -266,11 +278,16 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     }
     let head = [
         mid_x,
-        ctx.from[1].floor() as i32 + 2,
+        feet_y + 2,
         mid_z,
     ];
     if ctx.world.identifier(head).is_some_and(|id| id != "minecraft:air")
         && !ctx.world.water_at(head)
+    {
+        return;
+    }
+    if next[1] > ctx.from[1] + 0.4
+        && !body_open(ctx.world, [mid_x, feet_y + 2, mid_z])
     {
         return;
     }
