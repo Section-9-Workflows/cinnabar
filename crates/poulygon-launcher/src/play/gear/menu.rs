@@ -1207,9 +1207,15 @@ impl Gear {
             },
             "flee" => {
                 if feet[1] < 60.
-                    && let Some(away) = super::contract_v3::param_position(&active.params)
-                        .or(retreat_goal)
-                    && self.try_floor_climb(stream, collisions, feet, now, away)
+                    && self.try_floor_climb(
+                        stream,
+                        collisions,
+                        feet,
+                        now,
+                        super::contract_v3::param_position(&active.params)
+                            .or(retreat_goal)
+                            .unwrap_or([feet[0] - 8., feet[1], feet[2]]),
+                    )
                 {
                     self.pursue(Objective::Escape, "Brain choice: climb out of the crater");
                     Ok("climbing out of the crater")
@@ -1264,8 +1270,13 @@ impl Gear {
             }
             "go_home" => {
                 if feet[1] < 60.
-                    && let Some(home) = state.home.or_else(|| self.home_center())
-                    && self.try_floor_climb(stream, collisions, feet, now, home)
+                    && self.try_floor_climb(
+                        stream,
+                        collisions,
+                        feet,
+                        now,
+                        state.home.or_else(|| self.home_center()).unwrap_or(feet),
+                    )
                 {
                     self.pursue(Objective::SecureShelter, "Brain choice: climb out toward home");
                     Ok("climbing out toward home")
@@ -2523,12 +2534,12 @@ impl Gear {
     ) -> bool {
         let base = feet.map(|v| v.floor() as i32);
         let mut best: Option<(usize, [i32; 3], String)> = None;
-        for dx in -1..=1_i32 {
-            for dz in -1..=1_i32 {
+        for dx in -2..=2_i32 {
+            for dz in -2..=2_i32 {
                 if dx == 0 && dz == 0 {
                     continue;
                 }
-                for dy in 0..=2_i32 {
+                for dy in -1..=3_i32 {
                     let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
                     let Some(id) = terrain::identifier(stream, collisions, cell) else {
                         continue;
@@ -2556,6 +2567,7 @@ impl Gear {
             }
         }
         let Some((_, cell, id)) = best else {
+            tracing::info!(position = ?feet, "minimum_escape: no constructed cell to break");
             return false;
         };
         if !self.minimum_escape_logged {
@@ -2600,6 +2612,7 @@ impl Gear {
         let Some((chain, _)) =
             super::super::observer::navigation::plan_rim_route(stream, collisions, feet, reached)
         else {
+            tracing::info!(start_y = feet[1], "try_floor_climb: planner exhausted, trying minimum escape");
             return self.arm_minimum_escape(stream, collisions, feet);
         };
         if chain.len() < 2 {
