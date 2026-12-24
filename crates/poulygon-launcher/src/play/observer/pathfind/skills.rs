@@ -397,6 +397,27 @@ impl Runner {
         let stalled = self
             .last_progress_at
             .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
+        let feet_cell = [
+            feet[0].floor() as i32,
+            feet[1].floor() as i32,
+            feet[2].floor() as i32,
+        ];
+        let in_water =
+            world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+        let water_stalled = in_water
+            && self
+                .last_progress_at
+                .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(2));
+        if water_stalled {
+            if let Some(shore) = nearest_shore(world, feet) {
+                // Straight-line swimming toward a far tree pins the player
+                // in the house pool. Climb the nearest bank first.
+                self.plan = None;
+                gear.goal = Some(shore);
+                gear.note = "Pathfind: leaving water";
+                return SkillOutcome::Active;
+            }
+        }
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
@@ -681,6 +702,40 @@ fn legal_tree_stand(feet: [f32; 3]) -> [f32; 3] {
         .into_iter()
         .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
         .unwrap_or(STANDS[0])
+}
+
+fn nearest_shore(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let bx = feet[0].floor() as i32;
+    let bz = feet[2].floor() as i32;
+    let mut best: Option<([f32; 3], f32)> = None;
+    for radius in 1_i32..=10 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let Some((stand, swim)) = super::standing_or_swim(
+                    world,
+                    (bx + dx) as f32 + 0.5,
+                    (bz + dz) as f32 + 0.5,
+                    feet[1] + 2.0,
+                ) else {
+                    continue;
+                };
+                if swim || stand[1] + 0.2 < feet[1] {
+                    continue;
+                }
+                let dist = horizontal(feet, stand);
+                if best.is_none_or(|(_, old)| dist < old) {
+                    best = Some((stand, dist));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(stand, _)| stand)
 }
 
 fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
