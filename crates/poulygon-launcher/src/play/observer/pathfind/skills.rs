@@ -32,6 +32,17 @@ pub(in crate::play) enum SkillOutcome {
     Failed { reason: String },
 }
 
+/// How long a flight keeps its direction before it looks at the mobs again.
+const FLEE_HOLD: Duration = Duration::from_secs(6);
+
+/// The mob a flight started from and the point it runs to.
+#[derive(Clone, Copy)]
+struct FleeRun {
+    threat: [f32; 3],
+    goal: [f32; 3],
+    since: Duration,
+}
+
 const PLANNING_LONGER: &str = "Pathfind: planning a longer route";
 
 #[derive(Default)]
@@ -58,6 +69,7 @@ pub(in crate::play) struct Runner {
     deep: DeepSearch,
     /// The frame search found no step, so the worker's answer comes first.
     awaiting_deep: bool,
+    flee_run: Option<FleeRun>,
     tried_logs: Vec<Cell>,
     aim_log: Option<Cell>,
     aim_since: Option<Duration>,
@@ -309,19 +321,30 @@ impl Runner {
                         detail: format!("safe {:.1}", horizontal(feet, threat)),
                     };
                 }
-                let away = [
-                    feet[0] + (feet[0] - threat[0]),
-                    feet[1],
-                    feet[2] + (feet[2] - threat[2]),
-                ];
-                self.follow_or_plan(
+                // Two mobs at equal range swapped places as the nearest one, so
+                // the goal turned around on every tick and the feet stood still.
+                let held = self.flee_run.filter(|run| {
+                    now.saturating_sub(run.since) < FLEE_HOLD
+                        && horizontal(feet, run.threat) <= 16.
+                });
+                let run = held.unwrap_or_else(|| FleeRun {
+                    threat,
+                    goal: flee_goal(stream, feet, threat),
+                    since: now,
+                });
+                self.flee_run = Some(run);
+                let outcome = self.follow_or_plan(
                     &world,
                     feet,
-                    away,
-                    move |p| horizontal(p, threat) > 16.,
+                    run.goal,
+                    move |p| horizontal(p, run.threat) > 16.,
                     gear,
                     player,
-                )
+                );
+                if !matches!(outcome, SkillOutcome::Active) {
+                    self.flee_run = None;
+                }
+                outcome
             }
             Skill::Explore => {
                 if self.explore.origin.is_none() {
@@ -2143,6 +2166,33 @@ fn passive_in_view(stream: &WorldStream, feet: [f32; 3]) -> Option<String> {
         .filter(|(_, p)| p.iter().all(|v| v.is_finite()) && horizontal(*p, feet) <= 20.)
         .min_by(|a, b| horizontal(a.1, feet).total_cmp(&horizontal(b.1, feet)))
         .map(|(id, p)| format!("{id}@[{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
+}
+
+/// Sixteen blocks from `feet`, away from every hostile in range. The closest
+/// ones count most. Falls back to directly away from `threat`.
+fn flee_goal(stream: &WorldStream, feet: [f32; 3], threat: [f32; 3]) -> [f32; 3] {
+    let mut push = [0_f32; 2];
+    for actor in stream.authority().remote_actors() {
+        if actor.life().dead || !crate::play::observer::survival::hostile(actor) {
+            continue;
+        }
+        let (dx, dz) = (feet[0] - actor.position[0], feet[2] - actor.position[2]);
+        let distance = dx.hypot(dz);
+        if (0.1..=16.).contains(&distance) {
+            push[0] += dx / distance.powi(2);
+            push[1] += dz / distance.powi(2);
+        }
+    }
+    let mut length = push[0].hypot(push[1]);
+    if length < 0.02 {
+        push = [feet[0] - threat[0], feet[2] - threat[2]];
+        length = push[0].hypot(push[1]).max(0.1);
+    }
+    [
+        feet[0] + push[0] / length * 16.,
+        feet[1],
+        feet[2] + push[1] / length * 16.,
+    ]
 }
 
 fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
