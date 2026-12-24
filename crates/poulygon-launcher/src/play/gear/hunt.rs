@@ -14,7 +14,7 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use scan::{
-    HUNT_SCAN_RADIUS, LAST_KNOWN_SHEEP, actor_kind_str, animal_stand, animal_vertical_limit,
+    HUNT_SCAN_RADIUS, actor_kind_str, animal_stand, animal_vertical_limit,
     berry_stand_position, best_edible_food, distance3, horizontal, is_underground,
     loaded_food_animal_present, loaded_sheep_present, nearest_wild_drop, nearest_wild_food_block,
     needs_bed_wool, outward_search_goal, pick_live_animal, still_roaming, trip_leg, wool_travel_goal,
@@ -59,6 +59,21 @@ enum HuntPath {
     Failed(&'static str),
 }
 
+/// Sightings this close together are the same ground.
+const SHEEP_GROUND_RADIUS: f32 = 16.;
+/// How many separate sheep grounds to remember.
+const SHEEP_GROUNDS: usize = 8;
+/// Sheep wander, so ground that was empty is worth another look after this.
+const SHEEP_RECHECK_SECONDS: u64 = 600;
+
+/// A place a sheep was seen.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct SheepSeen {
+    pos: [f32; 3],
+    /// Epoch second the player last found it empty, or 0.
+    checked: u64,
+}
+
 #[derive(Clone, Debug)]
 struct TrackedPrey {
     runtime_id: u64,
@@ -94,13 +109,11 @@ pub(super) struct HuntState {
     /// forth across a waypoint distance threshold.
     sweep_goal: Option<[f32; 3]>,
     exploring: bool,
-    /// Last seen or killed sheep, kept across hunt decisions.
-    pub(super) last_sheep: Option<[f32; 3]>,
-    /// True after the last sheep ground was reached with no sheep loaded.
-    pub(super) last_sheep_cleared: bool,
-    /// Temporary backoff when direct routing to `last_sheep` fails so wool
+    /// Where sheep were seen, oldest first, kept across decisions and restarts.
+    sheep_seen: Vec<SheepSeen>,
+    /// Temporary backoff when routing to seen sheep ground fails so wool
     /// travel walks open-grass sweep waypoints instead of thrashing.
-    pub(super) last_sheep_backoff_until: Option<Duration>,
+    sheep_backoff_until: Option<Duration>,
     /// Dimension, position and epoch second of the last death that dropped
     /// wool. A later death without wool leaves it alone.
     lost_wool: Option<(i32, [f32; 3], u64)>,
@@ -111,16 +124,14 @@ impl HuntState {
         if self.decision_key.as_deref() != key {
             let avoid = std::mem::take(&mut self.unreachable_animals);
             let wild_seen = std::mem::take(&mut self.wild_seen);
-            let last_sheep = self.last_sheep;
-            let last_sheep_cleared = self.last_sheep_cleared;
-            let last_sheep_backoff_until = self.last_sheep_backoff_until;
+            let sheep_seen = std::mem::take(&mut self.sheep_seen);
+            let sheep_backoff_until = self.sheep_backoff_until;
             let lost_wool = self.lost_wool;
             *self = Self {
                 unreachable_animals: avoid,
                 wild_seen,
-                last_sheep,
-                last_sheep_cleared,
-                last_sheep_backoff_until,
+                sheep_seen,
+                sheep_backoff_until,
                 lost_wool,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
@@ -169,9 +180,35 @@ impl HuntState {
     }
 
     pub(super) fn note_sheep(&mut self, pos: [f32; 3]) {
-        self.last_sheep = Some(pos);
-        self.last_sheep_cleared = false;
-        self.last_sheep_backoff_until = None;
+        self.sheep_seen
+            .retain(|seen| horizontal(seen.pos, pos) > SHEEP_GROUND_RADIUS);
+        if self.sheep_seen.len() >= SHEEP_GROUNDS {
+            self.sheep_seen.remove(0);
+        }
+        self.sheep_seen.push(SheepSeen { pos, checked: 0 });
+        self.sheep_backoff_until = None;
+    }
+
+    /// The newest place a sheep was seen that is worth another look.
+    fn sheep_ground(&self, now: Duration) -> Option<[f32; 3]> {
+        if self.sheep_backoff_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        let time = crate::play::progress::stamp();
+        self.sheep_seen
+            .iter()
+            .rev()
+            .find(|seen| time.saturating_sub(seen.checked) >= SHEEP_RECHECK_SECONDS)
+            .map(|seen| seen.pos)
+    }
+
+    /// Record that the player reached this ground and no sheep was loaded.
+    fn sheep_ground_empty(&mut self, pos: [f32; 3]) {
+        for seen in &mut self.sheep_seen {
+            if horizontal(seen.pos, pos) <= SHEEP_GROUND_RADIUS {
+                seen.checked = crate::play::progress::stamp();
+            }
+        }
     }
 
     pub(self) fn is_avoided(&self, id: u64, now: Duration) -> bool {
@@ -322,11 +359,15 @@ pub(super) fn offer_food_choices(
         );
     } else if want_wool {
         if let Some(goal) = wool_goal {
-            let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
             let lost = gear.hunt.lost_wool_goal(stream.current_dimension());
             let reason = if lost == Some(goal) {
                 "Return for the bed wool dropped at the last death"
-            } else if !gear.hunt.last_sheep_cleared && horizontal(goal, last) < 1. {
+            } else if gear
+                .hunt
+                .sheep_seen
+                .iter()
+                .any(|seen| horizontal(goal, seen.pos) < 1.)
+            {
                 "Travel to last sheep sighting for bed wool"
             } else {
                 "Search open grass for wild sheep for bed wool"
@@ -459,14 +500,19 @@ impl Gear {
     /// Sheep ground and dropped wool to keep across a client restart.
     pub(in crate::play) fn hunt_memory(&self) -> Value {
         json!({
-            "last_sheep": self.hunt.last_sheep.filter(|_| !self.hunt.last_sheep_cleared),
+            "sheep_seen": self.hunt.sheep_seen,
             "lost_wool": self.hunt.lost_wool,
         })
     }
 
     /// Restore what `hunt_memory` saved. Missing or malformed parts are skipped.
     pub(in crate::play) fn restore_hunt_memory(&mut self, saved: &Value) {
-        if let Ok(position) = serde_json::from_value::<[f32; 3]>(saved["last_sheep"].clone()) {
+        if let Ok(seen) = serde_json::from_value::<Vec<SheepSeen>>(saved["sheep_seen"].clone()) {
+            self.hunt.sheep_seen = seen;
+        } else if let Ok(position) =
+            serde_json::from_value::<[f32; 3]>(saved["last_sheep"].clone())
+        {
+            // Saved by a client that kept only one sighting.
             self.hunt.note_sheep(position);
         }
         if let Ok(lost) =
@@ -1551,19 +1597,15 @@ impl Gear {
         }
 
         if want_wool {
-            if self.hunt.last_sheep.is_none() {
-                self.hunt.last_sheep = Some(LAST_KNOWN_SHEEP);
+            if let Some(ground) = self.hunt.sheep_ground(now)
+                && horizontal(feet, ground) <= 12.
+            {
+                self.hunt.sheep_ground_empty(ground);
             }
-            let last = self.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-            let using_last = !self.hunt.last_sheep_cleared
-                && !self
-                    .hunt
-                    .last_sheep_backoff_until
-                    .is_some_and(|until| now < until)
-                && horizontal(feet, last) > 8.;
-            let goal = if using_last {
+            let ground = self.hunt.sheep_ground(now);
+            let goal = if ground.is_some() {
                 self.hunt.sweep_goal = None;
-                Some(last)
+                ground
             } else {
                 if let Some(prev) = self.hunt.sweep_goal
                     && horizontal(feet, prev) <= 6.5
@@ -1585,77 +1627,73 @@ impl Gear {
                 picked
             };
             if let Some(goal) = goal {
-                if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 12. {
-                    self.hunt.last_sheep_cleared = true;
-                } else {
-                    match self.go_to_with_pathfind(
-                        stream,
-                        collisions,
-                        player,
-                        feet,
-                        now,
-                        goal,
-                        6.,
-                        if using_last {
-                            "Hunt pathfind: travelling to last sheep sighting"
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    goal,
+                    6.,
+                    if ground.is_some() {
+                        "Hunt pathfind: travelling to last sheep sighting"
+                    } else {
+                        "Hunt pathfind: searching open grass for sheep"
+                    },
+                ) {
+                    HuntPath::Failed(_) => {
+                        if ground.is_none() {
+                            self.hunt.sweep_goal = None;
+                            self.rejected.push((
+                                goal.map(|v| v.floor() as i32),
+                                now + Duration::from_secs(120),
+                            ));
+                        } else if horizontal(feet, goal) <= 14. {
+                            self.hunt.sheep_ground_empty(goal);
                         } else {
-                            "Hunt pathfind: searching open grass for sheep"
-                        },
-                    ) {
-                        HuntPath::Failed(_) => {
-                            if !using_last {
-                                self.hunt.sweep_goal = None;
-                                self.rejected.push((
-                                    goal.map(|v| v.floor() as i32),
-                                    now + Duration::from_secs(120),
-                                ));
-                            } else if horizontal(feet, last) <= 14. {
-                                self.hunt.last_sheep_cleared = true;
-                            } else {
-                                self.hunt.last_sheep_backoff_until =
-                                    Some(now + Duration::from_secs(30));
-                            }
-                            if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
-                                self.pursue(
-                                    Objective::StockFood,
-                                    "Brain choice: travel for bed wool",
-                                );
-                                self.note("Hunting: searching open grass for sheep");
-                                return FoodChoiceStep::Active;
-                            }
+                            self.hunt.sheep_backoff_until =
+                                Some(now + Duration::from_secs(30));
                         }
-                        HuntPath::Arrived => {
-                            if using_last && horizontal(feet, last) <= 14. {
-                                self.hunt.last_sheep_cleared = true;
-                            } else if !using_last {
-                                self.hunt.sweep_goal = None;
-                                self.rejected.push((
-                                    goal.map(|v| v.floor() as i32),
-                                    now + Duration::from_secs(120),
-                                ));
-                            }
-                            if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
-                                self.pursue(
-                                    Objective::StockFood,
-                                    "Brain choice: travel for bed wool",
-                                );
-                                self.note("Hunting: searching open grass for sheep");
-                                return FoodChoiceStep::Active;
-                            }
-                        }
-                        HuntPath::Active => {
-                            self.maybe_eat_mid_trip(active, stream, player, false);
+                        if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
                             self.pursue(
                                 Objective::StockFood,
                                 "Brain choice: travel for bed wool",
                             );
-                            self.note(if using_last {
-                                "Hunting: travelling to last sheep sighting"
-                            } else {
-                                "Hunting: searching open grass for sheep"
-                            });
+                            self.note("Hunting: searching open grass for sheep");
                             return FoodChoiceStep::Active;
                         }
+                    }
+                    HuntPath::Arrived => {
+                        if ground.is_some() {
+                            self.hunt.sheep_ground_empty(goal);
+                        } else {
+                            self.hunt.sweep_goal = None;
+                            self.rejected.push((
+                                goal.map(|v| v.floor() as i32),
+                                now + Duration::from_secs(120),
+                            ));
+                        }
+                        if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
+                            self.pursue(
+                                Objective::StockFood,
+                                "Brain choice: travel for bed wool",
+                            );
+                            self.note("Hunting: searching open grass for sheep");
+                            return FoodChoiceStep::Active;
+                        }
+                    }
+                    HuntPath::Active => {
+                        self.maybe_eat_mid_trip(active, stream, player, false);
+                        self.pursue(
+                            Objective::StockFood,
+                            "Brain choice: travel for bed wool",
+                        );
+                        self.note(if ground.is_some() {
+                            "Hunting: travelling to last sheep sighting"
+                        } else {
+                            "Hunting: searching open grass for sheep"
+                        });
+                        return FoodChoiceStep::Active;
                     }
                 }
             }

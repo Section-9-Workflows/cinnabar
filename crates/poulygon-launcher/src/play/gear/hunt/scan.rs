@@ -9,9 +9,6 @@ use std::{collections::BTreeMap, time::Duration};
 
 /// Maximum horizontal distance to scan loaded wild food and wool animals.
 pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
-/// Middle of the ground where hunt followed a live sheep on December 24 from
-/// 3:30 to 3:32 PM EST, used when no sheep is in view or remembered.
-pub(super) const LAST_KNOWN_SHEEP: [f32; 3] = [-55.0, 62.0, -12.0];
 /// Bedrock sheep colour index 0 is white through 15 black.
 const WOOL_BY_SHEEP_COLOUR: [&str; 16] = [
     "minecraft:white_wool",
@@ -484,13 +481,10 @@ pub(super) fn wool_travel_goal(
     if let Some(lost) = gear.hunt.lost_wool_goal(stream.current_dimension()) {
         return Some(lost);
     }
-    let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-    let last_backed_off = gear
-        .hunt
-        .last_sheep_backoff_until
-        .is_some_and(|until| now < until);
-    if !gear.hunt.last_sheep_cleared && !last_backed_off && horizontal(feet, last) > 8. {
-        return Some(last);
+    if let Some(ground) = gear.hunt.sheep_ground(now)
+        && horizontal(feet, ground) > 8.
+    {
+        return Some(ground);
     }
     outward_search_goal(stream, collisions, gear, feet, now)
 }
