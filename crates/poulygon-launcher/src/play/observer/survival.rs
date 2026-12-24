@@ -113,6 +113,11 @@ fn ranged(actor: &client_world::ActorSnapshot) -> bool {
             | "minecraft:bogged" | "minecraft:pillager" | "minecraft:witch" | "minecraft:blaze"))
 }
 
+fn kind_is(actor: &client_world::ActorSnapshot, name: &str) -> bool {
+    matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
+        if identifier.as_ref() == name)
+}
+
 pub(crate) fn exposed(
     world: &sim::PaletteWorld<'_>,
     feet: [f32; 3],
@@ -760,7 +765,9 @@ impl Survival {
         // kept the player inside arrow range and stopped the trip that was
         // leaving it. A zombie 15 blocks away held the player in circles the
         // same way. Let a trip that is already walking its route go on.
-        let far_enough = if ranged(actor) {
+        // A drowned may hold a trident. Turning back at 10 blocks and walking on
+        // at 12 kept the player inside its throwing range.
+        let far_enough = if ranged(actor) || kind_is(actor, "minecraft:drowned") {
             SHOOTER_KEEP_WALKING
         } else {
             MOB_KEEP_WALKING
