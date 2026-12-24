@@ -10,6 +10,7 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap, HashMap},
     time::{Duration, Instant},
@@ -185,55 +186,85 @@ impl StandCache {
     }
 }
 
-/// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
-/// verified standing surface (water, sheer drops, enclosed pits) are absent,
-/// so target ranking uses actual route reachability and cost rather than
-/// straight-line distance.
-fn route_costs(
+/// Live 80c5c5b8 still spent about 490 ms in route_costs at y 54. Keep each
+/// frame's share of that search small, and reuse a finished graph while the
+/// feet cell stays the same.
+const ROUTE_SLICE: Duration = Duration::from_millis(30);
+
+struct RouteSearch {
+    dimension: i32,
+    feet_cell: [i32; 3],
+    start_cell: [i32; 3],
+    costs: BTreeMap<[i32; 3], f32>,
+    frontier: BinaryHeap<RouteFront>,
+    stands: StandCache,
+    expansions: usize,
+    done: bool,
+}
+
+struct RouteReady {
+    dimension: i32,
+    feet_cell: [i32; 3],
+    costs: BTreeMap<[i32; 3], f32>,
+}
+
+thread_local! {
+    static ROUTE_SEARCH: RefCell<Option<RouteSearch>> = RefCell::new(None);
+    static ROUTE_READY: RefCell<Option<RouteReady>> = RefCell::new(None);
+}
+
+fn expand_route_search(
+    search: &mut RouteSearch,
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
-    feet: [f32; 3],
-) -> BTreeMap<[i32; 3], f32> {
-    let mut costs = BTreeMap::new();
+    budget: Option<Duration>,
+) {
+    if search.done {
+        return;
+    }
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
     use super::super::observer::navigation as nav;
-    let Some(start) = nav::standing(&world, feet[0], feet[2], feet[1] + 0.35) else {
-        return costs;
-    };
-    let start_cell = start.map(|v| v.floor() as i32);
-    costs.insert(start_cell, 0.);
-    let mut frontier = BinaryHeap::from([RouteFront { cost: 0., point: start }]);
     let dirs = [
         (1, 0, 1.), (-1, 0, 1.), (0, 1, 1.), (0, -1, 1.),
         (1, 1, std::f32::consts::SQRT_2), (1, -1, std::f32::consts::SQRT_2),
         (-1, 1, std::f32::consts::SQRT_2), (-1, -1, std::f32::consts::SQRT_2),
     ];
-    let mut expansions = 0;
-    let mut stands = StandCache::new();
-    while let Some(RouteFront { cost, point: from }) = frontier.pop() {
+    let started = Instant::now();
+    while let Some(front) = search.frontier.pop() {
+        if budget.is_some_and(|limit| started.elapsed() >= limit) {
+            search.frontier.push(front);
+            return;
+        }
+        let RouteFront { cost, point: from } = front;
         let from_cell = from.map(|v| v.floor() as i32);
-        if costs.get(&from_cell).is_some_and(|&best| cost > best + 0.001) {
+        if search
+            .costs
+            .get(&from_cell)
+            .is_some_and(|&best| cost > best + 0.001)
+        {
             continue;
         }
-        if expansions >= ROUTE_EXPANSIONS {
-            break;
+        if search.expansions >= ROUTE_EXPANSIONS {
+            search.done = true;
+            return;
         }
-        expansions += 1;
+        search.expansions += 1;
         let base = from_cell;
         for (dx, dz, step) in dirs {
             let nx = base[0] + dx;
             let nz = base[2] + dz;
-            if (nx - start_cell[0]).abs() > ROUTE_RADIUS
-                || (nz - start_cell[2]).abs() > ROUTE_RADIUS
+            if (nx - search.start_cell[0]).abs() > ROUTE_RADIUS
+                || (nz - search.start_cell[2]).abs() > ROUTE_RADIUS
             {
                 continue;
             }
             let drop = super::super::observer::navigation::PLANNED_DROP;
-            let walked = stands
+            let walked = search
+                .stands
                 .standing_with_drop(
                     &world, nx as f32 + 0.5, nz as f32 + 0.5, from[1] + 0.35, drop,
                 )
@@ -269,17 +300,91 @@ fn route_costs(
             let next_cost = cost + step + dig_cost + dy.abs() * 0.8
                 + if dy < 0. { -dy * 0.4 } else { 0. };
             let cell = to.map(|v| v.floor() as i32);
-            if costs.get(&cell).is_some_and(|&best| best <= next_cost) {
+            if search.costs.get(&cell).is_some_and(|&best| best <= next_cost) {
                 continue;
             }
-            costs.insert(cell, next_cost);
-            frontier.push(RouteFront {
+            search.costs.insert(cell, next_cost);
+            search.frontier.push(RouteFront {
                 cost: next_cost,
                 point: to,
             });
         }
     }
-    costs
+    search.done = true;
+}
+
+/// Bounded Dijkstra over standing cells reachable from `feet`. Cells with no
+/// verified standing surface (water, sheer drops, enclosed pits) are absent,
+/// so target ranking uses actual route reachability and cost rather than
+/// straight-line distance.
+fn route_costs(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+) -> BTreeMap<[i32; 3], f32> {
+    let dimension = stream.current_dimension();
+    let feet_cell = feet.map(|v| v.floor() as i32);
+    if let Some(costs) = ROUTE_READY.with(|ready| {
+        ready.borrow().as_ref().and_then(|ready| {
+            (ready.dimension == dimension && ready.feet_cell == feet_cell)
+                .then(|| ready.costs.clone())
+        })
+    }) {
+        return costs;
+    }
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        dimension,
+    );
+    use super::super::observer::navigation as nav;
+    let Some(start) = nav::standing(&world, feet[0], feet[2], feet[1] + 0.35) else {
+        return BTreeMap::new();
+    };
+    let start_cell = start.map(|v| v.floor() as i32);
+    ROUTE_SEARCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let restart = slot.as_ref().is_none_or(|search| {
+            search.dimension != dimension
+                || search.feet_cell != feet_cell
+                || search.start_cell != start_cell
+        });
+        if restart {
+            let mut costs = BTreeMap::new();
+            costs.insert(start_cell, 0.);
+            *slot = Some(RouteSearch {
+                dimension,
+                feet_cell,
+                start_cell,
+                costs,
+                frontier: BinaryHeap::from([RouteFront { cost: 0., point: start }]),
+                stands: StandCache::new(),
+                expansions: 0,
+                done: false,
+            });
+        }
+        let search = slot.as_mut().expect("route search");
+        expand_route_search(search, stream, collisions, Some(ROUTE_SLICE));
+        if search.done {
+            let costs = search.costs.clone();
+            ROUTE_READY.with(|ready| {
+                *ready.borrow_mut() = Some(RouteReady {
+                    dimension,
+                    feet_cell,
+                    costs: costs.clone(),
+                });
+            });
+            return costs;
+        }
+        ROUTE_READY.with(|ready| {
+            ready
+                .borrow()
+                .as_ref()
+                .filter(|ready| ready.dimension == dimension)
+                .map(|ready| ready.costs.clone())
+                .unwrap_or_else(|| search.costs.clone())
+        })
+    })
 }
 
 /// A cardinal step whose one-block rise is blocked only by natural ground or
