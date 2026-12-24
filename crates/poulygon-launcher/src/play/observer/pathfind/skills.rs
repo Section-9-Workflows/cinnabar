@@ -42,6 +42,8 @@ pub(in crate::play) struct Runner {
     before_logs: u32,
     mined: Option<Cell>,
     pickup_until: Option<Duration>,
+    drop_chase_until: Option<Duration>,
+    skip_drops: bool,
     tried_logs: Vec<Cell>,
     placed_breaks_logged: Vec<Cell>,
     pub natural_cut: bool,
@@ -235,10 +237,35 @@ impl Runner {
                 detail: format!("logs {have}"),
             };
         }
-        if let Some(drop) = nearest_drop(stream, feet, kind) {
-            gear.goal = Some(drop);
-            gear.note = "Pathfind: picking up a drop";
-            return SkillOutcome::Active;
+        if !self.skip_drops {
+            if let Some(drop) = nearest_drop(stream, feet, kind) {
+                if self.drop_chase_until.is_none() {
+                    self.drop_chase_until = Some(now + Duration::from_secs(8));
+                } else if self.drop_chase_until.is_some_and(|until| now >= until) {
+                    self.skip_drops = true;
+                    self.drop_chase_until = None;
+                    self.plan = None;
+                }
+                if !self.skip_drops {
+                    gear.note = "Pathfind: picking up a drop";
+                    match self.follow_or_plan(
+                        world,
+                        feet,
+                        drop,
+                        |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
+                        gear,
+                        player,
+                    ) {
+                        SkillOutcome::Failed { reason } if reason == "no_route" => {
+                            self.skip_drops = true;
+                            self.plan = None;
+                        }
+                        other => return other,
+                    }
+                }
+            } else {
+                self.drop_chase_until = None;
+            }
         }
         if let Some(cell) = self.mined {
             if world.identifier(cell).is_some_and(|id| match kind {
