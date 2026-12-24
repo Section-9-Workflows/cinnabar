@@ -579,7 +579,7 @@ impl Gear {
                     return;
                 }
                 let slot = items(player)
-                    .find(|(_, id, n)| n > 0 && scaffold_item(id))
+                    .find(|(_, id, n)| *n > 0 && scaffold_item(id))
                     .map(|(slot, _, _)| slot);
                 if let Some(slot) = slot {
                     equip(player, slot, view.stream.local_player_runtime_id());
