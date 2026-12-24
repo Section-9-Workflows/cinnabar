@@ -212,6 +212,8 @@ impl<'a> LiveWorld<'a> {
         0
     }
 
+    /// Extra cost of a stand near a hostile. The band reaches past the distance
+    /// at which a walking trip turns back, so a route in the open stays clear.
     pub fn mob_penalty(&self, point: [f32; 3]) -> u32 {
         let mut penalty = 0_u32;
         for h in &self.hostiles {
@@ -220,9 +222,9 @@ impl<'a> LiveWorld<'a> {
             }
             let d = (h[0] - point[0]).hypot(h[2] - point[2]);
             if d <= 4.0 {
-                penalty = penalty.saturating_add(6);
-            } else if d <= 7.0 {
-                penalty = penalty.saturating_add(2);
+                penalty = penalty.saturating_add(10);
+            } else if d <= 8.0 {
+                penalty = penalty.saturating_add(4);
             }
         }
         penalty

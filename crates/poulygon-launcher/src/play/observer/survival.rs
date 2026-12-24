@@ -781,10 +781,12 @@ impl Survival {
         // Live, a skeleton at 6 blocks flipped this answer several times a
         // second and the player stood still under its arrows. A zombie standing
         // beside the route turned it back at 10 blocks and let it go at 12 for
-        // most of a minute, so a healthy player walks on past a melee mob until
-        // it is as near as a shooter may be.
+        // most of a minute, so the player walks on past a melee mob until it is
+        // as near as a shooter may be. The route itself bends around mobs. A
+        // hurt player follows the same rule: turning back held it in place at
+        // four health, no farther from the zombie.
         let far_enough = if self.passing == Some(actor.runtime_id) {
-            if far_enough > SHOOTER_KEEP_WALKING && health.is_some_and(|hp| hp >= 10.) {
+            if far_enough > SHOOTER_KEEP_WALKING {
                 SHOOTER_KEEP_WALKING
             } else {
                 far_enough - PASSING_MARGIN
