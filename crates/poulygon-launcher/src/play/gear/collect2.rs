@@ -70,7 +70,7 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
     let started = Instant::now();
     for dx in -SCAN_RADIUS..=SCAN_RADIUS {
         for dz in -SCAN_RADIUS..=SCAN_RADIUS {
-            if started.elapsed() >= Duration::from_millis(250) {
+            if started.elapsed() >= Duration::from_millis(20) {
                 return finish_logs(out);
             }
             let wx = base[0] + dx;
@@ -133,9 +133,13 @@ fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3]) -> Option<[f32;
 
 fn enclosed(view: &View<'_>, feet: [f32; 3]) -> bool {
     let fc = cell_of(feet);
+    // Leaves read as passable but block the body physically, so a cell
+    // full of leaves closes a side just like a solid block does.
+    let blocked = |cell: Cell| {
+        !passable(view.id(cell)) || view.id(cell).is_some_and(|id| id.ends_with("_leaves"))
+    };
     [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dz)| {
-        !passable(view.id([fc[0] + dx, fc[1], fc[2] + dz]))
-            || !passable(view.id([fc[0] + dx, fc[1] + 1, fc[2] + dz]))
+        blocked([fc[0] + dx, fc[1], fc[2] + dz]) || blocked([fc[0] + dx, fc[1] + 1, fc[2] + dz])
     })
 }
 

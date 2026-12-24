@@ -15,8 +15,12 @@ use std::time::{Duration, Instant};
 /// past three blocks, and mineflayer's default allows four; three keeps
 /// every landing safe. Drops into water stay unlimited, as there.
 const MAX_DROP: i32 = 3;
-const MAX_NODES: usize = 8192;
-const PLAN_BUDGET: Duration = Duration::from_millis(200);
+const MAX_NODES: usize = 2500;
+// Gear gets well under 50 ms a frame: a search that hits this budget
+// returns its best partial plan and follow_plan re-searches at most
+// twice a second, so long routes spread across frames instead of
+// stalling one. At 200 ms a single search ate a whole frame.
+const PLAN_BUDGET: Duration = Duration::from_millis(15);
 
 const COST_WALK: u32 = 10;
 const COST_DIAG: u32 = 14;
@@ -222,6 +226,19 @@ fn break_cost(ctx: &Ctx<'_>, cell: Cell, placed_ok: bool) -> Option<u32> {
         return Some(0);
     }
     if ctx.view.hazard(cell) || ctx.view.water(cell) {
+        return None;
+    }
+    // Leaves beside a build are part of that build (the house oaks stand
+    // on stone bricks), not wild foliage. They may be dug only on the
+    // enclosed escape route, at placed-break cost so the search uses
+    // the fewest, and the step kind then logs each break.
+    if id.ends_with("_leaves")
+        && (terrain::constructed_near(ctx.view.stream, ctx.view.collisions, cell, 3)
+            || terrain::threatens_structure(ctx.view.stream, ctx.view.collisions, cell, &ctx.own))
+    {
+        if placed_ok && !ctx.own.contains(&cell) {
+            return Some(COST_PLACED_BREAK);
+        }
         return None;
     }
     if let Some(secs) = dig_seconds(id) {
@@ -480,17 +497,23 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
         }
         if let Some(stand_y) = landing {
             if fc[1] - stand_y <= MAX_DROP && !dig.is_empty() {
-                let cost: u32 = dig.iter().filter_map(|c| break_cost(ctx, *c, false)).sum();
-                out.push((
-                    Step {
-                        kind: StepKind::Dig,
-                        to: [from[0], stand_y as f32, from[2]],
-                        dig,
-                        place_against: None,
-                        place_at: None,
-                    },
-                    cost + COST_WALK,
-                ));
+                let costs: Vec<u32> = dig
+                    .iter()
+                    .filter_map(|c| break_cost(ctx, *c, ctx.allow_placed_break))
+                    .collect();
+                if costs.len() == dig.len() {
+                    let placed = costs.iter().any(|c| *c >= COST_PLACED_BREAK);
+                    out.push((
+                        Step {
+                            kind: if placed { StepKind::BreakPlaced } else { StepKind::Dig },
+                            to: [from[0], stand_y as f32, from[2]],
+                            dig,
+                            place_against: None,
+                            place_at: None,
+                        },
+                        costs.iter().sum::<u32>() + COST_WALK,
+                    ));
+                }
             }
         }
     }
@@ -502,11 +525,11 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
         let under = ctx.view.id([fc[0], fc[1] - 2, fc[2]]);
         if ctx.view.id(below).is_some_and(|id| id.ends_with("_leaves"))
             && (under.is_some_and(|id| id.ends_with("_leaves")) || solid_support(under))
-            && let Some(cost) = break_cost(ctx, below, false)
+            && let Some(cost) = break_cost(ctx, below, ctx.allow_placed_break)
         {
             out.push((
                 Step {
-                    kind: StepKind::Dig,
+                    kind: if cost >= COST_PLACED_BREAK { StepKind::BreakPlaced } else { StepKind::Dig },
                     to: [from[0], from[1] - 1., from[2]],
                     dig: vec![below],
                     place_against: None,
