@@ -753,12 +753,27 @@ impl Gear {
             if stalled {
                 self.collect2.replans += 1;
                 // Ban the step the walk could not execute, so the new
-                // search routes around it instead of repeating it.
-                if let Some(step) = self.collect2.plan.as_ref().and_then(|p| p.steps.get(self.collect2.step_index)) {
-                    let edge = (cell_of(feet), cell_of(step.to));
-                    if !self.collect2.blocked_edges.contains(&edge) && self.collect2.blocked_edges.len() < 32 {
-                        self.collect2.blocked_edges.push(edge);
-                        tracing::info!(?edge, kind = ?step.kind, "Collect2 blocked step edge");
+                // search routes around it instead of repeating it. The
+                // search keys edges by node cell, so ban the plan edge
+                // itself (previous step's landing to this step's
+                // landing) as well as the feet-keyed edge: with only
+                // the feet key, a stalled second step kept reappearing
+                // in every replan.
+                if let Some(plan) = self.collect2.plan.as_ref()
+                    && let Some(step) = plan.steps.get(self.collect2.step_index)
+                {
+                    let mut edges = vec![(cell_of(feet), cell_of(step.to))];
+                    if self.collect2.step_index > 0 {
+                        edges.push((
+                            cell_of(plan.steps[self.collect2.step_index - 1].to),
+                            cell_of(step.to),
+                        ));
+                    }
+                    for edge in edges {
+                        if !self.collect2.blocked_edges.contains(&edge) && self.collect2.blocked_edges.len() < 32 {
+                            self.collect2.blocked_edges.push(edge);
+                            tracing::info!(?edge, kind = ?step.kind, "Collect2 blocked step edge");
+                        }
                     }
                 }
             }
