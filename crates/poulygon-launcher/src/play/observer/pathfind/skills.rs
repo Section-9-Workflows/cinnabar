@@ -57,6 +57,8 @@ pub(in crate::play) struct Runner {
     column_log_at: Option<Duration>,
     step_log_at: Option<Duration>,
     last_step_dist: Option<f32>,
+    mine_hold_cell: Option<Cell>,
+    mine_hold_at: Option<Duration>,
     collect_decision: Option<String>,
     explore: ExploreState,
     pub natural_cut: bool,
@@ -176,17 +178,7 @@ impl Runner {
         self.note_progress(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
-            let mining_step = self.plan.as_ref().is_some_and(|plan| {
-                plan.steps.get(self.step_index).is_some_and(|step| {
-                    matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
-                        && step.dig.iter().any(|cell| {
-                            world
-                                .identifier(*cell)
-                                .is_some_and(|id| id != "minecraft:air")
-                                && in_mine_reach(feet, *cell)
-                        })
-                })
-            });
+            let mining_step = mining_in_reach(self, world, feet, now);
             if !mining_step {
                 self.plan = None;
             }
@@ -559,17 +551,7 @@ impl Runner {
         gear: &mut SkillDrive<'_>,
         player: &PlayerState,
     ) -> SkillOutcome {
-        let mining_step = self.plan.as_ref().is_some_and(|plan| {
-            plan.steps.get(self.step_index).is_some_and(|step| {
-                matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
-                    && step.dig.iter().any(|cell| {
-                        world
-                            .identifier(*cell)
-                            .is_some_and(|id| id != "minecraft:air")
-                            && in_mine_reach(feet, *cell)
-                    })
-            })
-        });
+        let mining_step = mining_in_reach(self, world, feet, gear.now);
         // Mining in place does not move the feet, so the 5 s stall timer
         // used to throw the plan away before a hand break could finish.
         // A BreakPlaced whose landing sat 13 blocks below kept the stall
@@ -623,6 +605,8 @@ impl Runner {
             self.plan = None;
             self.step_index = 0;
             self.last_step_dist = None;
+            self.mine_hold_cell = None;
+            self.mine_hold_at = None;
             // A dirt walk is a new goal at the same height. Clearing
             // climb_blocked here sent collect back to the trunk, then
             // the trunk search set it again, and the player never
@@ -643,6 +627,8 @@ impl Runner {
             self.plan = None;
             self.step_index = 0;
             self.last_step_dist = None;
+            self.mine_hold_cell = None;
+            self.mine_hold_at = None;
         }
         let stalled = !mining_step
             && !goal_moved
@@ -813,6 +799,8 @@ impl Runner {
             self.plan_goal = Some(goal);
             self.step_index = 0;
             self.last_step_dist = None;
+            self.mine_hold_cell = None;
+            self.mine_hold_at = None;
             self.last_progress_at = Some(gear.now);
         }
         let Some(plan) = self.plan.as_ref() else {
@@ -1291,6 +1279,17 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     // sat less than 0.6 m below the feet.
     let dropping = step.kind == StepKind::Fall || step.to[1] < feet[1] - 0.4;
     let climbing = step.to[1] > feet[1] + 0.4;
+    // Live 9f680334 stood at [-97.3, 66.0, -40.3], 0.82 m from Jump
+    // [-97.5, 67.0, -39.5]. A hop in that pit reached the 0.45 m Y
+    // window, the Jump counted as done, and the next Dig held the
+    // player on grass [-97, 68, -40] that the pit wall hid.
+    if step.kind == StepKind::Jump || climbing {
+        let dest_x = step.to[0].floor() as i32;
+        let dest_z = step.to[2].floor() as i32;
+        if feet[0].floor() as i32 != dest_x || feet[2].floor() as i32 != dest_z {
+            return false;
+        }
+    }
     let y_slack = if dropping || climbing { 0.45 } else { 1.1 };
     if (feet[1] - step.to[1]).abs() <= y_slack {
         return true;
@@ -1914,6 +1913,46 @@ fn nearest_shore(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
         }
     }
     best.map(|(stand, _)| stand)
+}
+
+fn mining_in_reach(
+    runner: &mut Runner,
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    now: Duration,
+) -> bool {
+    let Some(cell) = runner.plan.as_ref().and_then(|plan| {
+        plan.steps.get(runner.step_index).and_then(|step| {
+            if !matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced) {
+                return None;
+            }
+            step.dig.iter().copied().find(|cell| {
+                world
+                    .identifier(*cell)
+                    .is_some_and(|id| id != "minecraft:air")
+                    && in_mine_reach(feet, *cell)
+            })
+        })
+    }) else {
+        runner.mine_hold_cell = None;
+        runner.mine_hold_at = None;
+        return false;
+    };
+    if runner.mine_hold_cell != Some(cell) {
+        runner.mine_hold_cell = Some(cell);
+        runner.mine_hold_at = Some(now);
+        return true;
+    }
+    // Grass and dirt break in about a second. Stone by hand takes about
+    // 8 s. A hold past 12 s means the pit wall is hiding the block, as
+    // at [-97.3, 66.0, -40.3] on 9f680334.
+    if runner
+        .mine_hold_at
+        .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(12))
+    {
+        return false;
+    }
+    true
 }
 
 fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
