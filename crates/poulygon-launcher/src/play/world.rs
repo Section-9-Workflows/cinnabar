@@ -569,7 +569,8 @@ pub fn run(
                     .last_damage()
                     .map(|damage| (damage.source.clone(), damage.at));
                 game.gear.retreat_has_route = Some(!game.observer.navigation_route_empty());
-                game.gear.pathfind.yielded = (game.observer.escaping || game.observer.engaging)
+                game.gear.pathfind.yielded = ((game.observer.escaping && !game.observer.flee_drives)
+                    || game.observer.engaging)
                     && !game.gear.emergency_work();
                 game.observer.pit_swim_exclude = game.gear.pit_swim_exclude;
                 game.gear.finished_search = game.observer.navigation.finished().copied();
@@ -1086,6 +1087,7 @@ pub fn run(
                         )
                     });
                 game.observer.hunt_trip = game.gear.hunting_active();
+                game.observer.flee_drives = game.gear.flee_drives();
                 game.observer.set_work_goal(
                     game.gear.enabled,
                     game.gear.goal,
@@ -1129,6 +1131,7 @@ pub fn run(
                 && alive
                 && !game.ui.chat_focused()
                 && (!game.observer.escaping
+                    || game.observer.flee_drives
                     || game.gear.emergency_work()
                     || game.gear.crafting_use_active()
                     || game.gear.bed_use_active()

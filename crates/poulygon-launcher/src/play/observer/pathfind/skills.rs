@@ -135,6 +135,11 @@ impl Runner {
         }
     }
 
+    /// True while a flight follows a planned route.
+    pub fn fleeing_on_route(&self) -> bool {
+        matches!(self.skill, Some(Skill::FleeToSafety)) && self.plan.is_some()
+    }
+
     /// True when the active step is a Bridge that clicks `face` of `against`.
     pub(in crate::play) fn bridging(&self, against: Cell, face: Option<u8>) -> bool {
         self.plan

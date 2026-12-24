@@ -47,6 +47,17 @@ impl Gear {
         self.note(drive.note);
     }
 
+    /// Whether the brain's flee choice has a route under the feet. Without one
+    /// the survival retreat keeps control.
+    pub(in crate::play) fn flee_drives(&self) -> bool {
+        self.pathfind_close
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "flee")
+            && self.pathfind.fleeing_on_route()
+    }
+
     pub(super) fn clear_pathfind_flags(&mut self) {
         self.pathfind.reset();
         self.pathfind_natural_cut = false;

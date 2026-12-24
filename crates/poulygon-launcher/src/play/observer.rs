@@ -54,6 +54,9 @@ pub struct Observer {
     dig_since: Duration,
     recovery_action: bool,
     pub(super) escaping: bool,
+    /// The brain's flee choice is moving the player on a planned route. The
+    /// retreat then only reports the threat, so one owner sets the direction.
+    pub(super) flee_drives: bool,
     /// The current flee is driven by a ranged threat; serpentine the path.
     pub(super) ranged_pressure: bool,
     pub(super) engaging: bool,
@@ -122,6 +125,7 @@ impl Observer {
             dig_since: Duration::ZERO,
             recovery_action: false,
             escaping: false,
+            flee_drives: false,
             ranged_pressure: false,
             engaging: false,
             in_melee: false,
@@ -361,7 +365,9 @@ impl Observer {
         }
         if let Some(retreat) = response.as_mut().filter(|r| !r.path.is_empty()) {
             let steps = std::mem::take(&mut retreat.path);
-            self.navigation.follow(steps, retreat.goal);
+            if !self.flee_drives {
+                self.navigation.follow(steps, retreat.goal);
+            }
         }
         self.escaping = response.is_some();
         self.ranged_pressure = response.as_ref().is_some_and(|r| r.ranged);
@@ -453,7 +459,10 @@ impl Observer {
         let response = self.response.take();
         // Only a checked emergency cut or immediate refuge closure can interrupt retreat.
         let response_allowed = !self.recovery_action || close_combat;
-        let escape = response.filter(|_| response_allowed);
+        let escape = response.filter(|r| {
+            // A fight still interrupts a flight that already has its route.
+            response_allowed && (r.engage.is_some() || !self.flee_drives)
+        });
         self.engaging = escape.as_ref().is_some_and(|r| r.engage.is_some());
         if close_combat && !in_water {
             self.navigation.clear_route();
