@@ -182,10 +182,11 @@ pub(in crate::play) fn plan_to_drop_budget(
         for (step, cost) in nexts {
             let key = cell_of(step.to);
             // Live 7dd54c78 explore stalled at [-98.87, 63.0, -6.40].
-            // Search kept returning Walk to [-97.5, 63.0, -6.5] after
-            // the feet stayed put, and observer marked that waypoint
-            // blocked. Skip a dest the runner already failed to take.
-            if blocked.contains(&key) && !reached(step.to) {
+            // Live 57129dc7 explore stalled 72 s at [-107.75, 71.0, -0.63]
+            // because !reached(step.to) exempted a stalled final drop cell
+            // from blocked_steps and kept returning the same blocked 1-step
+            // plan forever. Skip every blocked dest cell unconditionally.
+            if blocked.contains(&key) {
                 continue;
             }
             if (key[0] - origin[0]).abs() > HORIZON || (key[2] - origin[2]).abs() > HORIZON {
