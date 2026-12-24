@@ -322,7 +322,10 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
         // top. Goal stands still rest on real ground (ground_stand), so
         // a canopy can be crossed but never counts as arrival.
         let mut placed_step = false;
-        for stand_y in (fc[1] - MAX_DROP - 20..=fc[1] + 1).rev() {
+        // Swimming at the surface, the feet cell sits below the water
+        // line, so a shore two cells up is a jump out, not a step too far.
+        let top = fc[1] + if swimming { 2 } else { 1 };
+        for stand_y in (fc[1] - MAX_DROP - 20..=top).rev() {
             let support = [nx, stand_y - 1, nz];
             if !ctx.view.loaded(support) || ctx.view.hazard(support) {
                 break;
@@ -359,7 +362,7 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
             }
             let rise = stand_y - fc[1];
             let drop = fc[1] - stand_y;
-            if rise > 1 || drop > MAX_DROP {
+            if rise > 1 && !(swimming && rise == 2) || drop > MAX_DROP {
                 continue;
             }
             let Some((breaks, mut bcost, placed)) = body_breaks(ctx, nx, stand_y, nz) else {
@@ -368,11 +371,13 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
             if leaf_support {
                 bcost += 6; // prefer real ground; canopy is a crossing, not a home
             }
-            if rise == 1 && !passable(ctx.view.id([fc[0], fc[1] + 2, fc[2]])) {
+            if rise >= 1 && !passable(ctx.view.id([fc[0], fc[1] + 2, fc[2]])) {
                 continue; // no headroom to jump into the step
             }
             let kind = if !breaks.is_empty() {
                 if placed { StepKind::BreakPlaced } else { StepKind::Dig }
+            } else if rise == 2 {
+                StepKind::Jump // climbing out of the water onto the shore
             } else if swimming {
                 StepKind::Swim
             } else if drop >= 1 {
