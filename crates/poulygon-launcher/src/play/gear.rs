@@ -529,6 +529,10 @@ pub struct Gear {
     pub(super) last_tick: Option<u64>,
     pub(super) menu_state: menu::MenuState,
     pub(super) active_decision: Option<menu::ActiveDecision>,
+    /// When a menu choice last failed with no reachable goal, no route,
+    /// no progress, or a pathfind timeout. Explore stays on the menu
+    /// for a short window after that so the brain can leave the pocket.
+    pub(super) last_unreachable_failure_at: Option<Duration>,
     pathfind: crate::play::observer::pathfind::Runner,
     /// Pathfind asked to mine a natural block, including next to a build.
     pub pathfind_natural_cut: bool,
