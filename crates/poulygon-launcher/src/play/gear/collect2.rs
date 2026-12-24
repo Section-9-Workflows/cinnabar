@@ -636,6 +636,12 @@ impl Gear {
             }
             StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
                 let mut goal = step.to;
+                if step.kind == StepKind::Swim {
+                    // Hold jump so the drive swims up instead of walking
+                    // the pool floor: it jumps when the goal sits above
+                    // the feet, and a surface step alone is too low.
+                    goal[1] = goal[1].max(feet[1] + 0.65);
+                }
                 if feet[1] > step.to[1] + 0.6 {
                     goal[1] = feet[1];
                     let dx = step.to[0] - feet[0];
