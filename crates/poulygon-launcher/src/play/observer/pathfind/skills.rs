@@ -178,7 +178,7 @@ impl Runner {
         self.note_progress(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
-            let mining_step = mining_in_reach(self, world, feet, now);
+            let mining_step = mining_in_reach(self, &world, feet, now);
             if !mining_step {
                 self.plan = None;
             }
