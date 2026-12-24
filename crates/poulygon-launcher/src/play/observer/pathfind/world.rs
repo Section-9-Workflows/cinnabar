@@ -26,6 +26,10 @@ pub(in crate::play) struct LiveWorld<'a> {
     swims: RefCell<HashMap<[u32; 3], Option<[f32; 3]>>>,
 }
 
+/// One step among berry bushes costs half a heart or more, so a long walk around
+/// is the better route.
+const HURT_COST: u32 = 60;
+
 impl<'a> LiveWorld<'a> {
     pub fn open(stream: &'a WorldStream, collisions: &'a PhysicsCollisionRegistries) -> Self {
         let hostiles = stream
@@ -222,6 +226,35 @@ impl<'a> LiveWorld<'a> {
             }
         }
         penalty
+    }
+
+    /// Extra cost of standing in or on a block that hurts. It is not a wall,
+    /// because a player already among berry bushes must still get out.
+    pub fn hurt_penalty(&self, point: [f32; 3]) -> u32 {
+        let feet = point.map(|v| v.floor() as i32);
+        let inside = [feet, [feet[0], feet[1] + 1, feet[2]]].iter().any(|cell| {
+            matches!(
+                self.identifier(*cell),
+                Some(
+                    "minecraft:sweet_berry_bush"
+                        | "minecraft:fire"
+                        | "minecraft:soul_fire"
+                        | "minecraft:wither_rose"
+                        | "minecraft:campfire"
+                        | "minecraft:soul_campfire"
+                )
+            )
+        });
+        let on_top = matches!(
+            self.identifier([feet[0], feet[1] - 1, feet[2]]),
+            Some(
+                "minecraft:magma"
+                    | "minecraft:cactus"
+                    | "minecraft:campfire"
+                    | "minecraft:soul_campfire"
+            )
+        );
+        if inside || on_top { HURT_COST } else { 0 }
     }
 
     pub fn hostile_near(&self, point: [f32; 3], radius: f32) -> bool {

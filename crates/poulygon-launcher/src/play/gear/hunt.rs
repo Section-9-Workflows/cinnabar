@@ -61,6 +61,9 @@ enum HuntPath {
 
 /// Sightings this close together are the same ground.
 const SHEEP_GROUND_RADIUS: f32 = 16.;
+/// How many searched places to remember, and how far apart to note them on a walk.
+const SEARCHED_PLACES: usize = 64;
+const CROSSED_SPACING: f32 = 12.;
 /// How many separate sheep grounds to remember.
 const SHEEP_GROUNDS: usize = 8;
 /// Sheep wander, so ground that was empty is worth another look after this.
@@ -143,6 +146,27 @@ impl HuntState {
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
             };
+        }
+    }
+
+    /// Remember ground this search reached, crossed or could not reach.
+    fn note_searched(&mut self, ground: [f32; 3], now: Duration) {
+        self.searched.retain(|(_, until)| *until > now);
+        if self.searched.len() >= SEARCHED_PLACES {
+            self.searched.remove(0);
+        }
+        self.searched
+            .push((ground, now + Duration::from_secs(SHEEP_RECHECK_SECONDS)));
+    }
+
+    /// Count the ground underfoot as searched, one place every few blocks.
+    fn note_crossed(&mut self, feet: [f32; 3], now: Duration) {
+        if !self
+            .searched
+            .iter()
+            .any(|(place, until)| *until > now && horizontal(*place, feet) < CROSSED_SPACING)
+        {
+            self.note_searched(feet, now);
         }
     }
 
@@ -533,13 +557,7 @@ impl Gear {
     fn leave_ground(&mut self, ground: [f32; 3], now: Duration) {
         self.rejected
             .push((ground.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
-        self.hunt.searched.retain(|(_, until)| *until > now);
-        if self.hunt.searched.len() >= 32 {
-            self.hunt.searched.remove(0);
-        }
-        self.hunt
-            .searched
-            .push((ground, now + Duration::from_secs(SHEEP_RECHECK_SECONDS)));
+        self.hunt.note_searched(ground, now);
         self.hunt.grass_scan.set(None);
     }
 
@@ -1628,6 +1646,7 @@ impl Gear {
                 self.hunt.sweep_goal = None;
                 ground
             } else {
+                self.hunt.note_crossed(feet, now);
                 if let Some(prev) = self.hunt.sweep_goal
                     && horizontal(feet, prev) <= 6.5
                 {

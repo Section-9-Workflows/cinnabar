@@ -55,7 +55,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
 }
 
 fn cost_of(world: &LiveWorld<'_>, to: [f32; 3], base: u32) -> u32 {
-    base + world.light_penalty(to) + world.mob_penalty(to)
+    base + world.light_penalty(to) + world.mob_penalty(to) + world.hurt_penalty(to)
 }
 
 /// Extra cost of a drop into water. It does no damage, but the player then has

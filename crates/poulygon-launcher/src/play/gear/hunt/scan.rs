@@ -390,8 +390,9 @@ pub(super) fn trip_leg(
 /// How far around the player to look for open grass, and the sample spacing.
 const GRASS_SCAN_RADIUS: i32 = 56;
 const GRASS_SCAN_STEP: i32 = 8;
-/// Ground this close to a searched place is not worth another trip yet.
-const SEARCHED_RADIUS: f32 = 20.;
+/// Ground this close to a searched place is not worth another trip yet. Fresh
+/// ground beyond the first distance comes before ground beyond the second.
+const SEARCHED_RADII: [f32; 2] = [36., 20.];
 
 /// Standing height on a grass block that is open to the sky for 16 blocks.
 /// Trees, water and unloaded columns give none.
@@ -434,19 +435,27 @@ fn open_grass_goal(
         return found;
     }
     let steps = GRASS_SCAN_RADIUS / GRASS_SCAN_STEP;
+    let searched = |x: i32, z: i32, radius: f32| {
+        let place = [x as f32 + 0.5, feet[1], z as f32 + 0.5];
+        gear.hunt
+            .searched
+            .iter()
+            .any(|(done, until)| *until > now && horizontal(*done, place) < radius)
+    };
     let mut places: Vec<(f32, i32, i32)> = (-steps..=steps)
         .flat_map(|dx| (-steps..=steps).map(move |dz| (dx * GRASS_SCAN_STEP, dz * GRASS_SCAN_STEP)))
         .map(|(dx, dz)| ((dx as f32).hypot(dz as f32), base[0] + dx, base[2] + dz))
         .filter(|(distance, x, z)| {
-            let place = [*x as f32 + 0.5, feet[1], *z as f32 + 0.5];
             *distance >= 16.
                 && *distance <= GRASS_SCAN_RADIUS as f32
-                && !gear.hunt.searched.iter().any(|(done, until)| {
-                    *until > now && horizontal(*done, place) < SEARCHED_RADIUS
-                })
+                && !searched(*x, *z, SEARCHED_RADII[1])
         })
         .collect();
-    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    places.sort_by(|a, b| {
+        searched(a.1, a.2, SEARCHED_RADII[0])
+            .cmp(&searched(b.1, b.2, SEARCHED_RADII[0]))
+            .then(a.0.total_cmp(&b.0))
+    });
     let found = places.into_iter().find_map(|(_, x, z)| {
         let y = open_grass_at(stream, collisions, x, z, base[1])?;
         let grass = [(4, 0), (-4, 0), (0, 4), (0, -4), (3, 3), (3, -3), (-3, 3), (-3, -3)]
