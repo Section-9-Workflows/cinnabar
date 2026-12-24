@@ -201,6 +201,7 @@ pub fn run(
                         gear,
                         manders: super::manders::MandersLink::from_env(Arc::clone(&storage)),
                         last_alive_inventory: std::collections::BTreeMap::new(),
+                        last_skill_outcome: None,
                         keyframer: super::keyframe::Keyframer::default(),
                         voxel_view: Default::default(),
                         storage: Arc::clone(&storage),

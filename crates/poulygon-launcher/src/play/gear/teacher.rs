@@ -307,7 +307,6 @@ impl Gear {
             "collect_drops"
         } else if self.tree.is_some()
             || self.wood_trip.is_some()
-            || !self.wood_route.is_empty()
             || (self.objective == Objective::EquipWeapon
                 && (self.mine.is_some() || self.jobs.starter == starter::Stage::Gather))
         {
