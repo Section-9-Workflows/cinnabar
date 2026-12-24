@@ -44,8 +44,10 @@ pub(in crate::play) struct Runner {
     pickup_until: Option<Duration>,
     drop_chase_until: Option<Duration>,
     skip_drops: bool,
+    skip_scaffold: bool,
     tried_logs: Vec<Cell>,
     placed_breaks_logged: Vec<Cell>,
+    scaffold_cell: Option<Cell>,
     column_log_at: Option<Duration>,
     step_log_at: Option<Duration>,
     last_step_dist: Option<f32>,
@@ -167,6 +169,7 @@ impl Runner {
                             world
                                 .identifier(*cell)
                                 .is_some_and(|id| id != "minecraft:air")
+                                && in_mine_reach(feet, *cell)
                         })
                 })
             });
@@ -270,8 +273,8 @@ impl Runner {
         }
         if !self.skip_drops {
             let drop = nearest_drop(stream, feet, kind).or_else(|| {
-                // Breaking the house wall drops cobble. Pick it up when
-                // the inventory has no block to pillar with.
+                // A logged unstuck break drops cobble and torches. Leave
+                // those. Pick up natural dirt or grass for a pillar.
                 if has_scaffold(player) {
                     None
                 } else {
@@ -349,6 +352,13 @@ impl Runner {
                 tracing::info!(?log, "Pathfind mining a reachable log");
                 return SkillOutcome::Active;
             }
+            if stand[1] > feet[1] + 1.2 && !has_scaffold(player) && !self.skip_scaffold {
+                if let Some(outcome) =
+                    self.collect_scaffold(world, stream, player, feet, now, gear)
+                {
+                    return outcome;
+                }
+            }
             match self.follow_or_plan(
                 world,
                 feet,
@@ -376,6 +386,13 @@ impl Runner {
             // Nearby canopy logs sit over real air. Walk or drop to the
             // ground beside the nearest trunk, then mine from that stand.
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
+                if stand[1] > feet[1] + 1.2 && !has_scaffold(player) && !self.skip_scaffold {
+                    if let Some(outcome) =
+                        self.collect_scaffold(world, stream, player, feet, now, gear)
+                    {
+                        return outcome;
+                    }
+                }
                 let at_stand =
                     horizontal(feet, stand) <= 2.5 && (feet[1] - stand[1]).abs() <= 2.0;
                 if at_stand && !in_mine_reach(feet, log) {
@@ -471,11 +488,14 @@ impl Runner {
                         world
                             .identifier(*cell)
                             .is_some_and(|id| id != "minecraft:air")
+                            && in_mine_reach(feet, *cell)
                     })
             })
         });
         // Mining in place does not move the feet, so the 5 s stall timer
         // used to throw the plan away before a hand break could finish.
+        // A BreakPlaced whose landing sat 13 blocks below kept the stall
+        // timer off while the player stood on the house shelf.
         // Circling the house also moved more than 0.4 m, so a plan that
         // never closed on the current step stayed alive. Stall when the
         // feet are not getting closer to that step.
@@ -627,6 +647,101 @@ impl Runner {
         SkillOutcome::Active
     }
 
+    fn collect_scaffold(
+        &mut self,
+        world: &LiveWorld<'_>,
+        stream: &WorldStream,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        gear: &mut SkillDrive<'_>,
+    ) -> Option<SkillOutcome> {
+        if let Some(cell) = self.scaffold_cell {
+            if world.identifier(cell).is_some_and(natural_scaffold_block) {
+                if in_mine_reach(feet, cell) {
+                    gear.mine = Some(cell);
+                    gear.mine_exact = true;
+                    gear.goal = Some([
+                        cell[0] as f32 + 0.5,
+                        feet[1],
+                        cell[2] as f32 + 0.5,
+                    ]);
+                    self.natural_cut = true;
+                    gear.note = "Pathfind: mining natural dirt for a climb";
+                    return Some(SkillOutcome::Active);
+                }
+                return self.walk_to_scaffold(world, player, feet, cell, gear);
+            } else if let Some(drop) = nearest_scaffold_drop(stream, feet) {
+                gear.note = "Pathfind: picking up a drop";
+                gear.goal = Some(drop);
+                return Some(self.follow_or_plan(
+                    world,
+                    feet,
+                    drop,
+                    |p| horizontal(p, drop) <= 1.4 && (p[1] - drop[1]).abs() <= 2.0,
+                    gear,
+                    player,
+                ));
+            } else if self.pickup_until.is_none() {
+                self.pickup_until = Some(now + Duration::from_secs(6));
+                return Some(SkillOutcome::Active);
+            } else if self.pickup_until.is_some_and(|until| now < until) {
+                return Some(SkillOutcome::Active);
+            } else {
+                self.scaffold_cell = None;
+                self.pickup_until = None;
+            }
+        }
+        let cell = nearest_natural_scaffold(world, feet)?;
+        self.scaffold_cell = Some(cell);
+        self.plan = None;
+        tracing::info!(?cell, "Pathfind collecting natural scaffold");
+        if in_mine_reach(feet, cell) {
+            gear.mine = Some(cell);
+            gear.mine_exact = true;
+            self.natural_cut = true;
+            gear.note = "Pathfind: mining natural dirt for a climb";
+            gear.goal = Some([
+                cell[0] as f32 + 0.5,
+                feet[1],
+                cell[2] as f32 + 0.5,
+            ]);
+            return Some(SkillOutcome::Active);
+        }
+        self.walk_to_scaffold(world, player, feet, cell, gear)
+    }
+
+    fn walk_to_scaffold(
+        &mut self,
+        world: &LiveWorld<'_>,
+        player: &PlayerState,
+        feet: [f32; 3],
+        cell: Cell,
+        gear: &mut SkillDrive<'_>,
+    ) -> Option<SkillOutcome> {
+        let stand = [
+            cell[0] as f32 + 0.5,
+            feet[1],
+            cell[2] as f32 + 0.5,
+        ];
+        match self.follow_or_plan(
+            world,
+            feet,
+            stand,
+            |p| in_mine_reach(p, cell),
+            gear,
+            player,
+        ) {
+            SkillOutcome::Failed { .. } => {
+                self.scaffold_cell = None;
+                self.skip_scaffold = true;
+                self.plan = None;
+                None
+            }
+            other => Some(other),
+        }
+    }
+
     fn note_progress(&mut self, feet: [f32; 3], _now: Duration) {
         if self.last_feet.is_none_or(|prev| {
             horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 1.2
@@ -662,6 +777,18 @@ fn apply_step(
                     .identifier(*c)
                     .is_some_and(|id| id != "minecraft:air")
             }) {
+                // A planned break 13 blocks below the shelf is not in
+                // mine reach. Walk toward the opening instead of standing
+                // on a mine that drive cannot start.
+                if !in_mine_reach(feet, cell) {
+                    gear.goal = Some([
+                        cell[0] as f32 + 0.5,
+                        feet[1],
+                        cell[2] as f32 + 0.5,
+                    ]);
+                    gear.note = "Pathfind: walking";
+                    return;
+                }
                 gear.mine = Some(cell);
                 gear.mine_exact = true;
                 // Keep a walk goal on the block. Drive walk-up and mining
@@ -834,7 +961,8 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
     // still standing on the shelf, including a Walk step whose stand
     // sat less than 0.6 m below the feet.
     let dropping = step.kind == StepKind::Fall || step.to[1] < feet[1] - 0.4;
-    let y_slack = if dropping { 0.45 } else { 1.1 };
+    let climbing = step.to[1] > feet[1] + 0.4;
+    let y_slack = if dropping || climbing { 0.45 } else { 1.1 };
     if (feet[1] - step.to[1]).abs() <= y_slack {
         return true;
     }
@@ -1012,6 +1140,12 @@ fn reachable_log(
                     if !world.identifier(cell).is_some_and(gear::log) {
                         continue;
                     }
+                    // Canopy logs over real air are not mine targets from
+                    // the ground. Keep a trunk whose base sits on dirt,
+                    // grass, or stone.
+                    if !trunk_base(world, cell) && !in_mine_reach(feet, cell) {
+                        continue;
+                    }
                     let Some(stand) = mine_stand(world, cell) else {
                         continue;
                     };
@@ -1087,6 +1221,9 @@ fn nearest_tree_ground(
                     }
                     if !world.identifier(cell).is_some_and(gear::log) {
                         continue;
+                    }
+                    if !trunk_base(world, cell) {
+                        break;
                     }
                     let dist = horizontal(
                         feet,
@@ -1239,7 +1376,7 @@ fn nearest_scaffold_drop(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3
             d.item
                 .identifier
                 .as_deref()
-                .is_some_and(scaffold_item)
+                .is_some_and(natural_scaffold_item)
         })
         .filter(|d| horizontal(d.position, feet) < 16. && (d.position[1] - feet[1]).abs() < 12.)
         .min_by(|a, b| horizontal(a.position, feet).total_cmp(&horizontal(b.position, feet)))
@@ -1361,6 +1498,68 @@ fn log_count(player: &PlayerState) -> u32 {
 
 fn has_scaffold(player: &PlayerState) -> bool {
     gear::items(player).any(|(_, id, n)| n > 0 && scaffold_item(id))
+}
+
+fn natural_scaffold_block(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:dirt"
+            | "minecraft:grass_block"
+            | "minecraft:coarse_dirt"
+            | "minecraft:podzol"
+            | "minecraft:rooted_dirt"
+            | "minecraft:sand"
+            | "minecraft:gravel"
+    )
+}
+
+fn natural_scaffold_item(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:dirt"
+            | "minecraft:grass_block"
+            | "minecraft:coarse_dirt"
+            | "minecraft:sand"
+            | "minecraft:gravel"
+    )
+}
+
+fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cell> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<(Cell, f32)> = None;
+    for radius in 1_i32..=12 {
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs() != radius && z.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + x;
+                let wz = base[2] + z;
+                for y in (base[1] - 2)..=(base[1] + 2) {
+                    let cell = [wx, y, wz];
+                    if world.guarded(cell) || world.constructed(cell) {
+                        continue;
+                    }
+                    if !world.identifier(cell).is_some_and(natural_scaffold_block) {
+                        continue;
+                    }
+                    let stand = [
+                        wx as f32 + 0.5,
+                        y as f32,
+                        wz as f32 + 0.5,
+                    ];
+                    let dist = horizontal(feet, stand) + (feet[1] - y as f32).abs();
+                    if best.is_none_or(|(_, d)| dist < d) {
+                        best = Some((cell, dist));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(cell, _)| cell)
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {

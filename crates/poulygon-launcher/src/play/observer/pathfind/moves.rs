@@ -283,7 +283,9 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
 fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     let nx = ctx.from[0].floor() as i32 + dx;
     let nz = ctx.from[2].floor() as i32 + dz;
-    for feet_y in [ctx.from[1], ctx.from[1] + 1., ctx.from[1] - 1.] {
+    // Climb first. A same-height dig used to return before the +1 step,
+    // so a natural staircase never appeared beside a flat tunnel.
+    for feet_y in [ctx.from[1] + 1., ctx.from[1], ctx.from[1] - 1.] {
         let support_y = (feet_y - 0.05).floor() as i32;
         let support = [nx, support_y, nz];
         if !ctx.world.loaded(support) {
@@ -334,7 +336,6 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             },
             cost_of(ctx.world, to, extra),
         ));
-        return;
     }
 }
 
@@ -466,7 +467,7 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     // blocks, so a same-height floor is not required. Land on the first
     // solid cell under the opening, and break any extra placed blocks
     // the body would hit on the way down.
-    let Some(to) = landing_after_break(ctx.world, nx, nz, fy, &mut breaks) else {
+    let Some(to) = landing_after_break(ctx.world, nx, nz, ctx.from[1], &mut breaks) else {
         return;
     };
     out.push((
@@ -488,9 +489,10 @@ fn landing_after_break(
     world: &LiveWorld<'_>,
     nx: i32,
     nz: i32,
-    fy: i32,
+    from_y: f32,
     breaks: &mut Vec<Cell>,
 ) -> Option<[f32; 3]> {
+    let fy = from_y.floor() as i32;
     let mut y = fy - 1;
     let min_y = fy - PATHFIND_DROP as i32 - 1;
     while y >= min_y {
@@ -524,9 +526,8 @@ fn landing_after_break(
             return None;
         }
         let to = [nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5];
-        let swim = world.water_at([nx, stand_y, nz])
-            || world.swim_at(to[0], to[2], to[1]).is_some();
-        if !drop_ok(world, fy as f32, to, swim) {
+        let swim = world.water_at([nx, stand_y, nz]);
+        if !drop_ok(world, from_y, to, swim) {
             return None;
         }
         return Some(to);
@@ -545,13 +546,14 @@ fn drop_ok(world: &LiveWorld<'_>, from_y: f32, landing: [f32; 3], swim: bool) ->
     if drop > PATHFIND_DROP + 0.05 {
         return false;
     }
+    // swim_at scans four blocks below the stand. A dry cobble floor over
+    // the house pool then looked like a water landing, and a 13-block
+    // drop from y 63 to y 50 was planned.
     swim || world.water_at([
         landing[0].floor() as i32,
         landing[1].floor() as i32,
         landing[2].floor() as i32,
-    ]) || world
-        .swim_at(landing[0], landing[2], landing[1])
-        .is_some()
+    ])
 }
 
 fn swim_open(
