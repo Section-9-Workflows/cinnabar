@@ -893,6 +893,8 @@ pub(in crate::play) fn timeout_for(
     let walk = |d: f32| (d / 4.0).ceil() as u64;
     let seconds = match choice {
         "gather_wood" => 300,
+        // After dark the trip goes on as a wait indoors.
+        "go_home" if state.night => 300,
         "go_home" => walk(state.home_distance.unwrap_or(24.)) + 150,
         "follow_route" => walk(distance_to(goal)) + 150,
         "explore" => walk(18.) + 120,

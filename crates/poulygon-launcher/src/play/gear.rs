@@ -536,6 +536,8 @@ pub struct Gear {
     pub pathfind_natural_cut: bool,
     /// The brain's go_home choice is waiting inside the house for daylight.
     pub(super) staying_home: bool,
+    /// Start of that go_home choice, and since when it has waited indoors.
+    indoors_since: Option<(Duration, Duration)>,
     /// Pathfind asked to break a placed block as the last way out.
     pub pathfind_placed_cut: bool,
     /// Pathfind is pillaring: keep jump held while the scaffold is placed.

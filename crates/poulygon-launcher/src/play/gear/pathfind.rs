@@ -10,9 +10,9 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
-/// One turn of waiting indoors. The brain drops a choice that gains nothing for
-/// longer than this, so each turn ends well and is offered again until dawn.
-const NIGHT_STAY: Duration = Duration::from_secs(60);
+/// One turn of waiting indoors, inside the longest budget a choice may have.
+/// Each turn ends well and is offered again until dawn.
+const NIGHT_STAY: Duration = Duration::from_secs(280);
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
@@ -189,6 +189,13 @@ impl Gear {
         (!intruder).then_some(home)
     }
 
+    /// Seconds the running go_home choice has waited indoors for daylight. The
+    /// wait gains no items and no ground, so this is its only progress.
+    pub(in crate::play) fn seconds_indoors(&self, now: Duration) -> Option<u64> {
+        let (_, since) = self.indoors_since.filter(|_| self.staying_home)?;
+        Some(now.saturating_sub(since).as_secs())
+    }
+
     pub(super) fn clear_pathfind_flags(&mut self) {
         self.pathfind.reset();
         self.pathfind_natural_cut = false;
@@ -220,6 +227,9 @@ impl Gear {
             self.clear_pathfind_flags();
             self.goal = None;
             self.staying_home = true;
+            if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
+                self.indoors_since = Some((active.started_at, now));
+            }
             self.holding_now = true;
             self.pursue(
                 super::Objective::SecureShelter,

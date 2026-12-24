@@ -817,11 +817,15 @@ pub fn run(
                             .unwrap_or(serde_json::Value::Null),
                         "candidates": candidates,
                         "active_choice": game.gear.active_decision.as_ref().map(|active| {
-                            active.observation(
+                            let mut seen = active.observation(
                                 started.elapsed().saturating_sub(active.started_at),
                                 feet,
                                 &game.player,
-                            )
+                            );
+                            if let Some(waited) = game.gear.seconds_indoors(started.elapsed()) {
+                                seen["progress"]["seconds_indoors"] = waited.into();
+                            }
+                            seen
                         }),
                         "last_skill_outcome": game.last_skill_outcome.clone(),
                         // Raw executed-action telemetry: the action the gear
