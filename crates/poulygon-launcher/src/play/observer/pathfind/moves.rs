@@ -325,7 +325,15 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             continue;
         }
         let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
-        let extra = 4 + breaks.len() as u32 * 5;
+        // Live 38adaaa2 walked to y 62 under spruce [-121, 71, -3] and
+        // the 800 ms search returned 0 digs. Keep a climb dig cheaper
+        // than a long walk around the cliff so the staircase appears
+        // before the budget ends.
+        let extra = if feet_y > ctx.from[1] + 0.4 {
+            2 + breaks.len() as u32 * 2
+        } else {
+            4 + breaks.len() as u32 * 5
+        };
         out.push((
             Step {
                 kind: StepKind::Dig,
