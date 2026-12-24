@@ -638,8 +638,20 @@ impl Gear {
 
         // Mine when the trunk is in reach; otherwise walk the route.
         if let Some(target) = self.collect2.target {
+            // Mine only from the chosen stand. In-reach alone also
+            // fires from a ledge below the trunk (at [-121, 69, 22]
+            // the player swung from y 65, the drive walk-up walked
+            // it off the ledge to y 61, and no break landed in 20 s).
+            let at_stand = match self.collect2.stand_cache {
+                Some((cached, stand)) if cached == target => {
+                    cell_of(feet) == cell_of(stand)
+                        || (horizontal(feet, stand) <= 1.2 && (feet[1] - stand[1]).abs() <= 1.)
+                }
+                _ => true,
+            };
             if view.id(target).is_some_and(log)
                 && in_mine_reach(feet, target)
+                && at_stand
                 && !self
                     .collect2
                     .stand_failed
