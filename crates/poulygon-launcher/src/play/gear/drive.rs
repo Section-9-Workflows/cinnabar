@@ -48,7 +48,7 @@ impl Gear {
         dig_request: Option<[i32; 3]>,
         route_active: bool,
     ) {
-        if !self.enabled || (in_water && self.mine.is_none()) {
+        if !self.enabled || (in_water && self.mine.is_none() && !self.pathfind_close) {
             return;
         }
         let was_digging = self.digging;
@@ -186,11 +186,16 @@ impl Gear {
         // The observer marks a work goal within 0.7 m as reached and stops.
         // Pathfind still needs the player to close that last gap, or the
         // current step never finishes and gather wood stands still.
+        // Observer navigation often reports no walkable route through a
+        // freshly opened house wall: the hole at y 62 can sit over air,
+        // and a body sweep then refuses the step. When that happens,
+        // walk the current pathfind goal directly, including the drop.
         if self.pathfind_close
             && self.mine.is_none()
             && self.use_block.is_none()
             && self.goal.is_some_and(|goal| {
-                (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
+                !route_active
+                    || (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
             })
         {
             if let Some(goal) = self.goal {
@@ -408,10 +413,11 @@ impl Gear {
             // aim, and neither moves. Walk up to the block so the
             // ray can reach it, as a player would.
             let is_dig_request = dig_request.is_some() && self.mine == dig_request;
-            if !is_dig_request && route_active {
+            let pathfind_cut = self.pathfind_placed_cut || self.pathfind_natural_cut;
+            if !is_dig_request && route_active && !pathfind_cut {
                 return;
             }
-            if self.mine.is_some() && !in_water && distance <= super::INTERACTION_DISTANCE + 2.5 {
+            if self.mine.is_some() && distance <= super::INTERACTION_DISTANCE + 2.5 {
                 let target = [aim[0], eye[1], aim[2]];
                 crate::play::observer::steer(input, rotation, eye, target, delta);
                 let yaw = (-(aim[0] - eye[0])).atan2(aim[2] - eye[2]).to_degrees();

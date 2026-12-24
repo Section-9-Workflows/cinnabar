@@ -421,16 +421,6 @@ impl Runner {
                 goal[1].floor() as i32,
                 goal[2].floor() as i32,
             ]);
-        if in_water && !goal_in_water {
-            if let Some(shore) = nearest_shore(world, feet) {
-                // Straight-line swimming toward a land tree pins the player
-                // in the house pool. Climb the nearest bank first.
-                self.plan = None;
-                gear.goal = Some(shore);
-                gear.note = "Pathfind: leaving water";
-                return SkillOutcome::Active;
-            }
-        }
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
@@ -481,6 +471,15 @@ impl Runner {
                 }
             }
             if plan.steps.is_empty() && !plan.reached {
+                if in_water && !goal_in_water {
+                    if let Some(shore) = nearest_shore(world, feet) {
+                        // Search found no swim or break route. Climb the
+                        // nearest bank rather than fail in the pool.
+                        gear.goal = Some(shore);
+                        gear.note = "Pathfind: leaving water";
+                        return SkillOutcome::Active;
+                    }
+                }
                 return SkillOutcome::Failed {
                     reason: "no_route".into(),
                 };
@@ -564,6 +563,14 @@ fn apply_step(
             }) {
                 gear.mine = Some(cell);
                 gear.mine_exact = true;
+                // Keep a walk goal on the block. Drive walk-up and mining
+                // need a nearby aim, and the observer otherwise reports no
+                // walkable route and stands still.
+                gear.goal = Some([
+                    cell[0] as f32 + 0.5,
+                    feet[1],
+                    cell[2] as f32 + 0.5,
+                ]);
                 if step.kind == StepKind::BreakPlaced {
                     runner.placed_cut = true;
                     gear.note = "Pathfind: breaking a placed block to get unstuck";
@@ -574,6 +581,7 @@ fn apply_step(
                 return;
             }
             gear.goal = Some(step.to);
+            gear.note = "Pathfind: walking";
         }
         StepKind::Pillar | StepKind::Bridge => {
             if let Some(at) = step.place_at {

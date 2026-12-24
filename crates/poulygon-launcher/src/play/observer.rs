@@ -620,6 +620,7 @@ impl Observer {
         }
         if in_water && !self.wading_shallow {
             if self.wood_trip
+                && self.work_target.is_none()
                 && let Some(goal) = self.work_goal
             {
                 pathfind::swim_toward(
