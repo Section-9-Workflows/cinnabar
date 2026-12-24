@@ -60,6 +60,9 @@ pub(super) struct Collector {
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
     explore_failed: Vec<(Cell, Duration)>,
+    /// Ground already scanned for trunks without a result, with the time
+    /// it may be searched again. Kept when a run ends.
+    explored: Vec<([f32; 3], Duration)>,
     // Same-run starter chain after the first confirmed log: craft a
     // wooden pickaxe at a placed table, then mine cobblestone.
     chain: bool,
@@ -76,7 +79,10 @@ pub(super) struct Collector {
 
 impl Collector {
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            explored: std::mem::take(&mut self.explored),
+            ..Self::default()
+        };
     }
 }
 
@@ -624,7 +630,19 @@ impl Gear {
                     }
                     if self.collect2.explore_goal.is_none() {
                         self.collect2.explore_failed.retain(|(_, until)| *until > now);
-                        match explore_stand(&view, feet, &self.collect2.explore_failed, now) {
+                        // The scan from here found no trunk, so the next
+                        // stands must lead away from this ground.
+                        self.collect2.explored.retain(|(place, until)| {
+                            *until > now && horizontal(*place, feet) > 2.
+                        });
+                        self.collect2.explored.push((feet, now + EXPLORED_FOR));
+                        match explore_stand(
+                            &view,
+                            feet,
+                            &self.collect2.explore_failed,
+                            &self.collect2.explored,
+                            now,
+                        ) {
                             Some(goal) => {
                                 self.collect2.explore_goal = Some(goal);
                                 self.goal = Some(goal);
@@ -1474,37 +1492,56 @@ fn nearest_stone(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
     best.map(|(c, _)| c)
 }
 
+/// How long scanned ground is passed over before a search may return.
+const EXPLORED_FOR: Duration = Duration::from_secs(600);
+/// A stand this close to scanned ground would see the same trees.
+const EXPLORED_RADIUS: f32 = 8.;
+
+/// The next place to scan for trunks: a short leg to ground not yet
+/// scanned, or a longer one when every short leg is spent.
 fn explore_stand(
     view: &View<'_>,
     feet: [f32; 3],
     failed: &[(Cell, Duration)],
+    explored: &[([f32; 3], Duration)],
     now: Duration,
 ) -> Option<[f32; 3]> {
     let base = cell_of(feet);
-    let mut best: Option<([f32; 3], f32)> = None;
     // Short legs: the engine routes these reliably and the trunk scan
     // refreshes at each stop. Sixteen-block legs kept failing from
     // trap cells mid-route or crawling over canopy until the brain
     // superseded the run.
-    for (dx, dz) in [(10, 0), (-10, 0), (0, 10), (0, -10), (7, 7), (-7, 7), (7, -7), (-7, -7)] {
-        let Some(stand) = ground_stand(view, base[0] + dx, base[2] + dz, base[1] + 8) else {
-            continue;
-        };
-        if failed.iter().any(|(c, until)| *c == cell_of(stand) && *until > now) {
-            continue;
+    for scale in [1, 2, 3] {
+        let mut best: Option<([f32; 3], f32)> = None;
+        for (dx, dz) in [(10, 0), (-10, 0), (0, 10), (0, -10), (7, 7), (-7, 7), (7, -7), (-7, -7)] {
+            let Some(stand) = ground_stand(view, base[0] + dx * scale, base[2] + dz * scale, base[1] + 8) else {
+                continue;
+            };
+            if failed.iter().any(|(c, until)| *c == cell_of(stand) && *until > now) {
+                continue;
+            }
+            if explored
+                .iter()
+                .any(|(place, until)| *until > now && horizontal(*place, stand) < EXPLORED_RADIUS)
+            {
+                continue;
+            }
+            // Never explore into a build: a stand inside the adopted
+            // house put the player on its ladder instead of finding a
+            // tree. The same constructed-near guard that keeps trunk
+            // targets wild applies to explore stands.
+            if terrain::constructed_near(view.stream, view.collisions, cell_of(stand), 3) {
+                continue;
+            }
+            let score = stand[1] + horizontal(feet, stand) * 0.05;
+            if best.is_none_or(|(_, s)| score > s) {
+                best = Some((stand, score));
+            }
         }
-        // Never explore into a build: a stand inside the adopted
-        // house put the player on its ladder instead of finding a
-        // tree. The same constructed-near guard that keeps trunk
-        // targets wild applies to explore stands.
-        if terrain::constructed_near(view.stream, view.collisions, cell_of(stand), 3) {
-            continue;
-        }
-        let score = stand[1] + horizontal(feet, stand) * 0.05;
-        if best.is_none_or(|(_, s)| score > s) {
-            best = Some((stand, score));
+        if let Some((stand, _)) = best {
+            return Some(stand);
         }
     }
-    best.map(|(p, _)| p)
+    None
 }
 
