@@ -1237,7 +1237,7 @@ fn apply_step(
                     // Aim past the lip at the current height so the player
                     // walks off instead of stopping on the shelf.
                     let lip = if solid_floor || horizontal(feet, step.to) <= 1.2 {
-                        drop_lip(world, feet, step.to).unwrap_or(step.to)
+                        drop_lip(world, feet, step.to, &runner.blocked_steps).unwrap_or(step.to)
                     } else {
                         step.to
                     };
@@ -1271,7 +1271,12 @@ fn apply_step(
     }
 }
 
-fn drop_lip(world: &LiveWorld<'_>, feet: [f32; 3], landing: [f32; 3]) -> Option<[f32; 3]> {
+fn drop_lip(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    landing: [f32; 3],
+    blocked: &[Cell],
+) -> Option<[f32; 3]> {
     let bx = feet[0].floor() as i32;
     let bz = feet[2].floor() as i32;
     let mut best: Option<([f32; 3], f32)> = None;
@@ -1294,6 +1299,14 @@ fn drop_lip(world: &LiveWorld<'_>, feet: [f32; 3], landing: [f32; 3]) -> Option<
             continue;
         };
         if stand[1] >= feet[1] - 0.6 {
+            continue;
+        }
+        let stand_cell = [
+            stand[0].floor() as i32,
+            stand[1].floor() as i32,
+            stand[2].floor() as i32,
+        ];
+        if blocked.contains(&stand_cell) {
             continue;
         }
         let dist = horizontal(stand, landing);
