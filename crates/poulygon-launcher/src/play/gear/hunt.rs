@@ -1407,13 +1407,19 @@ impl Gear {
                 self.hunt.sweep_goal = None;
                 Some(last)
             } else {
+                if let Some(prev) = self.hunt.sweep_goal
+                    && horizontal(feet, prev) <= 6.5
+                {
+                    self.rejected
+                        .push((prev.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                    self.hunt.sweep_goal = None;
+                }
                 let held = self.hunt.sweep_goal.filter(|g| {
                     let cell = g.map(|v| v.floor() as i32);
-                    horizontal(feet, *g) > 6.
-                        && !self
-                            .rejected
-                            .iter()
-                            .any(|(pt, until)| *until > now && *pt == cell)
+                    !self
+                        .rejected
+                        .iter()
+                        .any(|(pt, until)| *until > now && *pt == cell)
                 });
                 let picked =
                     held.or_else(|| wool_travel_goal(stream, collisions, self, feet, now));
@@ -1482,13 +1488,19 @@ impl Gear {
         }
 
         if !want_wool {
+            if let Some(prev) = self.hunt.sweep_goal
+                && horizontal(feet, prev) <= 6.5
+            {
+                self.rejected
+                    .push((prev.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+                self.hunt.sweep_goal = None;
+            }
             let held = self.hunt.sweep_goal.filter(|g| {
                 let cell = g.map(|v| v.floor() as i32);
-                horizontal(feet, *g) > 6.
-                    && !self
-                        .rejected
-                        .iter()
-                        .any(|(pt, until)| *until > now && *pt == cell)
+                !self
+                    .rejected
+                    .iter()
+                    .any(|(pt, until)| *until > now && *pt == cell)
             });
             let pos = held
                 .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
