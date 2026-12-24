@@ -1,6 +1,6 @@
 //! Small hook: a brain gather_wood choice runs collect(log) on the pathfind engine.
 
-use super::menu::{self, MenuOutcome};
+use super::menu::MenuOutcome;
 use super::Gear;
 use crate::play::observer::pathfind::{scaffold_item, tool_suffix_for, SkillDrive, SkillOutcome};
 use chunk_pipeline::WorldStream;
@@ -53,10 +53,10 @@ impl Gear {
             }
         }
         if drive.need_scaffold {
-            if let Some(slot) = super::items(player)
+            let slot = super::items(player)
                 .find(|(_, id, n)| *n > 0 && scaffold_item(id))
-                .map(|(slot, _, _)| slot)
-            {
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
                 super::equip(player, slot, stream.local_player_runtime_id());
             }
         }

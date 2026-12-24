@@ -1,7 +1,7 @@
 //! Neighbour moves over the live world: walk, jump, swim, fall, dig, place.
 
 use super::world::{natural_breakable, LiveWorld};
-use super::{standing_or_swim, walk_ok, Cell, Step, StepKind};
+use super::{standing_or_swim, walk_ok, Step, StepKind};
 use crate::play::observer::navigation::{diagonal_pit, standing_with_drop, PLANNED_DROP};
 
 const DIRS: [(i32, i32); 8] = [

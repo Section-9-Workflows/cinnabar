@@ -78,4 +78,4 @@ pub(in crate::play) fn navigation_standing(
 }
 
 pub(in crate::play) use search::plan_to;
-pub(in crate::play) use world::{natural_breakable, scaffold_item, tool_suffix_for, LiveWorld};
+pub(in crate::play) use world::{natural_breakable, scaffold_item, tool_suffix_for};
