@@ -250,7 +250,26 @@ impl Gear {
             return MenuOutcome::None;
         };
         if self.collect2.decision != active.decision_id {
+            // A started chain survives routine re-decisions (eat, flee,
+            // hunt, go home superseding the gather choice): the run
+            // state resets, the chain state does not, and the next
+            // gather choice resumes it without needing another log.
+            let chain = self.collect2.chain.then(|| {
+                (
+                    self.collect2.chain_needs_log,
+                    self.collect2.chain_cobble_before,
+                    self.collect2.chain_stone,
+                )
+            });
             self.collect2.reset();
+            if let Some((needs_log, cobble_before, stone)) = chain {
+                self.collect2.chain = true;
+                self.collect2.chain_needs_log = needs_log;
+                self.collect2.chain_cobble_before = cobble_before;
+                self.collect2.chain_stone = stone;
+                self.collect2.chain_since = Some(now);
+                tracing::info!("Collect2 chain resumed after an interruption");
+            }
             self.collect2.decision = active.decision_id.clone();
             self.collect2.started_at = Some(now);
             self.collect2.before_logs = log_count(player);
