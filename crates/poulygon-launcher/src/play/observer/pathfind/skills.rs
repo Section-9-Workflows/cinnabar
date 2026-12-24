@@ -46,6 +46,7 @@ pub(in crate::play) struct Runner {
     drop_chase_until: Option<Duration>,
     skip_drops: bool,
     skip_scaffold: bool,
+    climb_blocked: bool,
     tried_logs: Vec<Cell>,
     placed_breaks_logged: Vec<Cell>,
     scaffold_cell: Option<Cell>,
@@ -356,9 +357,10 @@ impl Runner {
             }
             // A stand 2 blocks above the house roof used to send collect
             // after dirt 20 blocks away, through the house wall. Walk to
-            // the tree first. Collect dirt only when already beside it.
+            // the tree first. Collect dirt only when already beside it,
+            // or when the last search stopped below the stand.
             if stand[1] > feet[1] + 1.2
-                && horizontal(feet, stand) <= 8.
+                && (horizontal(feet, stand) <= 8. || self.climb_blocked)
                 && !has_scaffold(player)
                 && !self.skip_scaffold
             {
@@ -397,7 +399,7 @@ impl Runner {
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
                 tracing::info!(?log, ?stand, "Pathfind collect target tree ground");
                 if stand[1] > feet[1] + 1.2
-                    && horizontal(feet, stand) <= 8.
+                    && (horizontal(feet, stand) <= 8. || self.climb_blocked)
                     && !has_scaffold(player)
                     && !self.skip_scaffold
                 {
@@ -536,6 +538,7 @@ impl Runner {
             self.plan = None;
             self.step_index = 0;
             self.last_step_dist = None;
+            self.climb_blocked = false;
         }
         let stalled = !mining_step
             && !goal_moved
@@ -595,6 +598,10 @@ impl Runner {
                 }
             }
             let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+            // Live 16d2ec2e walked toward spruce [-121, 71, -3] and the
+            // search stopped at y 62. The trunk column is stone to y 65
+            // and dirt to y 70, so collect needs dirt for a pillar.
+            self.climb_blocked = !plan.reached && end[1] + 1.2 < goal[1];
             tracing::info!(
                 expanded = plan.expanded,
                 reached = plan.reached,
@@ -602,6 +609,7 @@ impl Runner {
                 digs = plan.digs,
                 places = plan.places,
                 placed_breaks = plan.placed_breaks.len(),
+                climb_blocked = self.climb_blocked,
                 feet = ?feet,
                 goal = ?goal,
                 end = ?end,
@@ -1147,6 +1155,20 @@ fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
                         id = world.identifier(nbelow).unwrap_or("unresolved"),
                         "Pathfind column neighbor"
                     );
+                    if grounded {
+                        for y in (log_y - 12)..=log_y {
+                            let cell = [nx, y, nz];
+                            tracing::info!(
+                                x = nx,
+                                y,
+                                z = nz,
+                                loaded = world.loaded(cell),
+                                runtime_id = ?world.runtime_id(cell),
+                                id = world.identifier(cell).unwrap_or("unresolved"),
+                                "Pathfind neighbor column cell"
+                            );
+                        }
+                    }
                 }
                 logged += 1;
                 if logged >= 8 {
