@@ -406,7 +406,7 @@ pub(super) fn outward_search_goal(
     let next_in = |path: &[[f32; 3]; 5]| -> Option<[f32; 3]> {
         path.iter()
             .copied()
-            .filter(|p| horizontal(feet, *p) > 10. && !reject(*p))
+            .filter(|p| horizontal(feet, *p) > 6.5 && !reject(*p))
             .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
     };
     if dim == 0
