@@ -145,11 +145,24 @@ impl Runner {
         {
             self.column_log_at = Some(now);
             log_nearby_log_columns(&world, feet);
+            log_feet_neighbors(&world, feet);
         }
         self.note_progress(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
-            self.plan = None;
+            let mining_step = self.plan.as_ref().is_some_and(|plan| {
+                plan.steps.get(self.step_index).is_some_and(|step| {
+                    matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+                        && step.dig.iter().any(|cell| {
+                            world
+                                .identifier(*cell)
+                                .is_some_and(|id| id != "minecraft:air")
+                        })
+                })
+            });
+            if !mining_step {
+                self.plan = None;
+            }
         }
         match skill {
             Skill::Collect { kind, count } => {
@@ -405,9 +418,22 @@ impl Runner {
         gear: &mut SkillDrive<'_>,
         player: &PlayerState,
     ) -> SkillOutcome {
-        let stalled = self
-            .last_progress_at
-            .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
+        let mining_step = self.plan.as_ref().is_some_and(|plan| {
+            plan.steps.get(self.step_index).is_some_and(|step| {
+                matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced)
+                    && step.dig.iter().any(|cell| {
+                        world
+                            .identifier(*cell)
+                            .is_some_and(|id| id != "minecraft:air")
+                    })
+            })
+        });
+        // Mining in place does not move the feet, so the 5 s stall timer
+        // used to throw the plan away before a hand break could finish.
+        let stalled = !mining_step
+            && self
+                .last_progress_at
+                .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
         let feet_cell = [
             feet[0].floor() as i32,
             feet[1].floor() as i32,
@@ -613,8 +639,16 @@ fn apply_step(
                 // The observer stops when the work goal is within 0.7 m
                 // and the goal Y is within 3 of the eye. A one-block drop
                 // then parks the player on the lip. Keep the goal at the
-                // current height so the player walks off the edge.
+                // current height and a little past the landing so the
+                // player walks off the edge.
                 goal[1] = feet[1];
+                let dx = step.to[0] - feet[0];
+                let dz = step.to[2] - feet[2];
+                let len = dx.hypot(dz);
+                if len > 0.05 {
+                    goal[0] = step.to[0] + dx / len * 0.35;
+                    goal[2] = step.to[2] + dz / len * 0.35;
+                }
             }
             gear.goal = Some(goal);
             gear.note = match step.kind {
@@ -664,6 +698,54 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
         feet[2].floor() as i32,
     ];
     world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
+}
+
+/// Collision-store ids beside the feet. A drop or corner stall is judged
+/// from these ids, not from the voxel class alone.
+fn log_feet_neighbors(world: &LiveWorld<'_>, feet: [f32; 3]) {
+    let base = [
+        feet[0].floor() as i32,
+        feet[1].floor() as i32,
+        feet[2].floor() as i32,
+    ];
+    tracing::info!(
+        x = base[0],
+        y = base[1],
+        z = base[2],
+        loaded = world.loaded(base),
+        runtime_id = ?world.runtime_id(base),
+        id = world.identifier(base).unwrap_or("unresolved"),
+        below_id = world
+            .identifier([base[0], base[1] - 1, base[2]])
+            .unwrap_or("unresolved"),
+        below_runtime = ?world.runtime_id([base[0], base[1] - 1, base[2]]),
+        "Pathfind feet cell"
+    );
+    for (dx, dz) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ] {
+        let x = base[0] + dx;
+        let z = base[2] + dz;
+        for y in [base[1] - 1, base[1], base[1] + 1] {
+            let cell = [x, y, z];
+            tracing::info!(
+                x,
+                y,
+                z,
+                loaded = world.loaded(cell),
+                runtime_id = ?world.runtime_id(cell),
+                id = world.identifier(cell).unwrap_or("unresolved"),
+                "Pathfind feet neighbor"
+            );
+        }
+    }
 }
 
 /// Collision-store ids under nearby trunks. Voxel class 0 is a decoded air

@@ -66,6 +66,12 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     if rise > 1.25 && !swim {
         return;
     }
+    if dx != 0 && dz != 0 && diagonal_corner_blocked(ctx.world, ctx.from, dx, dz) {
+        // A diagonal drop can be open in the destination column while both
+        // side cells stay solid. The player hitbox then catches on that
+        // corner and the Fall step never starts.
+        return;
+    }
     if dx != 0
         && dz != 0
         && diagonal_pit(
@@ -148,6 +154,42 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         },
         cost_of(ctx.world, next, base),
     ));
+}
+
+fn body_open(world: &LiveWorld<'_>, cell: [i32; 3]) -> bool {
+    if !world.loaded(cell) || world.lava_or_hazard(cell) {
+        return false;
+    }
+    match world.identifier(cell) {
+        Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => true,
+        Some(id)
+            if id.ends_with("_leaves")
+                || matches!(
+                    id,
+                    "minecraft:short_grass"
+                        | "minecraft:tall_grass"
+                        | "minecraft:fern"
+                        | "minecraft:snow_layer"
+                ) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn diagonal_corner_blocked(world: &LiveWorld<'_>, from: [f32; 3], dx: i32, dz: i32) -> bool {
+    let fx = from[0].floor() as i32;
+    let fy = from[1].floor() as i32;
+    let fz = from[2].floor() as i32;
+    for (cx, cz) in [(fx + dx, fz), (fx, fz + dz)] {
+        for y in [fy, fy + 1] {
+            if !body_open(world, [cx, y, cz]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn can_step_off(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3]) -> bool {
