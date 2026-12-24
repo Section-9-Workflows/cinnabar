@@ -27,6 +27,7 @@ pub(in crate::play) fn plan_to(
     scaffold: bool,
     allow_placed_break: bool,
     has_pickaxe: bool,
+    blocked: &[Cell],
 ) -> Plan {
     plan_to_budget(
         world,
@@ -36,6 +37,7 @@ pub(in crate::play) fn plan_to(
         scaffold,
         allow_placed_break,
         has_pickaxe,
+        blocked,
         SEARCH_BUDGET,
     )
 }
@@ -48,6 +50,7 @@ pub(in crate::play) fn plan_to_budget(
     scaffold: bool,
     allow_placed_break: bool,
     has_pickaxe: bool,
+    blocked: &[Cell],
     budget: Duration,
 ) -> Plan {
     let feet_cell = [
@@ -150,6 +153,13 @@ pub(in crate::play) fn plan_to_budget(
             .count();
         for (step, cost) in nexts {
             let key = cell_of(step.to);
+            // Live 7dd54c78 explore stalled at [-98.87, 63.0, -6.40].
+            // Search kept returning Walk to [-97.5, 63.0, -6.5] after
+            // the feet stayed put, and observer marked that waypoint
+            // blocked. Skip a dest the runner already failed to take.
+            if blocked.contains(&key) && !reached(step.to) {
+                continue;
+            }
             if (key[0] - origin[0]).abs() > HORIZON || (key[2] - origin[2]).abs() > HORIZON {
                 continue;
             }

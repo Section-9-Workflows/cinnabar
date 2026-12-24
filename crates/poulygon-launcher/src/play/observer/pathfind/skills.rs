@@ -48,6 +48,7 @@ pub(in crate::play) struct Runner {
     skip_drops: bool,
     skip_scaffold: bool,
     climb_blocked: bool,
+    blocked_steps: Vec<Cell>,
     tried_logs: Vec<Cell>,
     aim_log: Option<Cell>,
     aim_since: Option<Duration>,
@@ -649,6 +650,15 @@ impl Runner {
             && self
                 .last_progress_at
                 .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
+        if stalled {
+            if let Some(step) = self
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.steps.get(self.step_index))
+            {
+                remember_blocked_step(&mut self.blocked_steps, step.to);
+            }
+        }
         let feet_cell = [
             feet[0].floor() as i32,
             feet[1].floor() as i32,
@@ -666,7 +676,16 @@ impl Runner {
             let scaffold = has_scaffold(player);
             let pickaxe = has_pickaxe(player);
             let search_started = Instant::now();
-            let mut plan = plan_to(world, feet, goal, &reached, scaffold, false, pickaxe);
+            let mut plan = plan_to(
+                world,
+                feet,
+                goal,
+                &reached,
+                scaffold,
+                false,
+                pickaxe,
+                &self.blocked_steps,
+            );
             if !plan.reached || stalled {
                 // The house is ringed by worked stone, and the ground
                 // outside drops away. A 250 ms retry never reached that
@@ -685,6 +704,7 @@ impl Runner {
                         scaffold,
                         true,
                         pickaxe,
+                        &self.blocked_steps,
                         Duration::from_millis(60),
                     );
                     tracing::info!(
@@ -722,6 +742,7 @@ impl Runner {
                         scaffold,
                         false,
                         pickaxe,
+                        &self.blocked_steps,
                         Duration::from_millis(40),
                     );
                     let climb_end = climb.steps.last().map(|step| step.to).unwrap_or(feet);
@@ -1075,8 +1096,23 @@ fn apply_step(
             ];
             let in_water =
                 world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
+            let below_open = matches!(
+                world.identifier([feet_cell[0], feet_cell[1] - 1, feet_cell[2]]),
+                Some(
+                    "minecraft:air"
+                        | "minecraft:water"
+                        | "minecraft:flowing_water"
+                        | "minecraft:ladder"
+                        | "minecraft:vine"
+                ) | None
+            );
+            // Walk steps were not checked. Live 7dd54c78 then followed
+            // Walk to [-97.5, 63.0, -6.5] from [-98.87, 63.0, -6.40]
+            // while the feet cell stood over air and the player never
+            // closed the 1.37 m gap.
             if matches!(step.kind, StepKind::Jump | StepKind::Fall)
                 || step.to[1] > feet[1] + 0.4
+                || (step.kind == StepKind::Walk && below_open)
             {
                 if !super::moves::verify_planned_move(
                     world,
@@ -1090,6 +1126,7 @@ fn apply_step(
                         feet = ?feet,
                         "Pathfind verify_move rejected the current step"
                     );
+                    remember_blocked_step(&mut runner.blocked_steps, step.to);
                     runner.plan = None;
                     runner.step_index = 0;
                     // Live f75337ef stood in water at [-103.3, 59.45, 15.91]
@@ -1271,6 +1308,22 @@ fn log_landing_column(world: &LiveWorld<'_>, landing: [f32; 3]) {
             water = world.water_at(cell),
             "Pathfind landing column"
         );
+    }
+}
+
+fn remember_blocked_step(blocked: &mut Vec<Cell>, to: [f32; 3]) {
+    let cell = [
+        to[0].floor() as i32,
+        to[1].floor() as i32,
+        to[2].floor() as i32,
+    ];
+    if blocked.contains(&cell) {
+        return;
+    }
+    tracing::info!(?cell, to = ?to, "Pathfind set aside a step the feet could not take");
+    blocked.push(cell);
+    if blocked.len() > 12 {
+        blocked.remove(0);
     }
 }
 
