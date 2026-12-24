@@ -668,6 +668,7 @@ pub fn run(
                     game.manders.telemetry_frame(frame);
                 }
                 for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
+                    game.record_terminal_outcome(&outcome);
                     let v3_frame = super::gear::contract_v3::skill_terminal_frame(
                         &outcome,
                         &game.player,
@@ -821,6 +822,7 @@ pub fn run(
                                 &game.player,
                             )
                         }),
+                        "last_skill_outcome": game.last_skill_outcome.clone(),
                         // Raw executed-action telemetry: the action the gear
                         // actually carried out for the latest brain decision,
                         // with its execution time and the decision it answers.
@@ -1449,6 +1451,10 @@ struct Game {
     manders: super::manders::MandersLink,
     /// Last server-confirmed inventory while alive, attached to death outcomes.
     last_alive_inventory: std::collections::BTreeMap<String, u32>,
+    /// Compact terminal result of the last movement skill, carried in the
+    /// observation so the brain sees the same confirmed items or failure
+    /// reason that the outcome record reports.
+    last_skill_outcome: Option<serde_json::Value>,
     /// CPU-only, flag-gated keyframe capture of the client's own world state.
     keyframer: super::keyframe::Keyframer,
     voxel_view: super::voxel::VoxelView,
@@ -1570,6 +1576,28 @@ impl Game {
         self.gear.active_decision = Some(active);
     }
 
+    /// Log and remember the terminal result of one brain choice before
+    /// sending its outcome record to the brain.
+    fn record_terminal_outcome(&mut self, outcome: &serde_json::Value) {
+        let choice = outcome["choice"].as_str().unwrap_or("unknown");
+        let status = outcome["status"].as_str().unwrap_or("failed");
+        let reason = outcome["reason"].as_str();
+        let confirmed = &outcome["server_confirmed_items"];
+        let summary = serde_json::json!({
+            "choice": choice,
+            "status": status,
+            "reason": reason,
+            "server_confirmed_items": confirmed,
+            "decision_id": outcome["decision_id"],
+            "ended_at": outcome["ended_at"],
+        });
+        tracing::info!(
+            %choice, %status, reason = reason.unwrap_or("none"),
+            items = %confirmed, "Skill outcome recorded"
+        );
+        self.last_skill_outcome = Some(summary);
+    }
+
     /// Emit terminal outcome records for failed or expired decisions. Running
     /// choices are given a bounded lifetime; exhausting it fails with timeout.
     fn emit_menu_outcomes(&mut self, now: Duration, feet: [f32; 3], alive: bool) {
@@ -1593,6 +1621,7 @@ impl Game {
             let record = self
                 .gear
                 .decision_record(&failed, "failed", Some("timeout".to_owned()), &self.player);
+            self.record_terminal_outcome(&record);
             self.manders.telemetry_frame(
                 super::gear::contract_v3::skill_terminal_frame(
                     &record,
@@ -1617,6 +1646,7 @@ impl Game {
                 Some(reason.to_owned()),
                 &self.player,
             );
+            self.record_terminal_outcome(&record);
             let pre_death = (reason == "died").then_some(&self.last_alive_inventory);
             if let Some(inv) = pre_death {
                 record["inventory_before_death"] = serde_json::json!(inv);

@@ -782,6 +782,19 @@ impl Gear {
         MenuOutcome::Finished(record)
     }
 
+    fn finish_chain_failed(
+        &mut self,
+        active: &super::menu::ActiveDecision,
+        reason: &str,
+        now: Duration,
+        stream: &WorldStream,
+        player: &PlayerState,
+        feet: [f32; 3],
+    ) -> MenuOutcome {
+        self.collect2.reset();
+        self.finish_decision(reason, now, stream, player, feet)
+    }
+
     /// Drive one existing craft-executor step under a synthetic craft
     /// decision pinned to this gather run, so its server confirmation
     /// gates the chain exactly as a brain craft decision would.
@@ -824,7 +837,7 @@ impl Gear {
     ) -> MenuOutcome {
         if self.collect2.chain_since.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(240)) {
             tracing::info!("Collect2 chain timed out after the confirmed log");
-            return self.finish_chain(active, player);
+            return self.finish_chain_failed(active, "collect2_chain_timeout", now, stream, player, feet);
         }
         let count_of = |pred: &dyn Fn(&str) -> bool| items(player).filter(|(_, id, _)| pred(id)).map(|(_, _, n)| n).sum::<u32>();
         let planks_n = count_of(&|id: &str| id.ends_with("_planks"));
@@ -922,7 +935,7 @@ impl Gear {
                 Ok(false) => MenuOutcome::Active,
                 Err(reason) => {
                     tracing::info!(item, reason, "Collect2 chain step failed; log already confirmed");
-                    self.finish_chain(active, player)
+                    self.finish_chain_failed(active, "collect2_chain_craft_failed", now, stream, player, feet)
                 }
             };
         }
@@ -988,7 +1001,7 @@ impl Gear {
         }
         if self.collect2.chain_stone_broken_at.is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(10)) {
             tracing::info!(?cell, "Collect2 stone broke without a cobblestone pickup");
-            return self.finish_chain(active, player);
+            return self.finish_chain_failed(active, "collect2_stone_no_pickup", now, stream, player, feet);
         }
         self.goal = Some([cell[0] as f32 + 0.5, feet[1], cell[2] as f32 + 0.5]);
         self.note("Collect2: collecting the cobblestone drop");

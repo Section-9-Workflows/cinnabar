@@ -635,46 +635,6 @@ impl Gear {
         true
     }
 
-    /// Commit the house's verified 6-block south drop for a wood trip. The
-    /// landing is below the route search's drop limit, so the observer
-    /// drives the checked edge step directly and gravity completes the fall.
-    /// No placed block is broken; the landing is natural crater ground.
-    pub(in super::super) fn commit_wood_ledge_exit(
-        &mut self,
-        feet: [f32; 3],
-        now: Duration,
-        edge: [f32; 3],
-        landing: [f32; 3],
-    ) -> bool {
-        if self.ledge_exit.is_some() || self.ledge_exit_exhausted.is_some() {
-            return false;
-        }
-        if (feet[0] - edge[0]).hypot(feet[2] - edge[2]) > 3.
-            || (feet[1] - edge[1]).abs() > 2.
-        {
-            return false;
-        }
-        self.ledge_exit = Some(LedgeExit {
-            while_escaping: false,
-            from: feet,
-            to: landing,
-            step: edge,
-            since: now,
-            retries: 0,
-        });
-        self.tunnel_out = None;
-        self.mine = None;
-        self.use_block = None;
-        self.goal = Some(landing);
-        self.pursue(Objective::Escape, "Stepping off a built ledge");
-        self.note("Gathering: leaving the house by the south ledge");
-        self.events.push(serde_json::json!({
-            "kind": "ledge_exit", "from": feet, "to": landing,
-            "drop": feet[1] - landing[1], "while_escaping": false,
-        }));
-        true
-    }
-
     /// Try the ledge exit after the confinement clock elapsed. The full
     /// landing search runs at most once a second; a refusal is reported once
     /// per reason, at most three per stay, and a mid-jump tick (no ledge

@@ -1,6 +1,6 @@
 //! Wood gathering with same-shore bounce rejection, detour-tolerant timeouts,
-//! and crater legal-tree routing shared with the behavior menu.
-use super::{Gear, log, menu, select_tool, terrain};
+//! and structure-guarded tree selection.
+use super::{Gear, log, terrain};
 use chunk_pipeline::WorldStream;
 use player_state::PlayerState;
 use std::time::Duration;
@@ -250,28 +250,6 @@ impl Gear {
             {
                 self.goal = Some(drop.position);
                 self.note("Collecting observed wood drops before harvesting again");
-                return;
-            }
-        }
-        // Route through the verified KNOWN_LEGAL_TREES crater path and
-        // structure-guarded LOS picker before falling back to local scanning.
-        {
-            let state = self.menu_state.clone();
-            let own = self.own_structure_cells(stream.current_dimension());
-            let step = self.gather_wood_step(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                self.route_blocked_hint,
-                &state,
-                &own,
-            );
-            if !matches!(step, menu::GatherStep::Blocked) {
-                if matches!(step, menu::GatherStep::Ready) {
-                    select_tool(player, "_axe");
-                }
                 return;
             }
         }
