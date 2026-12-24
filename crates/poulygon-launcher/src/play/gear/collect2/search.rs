@@ -302,19 +302,26 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
                 break;
             }
             if ctx.view.water([nx, stand_y, nz]) && passable(ctx.view.id([nx, stand_y + 1, nz])) {
-                if stand_y <= fc[1] + 1 {
-                    out.push((
-                        Step {
-                            kind: StepKind::Swim,
-                            to: [nx as f32 + 0.5, stand_y as f32 + 0.4, nz as f32 + 0.5],
-                            dig: Vec::new(),
-                            place_against: None,
-                            place_at: None,
-                        },
-                        COST_SWIM,
-                    ));
-                    placed_step = true;
-                }
+                // Water near the feet is a swim. Water far below open air
+                // is a drop into the pool, not a swim: aiming a swim at
+                // the deep cell froze the walk on the surface.
+                let kind = if stand_y >= fc[1] - 1 {
+                    StepKind::Swim
+                } else {
+                    StepKind::Fall
+                };
+                let cost = if kind == StepKind::Swim { COST_SWIM } else { COST_WALK + 4 };
+                out.push((
+                    Step {
+                        kind,
+                        to: [nx as f32 + 0.5, stand_y as f32 + 0.4, nz as f32 + 0.5],
+                        dig: Vec::new(),
+                        place_against: None,
+                        place_at: None,
+                    },
+                    cost,
+                ));
+                placed_step = true;
                 break;
             }
             if !solid_support(ctx.view.id(support)) {
@@ -494,7 +501,12 @@ fn verified(view: &View<'_>, from: [f32; 3], step: &Step, cache: &mut HashMap<(C
         sim::Vec3::new(f64::from(step.to[0]), f64::from(step.to[1]), f64::from(step.to[2])),
         sim::VerifyOptions { max_ticks: 40, jump, reach_xz: 0.45 },
     );
-    let ok = verdict.fall_damage == 0 && verdict.outcome == sim::MoveOutcome::Reached;
+    // A fall into water never grounds in the simulator, so it counts
+    // when it deals no damage and the world simulated cleanly.
+    let water_target = view.water(cell_of(step.to));
+    let ok = verdict.fall_damage == 0
+        && (verdict.outcome == sim::MoveOutcome::Reached
+            || (water_target && verdict.outcome != sim::MoveOutcome::WorldError));
     cache.insert(key, ok);
     ok
 }
