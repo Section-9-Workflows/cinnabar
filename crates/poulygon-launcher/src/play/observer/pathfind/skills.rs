@@ -1397,6 +1397,17 @@ fn apply_step(
                 gear.goal = Some(step.to);
                 return;
             }
+            // Off centre the body overlaps the next column, and in a shaft the
+            // head then hits its wall on every jump. Stand in the middle first.
+            let grounded = (feet[1] - feet[1].round()).abs() < 0.02;
+            if step.kind == StepKind::Pillar
+                && grounded
+                && ((feet[0] - step.to[0]).abs() > 0.2 || (feet[2] - step.to[2]).abs() > 0.2)
+            {
+                gear.goal = Some([step.to[0], feet[1], step.to[2]]);
+                gear.note = "Pathfind: walking";
+                return;
+            }
             gear.need_scaffold = true;
             if let Some((against, face)) = step.place_against {
                 gear.use_block = Some((against, true));

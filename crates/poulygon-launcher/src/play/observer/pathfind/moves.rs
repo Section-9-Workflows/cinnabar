@@ -357,8 +357,14 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         } else {
             vec![support_y + 1, support_y + 2]
         };
-        for cy in head_clear {
-            let cell = [nx, cy, nz];
+        let mut cells: Vec<Cell> = head_clear.into_iter().map(|cy| [nx, cy, nz]).collect();
+        if stand_y > ctx.from[1] + 0.4 && !ctx.swimming {
+            // The jump up needs room over the head of the starting cell too.
+            // Inside a hill that block stayed, and the player hit it and never
+            // reached the cleared step.
+            cells.insert(0, [fx, support_y + 2, fz]);
+        }
+        for cell in cells {
             if ctx.world.lava_or_hazard(cell) || ctx.world.water_at(cell) {
                 blocked = true;
                 break;
