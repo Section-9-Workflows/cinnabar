@@ -60,7 +60,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     };
     let rise = next[1] - ctx.from[1];
     let drop = ctx.from[1] - next[1];
-    if !drop_ok(ctx.world, ctx.from[1], next, swim) {
+    if !drop_ok(ctx.world, ctx.from, next, swim) {
         return;
     }
     if rise > 1.25 && !swim {
@@ -117,6 +117,9 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
         } else {
             StepKind::Walk
         };
+        if kind == StepKind::Fall && !verify_planned_move(ctx.world, ctx.from, next, false) {
+            return;
+        }
         out.push((
             Step {
                 kind,
@@ -144,6 +147,11 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     } else {
         StepKind::Walk
     };
+    if matches!(kind, StepKind::Fall | StepKind::Jump)
+        && !verify_planned_move(ctx.world, ctx.from, next, kind == StepKind::Jump)
+    {
+        return;
+    }
     let mut base = match kind {
         StepKind::Walk => 1,
         StepKind::Jump => 3,
@@ -268,6 +276,9 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
+    if !verify_planned_move(ctx.world, ctx.from, next, true) {
+        return;
+    }
     out.push((
         Step {
             kind: StepKind::Jump,
@@ -325,6 +336,9 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             continue;
         }
         let to = [nx as f32 + 0.5, feet_y, nz as f32 + 0.5];
+        if feet_y > ctx.from[1] + 0.4 && !verify_planned_move(ctx.world, ctx.from, to, true) {
+            continue;
+        }
         // Live 38adaaa2 walked to y 62 under spruce [-121, 71, -3] and
         // the 800 ms search returned 0 digs. Keep a climb dig cheaper
         // than a long walk around the cliff so the staircase appears
@@ -442,7 +456,15 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         return;
     };
     let drop = ctx.from[1] - landing[1];
-    if drop < 1.2 || !drop_ok(ctx.world, ctx.from[1], landing, false) {
+    let swim = ctx.world.water_at([
+        landing[0].floor() as i32,
+        landing[1].floor() as i32,
+        landing[2].floor() as i32,
+    ]);
+    if drop < 1.2 || !drop_ok(ctx.world, ctx.from, landing, swim) {
+        return;
+    }
+    if !verify_planned_move(ctx.world, ctx.from, landing, false) {
         return;
     }
     out.push((
@@ -475,7 +497,7 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     // blocks, so a same-height floor is not required. Land on the first
     // solid cell under the opening, and break any extra placed blocks
     // the body would hit on the way down.
-    let Some(to) = landing_after_break(ctx.world, nx, nz, ctx.from[1], &mut breaks) else {
+    let Some(to) = landing_after_break(ctx.world, ctx.from, nx, nz, &mut breaks) else {
         return;
     };
     out.push((
@@ -495,11 +517,12 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
 
 fn landing_after_break(
     world: &LiveWorld<'_>,
+    from: [f32; 3],
     nx: i32,
     nz: i32,
-    from_y: f32,
     breaks: &mut Vec<Cell>,
 ) -> Option<[f32; 3]> {
+    let from_y = from[1];
     let fy = from_y.floor() as i32;
     let mut y = fy - 1;
     let min_y = fy - PATHFIND_DROP as i32 - 1;
@@ -535,7 +558,7 @@ fn landing_after_break(
         }
         let to = [nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5];
         let swim = world.water_at([nx, stand_y, nz]);
-        if !drop_ok(world, from_y, to, swim) {
+        if !drop_ok(world, from, to, swim) {
             return None;
         }
         return Some(to);
@@ -543,12 +566,44 @@ fn landing_after_break(
     None
 }
 
-/// A fall longer than 3 blocks deals damage. Live 918a68bf still planned
-/// a 13-block drop from the house shelf to y 50 because the landing cell
-/// was water. Cap every landing at 3 blocks.
-fn drop_ok(_world: &LiveWorld<'_>, from_y: f32, landing: [f32; 3], _swim: bool) -> bool {
-    let drop = from_y - landing[1];
-    drop <= 3.05
+/// A dry fall longer than 3 blocks deals damage. Hunt, flee and go home
+/// keep that cap. A drop into water may be longer, up to PATHFIND_DROP,
+/// because water clears the fall.
+fn drop_ok(_world: &LiveWorld<'_>, from: [f32; 3], landing: [f32; 3], swim: bool) -> bool {
+    let drop = from[1] - landing[1];
+    if drop <= 3.05 {
+        return true;
+    }
+    swim && drop <= PATHFIND_DROP
+}
+
+pub(super) fn verify_planned_move(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3], jump: bool) -> bool {
+    let mut start = sim::PlayerState::new(sim::Vec3::new(
+        f64::from(from[0]),
+        f64::from(from[1]),
+        f64::from(from[2]),
+    ));
+    start.on_ground = true;
+    let verdict = sim::verify_move(
+        world.collision(),
+        &start,
+        sim::Vec3::new(f64::from(to[0]), f64::from(to[1]), f64::from(to[2])),
+        sim::VerifyOptions {
+            max_ticks: 40,
+            jump,
+            reach_xz: 0.85,
+        },
+    );
+    match verdict.outcome {
+        sim::MoveOutcome::Reached => true,
+        sim::MoveOutcome::LandedShort => {
+            let dx = verdict.final_position.x as f32 - to[0];
+            let dz = verdict.final_position.z as f32 - to[2];
+            let dy = (verdict.final_position.y as f32 - to[1]).abs();
+            dx.hypot(dz) <= 1.2 && dy <= 1.1
+        }
+        sim::MoveOutcome::Airborne | sim::MoveOutcome::WorldError => false,
+    }
 }
 
 fn swim_open(

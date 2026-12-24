@@ -49,6 +49,8 @@ pub(in crate::play) struct Runner {
     skip_scaffold: bool,
     climb_blocked: bool,
     tried_logs: Vec<Cell>,
+    aim_log: Option<Cell>,
+    aim_since: Option<Duration>,
     placed_breaks_logged: Vec<Cell>,
     scaffold_cell: Option<Cell>,
     column_log_at: Option<Duration>,
@@ -197,7 +199,7 @@ impl Runner {
                 }
             }
             Skill::GoHome { home } => {
-                if horizontal(feet, home) <= 2.5 {
+                if horizontal(feet, home) <= 2.5 && (feet[1] - home[1]).abs() <= 2.5 {
                     SkillOutcome::Succeeded {
                         detail: format!("home {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
                     }
@@ -206,7 +208,7 @@ impl Runner {
                         &world,
                         feet,
                         home,
-                        |p| horizontal(p, home) <= 2.5,
+                        |p| horizontal(p, home) <= 2.5 && (p[1] - home[1]).abs() <= 2.5,
                         gear,
                         player,
                     )
@@ -383,6 +385,10 @@ impl Runner {
         }
         if let Some((log, stand)) = reachable_log(world, feet, &self.tried_logs) {
             tracing::info!(?log, ?stand, "Pathfind collect target reachable log");
+            if self.rotate_stale_trunk(log, feet, now) {
+                gear.note = "Pathfind: walking";
+                return SkillOutcome::Active;
+            }
             if in_mine_reach(feet, log) {
                 gear.mine = Some(log);
                 gear.mine_exact = true;
@@ -437,6 +443,10 @@ impl Runner {
             // ground beside the nearest trunk, then mine from that stand.
             if let Some((log, stand)) = nearest_tree_ground(world, feet, &self.tried_logs) {
                 tracing::info!(?log, ?stand, "Pathfind collect target tree ground");
+                if self.rotate_stale_trunk(log, feet, now) {
+                    gear.note = "Pathfind: walking";
+                    return SkillOutcome::Active;
+                }
                 if !has_scaffold(player)
                     && !self.skip_scaffold
                     && (self.scaffold_cell.is_some()
@@ -589,8 +599,25 @@ impl Runner {
             // the trunk search set it again, and the player never
             // finished either walk.
         }
+        // Live fe50e8f2 fell from y 63 to y 53 and kept following a Jump
+        // whose stand was still at y 64. Clear that plan and search again.
+        let feet_diverged = self
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.steps.get(self.step_index))
+            .is_some_and(|step| (feet[1] - step.to[1]).abs() > 3.05);
+        if feet_diverged {
+            tracing::info!(
+                feet = ?feet,
+                "Pathfind cleared a plan after the feet left the current step"
+            );
+            self.plan = None;
+            self.step_index = 0;
+            self.last_step_dist = None;
+        }
         let stalled = !mining_step
             && !goal_moved
+            && !feet_diverged
             && self
                 .last_progress_at
                 .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
@@ -646,7 +673,41 @@ impl Runner {
                     );
                 }
             }
-            let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+            let mut end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
+            // Live 2eb74c97 go_home from y 51 reported reached=true at
+            // [-98.5, 52.0, 3.5] for home [-100.5, 63.0, 4.5]. Hunt also
+            // needs the y 71 rabbit from this pit. If the first search
+            // stays more than 1.2 below a higher goal, walk to a nearby
+            // higher stand and search again from there.
+            if goal[1] > feet[1] + 1.2 && end[1] + 1.2 < goal[1] {
+                if let Some(high) = nearest_higher_stand(world, feet, goal) {
+                    let climb = plan_to_budget(
+                        world,
+                        feet,
+                        high,
+                        |p| {
+                            horizontal(p, high) <= 1.2 && (p[1] - high[1]).abs() <= 1.1
+                        },
+                        scaffold,
+                        false,
+                        Duration::from_millis(400),
+                    );
+                    let climb_end = climb.steps.last().map(|step| step.to).unwrap_or(feet);
+                    tracing::info!(
+                        high = ?high,
+                        expanded = climb.expanded,
+                        reached = climb.reached,
+                        legs = climb.steps.len(),
+                        digs = climb.digs,
+                        end = ?climb_end,
+                        "Pathfind climb search finished"
+                    );
+                    if climb_end[1] > end[1] + 0.8 {
+                        plan = climb;
+                        end = climb_end;
+                    }
+                }
+            }
             // Live 16d2ec2e walked toward spruce [-121, 71, -3] and the
             // search stopped at y 62. The trunk column is stone to y 65
             // and dirt to y 70, so collect needs dirt for a pillar.
@@ -830,6 +891,40 @@ impl Runner {
         }
     }
 
+    fn rotate_stale_trunk(&mut self, log: Cell, feet: [f32; 3], now: Duration) -> bool {
+        // Overnight rule: a trunk that gives no mine in a few minutes is
+        // set aside. Live collect kept aiming at spruce [-121, 71, -3]
+        // from about 5:40 AM EST with no log.
+        if in_mine_reach(feet, log) {
+            self.aim_log = Some(log);
+            self.aim_since = Some(now);
+            return false;
+        }
+        let same_trunk = self
+            .aim_log
+            .is_some_and(|held| held[0] == log[0] && held[2] == log[2]);
+        if !same_trunk {
+            self.aim_log = Some(log);
+            self.aim_since = Some(now);
+            return false;
+        }
+        let Some(since) = self.aim_since else {
+            self.aim_since = Some(now);
+            return false;
+        };
+        if now.saturating_sub(since) < Duration::from_secs(120) {
+            return false;
+        }
+        tracing::info!(?log, "Pathfind collect set aside a trunk with no mine");
+        self.tried_logs.push(log);
+        self.aim_log = None;
+        self.aim_since = None;
+        self.plan = None;
+        self.scaffold_cell = None;
+        self.climb_blocked = false;
+        true
+    }
+
     fn note_progress(&mut self, feet: [f32; 3], _now: Duration) {
         if self.last_feet.is_none_or(|prev| {
             horizontal(prev, feet) > 0.4 || (prev[1] - feet[1]).abs() > 1.2
@@ -924,6 +1019,28 @@ fn apply_step(
             }
         }
         StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
+            if matches!(step.kind, StepKind::Jump | StepKind::Fall)
+                || step.to[1] > feet[1] + 0.4
+            {
+                if !super::moves::verify_planned_move(
+                    world,
+                    feet,
+                    step.to,
+                    step.kind == StepKind::Jump,
+                ) {
+                    tracing::info!(
+                        kind = ?step.kind,
+                        to = ?step.to,
+                        feet = ?feet,
+                        "Pathfind verify_move rejected the current step"
+                    );
+                    runner.plan = None;
+                    runner.step_index = 0;
+                    gear.goal = Some(step.to);
+                    gear.note = "Pathfind: walking";
+                    return;
+                }
+            }
             let mut goal = step.to;
             let feet_cell = [
                 feet[0].floor() as i32,
@@ -1261,7 +1378,7 @@ fn reachable_log(
                 // wants the trunk base, or a farther tree that has one.
                 for y in (base[1] - 12)..=(base[1] + 20) {
                     let cell = [wx, y, wz];
-                    if skip.contains(&cell) {
+                    if skipped_trunk(skip, cell) {
                         continue;
                     }
                     // guarded() searches nearby constructed blocks. Calling
@@ -1363,7 +1480,7 @@ fn nearest_tree_ground(
                 let wz = base[2] + z;
                 for y in (base[1] - 12)..=(base[1] + 20) {
                     let cell = [wx, y, wz];
-                    if skip.contains(&cell) {
+                    if skipped_trunk(skip, cell) {
                         continue;
                     }
                     if !world.identifier(cell).is_some_and(gear::log) {
@@ -1460,6 +1577,44 @@ fn solid_support(world: &LiveWorld<'_>, cell: Cell) -> bool {
             && id != "minecraft:lava"
             && !leaf(id)
     })
+}
+
+fn nearest_higher_stand(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -> Option<[f32; 3]> {
+    let base_x = feet[0].floor() as i32;
+    let base_z = feet[2].floor() as i32;
+    let mut best = None;
+    let mut best_score = f32::MAX;
+    for radius in 1i32..=12 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = (base_x + dx) as f32 + 0.5;
+                let z = (base_z + dz) as f32 + 0.5;
+                let Some(stand) =
+                    super::navigation_standing_from(world, x, z, goal[1] + 1.5, 24.0)
+                else {
+                    continue;
+                };
+                if stand[1] < feet[1] + 1.0 || stand[1] > goal[1] + 2.0 {
+                    continue;
+                }
+                if !ground_supported(world, stand) {
+                    continue;
+                }
+                let score = horizontal(stand, goal) + (stand[1] - goal[1]).abs() * 2.0;
+                if score < best_score {
+                    best_score = score;
+                    best = Some(stand);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    best
 }
 
 fn ground_supported(world: &LiveWorld<'_>, stand: [f32; 3]) -> bool {
@@ -1747,6 +1902,11 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
         }
     }
     best.map(|(cell, _)| cell)
+}
+
+fn skipped_trunk(skip: &[Cell], cell: Cell) -> bool {
+    skip.iter()
+        .any(|held| held[0] == cell[0] && held[2] == cell[2])
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
