@@ -480,6 +480,10 @@ pub fn run(
             let mut survival_ms = 0.0;
             let mut gear_ms = 0.0;
             let mut observation_ms = 0.0;
+            let mut observe_state_ms = 0.0;
+            let mut offer_ms = 0.0;
+            let mut voxel_ms = 0.0;
+            let mut send_ms = 0.0;
             let mut observer_ms = 0.0;
             let mut drive_ms = 0.0;
             if game.life.update(
@@ -679,6 +683,7 @@ pub fn run(
                     });
                     let dimension = game.stream.current_dimension();
                     let time_of_day = game.environment.time_of_day(dimension);
+                    let observe_state_started = Instant::now();
                     let mut state = super::gear::menu::observe_state(
                         &game.stream,
                         &resources.collisions,
@@ -696,6 +701,7 @@ pub fn run(
                         game.observer.in_melee || game.observer.engaging,
                         game.gear.in_closed_refuge,
                     );
+                    observe_state_ms = observe_state_started.elapsed().as_secs_f64() * 1000.;
                     state.home = game.gear.home_center();
                     state.home_distance = state.home.map(|h| horizontal(feet, h));
                     state.bed = game.gear.camp.bed_cell();
@@ -721,6 +727,7 @@ pub fn run(
                             a.get(2)?.as_f64()? as f32,
                         ])
                     });
+                    let offer_started = Instant::now();
                     let candidates = if alive {
                         super::gear::menu::offer(
                             &game.stream,
@@ -734,6 +741,7 @@ pub fn run(
                     } else {
                         Vec::new()
                     };
+                    offer_ms = offer_started.elapsed().as_secs_f64() * 1000.;
                     let ledger = game.player.inventory.ledger();
                     let mut inventory = std::collections::BTreeMap::<String, u32>::new();
                     for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
@@ -903,9 +911,9 @@ pub fn run(
                         game.rotation[1],
                         game.rotation[0],
                     );
+                    voxel_ms = voxel_started.elapsed().as_secs_f64() * 1000.;
                     observation["voxel"] = voxel;
-                    observation["voxel_build_ms"] =
-                        serde_json::json!(voxel_started.elapsed().as_secs_f64() * 1000.);
+                    observation["voxel_build_ms"] = serde_json::json!(voxel_ms);
                     observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
                     let recipe_prereqs = game.gear.recipe_prerequisites(
                         &game.stream,
@@ -930,6 +938,7 @@ pub fn run(
                             dst.insert(k.clone(), v.clone());
                         }
                     }
+                    let send_started = Instant::now();
                     game.manders.observe(observation);
                     if let Some(exec) = game.gear.executed_brain.as_ref() {
                         if let Some(id) = exec.decision_id.clone() {
@@ -938,6 +947,7 @@ pub fn run(
                     }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
                     game.emit_menu_outcomes(started.elapsed(), feet, alive);
+                    send_ms = send_started.elapsed().as_secs_f64() * 1000.;
                     // Drive-mode brain decisions apply from the next tick, only
                     // while alive and to a candidate the menu just offered.
                     // A `continue` decision keeps the running choice; it never
@@ -1166,6 +1176,10 @@ pub fn run(
                     autonomy_ms,
                     survival_ms,
                     observation_ms,
+                    observe_state_ms,
+                    offer_ms,
+                    voxel_ms,
+                    send_ms,
                     gear_ms,
                     observer_ms,
                     drive_ms,
