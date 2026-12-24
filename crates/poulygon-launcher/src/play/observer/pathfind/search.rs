@@ -144,6 +144,8 @@ fn plan_with(
         // A ladder is not a standing surface. Snapping to the floor below
         // would plan from a cell the player has not reached yet.
         feet
+    } else if let Some(edge) = edge_support(world, feet) {
+        edge
     } else {
         standing_or_swim(world, feet[0], feet[2], feet[1] + 0.35)
             .map(|(p, _)| p)
@@ -317,6 +319,32 @@ fn plan_with(
         );
     }
     plan
+}
+
+/// The stand that holds a player whose centre is already past the edge of it.
+/// Without this the search began at the floor below, and its first step led
+/// straight off the edge.
+fn edge_support(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    const HALF_WIDTH: f32 = 0.3;
+    let level = |x: f32, z: f32| {
+        world
+            .stand(x, z, feet[1] + 0.35, 1.)
+            .filter(|stand| (stand[1] - feet[1]).abs() <= 0.6)
+    };
+    let own = [feet[0].floor() + 0.5, feet[2].floor() + 0.5];
+    if level(feet[0], feet[2]).is_some() || level(own[0], own[1]).is_some() {
+        return None;
+    }
+    [(1., 0.), (-1., 0.), (0., 1.), (0., -1.), (1., 1.), (1., -1.), (-1., 1.), (-1., -1.)]
+        .into_iter()
+        .map(|(dx, dz): (f32, f32)| {
+            [
+                (feet[0] + dx * HALF_WIDTH).floor() + 0.5,
+                (feet[2] + dz * HALF_WIDTH).floor() + 0.5,
+            ]
+        })
+        .filter(|cell| *cell != own)
+        .find_map(|cell| level(cell[0], cell[1]))
 }
 
 fn cell_of(p: [f32; 3]) -> Cell {

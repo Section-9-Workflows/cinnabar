@@ -94,6 +94,11 @@ pub(in crate::play) struct Runner {
     /// The next steps run straight on level ground, so sprinting cannot carry
     /// the player past an edge or a turn.
     pub sprint: bool,
+    /// The player is about to run off a drop that the route does not take.
+    pub edge: bool,
+    /// Feet and time of the last tick, and the speed since then.
+    trail: Option<([f32; 3], Duration)>,
+    velocity: [f32; 2],
     pub night: bool,
     pub health_fraction: Option<f32>,
     /// Set while a retreat or fight owns movement and the plan cannot advance.
@@ -159,6 +164,24 @@ impl Runner {
                         .place_against
                         .is_some_and(|(cell, side)| cell == against && Some(side) == face)
             })
+    }
+
+    fn note_velocity(&mut self, feet: [f32; 3], now: Duration) {
+        let Some((from, at)) = self.trail else {
+            self.trail = Some((feet, now));
+            return;
+        };
+        let seconds = now.saturating_sub(at).as_secs_f32();
+        // Physics moves the feet every 50 ms, and frames come faster than that.
+        if seconds < 0.05 {
+            return;
+        }
+        self.velocity = if seconds > 0.5 {
+            [0.; 2]
+        } else {
+            [(feet[0] - from[0]) / seconds, (feet[2] - from[2]) / seconds]
+        };
+        self.trail = Some((feet, now));
     }
 
     fn stranded_dry_drop_cap(&self) -> f32 {
@@ -255,6 +278,8 @@ impl Runner {
         self.pillar = false;
         self.dropping = false;
         self.sprint = false;
+        self.edge = false;
+        self.note_velocity(feet, now);
         let Some(skill) = self.skill.clone() else {
             return SkillOutcome::Failed {
                 reason: "no_skill".into(),
@@ -1188,7 +1213,11 @@ impl Runner {
             // gather wood then stands on the same plank shelf.
             let level_run = level_run_ahead(feet, &plan.steps[self.step_index..]);
             apply_step(gear, player, world, feet, &step, self);
-            self.sprint = level_run && self.plan.is_some() && !world.in_water_at(feet);
+            self.edge = step.kind == StepKind::Walk
+                && (step.to[1] - feet[1]).abs() <= 0.3
+                && drop_ahead(world, feet, self.velocity);
+            self.sprint =
+                level_run && !self.edge && self.plan.is_some() && !world.in_water_at(feet);
             return SkillOutcome::Active;
         }
         // Live fd6553c9 hunt stood at [-119.7, 58.0, -9.78] and search
@@ -1371,6 +1400,24 @@ pub(in crate::play) struct SkillDrive<'a> {
     pub use_face: Option<u8>,
     pub need_scaffold: bool,
     pub note: &'a str,
+}
+
+/// Whether the player's speed carries it over a drop of more than three blocks
+/// within the next moment.
+fn drop_ahead(world: &LiveWorld<'_>, feet: [f32; 3], velocity: [f32; 2]) -> bool {
+    const LOOK_AHEAD: f32 = 0.3;
+    if velocity[0].hypot(velocity[1]) < 0.5 {
+        return false;
+    }
+    let x = (feet[0] + velocity[0] * LOOK_AHEAD).floor() as i32;
+    let z = (feet[2] + velocity[1] * LOOK_AHEAD).floor() as i32;
+    let y = (feet[1] + 0.01).floor() as i32;
+    (0..=3).all(|down| {
+        matches!(
+            world.identifier([x, y - down, z]),
+            Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water")
+        )
+    })
 }
 
 /// Whether this step and the two after it are level walks in one direction.
@@ -1575,7 +1622,10 @@ fn apply_step(
                     // [-68.5, 68.0, -23.5] because the lip sat 0.8 m away.
                     // Aim past the lip at the current height so the player
                     // walks off instead of stopping on the shelf.
-                    let lip = if solid_floor || horizontal(feet, step.to) <= 1.2 {
+                    // A landing farther off has level ground before its lip. The
+                    // nearest lower cell can then lie another way, behind a
+                    // wall, so walk straight at the landing instead.
+                    let lip = if horizontal(feet, step.to) <= 1.5 {
                         drop_lip(world, feet, step.to, &runner.blocked_steps).unwrap_or(step.to)
                     } else {
                         step.to

@@ -246,8 +246,14 @@ impl Gear {
                         released: false,
                     };
                 } else {
+                    // Sneaking stops the player at an edge it would run over.
+                    let edge = self.steering().edge;
                     input.jump = Default::default();
-                    input.sneak = Default::default();
+                    input.sneak = semantic_input::ActionPhase {
+                        pressed: edge,
+                        held: edge,
+                        released: false,
+                    };
                 }
             }
             return;
