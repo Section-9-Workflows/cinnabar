@@ -53,6 +53,33 @@ pub(in crate::play) fn plan_to_budget(
     blocked: &[Cell],
     budget: Duration,
 ) -> Plan {
+    plan_to_drop_budget(
+        world,
+        feet,
+        goal,
+        reached,
+        scaffold,
+        allow_placed_break,
+        has_pickaxe,
+        blocked,
+        3.05,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::play) fn plan_to_drop_budget(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    reached: impl Fn([f32; 3]) -> bool,
+    scaffold: bool,
+    allow_placed_break: bool,
+    has_pickaxe: bool,
+    blocked: &[Cell],
+    max_dry_drop: f32,
+    budget: Duration,
+) -> Plan {
     let feet_cell = [
         feet[0].floor() as i32,
         feet[1].floor() as i32,
@@ -144,6 +171,7 @@ pub(in crate::play) fn plan_to_budget(
             scaffold,
             allow_placed_break,
             has_pickaxe,
+            max_dry_drop,
         };
         let mut nexts = Vec::new();
         neighbors(&ctx, &mut nexts);

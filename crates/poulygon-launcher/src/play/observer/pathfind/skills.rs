@@ -2,7 +2,7 @@
 
 use super::explore::ExploreState;
 use super::world::{scaffold_item, LiveWorld};
-use super::{plan_to, plan_to_budget, Cell, Plan, Step, StepKind};
+use super::{plan_to, plan_to_budget, plan_to_drop_budget, Cell, Plan, Step, StepKind};
 use crate::play::gear;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -613,12 +613,20 @@ impl Runner {
             // finished either walk.
         }
         // Live fe50e8f2 fell from y 63 to y 53 and kept following a Jump
-        // whose stand was still at y 64. Clear that plan and search again.
+        // whose stand was still at y 64. Clear that plan and search again,
+        // without discarding a planned Fall whose landing sits more than 3
+        // blocks below the starting ledge.
         let feet_diverged = self
             .plan
             .as_ref()
             .and_then(|plan| plan.steps.get(self.step_index))
-            .is_some_and(|step| (feet[1] - step.to[1]).abs() > 3.05);
+            .is_some_and(|step| {
+                if step.kind == StepKind::Fall {
+                    feet[1] < step.to[1] - 3.05 || feet[1] > step.to[1] + super::PATHFIND_DROP + 1.0
+                } else {
+                    (feet[1] - step.to[1]).abs() > 3.05
+                }
+            });
         if feet_diverged {
             tracing::info!(
                 feet = ?feet,
@@ -672,6 +680,37 @@ impl Runner {
                 pickaxe,
                 &self.blocked_steps,
             );
+            if !plan.reached && plan.expanded <= 128 {
+                // Live 3888b810 respawned on the 7-block roof arch at y 69..71.5
+                // whose only exits are 6-block dry drops to y 63. When the
+                // damage-free search cannot leave a tiny isolated ledge, retry
+                // with a survivable dry drop (heavily cost-weighted so A*
+                // prefers the lowest edge or water) instead of bouncing forever.
+                let ledge_drop = plan_to_drop_budget(
+                    world,
+                    feet,
+                    goal,
+                    &reached,
+                    scaffold,
+                    false,
+                    pickaxe,
+                    &self.blocked_steps,
+                    10.5,
+                    Duration::from_millis(60),
+                );
+                tracing::info!(
+                    expanded = ledge_drop.expanded,
+                    reached = ledge_drop.reached,
+                    legs = ledge_drop.steps.len(),
+                    "Pathfind stranded-ledge drop search finished"
+                );
+                if ledge_drop.reached
+                    || ledge_drop.expanded > plan.expanded.saturating_mul(2)
+                    || escape_better(&plan, &ledge_drop, feet, goal)
+                {
+                    plan = ledge_drop;
+                }
+            }
             if !plan.reached || stalled {
                 // The house is ringed by worked stone, and the ground
                 // outside drops away. A 250 ms retry never reached that
@@ -1171,8 +1210,9 @@ fn apply_step(
                 ) && !id.ends_with("_leaves")
             });
             if feet[1] > step.to[1] + 0.6 {
-                if in_water && !solid_floor {
-                    // Deep water: stay on the landing column and dive.
+                if (in_water && !solid_floor) || (!solid_floor && horizontal(feet, step.to) <= 0.6) {
+                    // Deep water or already falling inside the landing column:
+                    // steer straight onto the landing without overshooting it.
                     goal = step.to;
                 } else {
                     // The observer stops when the work goal is within 0.7 m

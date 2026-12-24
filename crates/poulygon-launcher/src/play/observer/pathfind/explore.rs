@@ -194,10 +194,12 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
         let Some((stand, _)) = best else {
             // No flat goal in the height band. From a roof or cliff the
             // ground can sit far below, and no single verified fall may
-            // cover it. Walk a chain of short verified drops instead.
-            // From a pit the loaded stands sit above that band, and a
-            // drop search finds nothing. Climb out in short verified hops.
-            return descent_goal(state, world, feet).or_else(|| ascent_goal(state, world, feet));
+            // cover it. Walk a chain of short verified drops instead, then
+            // a pit climb, and finally a survivable ledge drop off a roof
+            // arch whose only exits drop 4..8 blocks.
+            return descent_goal(state, world, feet)
+                .or_else(|| ascent_goal(state, world, feet))
+                .or_else(|| stranded_ledge_drop_goal(state, world, feet));
         };
         if (stand[1] - feet[1]).abs() <= 1.0 || verified(world, feet, stand) {
             return Some(stand);
@@ -289,6 +291,64 @@ fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> 
         );
     }
     end
+}
+
+/// Survivable single drop (up to 8.5 blocks, at most 6 fall damage) for an
+/// isolated roof or ledge where no 3-block damage-free descent exists.
+fn stranded_ledge_drop_goal(
+    state: &ExploreState,
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut best: Option<(f32, [f32; 3])> = None;
+    for radius in 1..=4_i32 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = base[0] + dx;
+                let z = base[2] + dz;
+                let Some((stand, swim)) =
+                    standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 1.)
+                else {
+                    continue;
+                };
+                let drop = feet[1] - stand[1];
+                if !swim && !(3.05..=10.5).contains(&drop) {
+                    continue;
+                }
+                let cell = stand.map(|v| v.floor() as i32);
+                if state.tried.contains(&cell) {
+                    continue;
+                }
+                let start = sim::PlayerState::new(sim::Vec3::new(
+                    feet[0].into(),
+                    feet[1].into(),
+                    feet[2].into(),
+                ));
+                let verdict = sim::verify_move(
+                    world.collision(),
+                    &start,
+                    sim::Vec3::new(stand[0].into(), stand[1].into(), stand[2].into()),
+                    sim::VerifyOptions {
+                        max_ticks: 80,
+                        jump: false,
+                        reach_xz: 1.2,
+                    },
+                );
+                if verdict.outcome == sim::MoveOutcome::WorldError || verdict.fall_damage > 8 {
+                    continue;
+                }
+                let cost = if swim { 0.0 } else { drop };
+                if best.is_none_or(|(b, _)| cost < b) {
+                    best = Some((cost, stand));
+                }
+            }
+        }
+    }
+    best.map(|(_, stand)| stand)
 }
 
 /// End of a chain of short verified climbs out of a pit, if one exists.

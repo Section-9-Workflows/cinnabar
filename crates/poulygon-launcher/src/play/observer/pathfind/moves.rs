@@ -22,6 +22,7 @@ pub(super) struct Expand<'a> {
     pub scaffold: bool,
     pub allow_placed_break: bool,
     pub has_pickaxe: bool,
+    pub max_dry_drop: f32,
 }
 
 pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
@@ -62,7 +63,7 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     };
     let rise = next[1] - ctx.from[1];
     let drop = ctx.from[1] - next[1];
-    if !drop_ok(ctx.world, ctx.from, next, swim) {
+    if !drop_ok(ctx.max_dry_drop, ctx.from, next, swim) {
         return;
     }
     if rise > 1.25 && !swim {
@@ -149,7 +150,14 @@ fn walk_or_swim(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) 
     let mut base = match kind {
         StepKind::Walk => 1,
         StepKind::Jump => 3,
-        StepKind::Fall => 2 + (drop.max(0.) * drop.max(0.)) as u32,
+        StepKind::Fall => {
+            let damage_penalty = if !swim && drop > 3.05 {
+                ((drop - 3.0) * 40.0) as u32
+            } else {
+                0
+            };
+            2 + (drop.max(0.) * drop.max(0.)) as u32 + damage_penalty
+        }
         _ => 2,
     };
     if dx != 0 && dz != 0 {
@@ -551,7 +559,7 @@ fn try_ladder(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         }
         let rise = stand[1] - y;
         let drop = y - stand[1];
-        if rise > 1.25 || !drop_ok(ctx.world, ctx.from, stand, false) {
+        if rise > 1.25 || !drop_ok(ctx.max_dry_drop, ctx.from, stand, false) {
             continue;
         }
         if drop > 0.6 && !can_step_off(ctx.world, ctx.from, stand) {
@@ -595,9 +603,14 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         landing[1].floor() as i32,
         landing[2].floor() as i32,
     ]);
-    if drop < 1.2 || !drop_ok(ctx.world, ctx.from, landing, swim) {
+    if drop < 1.2 || !drop_ok(ctx.max_dry_drop, ctx.from, landing, swim) {
         return;
     }
+    let damage_penalty = if !swim && drop > 3.05 {
+        ((drop - 3.0) * 40.0) as u32
+    } else {
+        0
+    };
     out.push((
         Step {
             kind: StepKind::Fall,
@@ -606,7 +619,7 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
             place_against: None,
             place_at: None,
         },
-        cost_of(ctx.world, landing, 2 + (drop * drop) as u32),
+        cost_of(ctx.world, landing, 2 + (drop * drop) as u32 + damage_penalty),
     ));
 }
 
@@ -689,7 +702,7 @@ fn landing_after_break(
         }
         let to = [nx as f32 + 0.5, stand_y as f32, nz as f32 + 0.5];
         let swim = world.water_at([nx, stand_y, nz]);
-        if !drop_ok(world, from, to, swim) {
+        if !drop_ok(3.05, from, to, swim) {
             return None;
         }
         return Some(to);
@@ -697,12 +710,13 @@ fn landing_after_break(
     None
 }
 
-/// A dry fall longer than 3 blocks deals damage. Hunt, flee and go home
-/// keep that cap. A drop into water may be longer, up to PATHFIND_DROP,
-/// because water clears the fall.
-fn drop_ok(_world: &LiveWorld<'_>, from: [f32; 3], landing: [f32; 3], swim: bool) -> bool {
+/// Normal search caps dry falls at 3 blocks (zero fall damage). When the
+/// player is stranded on a small isolated ledge or roof, a retry may raise
+/// `max_dry_drop` to a survivable drop so the player can leave the roof.
+/// A drop into water may be longer, up to PATHFIND_DROP.
+fn drop_ok(max_dry_drop: f32, from: [f32; 3], landing: [f32; 3], swim: bool) -> bool {
     let drop = from[1] - landing[1];
-    if drop <= 3.05 {
+    if drop <= max_dry_drop {
         return true;
     }
     swim && drop <= PATHFIND_DROP
@@ -720,7 +734,7 @@ pub(super) fn verify_planned_move(world: &LiveWorld<'_>, from: [f32; 3], to: [f3
         &start,
         sim::Vec3::new(f64::from(to[0]), f64::from(to[1]), f64::from(to[2])),
         sim::VerifyOptions {
-            max_ticks: 40,
+            max_ticks: if from[1] - to[1] > 3.05 { 65 } else { 40 },
             jump,
             reach_xz: 0.85,
         },
