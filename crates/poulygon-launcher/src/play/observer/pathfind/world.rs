@@ -2,15 +2,25 @@
 
 use super::Cell;
 use crate::play::gear;
+use crate::play::observer::navigation::standing_with_drop;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use sim::{BlockPhysicsFlags, CollisionWorld, PaletteWorld};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Depth checked before a full drop scan. Most columns have a floor this close.
+const SHALLOW_DROP: f32 = 2.;
 
 pub(in crate::play) struct LiveWorld<'a> {
     stream: &'a WorldStream,
     collisions: &'a PhysicsCollisionRegistries,
     world: PaletteWorld<'a>,
     hostiles: Vec<[f32; 3]>,
+    /// Answers for this view. The borrowed stream cannot change while it lives,
+    /// and a search asks for the same column from each of its neighbours.
+    stands: RefCell<HashMap<[u32; 4], Option<[f32; 3]>>>,
+    swims: RefCell<HashMap<[u32; 3], Option<[f32; 3]>>>,
 }
 
 impl<'a> LiveWorld<'a> {
@@ -33,6 +43,8 @@ impl<'a> LiveWorld<'a> {
             collisions,
             world,
             hostiles,
+            stands: RefCell::default(),
+            swims: RefCell::default(),
         }
     }
 
@@ -97,7 +109,34 @@ impl<'a> LiveWorld<'a> {
                 && feet[1] - feet[1].floor() < 0.25)
     }
 
+    /// Highest standing point at or below `from_y`, down to `max_drop`.
+    pub fn stand(&self, x: f32, z: f32, from_y: f32, max_drop: f32) -> Option<[f32; 3]> {
+        let key = [x, z, from_y, max_drop].map(f32::to_bits);
+        if let Some(known) = self.stands.borrow().get(&key) {
+            return *known;
+        }
+        let shallow = max_drop.min(SHALLOW_DROP);
+        let found = standing_with_drop(&self.world, x, z, from_y, shallow).or_else(|| {
+            (max_drop > shallow)
+                .then(|| standing_with_drop(&self.world, x, z, from_y, max_drop))
+                .flatten()
+        });
+        self.stands.borrow_mut().insert(key, found);
+        found
+    }
+
+    /// Water surface a swimmer can hold at or below `from_y`.
     pub fn swim_at(&self, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
+        let key = [x, z, from_y].map(f32::to_bits);
+        if let Some(known) = self.swims.borrow().get(&key) {
+            return *known;
+        }
+        let found = self.find_swim(x, z, from_y);
+        self.swims.borrow_mut().insert(key, found);
+        found
+    }
+
+    fn find_swim(&self, x: f32, z: f32, from_y: f32) -> Option<[f32; 3]> {
         let bx = x.floor() as i32;
         let bz = z.floor() as i32;
         let fy = from_y.floor() as i32;

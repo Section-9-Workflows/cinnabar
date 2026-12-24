@@ -39,6 +39,10 @@ const ANIMAL_AVOID_TTL: Duration = Duration::from_secs(180);
 const MISSING_GRACE: Duration = Duration::from_secs(5);
 /// Restart pathfind go_to when the live target has moved this far.
 const RETARGET_DISTANCE: f32 = 6.0;
+/// Dropped items despawn after five minutes; stop walking to them just before.
+const LOST_WOOL_TTL_SECONDS: u64 = 285;
+/// A hostile this close interrupts a bite before it finishes.
+const EAT_THREAT_DISTANCE: f32 = 5.0;
 /// Melee range where hunt stops pathfind and attacks.
 const MELEE_RANGE: f32 = 3.5;
 
@@ -95,6 +99,9 @@ pub(super) struct HuntState {
     /// Temporary backoff when direct routing to `last_sheep` fails so wool
     /// travel walks open-grass sweep waypoints instead of thrashing.
     pub(super) last_sheep_backoff_until: Option<Duration>,
+    /// Dimension, position and epoch second of the last death that dropped
+    /// wool. A later death without wool leaves it alone.
+    lost_wool: Option<(i32, [f32; 3], u64)>,
 }
 
 impl HuntState {
@@ -104,15 +111,44 @@ impl HuntState {
             let last_sheep = self.last_sheep;
             let last_sheep_cleared = self.last_sheep_cleared;
             let last_sheep_backoff_until = self.last_sheep_backoff_until;
+            let lost_wool = self.lost_wool;
             *self = Self {
                 unreachable_animals: avoid,
                 last_sheep,
                 last_sheep_cleared,
                 last_sheep_backoff_until,
+                lost_wool,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
             };
         }
+    }
+
+    /// Remember where a death dropped wool, from the recorded loss.
+    pub(super) fn note_loss(&mut self, loss: &Value) {
+        let dropped_wool = loss["items"].as_object().is_some_and(|items| {
+            items
+                .iter()
+                .any(|(id, n)| is_wool(id) && n.as_u64().unwrap_or(0) > 0)
+        });
+        if let (true, Some(dimension), Ok(position), Some(time)) = (
+            dropped_wool,
+            loss["dimension"].as_i64(),
+            serde_json::from_value::<[f32; 3]>(loss["position"].clone()),
+            loss["time"].as_u64(),
+        ) {
+            self.lost_wool = Some((dimension as i32, position, time));
+        }
+    }
+
+    /// Where dropped wool still lies, until just before the five-minute despawn.
+    pub(super) fn lost_wool_goal(&self, dimension: i32) -> Option<[f32; 3]> {
+        self.lost_wool
+            .filter(|(at, _, time)| {
+                *at == dimension
+                    && crate::play::progress::stamp().saturating_sub(*time) < LOST_WOOL_TTL_SECONDS
+            })
+            .map(|(_, position, _)| position)
     }
 
     pub(super) fn note_sheep(&mut self, pos: [f32; 3]) {
@@ -137,6 +173,21 @@ impl HuntState {
 
 fn is_wool(id: &str) -> bool {
     id == "minecraft:wool" || id.ends_with("_wool")
+}
+
+/// Drops worth a detour on a bed trip: hunt drops, and the planks a bed takes.
+fn is_bed_trip_drop(id: &str) -> bool {
+    is_hunt_drop(id) || super::planks(id)
+}
+
+/// True when a hostile stands close enough to hit a player who stops to eat.
+fn eating_under_attack(gear: &Gear, stream: &WorldStream, feet: [f32; 3]) -> bool {
+    !gear.in_closed_refuge
+        && stream.authority().remote_actors().any(|actor| {
+            crate::play::observer::hostile(actor)
+                && horizontal(feet, actor.position) <= EAT_THREAT_DISTANCE
+                && (actor.position[1] - feet[1]).abs() <= 2.5
+        })
 }
 
 fn is_hunt_drop(id: &str) -> bool {
@@ -185,6 +236,7 @@ pub(super) fn offer_food_choices(
         .is_some_and(|h| h.current() < h.maximum());
     if can_use
         && hungry_any
+        && !eating_under_attack(gear, stream, feet)
         && let Some((_, food_id)) =
             best_edible_food(stream, player, state.hunger, state.health, None)
     {
@@ -254,7 +306,10 @@ pub(super) fn offer_food_choices(
     } else if want_wool {
         if let Some(goal) = wool_goal {
             let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-            let reason = if !gear.hunt.last_sheep_cleared && horizontal(goal, last) < 1. {
+            let lost = gear.hunt.lost_wool_goal(stream.current_dimension());
+            let reason = if lost == Some(goal) {
+                "Return for the bed wool dropped at the last death"
+            } else if !gear.hunt.last_sheep_cleared && horizontal(goal, last) < 1. {
                 "Travel to last sheep sighting for bed wool"
             } else {
                 "Search open grass for wild sheep for bed wool"
@@ -593,7 +648,7 @@ impl Gear {
         }
         self.hunt.reset_for_decision(active.decision_id.as_deref());
         match active.choice.as_str() {
-            "eat" => self.execute_eat_choice(active, stream, player, now),
+            "eat" => self.execute_eat_choice(active, stream, player, feet, now),
             "hunt_animals" => self.execute_hunt_or_forage(
                 active,
                 stream,
@@ -623,6 +678,7 @@ impl Gear {
         active: &menu::ActiveDecision,
         stream: &WorldStream,
         player: &mut PlayerState,
+        feet: [f32; 3],
         now: Duration,
     ) -> FoodChoiceStep {
         let inv = menu::inventory_snapshot(player);
@@ -638,6 +694,9 @@ impl Gear {
         if hunger_up || food_consumed {
             self.eating = false;
             return FoodChoiceStep::Succeeded;
+        }
+        if eating_under_attack(self, stream, feet) {
+            return FoodChoiceStep::Failed("threat_near");
         }
         let Some(hunger) = player.facts.hunger() else {
             return FoodChoiceStep::Failed("no_hunger_state");
@@ -744,7 +803,13 @@ impl Gear {
         let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
-        let drop_pred: fn(&str) -> bool = if hunt_mode { is_hunt_drop } else { is_forage_drop };
+        let drop_pred: fn(&str) -> bool = if want_wool {
+            is_bed_trip_drop
+        } else if hunt_mode {
+            is_hunt_drop
+        } else {
+            is_forage_drop
+        };
         let gained = gained_matching(&inv, &active.before_inventory, gain_pred);
         // A food gain must be eaten before the choice ends: with hunger
         // falling to starvation the brain's next choice may never be "eat".
@@ -1388,6 +1453,41 @@ impl Gear {
                     );
                     self.note("Hunting: leaving home to search open ground");
                     return FoodChoiceStep::Active;
+                }
+            }
+        }
+
+        // Drops in reach were collected above, so standing at the spot with none
+        // in view means they are gone.
+        if want_wool
+            && let Some(lost) = self.hunt.lost_wool_goal(stream.current_dimension())
+        {
+            if horizontal(feet, lost) <= 4. && (feet[1] - lost[1]).abs() <= 4. {
+                tracing::info!(?lost, "Hunt found no dropped wool at the last death");
+                self.hunt.lost_wool = None;
+            } else {
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    lost,
+                    3.,
+                    "Hunt pathfind: returning for dropped bed wool",
+                ) {
+                    HuntPath::Failed(reason) => {
+                        tracing::info!(?lost, reason, "Hunt gave up on the dropped wool");
+                        self.hunt.lost_wool = None;
+                    }
+                    HuntPath::Active | HuntPath::Arrived => {
+                        self.pursue(
+                            Objective::RecoverItems,
+                            "Brain choice: return for dropped bed wool",
+                        );
+                        self.note("Hunting: returning for dropped bed wool");
+                        return FoodChoiceStep::Active;
+                    }
                 }
             }
         }
