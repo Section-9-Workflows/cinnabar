@@ -172,7 +172,7 @@ pub(super) fn sheep_wool_id(actor: &client_world::ActorSnapshot) -> &'static str
     WOOL_BY_SHEEP_COLOUR[usize::from(index)]
 }
 
-fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world::ActorSnapshot) -> bool {
+pub(super) fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world::ActorSnapshot) -> bool {
     let Some((best_id, best_count)) = held_wool_id(player) else {
         return true;
     };
@@ -180,13 +180,17 @@ fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world::ActorSnap
         return true;
     }
     let sheep_id = sheep_wool_id(actor);
-    if best_count >= 2 {
-        sheep_id == best_id
-    } else {
-        // With only 1 wool of a rare colour (e.g. 5% black), keep hunting
-        // white sheep (82% spawn rate) as well until one colour reaches 2.
-        sheep_id == best_id || sheep_id == "minecraft:white_wool"
-    }
+    // One wool is too little to be choosy: a sheep in view beats a long search.
+    // `sheep_colour_rank` still puts the likely colours first.
+    best_count < 2 || sheep_id == best_id
+}
+
+/// 0 for a sheep likely to complete a bed: the held colour, or white, which is
+/// far the most common. 1 for any other colour.
+fn sheep_colour_rank(player: &PlayerState, actor: &client_world::ActorSnapshot) -> u8 {
+    let wool = sheep_wool_id(actor);
+    let held = held_wool_id(player).is_some_and(|(id, _)| id == wool);
+    u8::from(!held && wool != "minecraft:white_wool")
 }
 
 pub(super) fn is_underground(home: Option<[f32; 3]>, feet: [f32; 3]) -> bool {
@@ -550,8 +554,8 @@ pub(super) fn pick_live_animal<'a>(
     // Sheep first for food and wool, then a standing cell, then closer
     // height and the nearest remaining animal. Skip animals hunt just
     // marked unreachable so forage does not sit on the same blocked mob.
-    // A wool hunt ignores non-sheep, and ignores other colours once one
-    // wool colour is already held.
+    // A wool hunt ignores non-sheep, and ignores other colours once two of
+    // one colour are held.
     let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
         let roaming =
@@ -571,7 +575,11 @@ pub(super) fn pick_live_animal<'a>(
         if want_wool && (kind != "minecraft:sheep" || !sheep_matches_held_wool(player, actor)) {
             continue;
         }
-        let sheep_rank = u8::from(kind != "minecraft:sheep");
+        let sheep_rank = if want_wool {
+            sheep_colour_rank(player, actor)
+        } else {
+            u8::from(kind != "minecraft:sheep")
+        };
         let stand_rank = u8::from(
             health::relocation_standing_cell(stream, collisions, actor.position).is_none(),
         );

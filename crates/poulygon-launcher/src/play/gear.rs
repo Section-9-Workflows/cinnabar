@@ -1925,7 +1925,7 @@ impl Gear {
         self.check_pending_plug(stream, collisions, now);
         self.last_tick = tick;
         if alive {
-            self.watch_prey(stream, collisions, feet, now);
+            self.watch_prey(stream, collisions, player, feet, now);
             self.watch_lost_drops(stream, player, feet, now);
             self.end_distant_hide(feet, now);
         }

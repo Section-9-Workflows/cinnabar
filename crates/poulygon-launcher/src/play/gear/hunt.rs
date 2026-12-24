@@ -113,6 +113,8 @@ pub(super) struct HuntState {
     exploring: bool,
     /// Where sheep were seen, oldest first, kept across decisions and restarts.
     sheep_seen: Vec<SheepSeen>,
+    /// Sheep the hunt is leaving alone, each logged once.
+    sheep_skipped: Vec<u64>,
     /// Open ground this search already reached or could not reach, and until
     /// when to look elsewhere.
     searched: Vec<([f32; 3], Duration)>,
@@ -562,7 +564,35 @@ impl Gear {
         self.hunt.is_avoided(id, now)
     }
 
+    /// Whether a wool hunt would go for this sheep now. Logs each one it skips.
+    pub(in crate::play::gear) fn sheep_wanted(
+        &mut self,
+        player: &PlayerState,
+        actor: &client_world::ActorSnapshot,
+        now: Duration,
+    ) -> bool {
+        let avoided = self.hunt.is_avoided(actor.runtime_id, now);
+        let wanted = !avoided && scan::sheep_matches_held_wool(player, actor);
+        if wanted {
+            self.hunt.sheep_skipped.retain(|id| *id != actor.runtime_id);
+        } else if !self.hunt.sheep_skipped.contains(&actor.runtime_id) {
+            if self.hunt.sheep_skipped.len() >= SEARCHED_PLACES {
+                self.hunt.sheep_skipped.remove(0);
+            }
+            self.hunt.sheep_skipped.push(actor.runtime_id);
+            tracing::info!(
+                actor = actor.runtime_id,
+                position = ?actor.position,
+                wool = scan::sheep_wool_id(actor),
+                avoided,
+                "Hunt leaves a sheep alone"
+            );
+        }
+        wanted
+    }
+
     fn drop_unreachable_animal(&mut self, id: u64, now: Duration) {
+        tracing::info!(actor = id, "Hunt gives up on an animal it cannot reach");
         self.hunt.avoid(id, now);
         if self.hunt.target.as_ref().is_some_and(|t| t.runtime_id == id) {
             self.hunt.target = None;

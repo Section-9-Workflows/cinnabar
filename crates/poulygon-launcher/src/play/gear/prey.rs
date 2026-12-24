@@ -102,6 +102,7 @@ impl Gear {
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
     ) {
@@ -123,7 +124,11 @@ impl Gear {
                 &actor.kind,
                 ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep"
             ) {
-                self.hunt.note_sheep(actor.position);
+                // Remembering a sheep the hunt will not take sent the player
+                // back to it each time it turned away.
+                if self.sheep_wanted(player, actor, now) {
+                    self.hunt.note_sheep(actor.position);
+                }
             }
             let sighting = Sighting {
                 animal: actor.runtime_id,
