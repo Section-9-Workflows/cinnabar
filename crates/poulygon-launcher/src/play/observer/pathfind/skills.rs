@@ -244,7 +244,7 @@ impl Runner {
                     self.explore.origin = Some(feet);
                 }
                 let animal = passive_in_view(stream, feet);
-                if let Some(view) = super::explore::arrival(&self.explore, &world, feet, animal) {
+                if let Some(view) = super::explore::arrival(&mut self.explore, &world, feet, animal) {
                     tracing::info!(
                         feet = ?feet,
                         view = %view,
