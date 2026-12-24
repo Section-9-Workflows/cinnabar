@@ -186,17 +186,14 @@ impl Gear {
         // The observer marks a work goal within 0.7 m as reached and stops.
         // Pathfind still needs the player to close that last gap, or the
         // current step never finishes and gather wood stands still.
-        // Observer navigation often reports no walkable route through a
-        // freshly opened house wall: the hole at y 62 can sit over air,
-        // and a body sweep then refuses the step. When that happens,
-        // walk the current pathfind goal directly, including the drop.
+        // Observer drop_limit is 5, and a live observer route or an
+        // in-progress observer search used to keep this walk from running.
+        // Pathfind already planned the step, including drops the observer
+        // will not take, so walk that goal whenever pathfind owns the tick.
         if self.pathfind_close
             && self.mine.is_none()
             && self.use_block.is_none()
-            && self.goal.is_some_and(|goal| {
-                !route_active
-                    || (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
-            })
+            && self.goal.is_some()
         {
             if let Some(goal) = self.goal {
                 let feet_y = eye[1] - 1.62;
