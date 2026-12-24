@@ -215,8 +215,10 @@ pub(in crate::play) fn plan_to_drop_budget(
 
     let end = goal_index.unwrap_or(if best_index != 0 {
         best_index
-    } else {
+    } else if on_ladder {
         partial_index
+    } else {
+        0
     });
     let mut steps = Vec::new();
     let mut cursor = end;

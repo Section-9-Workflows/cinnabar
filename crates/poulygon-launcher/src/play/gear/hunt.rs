@@ -89,6 +89,9 @@ pub(super) struct HuntState {
     pub(super) last_sheep: Option<[f32; 3]>,
     /// True after the last sheep ground was reached with no sheep loaded.
     pub(super) last_sheep_cleared: bool,
+    /// Temporary backoff when direct routing to `last_sheep` fails so wool
+    /// travel walks open-grass sweep waypoints instead of thrashing.
+    pub(super) last_sheep_backoff_until: Option<Duration>,
 }
 
 impl HuntState {
@@ -97,10 +100,12 @@ impl HuntState {
             let avoid = std::mem::take(&mut self.unreachable_animals);
             let last_sheep = self.last_sheep;
             let last_sheep_cleared = self.last_sheep_cleared;
+            let last_sheep_backoff_until = self.last_sheep_backoff_until;
             *self = Self {
                 unreachable_animals: avoid,
                 last_sheep,
                 last_sheep_cleared,
+                last_sheep_backoff_until,
                 decision_key: key.map(str::to_owned),
                 ..Self::default()
             };
@@ -110,6 +115,7 @@ impl HuntState {
     pub(super) fn note_sheep(&mut self, pos: [f32; 3]) {
         self.last_sheep = Some(pos);
         self.last_sheep_cleared = false;
+        self.last_sheep_backoff_until = None;
     }
 
     pub(self) fn is_avoided(&self, id: u64, now: Duration) -> bool {
@@ -1389,6 +1395,12 @@ impl Gear {
             }
             if let Some(goal) = wool_travel_goal(stream, collisions, self, feet, now) {
                 let last = self.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
+                let using_last = !self.hunt.last_sheep_cleared
+                    && !self
+                        .hunt
+                        .last_sheep_backoff_until
+                        .is_some_and(|until| now < until)
+                    && horizontal(feet, last) > 8.;
                 if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 12. {
                     self.hunt.last_sheep_cleared = true;
                 } else {
@@ -1400,26 +1412,29 @@ impl Gear {
                         now,
                         goal,
                         6.,
-                        if !self.hunt.last_sheep_cleared {
+                        if using_last {
                             "Hunt pathfind: travelling to last sheep sighting"
                         } else {
                             "Hunt pathfind: searching open grass for sheep"
                         },
                     ) {
                         HuntPath::Failed(_) => {
-                            if self.hunt.last_sheep_cleared {
+                            if !using_last {
                                 self.rejected.push((
                                     goal.map(|v| v.floor() as i32),
                                     now + Duration::from_secs(120),
                                 ));
                             } else if horizontal(feet, last) <= 14. {
                                 self.hunt.last_sheep_cleared = true;
+                            } else {
+                                self.hunt.last_sheep_backoff_until =
+                                    Some(now + Duration::from_secs(30));
                             }
                         }
                         HuntPath::Arrived => {
-                            if !self.hunt.last_sheep_cleared && horizontal(feet, last) <= 14. {
+                            if using_last && horizontal(feet, last) <= 14. {
                                 self.hunt.last_sheep_cleared = true;
-                            } else if self.hunt.last_sheep_cleared {
+                            } else if !using_last {
                                 self.rejected.push((
                                     goal.map(|v| v.floor() as i32),
                                     now + Duration::from_secs(120),
@@ -1432,7 +1447,7 @@ impl Gear {
                                 Objective::StockFood,
                                 "Brain choice: travel for bed wool",
                             );
-                            self.note(if !self.hunt.last_sheep_cleared {
+                            self.note(if using_last {
                                 "Hunting: travelling to last sheep sighting"
                             } else {
                                 "Hunting: searching open grass for sheep"

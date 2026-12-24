@@ -458,7 +458,11 @@ pub(super) fn wool_travel_goal(
     now: Duration,
 ) -> Option<[f32; 3]> {
     let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
-    if !gear.hunt.last_sheep_cleared && horizontal(feet, last) > 8. {
+    let last_backed_off = gear
+        .hunt
+        .last_sheep_backoff_until
+        .is_some_and(|until| now < until);
+    if !gear.hunt.last_sheep_cleared && !last_backed_off && horizontal(feet, last) > 8. {
         return Some(last);
     }
     outward_search_goal(stream, collisions, gear, feet, now)
