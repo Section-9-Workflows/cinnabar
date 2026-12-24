@@ -381,23 +381,24 @@ pub(super) fn outward_search_goal(
 pub(super) fn pick_live_animal<'a>(
     stream: &'a WorldStream,
     collisions: &PhysicsCollisionRegistries,
-    _gear: &Gear,
+    gear: &Gear,
     player: &PlayerState,
     feet: [f32; 3],
     home: Option<[f32; 3]>,
-    _now: Duration,
+    now: Duration,
     _prioritize_wool: bool,
 ) -> Option<&'a client_world::ActorSnapshot> {
     let dy_limit = animal_vertical_limit(home, feet);
     let want_leather = super::super::outfit::needs_leather(player);
-    // Sheep first for food and wool, then a passive with a standing cell,
-    // then the nearest remaining tracked animal.
-    let mut best: Option<(u8, u8, f32, &'a client_world::ActorSnapshot)> = None;
+    // Sheep first for food and wool, then a standing cell, then closer
+    // height and the nearest remaining animal. Skip animals hunt just
+    // marked unreachable so forage does not sit on the same blocked mob.
+    let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
-        // Keep a still-loaded animal eligible. A pathfind miss used to hide
-        // the same rabbit from forage, which then walked to a remembered
-        // sighting and failed no_food_source while the animal was in view.
         if !wild_animal_allowed(stream, collisions, actor) {
+            continue;
+        }
+        if gear.food_animal_avoided(actor.runtime_id, now) {
             continue;
         }
         let hdist = horizontal(feet, actor.position);
@@ -420,13 +421,29 @@ pub(super) fn pick_live_animal<'a>(
             "minecraft:chicken" | "minecraft:rabbit" => 6.0,
             _ => 12.0,
         };
-        let score = hdist + dy * 2.5 + species_cost + cow_bonus;
-        if best.is_none_or(|(sheep, stand, b, _)| (sheep_rank, stand_rank, score) < (sheep, stand, b))
-        {
-            best = Some((sheep_rank, stand_rank, score, actor));
+        let score = hdist + dy * 4.0 + species_cost + cow_bonus;
+        if best.is_none_or(|(sheep, stand, height, b, _)| {
+            (sheep_rank, stand_rank, dy, score) < (sheep, stand, height, b)
+        }) {
+            best = Some((sheep_rank, stand_rank, dy, score, actor));
         }
     }
-    best.map(|(_, _, _, a)| a)
+    best.map(|(_, _, _, _, a)| a)
+}
+
+/// True when a loaded wild food animal is still inside hunt scan range.
+pub(super) fn loaded_food_animal_present(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    home: Option<[f32; 3]>,
+) -> bool {
+    let dy_limit = animal_vertical_limit(home, feet);
+    stream.authority().remote_actors().any(|actor| {
+        wild_animal_allowed(stream, collisions, actor)
+            && horizontal(feet, actor.position) <= HUNT_SCAN_RADIUS
+            && (actor.position[1] - feet[1]).abs() <= dy_limit
+    })
 }
 
 /// Standing cell beside a live animal, or the animal position if no stand is loaded.
