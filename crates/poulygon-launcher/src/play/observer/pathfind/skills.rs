@@ -1062,6 +1062,13 @@ fn apply_step(
             };
         }
         StepKind::Walk | StepKind::Jump | StepKind::Swim | StepKind::Fall => {
+            let feet_cell = [
+                feet[0].floor() as i32,
+                feet[1].floor() as i32,
+                feet[2].floor() as i32,
+            ];
+            let in_water =
+                world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
             if matches!(step.kind, StepKind::Jump | StepKind::Fall)
                 || step.to[1] > feet[1] + 0.4
             {
@@ -1079,19 +1086,20 @@ fn apply_step(
                     );
                     runner.plan = None;
                     runner.step_index = 0;
-                    gear.goal = Some(step.to);
+                    let mut goal = step.to;
+                    // Live f75337ef stood in water at [-103.3, 59.45, 15.91]
+                    // and walked at bank [-102.5, 60.0, 16.5]. Drive jumps
+                    // only when the goal is more than 0.55 above the feet,
+                    // so a 0.55 m bank never got a jump.
+                    if in_water && step.to[1] > feet[1] + 0.2 {
+                        goal[1] = step.to[1].max(feet[1] + 1.0);
+                    }
+                    gear.goal = Some(goal);
                     gear.note = "Pathfind: walking";
                     return;
                 }
             }
             let mut goal = step.to;
-            let feet_cell = [
-                feet[0].floor() as i32,
-                feet[1].floor() as i32,
-                feet[2].floor() as i32,
-            ];
-            let in_water =
-                world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell);
             let below = [feet_cell[0], feet_cell[1] - 1, feet_cell[2]];
             let solid_floor = world.identifier(below).is_some_and(|id| {
                 !matches!(
@@ -1130,6 +1138,9 @@ fn apply_step(
                         goal[2] = lip[2] + dz / len * 0.9;
                     }
                 }
+            }
+            if in_water && step.to[1] > feet[1] + 0.2 {
+                goal[1] = step.to[1].max(feet[1] + 1.0);
             }
             gear.goal = Some(goal);
             gear.note = if feet[1] > step.to[1] + 0.6 {
