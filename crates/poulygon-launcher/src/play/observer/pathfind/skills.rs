@@ -34,6 +34,7 @@ pub(in crate::play) enum SkillOutcome {
 pub(in crate::play) struct Runner {
     skill: Option<Skill>,
     plan: Option<Plan>,
+    plan_goal: Option<[f32; 3]>,
     step_index: usize,
     started_at: Option<Duration>,
     last_progress_at: Option<Duration>,
@@ -441,31 +442,15 @@ impl Runner {
                     }
                 }
             } else {
-                let stand = legal_tree_stand(feet);
-                tracing::info!(?stand, "Pathfind collect target legal stand");
-                match self.follow_or_plan(
-                    world,
-                    feet,
-                    stand,
-                    |p| horizontal(p, stand) <= 2.5 && (p[1] - stand[1]).abs() <= 2.0,
-                    gear,
-                    player,
-                ) {
-                    SkillOutcome::Failed { .. } => {
-                        match self.tick_explore_step(world, feet, gear, player) {
-                            SkillOutcome::Failed { .. } => SkillOutcome::Failed {
-                                reason: "no_reachable_log".into(),
-                            },
-                            other => other,
-                        }
-                    }
-                    other => {
-                        if gear.goal.is_none() {
-                            gear.goal = Some(stand);
-                            gear.note = "Pathfind: walking";
-                        }
-                        other
-                    }
+                // The hard-coded stands sent collect through the house
+                // roof. Aim only at a scanned trunk, or walk until one
+                // comes into the loaded chunks.
+                tracing::info!("Pathfind collect found no scanned trunk");
+                match self.tick_explore_step(world, feet, gear, player) {
+                    SkillOutcome::Failed { .. } => SkillOutcome::Failed {
+                        reason: "no_reachable_log".into(),
+                    },
+                    other => other,
                 }
             }
         }
@@ -541,7 +526,19 @@ impl Runner {
                 }
             }
         }
+        // Collect can find a new trunk while an older plan is still
+        // breaking a placed block. Live b43ade75 kept that break after
+        // the scan named spruce [-77, 68, -18].
+        let goal_moved = self.plan_goal.is_some_and(|held| {
+            horizontal(held, goal) > 1.0 || (held[1] - goal[1]).abs() > 1.0
+        });
+        if goal_moved {
+            self.plan = None;
+            self.step_index = 0;
+            self.last_step_dist = None;
+        }
         let stalled = !mining_step
+            && !goal_moved
             && self
                 .last_progress_at
                 .is_some_and(|at| gear.now.saturating_sub(at) > Duration::from_secs(5));
@@ -568,24 +565,33 @@ impl Runner {
                 // plan that gets closer, or that opens a logged break.
                 // A stalled plan that claimed reached still needs this
                 // retry: the first search used to walk through the wall.
-                let escape = plan_to_budget(
-                    world,
-                    feet,
-                    goal,
-                    &reached,
-                    scaffold,
-                    true,
-                    Duration::from_millis(800),
-                );
-                tracing::info!(
-                    expanded = escape.expanded,
-                    reached = escape.reached,
-                    legs = escape.steps.len(),
-                    placed_breaks = escape.placed_breaks.len(),
-                    "Pathfind placed-break search finished"
-                );
-                if escape_better(&plan, &escape, feet, goal) {
-                    plan = escape;
+                // The roof at y 69 is open on two sides. Breaking house
+                // blocks from there is not an unstuck break.
+                if enclosed(world, feet) {
+                    let escape = plan_to_budget(
+                        world,
+                        feet,
+                        goal,
+                        &reached,
+                        scaffold,
+                        true,
+                        Duration::from_millis(800),
+                    );
+                    tracing::info!(
+                        expanded = escape.expanded,
+                        reached = escape.reached,
+                        legs = escape.steps.len(),
+                        placed_breaks = escape.placed_breaks.len(),
+                        "Pathfind placed-break search finished"
+                    );
+                    if escape_better(&plan, &escape, feet, goal) {
+                        plan = escape;
+                    }
+                } else {
+                    tracing::info!(
+                        feet = ?feet,
+                        "Pathfind skipped placed-break search because the player is not enclosed"
+                    );
                 }
             }
             let end = plan.steps.last().map(|step| step.to).unwrap_or(feet);
@@ -622,6 +628,7 @@ impl Runner {
                 };
             }
             self.plan = Some(plan);
+            self.plan_goal = Some(goal);
             self.step_index = 0;
             self.last_step_dist = None;
             self.last_progress_at = Some(gear.now);
@@ -1485,17 +1492,27 @@ fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 /// House logs sit in this box and the structure guard will not treat them
-/// as wild trees. The two legal stands sit outside it.
+/// as wild trees.
 fn in_guarded_house(cell: Cell) -> bool {
     (-113..=-90).contains(&cell[0]) && (-13..=7).contains(&cell[2])
 }
 
-fn legal_tree_stand(feet: [f32; 3]) -> [f32; 3] {
-    const STANDS: [[f32; 3]; 2] = [[-100.5, 62.0, -22.5], [-84.5, 62.0, 11.5]];
-    STANDS
-        .into_iter()
-        .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
-        .unwrap_or(STANDS[0])
+/// True when every loaded side of the feet cell is blocked. An open air
+/// neighbor means the player can walk or drop without breaking a wall.
+fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
+    let fx = feet[0].floor() as i32;
+    let fy = feet[1].floor() as i32;
+    let fz = feet[2].floor() as i32;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let feet_n = [fx + dx, fy, fz + dz];
+        let head_n = [fx + dx, fy + 1, fz + dz];
+        if world.identifier(feet_n) == Some("minecraft:air")
+            && world.identifier(head_n) == Some("minecraft:air")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn shore_blocked(world: &LiveWorld<'_>, feet: [f32; 3], stand: [f32; 3]) -> bool {
