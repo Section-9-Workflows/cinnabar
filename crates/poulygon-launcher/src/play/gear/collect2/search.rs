@@ -339,7 +339,14 @@ fn neighbors(ctx: &Ctx<'_>, from: [f32; 3], out: &mut Vec<(Step, u32)>) {
                 } else {
                     StepKind::Fall
                 };
-                let cost = if kind == StepKind::Swim { COST_SWIM } else { COST_WALK + 4 };
+                // A fall into water is priced by height: the drive
+                // will not walk off a high lip, so a cliff drop is a
+                // last resort behind digging down or walking around.
+                let cost = if kind == StepKind::Swim {
+                    COST_SWIM
+                } else {
+                    COST_WALK + 4 + (fc[1] - stand_y).max(0) as u32 * 20
+                };
                 out.push((
                     Step {
                         kind,
