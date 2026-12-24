@@ -374,6 +374,15 @@ impl Runner {
             self.plan = None;
             return SkillOutcome::Active;
         }
+        if plan.steps.is_empty() && plan.reached {
+            // The snapped start can already be in reach while the live feet
+            // are not. Walk onto that stand instead of reporting a finished
+            // plan and standing still.
+            gear.goal = Some(goal);
+            gear.note = "Pathfind: walking";
+            self.plan = None;
+            return SkillOutcome::Active;
+        }
         while self.step_index < plan.steps.len() {
             let step = plan.steps[self.step_index].clone();
             if step_done(feet, &step, world) {
