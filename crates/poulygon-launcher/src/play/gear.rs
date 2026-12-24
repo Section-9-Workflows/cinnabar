@@ -1230,6 +1230,7 @@ impl Gear {
         let camp = std::mem::take(&mut self.camp);
         let pending_trail = self.pending_trail.take();
         let plug_pending = std::mem::take(&mut self.plug_pending);
+        let hunt = self.hunt.take_memory();
         *self = Self {
             jobs,
             camp,
@@ -1246,6 +1247,7 @@ impl Gear {
             pending_trail,
             plug_pending,
             salvage,
+            hunt,
             events,
             ..Default::default()
         };
@@ -1267,6 +1269,7 @@ impl Gear {
         let camp = std::mem::take(&mut self.camp);
         let pending_trail = self.pending_trail.take();
         let plug_pending = std::mem::take(&mut self.plug_pending);
+        let hunt = self.hunt.take_memory();
         *self = Self {
             jobs,
             camp,
@@ -1283,6 +1286,7 @@ impl Gear {
             pending_trail,
             plug_pending,
             salvage,
+            hunt,
             events,
             ..Default::default()
         };

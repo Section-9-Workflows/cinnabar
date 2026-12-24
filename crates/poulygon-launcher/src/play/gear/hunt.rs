@@ -130,22 +130,24 @@ pub(super) struct HuntState {
 impl HuntState {
     fn reset_for_decision(&mut self, key: Option<&str>) {
         if self.decision_key.as_deref() != key {
-            let avoid = std::mem::take(&mut self.unreachable_animals);
-            let wild_seen = std::mem::take(&mut self.wild_seen);
-            let sheep_seen = std::mem::take(&mut self.sheep_seen);
-            let sheep_backoff_until = self.sheep_backoff_until;
-            let searched = std::mem::take(&mut self.searched);
-            let lost_wool = self.lost_wool;
             *self = Self {
-                unreachable_animals: avoid,
-                wild_seen,
-                sheep_seen,
-                sheep_backoff_until,
-                searched,
-                lost_wool,
                 decision_key: key.map(str::to_owned),
-                ..Self::default()
+                ..self.take_memory()
             };
+        }
+    }
+
+    /// Take what outlives one decision and one life: sheep ground, searched
+    /// ground, animals out of reach and wool dropped at a death.
+    pub(super) fn take_memory(&mut self) -> Self {
+        Self {
+            unreachable_animals: std::mem::take(&mut self.unreachable_animals),
+            wild_seen: std::mem::take(&mut self.wild_seen),
+            sheep_seen: std::mem::take(&mut self.sheep_seen),
+            sheep_backoff_until: self.sheep_backoff_until,
+            searched: std::mem::take(&mut self.searched),
+            lost_wool: self.lost_wool,
+            ..Self::default()
         }
     }
 
