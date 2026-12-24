@@ -1121,7 +1121,8 @@ pub(in crate::play) fn timeout_for(
                 .copied(),
         ))
             + if has_pickaxe { 60 } else { 90 },
-        "forage_food" | "hunt_animals" => {
+        "hunt_animals" => 300,
+        "forage_food" => {
             let target = goal.or_else(|| {
                 state
                     .nearest

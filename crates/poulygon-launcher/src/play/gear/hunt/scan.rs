@@ -9,6 +9,29 @@ use std::{collections::BTreeMap, time::Duration};
 
 /// Maximum horizontal distance to scan loaded wild food and wool animals.
 pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
+/// Last live sheep kill, 11:24 AM EST, used when no sheep is in view.
+pub(super) const LAST_KNOWN_SHEEP: [f32; 3] = [-86.7, 74.0, -46.0];
+/// Bedrock sheep colour index 0 is white through 15 black.
+const WOOL_BY_SHEEP_COLOUR: [&str; 16] = [
+    "minecraft:white_wool",
+    "minecraft:orange_wool",
+    "minecraft:magenta_wool",
+    "minecraft:light_blue_wool",
+    "minecraft:yellow_wool",
+    "minecraft:lime_wool",
+    "minecraft:pink_wool",
+    "minecraft:gray_wool",
+    "minecraft:light_gray_wool",
+    "minecraft:cyan_wool",
+    "minecraft:purple_wool",
+    "minecraft:blue_wool",
+    "minecraft:brown_wool",
+    "minecraft:green_wool",
+    "minecraft:red_wool",
+    "minecraft:black_wool",
+];
+/// ActorDataKey::ColorIndex.
+const SHEEP_COLOUR_KEY: u32 = 3;
 /// Length of one committed travel leg toward a far animal or search goal,
 /// kept comfortably inside the 16-block route planner radius for hillside detours.
 pub(super) const HUNT_TRIP_LEG: f32 = 10.;
@@ -112,6 +135,37 @@ pub(super) fn needs_bed_wool(player: &PlayerState, bed_registered: bool) -> bool
     !bed_registered
         && health::wool_of_one_colour(player) < 3
         && super::super::count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") == 0
+}
+
+/// Wool item id of the colour currently held in the largest stack, if any.
+pub(super) fn held_wool_id(player: &PlayerState) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for (_, id, count) in items(player) {
+        if !(id.ends_with("_wool") || id == "minecraft:wool") || count == 0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(n, _)| count > *n) {
+            best = Some((count, id.to_owned()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Wool item a sheep drops, from its colour metadata. Missing colour is white.
+pub(super) fn sheep_wool_id(actor: &client_world::ActorSnapshot) -> &'static str {
+    let index = match actor.metadata.get(&SHEEP_COLOUR_KEY) {
+        Some(protocol::ActorMetadataValue::Byte(v)) => (*v as u8) & 0x0f,
+        Some(protocol::ActorMetadataValue::Int(v)) => (*v as u8) & 0x0f,
+        _ => 0,
+    };
+    WOOL_BY_SHEEP_COLOUR[usize::from(index)]
+}
+
+fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world::ActorSnapshot) -> bool {
+    match held_wool_id(player) {
+        Some(held) if held != "minecraft:wool" => sheep_wool_id(actor) == held,
+        _ => true,
+    }
 }
 
 pub(super) fn is_underground(home: Option<[f32; 3]>, feet: [f32; 3]) -> bool {
@@ -376,6 +430,40 @@ pub(super) fn outward_search_goal(
     health::food_relocation_goal(stream, collisions, feet, [safe_exit, wood_site], &gear.rejected)
 }
 
+/// True when a loaded wild sheep of the needed wool colour is inside hunt range.
+pub(super) fn loaded_sheep_present(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    player: &PlayerState,
+    feet: [f32; 3],
+    home: Option<[f32; 3]>,
+) -> bool {
+    let dy_limit = animal_vertical_limit(home, feet);
+    stream.authority().remote_actors().any(|actor| {
+        wild_animal_allowed(stream, collisions, actor)
+            && actor_kind_str(actor) == "minecraft:sheep"
+            && sheep_matches_held_wool(player, actor)
+            && horizontal(feet, actor.position) <= HUNT_SCAN_RADIUS
+            && (actor.position[1] - feet[1]).abs() <= dy_limit
+    })
+}
+
+/// Walk goal when wool is needed and no matching sheep is loaded: last sheep
+/// sighting first, then open-grass sweep waypoints.
+pub(super) fn wool_travel_goal(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    gear: &Gear,
+    feet: [f32; 3],
+    now: Duration,
+) -> Option<[f32; 3]> {
+    let last = gear.hunt.last_sheep.unwrap_or(LAST_KNOWN_SHEEP);
+    if !gear.hunt.last_sheep_cleared && horizontal(feet, last) > 8. {
+        return Some(last);
+    }
+    outward_search_goal(stream, collisions, gear, feet, now)
+}
+
 /// Select the best wild animal currently loaded and eligible for hunting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_live_animal<'a>(
@@ -386,13 +474,15 @@ pub(super) fn pick_live_animal<'a>(
     feet: [f32; 3],
     home: Option<[f32; 3]>,
     now: Duration,
-    _prioritize_wool: bool,
+    want_wool: bool,
 ) -> Option<&'a client_world::ActorSnapshot> {
     let dy_limit = animal_vertical_limit(home, feet);
     let want_leather = super::super::outfit::needs_leather(player);
     // Sheep first for food and wool, then a standing cell, then closer
     // height and the nearest remaining animal. Skip animals hunt just
     // marked unreachable so forage does not sit on the same blocked mob.
+    // A wool hunt ignores non-sheep, and ignores other colours once one
+    // wool colour is already held.
     let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
         if !wild_animal_allowed(stream, collisions, actor) {
@@ -407,6 +497,9 @@ pub(super) fn pick_live_animal<'a>(
             continue;
         }
         let kind = actor_kind_str(actor);
+        if want_wool && (kind != "minecraft:sheep" || !sheep_matches_held_wool(player, actor)) {
+            continue;
+        }
         let sheep_rank = u8::from(kind != "minecraft:sheep");
         let stand_rank = u8::from(
             health::relocation_standing_cell(stream, collisions, actor.position).is_none(),

@@ -3,6 +3,7 @@ use super::{Gear, close, health, select_tool, strategy::Objective};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
+use protocol::ActorKind;
 use std::time::Duration;
 
 /// How long a sighting stays worth walking to.
@@ -117,6 +118,12 @@ impl Gear {
         for actor in stream.authority().remote_actors() {
             if !super::hunt::wild_animal_allowed(stream, collisions, actor) {
                 continue;
+            }
+            if matches!(
+                &actor.kind,
+                ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep"
+            ) {
+                self.hunt.note_sheep(actor.position);
             }
             let sighting = Sighting {
                 animal: actor.runtime_id,
