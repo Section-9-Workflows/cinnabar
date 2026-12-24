@@ -282,7 +282,13 @@ impl Runner {
                     &world,
                     feet,
                     goal,
-                    |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
+                    // Live 338d01a3 explore stopped planning at
+                    // [-104.5, 63.0, -5.3] for goal [-104.5, 63.4, -3.5].
+                    // Horizontal distance was 1.8 m, inside the old 2 m
+                    // reach, with stone bricks at z=-5 between the feet
+                    // and the pool. Search reported reached with no legs
+                    // and drive walked into the wall.
+                    |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
                     gear,
                     player,
                 ) {
@@ -537,7 +543,7 @@ impl Runner {
             world,
             feet,
             goal,
-            |p| horizontal(p, goal) <= 2. && (p[1] - goal[1]).abs() <= 2.,
+            |p| horizontal(p, goal) <= 0.85 && (p[1] - goal[1]).abs() <= 1.1,
             gear,
             player,
         )
