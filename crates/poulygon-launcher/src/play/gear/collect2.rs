@@ -53,6 +53,7 @@ pub(super) struct Collector {
     replans: u8,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
+    explore_failed: Vec<(Cell, Duration)>,
     // Same-run starter chain after the first confirmed log: craft a
     // wooden pickaxe at a placed table, then mine cobblestone.
     chain: bool,
@@ -469,12 +470,20 @@ impl Gear {
                         } else {
                             match self.follow_plan(&view, feet, goal, player, now, &own) {
                                 PlanRun::Running => return MenuOutcome::Active,
-                                PlanRun::Failed => self.collect2.explore_goal = None,
+                                PlanRun::Failed => {
+                                    // Do not pick the same unreachable
+                                    // stand again next tick; rotate.
+                                    self.collect2
+                                        .explore_failed
+                                        .push((cell_of(goal), now + Duration::from_secs(60)));
+                                    self.collect2.explore_goal = None;
+                                }
                             }
                         }
                     }
                     if self.collect2.explore_goal.is_none() {
-                        match explore_stand(&view, feet) {
+                        self.collect2.explore_failed.retain(|(_, until)| *until > now);
+                        match explore_stand(&view, feet, &self.collect2.explore_failed, now) {
                             Some(goal) => {
                                 self.collect2.explore_goal = Some(goal);
                                 self.goal = Some(goal);
@@ -978,13 +987,21 @@ fn nearest_stone(view: &View<'_>, feet: [f32; 3]) -> Option<Cell> {
     best.map(|(c, _)| c)
 }
 
-fn explore_stand(view: &View<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+fn explore_stand(
+    view: &View<'_>,
+    feet: [f32; 3],
+    failed: &[(Cell, Duration)],
+    now: Duration,
+) -> Option<[f32; 3]> {
     let base = cell_of(feet);
     let mut best: Option<([f32; 3], f32)> = None;
     for (dx, dz) in [(16, 0), (-16, 0), (0, 16), (0, -16), (12, 12), (-12, 12), (12, -12), (-12, -12)] {
         let Some(stand) = ground_stand(view, base[0] + dx, base[2] + dz, base[1] + 8) else {
             continue;
         };
+        if failed.iter().any(|(c, until)| *c == cell_of(stand) && *until > now) {
+            continue;
+        }
         let score = stand[1] + horizontal(feet, stand) * 0.05;
         if best.is_none_or(|(_, s)| score > s) {
             best = Some((stand, score));
