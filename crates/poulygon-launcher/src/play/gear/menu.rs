@@ -1421,6 +1421,8 @@ pub(in crate::play) enum MenuOutcome {
 
 impl Gear {
     pub(in crate::play) fn set_menu_state(&mut self, state: MenuState) {
+        self.pathfind.night = state.night || state.storm;
+        self.pathfind.health_fraction = state.health.or(self.health_fraction);
         self.menu_state = state;
     }
 

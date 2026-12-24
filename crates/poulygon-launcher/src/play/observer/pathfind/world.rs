@@ -10,6 +10,7 @@ pub(in crate::play) struct LiveWorld<'a> {
     stream: &'a WorldStream,
     collisions: &'a PhysicsCollisionRegistries,
     world: PaletteWorld<'a>,
+    hostiles: Vec<[f32; 3]>,
 }
 
 impl<'a> LiveWorld<'a> {
@@ -19,10 +20,19 @@ impl<'a> LiveWorld<'a> {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
+        let hostiles = stream
+            .authority()
+            .remote_actors()
+            .filter(|actor| {
+                !actor.life().dead && crate::play::observer::survival::hostile(actor)
+            })
+            .map(|actor| actor.position)
+            .collect();
         Self {
             stream,
             collisions,
             world,
+            hostiles,
         }
     }
 
@@ -106,8 +116,26 @@ impl<'a> LiveWorld<'a> {
         0
     }
 
-    pub fn mob_penalty(&self, _point: [f32; 3]) -> u32 {
-        0
+    pub fn mob_penalty(&self, point: [f32; 3]) -> u32 {
+        let mut penalty = 0_u32;
+        for h in &self.hostiles {
+            if (h[1] - point[1]).abs() > 5.0 {
+                continue;
+            }
+            let d = (h[0] - point[0]).hypot(h[2] - point[2]);
+            if d <= 5.0 {
+                penalty = penalty.saturating_add(35);
+            } else if d <= 9.0 {
+                penalty = penalty.saturating_add(14);
+            }
+        }
+        penalty
+    }
+
+    pub fn hostile_near(&self, point: [f32; 3], radius: f32) -> bool {
+        self.hostiles.iter().any(|h| {
+            (h[1] - point[1]).abs() <= 5.0 && (h[0] - point[0]).hypot(h[2] - point[2]) <= radius
+        })
     }
 
     pub fn constructed(&self, cell: Cell) -> bool {

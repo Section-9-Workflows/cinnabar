@@ -252,6 +252,23 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     // produced a Jump. verify_move then rejected that Jump every
     // frame and the player jumped in place for about 70 s.
     let feet_y = ctx.from[1].floor() as i32;
+    // Live 0362664b jumped uphill from [-107.45, 63.5, -6.5] toward
+    // [-107.5, 64.0, -8.5] across a 13-block drop at z=-7.5, taking 11
+    // half-hearts of fall damage. Refuse gap jumps over drops deeper than
+    // a safe fall unless water sits directly below, and refuse uphill gap
+    // jumps that need a sprinting start.
+    let safe_mid = standing_with_drop(
+        ctx.world.collision(),
+        mid_x as f32 + 0.5,
+        mid_z as f32 + 0.5,
+        ctx.from[1],
+        3.05,
+    )
+    .is_some();
+    let mid_water = (1..=8).any(|d| ctx.world.water_at([mid_x, feet_y - d, mid_z]));
+    if !safe_mid && !mid_water {
+        return;
+    }
     if !body_open(ctx.world, [mid_x, feet_y, mid_z])
         || !body_open(ctx.world, [mid_x, feet_y + 1, mid_z])
     {
@@ -266,7 +283,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     ) else {
         return;
     };
-    if (next[1] - ctx.from[1]).abs() > 1.1 {
+    if next[1] > ctx.from[1] + 0.15 || ctx.from[1] - next[1] > 1.1 {
         return;
     }
     let head = [
@@ -279,11 +296,6 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
-    if next[1] > ctx.from[1] + 0.4
-        && !body_open(ctx.world, [mid_x, feet_y + 2, mid_z])
-    {
-        return;
-    }
     out.push((
         Step {
             kind: StepKind::Jump,
@@ -292,7 +304,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
             place_against: None,
             place_at: None,
         },
-        cost_of(ctx.world, next, 6),
+        cost_of(ctx.world, next, 8),
     ));
 }
 

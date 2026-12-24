@@ -366,6 +366,7 @@ impl Gear {
             self.hurt_at = Some(now);
         }
         self.health_fraction = Some(health);
+        self.pathfind.health_fraction = Some(health);
         let previous = self.health_recovery;
         if health <= 0.65 && health > 0. {
             self.health_recovery = true;

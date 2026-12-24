@@ -145,6 +145,15 @@ fn verified(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -> bool {
 /// Candidates that need a fall dealing damage, or that the simulator
 /// cannot read, are ruled out. Goals in `tried` are skipped.
 pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    pick_goal_with_drop(state, world, feet, 6.2)
+}
+
+pub fn pick_goal_with_drop(
+    state: &ExploreState,
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    max_dry_drop: f32,
+) -> Option<[f32; 3]> {
     let base = feet.map(|v| v.floor() as i32);
     let dirs: [(i32, i32); 8] = [
         (1, 0),
@@ -199,7 +208,7 @@ pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) ->
             // arch whose only exits drop 4..8 blocks.
             return descent_goal(state, world, feet)
                 .or_else(|| ascent_goal(state, world, feet))
-                .or_else(|| stranded_ledge_drop_goal(state, world, feet));
+                .or_else(|| stranded_ledge_drop_goal(state, world, feet, max_dry_drop));
         };
         if (stand[1] - feet[1]).abs() <= 1.0 || verified(world, feet, stand) {
             return Some(stand);
@@ -293,14 +302,16 @@ fn descent_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> 
     end
 }
 
-/// Survivable single drop (up to 8.5 blocks, at most 6 fall damage) for an
-/// isolated roof or ledge where no 3-block damage-free descent exists.
+/// Survivable single drop bounded by `max_dry_drop` for an isolated roof or
+/// ledge where no 3-block damage-free descent exists.
 fn stranded_ledge_drop_goal(
     state: &ExploreState,
     world: &LiveWorld<'_>,
     feet: [f32; 3],
+    max_dry_drop: f32,
 ) -> Option<[f32; 3]> {
     let base = feet.map(|v| v.floor() as i32);
+    let max_fall_damage = if max_dry_drop <= 4.5 { 1 } else { 3 };
     let mut best: Option<(f32, [f32; 3])> = None;
     for radius in 1..=4_i32 {
         for dx in -radius..=radius {
@@ -316,7 +327,10 @@ fn stranded_ledge_drop_goal(
                     continue;
                 };
                 let drop = feet[1] - stand[1];
-                if !swim && !(3.05..=10.5).contains(&drop) {
+                if !swim && !(3.05..=max_dry_drop).contains(&drop) {
+                    continue;
+                }
+                if world.hostile_near(stand, 8.0) {
                     continue;
                 }
                 let cell = stand.map(|v| v.floor() as i32);
@@ -338,7 +352,9 @@ fn stranded_ledge_drop_goal(
                         reach_xz: 1.2,
                     },
                 );
-                if verdict.outcome == sim::MoveOutcome::WorldError || verdict.fall_damage > 8 {
+                if verdict.outcome == sim::MoveOutcome::WorldError
+                    || verdict.fall_damage > max_fall_damage
+                {
                     continue;
                 }
                 let cost = if swim { 0.0 } else { drop };

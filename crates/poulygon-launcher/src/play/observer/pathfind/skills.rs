@@ -65,11 +65,25 @@ pub(in crate::play) struct Runner {
     pub placed_cut: bool,
     pub pillar: bool,
     pub dropping: bool,
+    pub night: bool,
+    pub health_fraction: Option<f32>,
 }
 
 impl Runner {
     pub fn reset(&mut self) {
+        let night = self.night;
+        let health_fraction = self.health_fraction;
         *self = Self::default();
+        self.night = night;
+        self.health_fraction = health_fraction;
+    }
+
+    fn stranded_dry_drop_cap(&self) -> f32 {
+        if self.night || self.health_fraction.is_some_and(|h| h < 0.6) {
+            4.2
+        } else {
+            6.2
+        }
     }
 
     pub fn start_collect_logs(
@@ -278,7 +292,12 @@ impl Runner {
                     self.plan = None;
                 }
                 if self.explore.goal.is_none() {
-                    match super::explore::pick_goal(&self.explore, &world, feet) {
+                    match super::explore::pick_goal_with_drop(
+                        &self.explore,
+                        &world,
+                        feet,
+                        self.stranded_dry_drop_cap(),
+                    ) {
                         Some(goal) => {
                             tracing::info!(goal = ?goal, feet = ?feet, "Pathfind explore goal picked");
                             self.explore.goal = Some(goal);
@@ -544,8 +563,21 @@ impl Runner {
         if self.explore.origin.is_none() {
             self.explore.origin = Some(feet);
         }
+        if let Some(goal) = self.explore.goal
+            && horizontal(feet, goal) <= 1.2
+            && (feet[1] - goal[1]).abs() <= 1.2
+        {
+            self.explore.tried.push(goal.map(|v| v.floor() as i32));
+            self.explore.goal = None;
+            self.plan = None;
+        }
         if self.explore.goal.is_none() {
-            self.explore.goal = super::explore::pick_goal(&self.explore, world, feet);
+            self.explore.goal = super::explore::pick_goal_with_drop(
+                &self.explore,
+                world,
+                feet,
+                self.stranded_dry_drop_cap(),
+            );
         }
         let Some(goal) = self.explore.goal else {
             return SkillOutcome::Failed {
@@ -709,6 +741,7 @@ impl Runner {
                 // damage-free search cannot leave a tiny isolated ledge, retry
                 // with a survivable dry drop (heavily cost-weighted so A*
                 // prefers the lowest edge or water) instead of bouncing forever.
+                let max_dry_drop = self.stranded_dry_drop_cap();
                 let ledge_drop = plan_to_drop_budget(
                     world,
                     feet,
@@ -718,7 +751,7 @@ impl Runner {
                     false,
                     pickaxe,
                     &self.blocked_steps,
-                    10.5,
+                    max_dry_drop,
                     Duration::from_millis(60),
                 );
                 tracing::info!(
