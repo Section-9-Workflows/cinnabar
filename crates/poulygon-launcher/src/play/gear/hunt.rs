@@ -439,6 +439,26 @@ fn select_best_weapon(player: &mut PlayerState, stream: &WorldStream) {
 }
 
 impl Gear {
+    /// Sheep ground and dropped wool to keep across a client restart.
+    pub(in crate::play) fn hunt_memory(&self) -> Value {
+        json!({
+            "last_sheep": self.hunt.last_sheep.filter(|_| !self.hunt.last_sheep_cleared),
+            "lost_wool": self.hunt.lost_wool,
+        })
+    }
+
+    /// Restore what `hunt_memory` saved. Missing or malformed parts are skipped.
+    pub(in crate::play) fn restore_hunt_memory(&mut self, saved: &Value) {
+        if let Ok(position) = serde_json::from_value::<[f32; 3]>(saved["last_sheep"].clone()) {
+            self.hunt.note_sheep(position);
+        }
+        if let Ok(lost) =
+            serde_json::from_value::<(i32, [f32; 3], u64)>(saved["lost_wool"].clone())
+        {
+            self.hunt.lost_wool = Some(lost);
+        }
+    }
+
     pub(in crate::play::gear) fn food_animal_avoided(&self, id: u64, now: Duration) -> bool {
         self.hunt.is_avoided(id, now)
     }

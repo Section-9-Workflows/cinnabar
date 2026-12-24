@@ -31,6 +31,10 @@ pub(in crate::play) enum SkillOutcome {
     Failed { reason: String },
 }
 
+/// The wide search holds the frame for up to 280 ms, so it may not repeat on
+/// every tick.
+const WIDE_SEARCH_INTERVAL: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(in crate::play) struct Runner {
     skill: Option<Skill>,
@@ -52,6 +56,7 @@ pub(in crate::play) struct Runner {
     tried_climbs: Vec<Cell>,
     goal_best_dist: Option<f32>,
     goal_progress_at: Option<Duration>,
+    wide_search_at: Option<Duration>,
     tried_logs: Vec<Cell>,
     aim_log: Option<Cell>,
     aim_since: Option<Duration>,
@@ -76,7 +81,9 @@ impl Runner {
     pub fn reset(&mut self) {
         let night = self.night;
         let health_fraction = self.health_fraction;
+        let wide_search_at = self.wide_search_at;
         *self = Self::default();
+        self.wide_search_at = wide_search_at;
         self.night = night;
         self.health_fraction = health_fraction;
     }
@@ -776,7 +783,15 @@ impl Runner {
                 pickaxe,
                 &self.blocked_steps,
             );
-            if !plan.reached && plan.steps.is_empty() && plan.expanded < super::search::MAX_NODES {
+            let wide_due = self
+                .wide_search_at
+                .is_none_or(|at| gear.now.saturating_sub(at) >= WIDE_SEARCH_INTERVAL);
+            if wide_due
+                && !plan.reached
+                && plan.steps.is_empty()
+                && plan.expanded < super::search::MAX_NODES
+            {
+                self.wide_search_at = Some(gear.now);
                 // When the 80 ms budget runs out before finding a way around a
                 // wall or pond, give one wider search a chance to find a dry
                 // detour, swim crossing, or dirt bridge before failing no_route.

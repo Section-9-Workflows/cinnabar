@@ -254,6 +254,7 @@ impl Progress {
         }
         gear.restore_table(&self.data["crafting_table"]);
         gear.remember_loss(&self.data["last_loss"]);
+        gear.restore_hunt_memory(&self.data["hunt_memory"]);
         if self.data["safe_exit"].is_object() {
             gear.remember_safe_exit(&self.data["safe_exit"]);
         }
@@ -859,6 +860,7 @@ impl Progress {
             self.next_reconsider = now + Duration::from_secs(180);
         }
         self.data["last_loss"] = gear.loss_snapshot().clone();
+        self.data["hunt_memory"] = gear.hunt_memory();
         self.data["safe_exit"] = gear.safe_exit_snapshot();
         self.data["own_plugs"] = gear.plugs_snapshot();
         self.data["trail"] = gear.trail_snapshot(dimension);
