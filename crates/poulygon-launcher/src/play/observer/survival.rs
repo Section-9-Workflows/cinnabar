@@ -102,8 +102,10 @@ pub fn hostile(actor: &client_world::ActorSnapshot) -> bool {
         )
 }
 
-/// A shooter at least this far away does not stop a trip that is walking.
+/// A shooter, or another mob, at least this far away does not stop a trip that
+/// is walking.
 const SHOOTER_KEEP_WALKING: f32 = 6.;
+const MOB_KEEP_WALKING: f32 = 12.;
 
 fn ranged(actor: &client_world::ActorSnapshot) -> bool {
     matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
@@ -756,14 +758,20 @@ impl Survival {
         }
         // A distant shooter cannot be out-walked in short legs: each retreat
         // kept the player inside arrow range and stopped the trip that was
-        // leaving it. Let a trip that is already walking its route go on.
-        if walking_trip && ranged(actor) && distance >= SHOOTER_KEEP_WALKING {
+        // leaving it. A zombie 15 blocks away held the player in circles the
+        // same way. Let a trip that is already walking its route go on.
+        let far_enough = if ranged(actor) {
+            SHOOTER_KEEP_WALKING
+        } else {
+            MOB_KEEP_WALKING
+        };
+        if walking_trip && !creeper && distance >= far_enough {
             if self.retreat_origin.is_some() || self.engaging {
                 tracing::info!(
                     actor = actor.runtime_id,
                     kind = ?actor.kind,
                     distance,
-                    "Observer keeps the trip walking away from a distant shooter"
+                    "Observer keeps the trip walking past a distant threat"
                 );
             }
             self.threat = None;
