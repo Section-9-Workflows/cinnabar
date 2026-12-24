@@ -8,6 +8,9 @@
 
 use super::menu::MenuOutcome;
 use super::{equip, items, log, select_tool, terrain, Gear};
+use crate::play::observer::pathfind::{
+    scaffold_item as engine_scaffold_item, tool_suffix_for, SkillDrive, SkillOutcome,
+};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -263,6 +266,7 @@ impl Gear {
                 )
             });
             self.collect2.reset();
+            self.pathfind.reset();
             if let Some((needs_log, cobble_before, stone)) = chain {
                 self.collect2.chain = true;
                 self.collect2.chain_needs_log = needs_log;
@@ -333,9 +337,9 @@ impl Gear {
         }
         if let Some(drop) = nearest_log_drop(stream, feet) {
             if horizontal(feet, drop) > 1.2 || (feet[1] - drop[1]).abs() > 2. {
-                match self.follow_plan(&view, feet, drop, player, now, &own) {
+                match self.engine_travel(stream, collisions, player, feet, now, drop, 1.4) {
                     PlanRun::Running => return MenuOutcome::Active,
-                    PlanRun::Failed => {}
+                    PlanRun::Arrived | PlanRun::Failed => {}
                 }
             }
             self.goal = Some(drop);
@@ -360,8 +364,8 @@ impl Gear {
                     return MenuOutcome::Active;
                 }
                 let stand = [cell[0] as f32 + 0.5, cell[1] as f32 + 1., cell[2] as f32 + 0.5];
-                match self.follow_plan(&view, feet, stand, player, now, &own) {
-                    PlanRun::Running => return MenuOutcome::Active,
+                match self.engine_travel(stream, collisions, player, feet, now, stand, 1.4) {
+                    PlanRun::Running | PlanRun::Arrived => return MenuOutcome::Active,
                     PlanRun::Failed => {
                         self.collect2.scaffold_failed.push((cell, now + Duration::from_secs(60)));
                         self.collect2.scaffold_cell = None;
@@ -392,7 +396,13 @@ impl Gear {
                 self.collect2.scan_at = Some(now);
                 tracing::info!(count = self.collect2.scan_cache.len(), "Collect2 grounded trunk scan");
             }
-            let mut chosen: Option<(Cell, [f32; 3], Plan)> = None;
+            // Travel runs on the pathfind engine now, so target choice
+            // no longer waits for collect2's own search to reach the
+            // stand: pick the nearest grounded trunk with a stand, and
+            // let the engine prove the route. An elevated stand beside
+            // the player with no blocks in hand still sends the run for
+            // dirt first; engine failure on that leg bans the cell.
+            let mut chosen: Option<(Cell, [f32; 3])> = None;
             let mut attempts = 0;
             while attempts < 2 {
                 let Some(&log_cell) = self.collect2.scan_cache.first() else {
@@ -405,56 +415,29 @@ impl Gear {
                     continue;
                 };
                 self.collect2.stand_cache = Some((log_cell, stand));
-                let target = log_cell;
-                let mut plan = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), false, &own, &self.collect2.blocked_edges);
-                if !plan.reached && enclosed(&view, feet) {
-                    let escape = plan_to(&view, feet, stand, |p| in_mine_reach(p, target), has_scaffold(player), true, &own, &self.collect2.blocked_edges);
-                    if escape.reached || !escape.steps.is_empty() {
-                        plan = escape;
-                    }
-                }
-                if plan.reached {
-                    self.collect2.scan_cache.remove(0);
-                    chosen = Some((target, stand, plan));
-                    break;
-                }
-                // Elevated trunk, no footing in reach, no blocks: get dirt.
-                // Only commit when the dirt stand itself is reachable;
-                // committing to unreachable dirt burned one cell per tick
-                // in a scaffold loop while the player sat on a canopy.
-                if !has_scaffold(player) && self.collect2.scaffold_cell.is_none() {
+                if !has_scaffold(player)
+                    && self.collect2.scaffold_cell.is_none()
+                    && stand[1] > feet[1] + 1.2
+                    && horizontal(feet, stand) <= 8.
+                {
                     if let Some(dirt) = nearest_dirt(&view, feet, &self.collect2.scaffold_failed, now) {
-                        let stand = [dirt[0] as f32 + 0.5, dirt[1] as f32 + 1., dirt[2] as f32 + 0.5];
-                        let dirt_plan = plan_to(&view, feet, stand, |p| horizontal(p, stand) <= 1.4 && (p[1] - stand[1]).abs() <= 2., false, false, &own, &self.collect2.blocked_edges);
-                        if dirt_plan.reached {
-                            self.collect2.scaffold_cell = Some(dirt);
-                            self.collect2.scaffold_before = dirt_count(player);
-                            self.collect2.scaffold_until = None;
-                            self.collect2.plan = None;
-                            tracing::info!(?dirt, "Collect2 collecting natural scaffold");
-                            return MenuOutcome::Active;
-                        }
-                        self.collect2.scaffold_failed.push((dirt, now + Duration::from_secs(60)));
+                        self.collect2.scaffold_cell = Some(dirt);
+                        self.collect2.scaffold_before = dirt_count(player);
+                        self.collect2.scaffold_until = None;
+                        self.collect2.plan = None;
+                        tracing::info!(?dirt, "Collect2 collecting natural scaffold");
+                        return MenuOutcome::Active;
                     }
                 }
                 self.collect2.scan_cache.remove(0);
-                self.collect2.tried.push((log_cell, now + Duration::from_secs(180)));
+                chosen = Some((log_cell, stand));
+                break;
             }
             match chosen {
-                Some((target, stand, plan)) => {
-                    for step in &plan.steps {
-                        if step.kind == StepKind::BreakPlaced {
-                            for cell in &step.dig {
-                                if !self.collect2.placed_breaks_logged.contains(cell) {
-                                    tracing::info!(?cell, id = view.id(*cell).unwrap_or("unresolved"), "Collect2 breaking a placed block to get unstuck");
-                                    self.collect2.placed_breaks_logged.push(*cell);
-                                }
-                            }
-                        }
-                    }
-                    tracing::info!(?target, legs = plan.steps.len(), "Collect2 route to trunk stand");
+                Some((target, stand)) => {
+                    tracing::info!(?target, ?stand, "Collect2 route to trunk stand");
                     self.collect2.target = Some(target);
-                    self.collect2.plan = Some(plan);
+                    self.collect2.plan = None;
                     self.collect2.plan_goal = Some(stand);
                     self.collect2.step_index = 0;
                     self.collect2.last_step_dist = None;
@@ -468,8 +451,11 @@ impl Gear {
                         if horizontal(feet, goal) <= 2. {
                             self.collect2.explore_goal = None;
                         } else {
-                            match self.follow_plan(&view, feet, goal, player, now, &own) {
+                            match self.engine_travel(stream, collisions, player, feet, now, goal, 2.) {
                                 PlanRun::Running => return MenuOutcome::Active,
+                                PlanRun::Arrived => {
+                                    self.collect2.explore_goal = None;
+                                }
                                 PlanRun::Failed => {
                                     // Do not pick the same unreachable
                                     // stand again next tick; rotate.
@@ -527,8 +513,21 @@ impl Gear {
                 _ => best_stand(&view, target, feet),
             }
             .unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
-            match self.follow_plan(&view, feet, goal, player, now, &own) {
+            match self.engine_travel(stream, collisions, player, feet, now, goal, 0.9) {
                 PlanRun::Running => MenuOutcome::Active,
+                // Arrived at the stand: the mining check above runs
+                // first next tick. Only rule the trunk out when arrival
+                // repeats with the log still out of reach.
+                PlanRun::Arrived => {
+                    self.collect2.replans += 1;
+                    if self.collect2.replans >= 2 {
+                        self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                        self.collect2.target = None;
+                        self.collect2.plan = None;
+                        self.collect2.replans = 0;
+                    }
+                    MenuOutcome::Active
+                }
                 PlanRun::Failed => {
                     self.collect2.tried.push((target, now + Duration::from_secs(180)));
                     self.collect2.target = None;
@@ -669,8 +668,8 @@ impl Gear {
                 return MenuOutcome::Active;
             }
             let goal = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-            return match self.follow_plan(view, feet, goal, player, now, own) {
-                PlanRun::Running => MenuOutcome::Active,
+            return match self.engine_travel(stream, collisions, player, feet, now, goal, 1.6) {
+                PlanRun::Running | PlanRun::Arrived => MenuOutcome::Active,
                 PlanRun::Failed => {
                     self.collect2.chain_stone = None;
                     self.collect2.plan = None;
@@ -932,7 +931,76 @@ impl Gear {
 
 enum PlanRun {
     Running,
+    Arrived,
     Failed,
+}
+
+impl Gear {
+    /// Travel one leg on the pathfind engine (the same runner hunt,
+    /// flee and go-home use) instead of collect2's own search. Collect2
+    /// keeps target choice, breaking, pickup and crafting; the engine
+    /// owns walking, digging through, pillaring and drops on the way.
+    fn engine_travel(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        goal: [f32; 3],
+        radius: f32,
+    ) -> PlanRun {
+        self.pathfind.start_go_to(goal, radius, now);
+        let mut drive = SkillDrive {
+            now,
+            goal: None,
+            mine: None,
+            mine_exact: false,
+            use_block: None,
+            use_face: None,
+            need_scaffold: false,
+            note: "Collect2: walking",
+        };
+        let outcome = self.pathfind.tick(stream, collisions, player, feet, now, &mut drive);
+        self.pathfind_natural_cut = self.pathfind.natural_cut;
+        self.pathfind_placed_cut = self.pathfind.placed_cut;
+        self.pathfind_pillar = self.pathfind.pillar;
+        if let Some(goal) = drive.goal {
+            self.goal = Some(goal);
+            self.pathfind_close = true;
+        }
+        if let Some(mine) = drive.mine {
+            self.mine = Some(mine);
+            self.mine_exact = drive.mine_exact;
+            if let Some(id) = terrain::identifier(stream, collisions, mine) {
+                if let Some(suffix) = tool_suffix_for(id) {
+                    select_tool(player, suffix);
+                }
+            }
+        }
+        if drive.need_scaffold {
+            let slot = items(player)
+                .find(|(_, id, n)| *n > 0 && engine_scaffold_item(id))
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
+                equip(player, slot, stream.local_player_runtime_id());
+            }
+        }
+        if let Some(use_block) = drive.use_block {
+            self.use_block = Some(use_block);
+            self.use_face = drive.use_face;
+        }
+        self.note(drive.note);
+        match outcome {
+            SkillOutcome::Active => PlanRun::Running,
+            SkillOutcome::Succeeded { .. } => PlanRun::Arrived,
+            SkillOutcome::Failed { reason } => {
+                tracing::info!(%reason, ?goal, "Collect2 engine travel failed");
+                self.pathfind.reset();
+                PlanRun::Failed
+            }
+        }
+    }
 }
 
 fn nearest_dirt(view: &View<'_>, feet: [f32; 3], failed: &[(Cell, Duration)], now: Duration) -> Option<Cell> {
