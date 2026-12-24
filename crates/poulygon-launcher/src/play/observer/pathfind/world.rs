@@ -3,18 +3,20 @@
 use super::Cell;
 use super::terrain_cache::TerrainCache;
 use crate::play::gear;
+use crate::play::gear::terrain::Blocks;
 use crate::play::observer::navigation::standing_with_drop;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use sim::{BlockPhysicsFlags, PaletteWorld};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Depth checked before a full drop scan. Most columns have a floor this close.
 const SHALLOW_DROP: f32 = 2.;
 
 pub(in crate::play) struct LiveWorld<'a> {
-    stream: &'a WorldStream,
+    blocks: Blocks<'a>,
     collisions: &'a PhysicsCollisionRegistries,
     terrain: TerrainCache<'a>,
     hostiles: Vec<[f32; 3]>,
@@ -26,11 +28,6 @@ pub(in crate::play) struct LiveWorld<'a> {
 
 impl<'a> LiveWorld<'a> {
     pub fn open(stream: &'a WorldStream, collisions: &'a PhysicsCollisionRegistries) -> Self {
-        let world = PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
         let hostiles = stream
             .authority()
             .remote_actors()
@@ -39,8 +36,21 @@ impl<'a> LiveWorld<'a> {
             })
             .map(|actor| actor.position)
             .collect();
+        Self::over(Blocks::of(stream), collisions, hostiles)
+    }
+
+    fn over(
+        blocks: Blocks<'a>,
+        collisions: &'a PhysicsCollisionRegistries,
+        hostiles: Vec<[f32; 3]>,
+    ) -> Self {
+        let world = PaletteWorld::for_movement(
+            blocks.store,
+            collisions.registry(blocks.mode),
+            blocks.dimension,
+        );
         Self {
-            stream,
+            blocks,
             collisions,
             terrain: TerrainCache::new(world),
             hostiles,
@@ -59,29 +69,32 @@ impl<'a> LiveWorld<'a> {
         &self.terrain
     }
 
-    pub fn stream(&self) -> &WorldStream {
-        self.stream
-    }
-
-    pub fn collisions(&self) -> &PhysicsCollisionRegistries {
-        self.collisions
+    /// Keeps the terrain as it is now, for a search on another thread.
+    pub fn retain(&self) -> RetainedWorld {
+        RetainedWorld {
+            store: self.blocks.store.collision_snapshot(),
+            mode: self.blocks.mode,
+            dimension: self.blocks.dimension,
+            collisions: self.collisions.clone(),
+            hostiles: self.hostiles.clone(),
+        }
     }
 
     pub fn generation(&self) -> u64 {
-        self.stream.collision_store().collision_generation()
+        self.blocks.store.collision_generation()
     }
 
     pub fn identifier(&self, cell: Cell) -> Option<&str> {
-        gear::terrain::identifier(self.stream, self.collisions, cell)
+        self.blocks.identifier(self.collisions, cell)
     }
 
     pub fn runtime_id(&self, cell: Cell) -> Option<u32> {
-        gear::terrain::runtime_id(self.stream, cell)
+        self.blocks.runtime_id(cell)
     }
 
     pub fn loaded(&self, cell: Cell) -> bool {
-        self.stream.collision_store().is_sub_chunk_loaded(world_key(
-            self.stream.current_dimension(),
+        self.blocks.store.is_sub_chunk_loaded(world_key(
+            self.blocks.dimension,
             cell,
         ))
     }
@@ -224,7 +237,30 @@ impl<'a> LiveWorld<'a> {
 
     /// True when cutting this cell could damage a player build.
     pub fn guarded(&self, cell: Cell) -> bool {
-        gear::terrain::first_constructed(self.stream, self.collisions, cell, &[]).is_some()
+        gear::terrain::first_constructed_in(self.blocks, self.collisions, cell, &[]).is_some()
+    }
+}
+
+/// Terrain and hostiles as they were when a search began.
+pub(super) struct RetainedWorld {
+    store: Arc<world::ChunkStore>,
+    mode: assets::NetworkIdMode,
+    dimension: i32,
+    collisions: PhysicsCollisionRegistries,
+    hostiles: Vec<[f32; 3]>,
+}
+
+impl RetainedWorld {
+    pub fn open(&self) -> LiveWorld<'_> {
+        LiveWorld::over(
+            Blocks {
+                store: &self.store,
+                mode: self.mode,
+                dimension: self.dimension,
+            },
+            &self.collisions,
+            self.hostiles.clone(),
+        )
     }
 }
 

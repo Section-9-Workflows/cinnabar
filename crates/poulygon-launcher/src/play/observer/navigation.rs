@@ -96,6 +96,26 @@ pub(crate) fn diagonal_pit(
     dz: i32,
     lower_y: f32,
 ) -> bool {
+    let blocks = super::super::gear::terrain::Blocks::of(stream);
+    diagonal_pit_in(
+        world,
+        |cell| blocks.identifier(collisions, cell),
+        from,
+        dx,
+        dz,
+        lower_y,
+    )
+}
+
+/// [`diagonal_pit`] over any block data.
+pub(crate) fn diagonal_pit_in<'s>(
+    world: &impl CollisionWorld,
+    identifier: impl Fn([i32; 3]) -> Option<&'s str>,
+    from: [i32; 3],
+    dx: i32,
+    dz: i32,
+    lower_y: f32,
+) -> bool {
     let sides = [[from[0] + dx, from[2]], [from[0], from[2] + dz]];
     sides.into_iter().any(|[x, z]| {
         if standing_with_drop(world, x as f32 + 0.5, z as f32 + 0.5, lower_y, MAX_DROP).is_some() {
@@ -104,7 +124,7 @@ pub(crate) fn diagonal_pit(
         let mut known_air = false;
         for down in 0..=MAX_DROP as i32 + 1 {
             let cell = [x, lower_y.floor() as i32 - down, z];
-            match super::super::gear::terrain::identifier(stream, collisions, cell) {
+            match identifier(cell) {
                 None => return false,
                 Some("minecraft:water" | "minecraft:flowing_water") => return false,
                 Some("minecraft:air") => known_air = true,
