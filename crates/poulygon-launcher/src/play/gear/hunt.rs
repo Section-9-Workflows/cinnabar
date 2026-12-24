@@ -52,7 +52,7 @@ pub(super) enum FoodChoiceStep {
     Failed(&'static str),
 }
 
-enum HuntPath {
+pub(super) enum HuntPath {
     Active,
     Arrived,
     Failed(&'static str),
@@ -697,7 +697,7 @@ impl Gear {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn go_to_with_pathfind(
+    pub(super) fn go_to_with_pathfind(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

@@ -1486,6 +1486,40 @@ impl Gear {
                         && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
                     {
                         super::close(player);
+                        // Out of reach, walk there on a planned route. The
+                        // older navigator circled one spot by the house for a
+                        // minute and a half and never reported the blocked way.
+                        let eye = [feet[0], feet[1] + 1.62, feet[2]];
+                        let reach: f32 = (0..3)
+                            .map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2))
+                            .sum::<f32>()
+                            .sqrt();
+                        if reach > super::INTERACTION_DISTANCE - 0.3 {
+                            match self.go_to_with_pathfind(
+                                stream,
+                                collisions,
+                                player,
+                                feet,
+                                now,
+                                pos,
+                                2.,
+                                "Pathfind: walking to ore",
+                            ) {
+                                super::hunt::HuntPath::Failed(reason) => {
+                                    self.rejected.push((cell, now + Duration::from_secs(120)));
+                                    return self.finish_decision(reason, now, stream, player, feet);
+                                }
+                                super::hunt::HuntPath::Active => {
+                                    self.pursue(
+                                        Objective::ImproveTools,
+                                        "Brain choice: walk to ore",
+                                    );
+                                    self.record_brain_execution(choice, now, self.last_tick);
+                                    return MenuOutcome::Active;
+                                }
+                                super::hunt::HuntPath::Arrived => {}
+                            }
+                        }
                         let is_soil = block_id.is_some_and(|id| {
                             matches!(
                                 id,
