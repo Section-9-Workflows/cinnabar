@@ -40,6 +40,7 @@ pub(super) fn neighbors(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         }
     }
     try_fall_column(ctx, out);
+    try_dig_down_leaves(ctx, out);
     try_ladder(ctx, out);
     if ctx.scaffold {
         try_pillar(ctx, out);
@@ -181,20 +182,16 @@ fn body_open(world: &LiveWorld<'_>, cell: [i32; 3]) -> bool {
     }
     match world.identifier(cell) {
         Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => true,
-        Some(id)
-            if id.ends_with("_leaves")
-                || matches!(
-                    id,
-                    "minecraft:short_grass"
-                        | "minecraft:tall_grass"
-                        | "minecraft:fern"
-                        | "minecraft:snow_layer"
-                        | "minecraft:ladder"
-                        | "minecraft:vine"
-                ) =>
-        {
-            true
-        }
+        Some(
+            "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:snow_layer"
+            | "minecraft:ladder"
+            | "minecraft:vine",
+        ) => true,
         _ => false,
     }
 }
@@ -218,24 +215,8 @@ fn can_step_off(world: &LiveWorld<'_>, from: [f32; 3], to: [f32; 3]) -> bool {
     let nz = to[2].floor() as i32;
     let feet_y = from[1].floor() as i32;
     for y in [feet_y, feet_y + 1] {
-        let cell = [nx, y, nz];
-        if !world.loaded(cell) || world.lava_or_hazard(cell) {
+        if !body_open(world, [nx, y, nz]) {
             return false;
-        }
-        match world.identifier(cell) {
-            Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => {}
-            Some(id)
-                if id.ends_with("_leaves")
-                    || matches!(
-                        id,
-                        "minecraft:short_grass"
-                            | "minecraft:tall_grass"
-                            | "minecraft:fern"
-                            | "minecraft:snow_layer"
-                            | "minecraft:ladder"
-                            | "minecraft:vine"
-                    ) => {}
-            _ => return false,
         }
     }
     true
@@ -331,7 +312,14 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         }
         let mut breaks = Vec::new();
         let mut blocked = false;
-        for cy in [support_y + 1, support_y + 2] {
+        let head_clear = if feet_y < ctx.from[1] - 0.4 {
+            // Stepping down into a canopy needs the cell beside the starting
+            // head clear as well, or overhanging leaves catch the player.
+            vec![support_y + 1, support_y + 2, support_y + 3]
+        } else {
+            vec![support_y + 1, support_y + 2]
+        };
+        for cy in head_clear {
             let cell = [nx, cy, nz];
             if ctx.world.lava_or_hazard(cell) || ctx.world.water_at(cell) {
                 blocked = true;
@@ -621,6 +609,77 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
         },
         cost_of(ctx.world, landing, 2 + (drop * drop) as u32 + damage_penalty),
     ));
+}
+
+/// Dig straight down through a leaf block underfoot to descend from a tree
+/// canopy without touching any constructed or house blocks.
+fn try_dig_down_leaves(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
+    if ctx.swimming {
+        return;
+    }
+    let fx = ctx.from[0].floor() as i32;
+    let fy = ctx.from[1].floor() as i32;
+    let fz = ctx.from[2].floor() as i32;
+    let under = [fx, fy - 1, fz];
+    if !ctx.world.loaded(under) || ctx.world.constructed(under) {
+        return;
+    }
+    if !ctx
+        .world
+        .identifier(under)
+        .is_some_and(|id| id.ends_with("_leaves"))
+    {
+        return;
+    }
+    let max_scan = PATHFIND_DROP as i32 + 1;
+    for depth in 2..=max_scan {
+        let cell = [fx, fy - depth, fz];
+        if !ctx.world.loaded(cell) || ctx.world.lava_or_hazard(cell) {
+            return;
+        }
+        if ctx.world.water_at(cell) {
+            let landing = [fx as f32 + 0.5, cell[1] as f32 + 0.4, fz as f32 + 0.5];
+            if !drop_ok(ctx.max_dry_drop, ctx.from, landing, true) {
+                return;
+            }
+            out.push((
+                Step {
+                    kind: StepKind::Dig,
+                    to: landing,
+                    dig: vec![under],
+                    place_against: None,
+                    place_at: None,
+                },
+                cost_of(ctx.world, landing, 4),
+            ));
+            return;
+        }
+        if body_open(ctx.world, cell) {
+            continue;
+        }
+        let stand_y = (cell[1] + 1) as f32;
+        let landing = [fx as f32 + 0.5, stand_y, fz as f32 + 0.5];
+        let drop = ctx.from[1] - landing[1];
+        if !drop_ok(ctx.max_dry_drop, ctx.from, landing, false) {
+            return;
+        }
+        let damage_penalty = if drop > 3.05 {
+            ((drop - 3.0) * 40.0) as u32
+        } else {
+            0
+        };
+        out.push((
+            Step {
+                kind: StepKind::Dig,
+                to: landing,
+                dig: vec![under],
+                place_against: None,
+                place_at: None,
+            },
+            cost_of(ctx.world, landing, 4 + (drop.max(0.) * drop.max(0.)) as u32 + damage_penalty),
+        ));
+        return;
+    }
 }
 
 fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {

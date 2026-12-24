@@ -621,7 +621,9 @@ impl Runner {
             .as_ref()
             .and_then(|plan| plan.steps.get(self.step_index))
             .is_some_and(|step| {
-                if step.kind == StepKind::Fall {
+                if step.kind == StepKind::Fall
+                    || (step.kind == StepKind::Dig && step.to[1] < feet[1] - 0.4)
+                {
                     feet[1] < step.to[1] - 3.05 || feet[1] > step.to[1] + super::PATHFIND_DROP + 1.0
                 } else {
                     (feet[1] - step.to[1]).abs() > 3.05
