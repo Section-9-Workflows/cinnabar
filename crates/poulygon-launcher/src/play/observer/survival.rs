@@ -18,6 +18,10 @@ pub struct Survival {
     clear_since: Option<Duration>,
     progress: Option<([f32; 3], Duration)>,
     goal_at: Duration,
+    /// Feet position and time since the feet last moved during a retreat;
+    /// kept separate from `progress`, which the commitment path resets.
+    retreat_still_feet: Option<[f32; 3]>,
+    retreat_still_since: Option<Duration>,
     /// Closest the player has come to the current goal, and when that
     /// improved by half a block; unlike `progress` this is not reset by
     /// any small movement, so it detects pacing beside the same goal.
@@ -396,6 +400,8 @@ impl Survival {
             self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
             return None;
         }
         let is_threat = |a: &client_world::ActorSnapshot| {
@@ -584,6 +590,8 @@ impl Survival {
             self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
             return None;
         };
         self.clear_since = None;
@@ -763,6 +771,8 @@ impl Survival {
             self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
             return None;
         }
         // Break dead-end cave/corridor retreat loops: if we have been retreating for >= 15s
@@ -803,6 +813,8 @@ impl Survival {
             self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
             return None;
         }
         let useful_goal = self.goal.is_some_and(|g| {
@@ -816,6 +828,13 @@ impl Survival {
         {
             self.progress = Some((feet, now));
         }
+        if self
+            .retreat_still_feet
+            .is_none_or(|p| (p[0] - feet[0]).hypot(p[2] - feet[2]) > 0.8)
+        {
+            self.retreat_still_feet = Some(feet);
+            self.retreat_still_since = Some(now);
+        }
         let stalled = self
             .progress
             .is_some_and(|(_, at)| now.saturating_sub(at) > Duration::from_secs(3));
@@ -826,8 +845,8 @@ impl Survival {
         if !self.engaging
             && self.retreat_origin.is_some()
             && self
-                .progress
-                .is_some_and(|(_, at)| now.saturating_sub(at) >= Duration::from_secs(5))
+                .retreat_still_since
+                .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(5))
         {
             tracing::info!(
                 actor = actor.runtime_id,
@@ -845,6 +864,8 @@ impl Survival {
             self.retreat_started = None;
             self.clear_since = None;
             self.progress = None;
+            self.retreat_still_feet = None;
+            self.retreat_still_since = None;
             return None;
         }
         // Hold one retreat commitment until it is reached: rebuilding the
