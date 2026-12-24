@@ -46,6 +46,10 @@ impl<'a> LiveWorld<'a> {
         gear::terrain::identifier(self.stream, self.collisions, cell)
     }
 
+    pub fn runtime_id(&self, cell: Cell) -> Option<u32> {
+        gear::terrain::runtime_id(self.stream, cell)
+    }
+
     pub fn loaded(&self, cell: Cell) -> bool {
         self.stream.collision_store().is_sub_chunk_loaded(world_key(
             self.stream.current_dimension(),

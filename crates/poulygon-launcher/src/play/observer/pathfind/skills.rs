@@ -46,6 +46,7 @@ pub(in crate::play) struct Runner {
     skip_drops: bool,
     tried_logs: Vec<Cell>,
     placed_breaks_logged: Vec<Cell>,
+    column_log_at: Option<Duration>,
     pub natural_cut: bool,
     pub placed_cut: bool,
     pub pillar: bool,
@@ -138,6 +139,13 @@ impl Runner {
             };
         }
         let world = LiveWorld::open(stream, collisions);
+        if self
+            .column_log_at
+            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(5))
+        {
+            self.column_log_at = Some(now);
+            log_nearby_log_columns(&world, feet);
+        }
         self.note_progress(feet, now);
         if world.generation() != self.generation {
             self.generation = world.generation();
@@ -597,6 +605,61 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
         feet[2].floor() as i32,
     ];
     world.swim_at(feet[0], feet[2], feet[1]).is_some() || world.water_at(feet_cell)
+}
+
+/// Collision-store ids under nearby trunks. Voxel class 0 is a decoded air
+/// or plant. This log records the runtime id the store actually holds.
+fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
+    let base = feet.map(|v| v.floor() as i32);
+    let mut logged = 0_u32;
+    for radius in 1_i32..=16 {
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if x.abs() != radius && z.abs() != radius {
+                    continue;
+                }
+                let wx = base[0] + x;
+                let wz = base[2] + z;
+                let mut lowest: Option<i32> = None;
+                for y in (base[1] - 12)..=(base[1] + 20) {
+                    let cell = [wx, y, wz];
+                    if world.identifier(cell).is_some_and(gear::log) {
+                        lowest = Some(y);
+                        break;
+                    }
+                }
+                let Some(log_y) = lowest else {
+                    continue;
+                };
+                let below = [wx, log_y - 1, wz];
+                if world.identifier(below).is_some_and(gear::log) {
+                    continue;
+                }
+                tracing::info!(
+                    x = wx,
+                    z = wz,
+                    log_y,
+                    "Pathfind log column"
+                );
+                for y in (log_y - 12)..=log_y {
+                    let cell = [wx, y, wz];
+                    tracing::info!(
+                        x = wx,
+                        y,
+                        z = wz,
+                        loaded = world.loaded(cell),
+                        runtime_id = ?world.runtime_id(cell),
+                        id = world.identifier(cell).unwrap_or("unresolved"),
+                        "Pathfind column cell"
+                    );
+                }
+                logged += 1;
+                if logged >= 4 {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn reachable_log(
