@@ -7,7 +7,7 @@ use crate::play::gear;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -159,7 +159,7 @@ impl Runner {
         let world = LiveWorld::open(stream, collisions);
         if self
             .column_log_at
-            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(5))
+            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30))
         {
             self.column_log_at = Some(now);
             log_nearby_log_columns(&world, feet);
@@ -587,8 +587,16 @@ impl Runner {
         // Collect can find a new trunk while an older plan is still
         // breaking a placed block. Live b43ade75 kept that break after
         // the scan named spruce [-77, 68, -18].
+        // Flee aims at a point mirrored through the player. A 1 m step
+        // moves that point 2 m, so the old 1 m check threw the plan away
+        // and ran another search on the next frame.
+        let goal_slack = if matches!(self.skill, Some(Skill::FleeToSafety)) {
+            6.0
+        } else {
+            1.0
+        };
         let goal_moved = self.plan_goal.is_some_and(|held| {
-            horizontal(held, goal) > 1.0 || (held[1] - goal[1]).abs() > 1.0
+            horizontal(held, goal) > goal_slack || (held[1] - goal[1]).abs() > 1.0
         });
         if goal_moved {
             self.plan = None;
@@ -636,6 +644,7 @@ impl Runner {
             ]);
         if self.plan.is_none() || stalled {
             let scaffold = has_scaffold(player);
+            let search_started = Instant::now();
             let mut plan = plan_to(world, feet, goal, &reached, scaffold, false);
             if !plan.reached || stalled {
                 // The house is ringed by worked stone, and the ground
@@ -654,7 +663,7 @@ impl Runner {
                         &reached,
                         scaffold,
                         true,
-                        Duration::from_millis(800),
+                        Duration::from_millis(60),
                     );
                     tracing::info!(
                         expanded = escape.expanded,
@@ -690,7 +699,7 @@ impl Runner {
                         },
                         scaffold,
                         false,
-                        Duration::from_millis(400),
+                        Duration::from_millis(40),
                     );
                     let climb_end = climb.steps.last().map(|step| step.to).unwrap_or(feet);
                     tracing::info!(
@@ -724,6 +733,7 @@ impl Runner {
                 places = plan.places,
                 placed_breaks = plan.placed_breaks.len(),
                 climb_blocked = self.climb_blocked,
+                search_ms = search_started.elapsed().as_secs_f64() * 1000.,
                 feet = ?feet,
                 goal = ?goal,
                 end = ?end,
@@ -1305,44 +1315,6 @@ fn log_nearby_log_columns(world: &LiveWorld<'_>, feet: [f32; 3]) {
                     trunk_base = grounded,
                     "Pathfind log column"
                 );
-                for y in (log_y - 12)..=log_y {
-                    let cell = [wx, y, wz];
-                    tracing::info!(
-                        x = wx,
-                        y,
-                        z = wz,
-                        loaded = world.loaded(cell),
-                        runtime_id = ?world.runtime_id(cell),
-                        id = world.identifier(cell).unwrap_or("unresolved"),
-                        "Pathfind column cell"
-                    );
-                }
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let nx = wx + dx;
-                    let nz = wz + dz;
-                    let nbelow = [nx, log_y - 1, nz];
-                    tracing::info!(
-                        x = nx,
-                        z = nz,
-                        y = log_y - 1,
-                        id = world.identifier(nbelow).unwrap_or("unresolved"),
-                        "Pathfind column neighbor"
-                    );
-                    if grounded {
-                        for y in (log_y - 12)..=log_y {
-                            let cell = [nx, y, nz];
-                            tracing::info!(
-                                x = nx,
-                                y,
-                                z = nz,
-                                loaded = world.loaded(cell),
-                                runtime_id = ?world.runtime_id(cell),
-                                id = world.identifier(cell).unwrap_or("unresolved"),
-                                "Pathfind neighbor column cell"
-                            );
-                        }
-                    }
-                }
                 logged += 1;
                 if logged >= 8 {
                     return;
