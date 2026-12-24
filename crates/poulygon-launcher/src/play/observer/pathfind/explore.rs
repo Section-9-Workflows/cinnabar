@@ -1,0 +1,221 @@
+//! Explore goal choice and arrival checks, verified with the movement simulator.
+//!
+//! The old goal picker scored eight fixed offsets by height, so it aimed
+//! at roofs and cliff tops, changed its mind as the feet moved, and never
+//! reported success. This picker keeps one goal until it is reached or
+//! ruled out, prefers flat dry ground outside the guarded house area, and
+//! asks `sim::verify_move` to walk any goal that needs a drop, jump or
+//! climb before the runner commits to it. A verified fall that would deal
+//! damage rejects the goal; a fall into water verifies with zero damage.
+
+use super::world::LiveWorld;
+use super::{standing_or_swim, Cell};
+use crate::play::gear;
+
+/// Kept explore target and the goals already ruled out this run.
+#[derive(Default)]
+pub struct ExploreState {
+    pub goal: Option<[f32; 3]>,
+    pub origin: Option<[f32; 3]>,
+    pub tried: Vec<Cell>,
+}
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+/// House logs sit in this box; keep in step with the collect guard.
+fn in_guarded_house(cell: Cell) -> bool {
+    (-113..=-90).contains(&cell[0]) && (-13..=7).contains(&cell[2])
+}
+
+fn clear(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    match world.identifier(cell) {
+        None => false,
+        Some(id) => {
+            id == "minecraft:air"
+                || id.ends_with("grass")
+                || id.ends_with("fern")
+                || id.ends_with("flower")
+                || id == "minecraft:snow_layer"
+                || id == "minecraft:leaf_litter"
+                || id == "minecraft:deadbush"
+        }
+    }
+}
+
+fn solid_support(world: &LiveWorld<'_>, cell: Cell) -> bool {
+    let below = [cell[0], cell[1] - 1, cell[2]];
+    match world.identifier(below) {
+        None => false,
+        Some(id) => {
+            id != "minecraft:air"
+                && id != "minecraft:water"
+                && id != "minecraft:flowing_water"
+                && id != "minecraft:lava"
+                && id != "minecraft:flowing_lava"
+        }
+    }
+}
+
+/// Flat dry stand: solid support, clear body cells, and at least three
+/// neighbours standing within one block of the same height.
+fn flat_stand(world: &LiveWorld<'_>, stand: [f32; 3]) -> bool {
+    let cell = [
+        stand[0].floor() as i32,
+        stand[1].floor() as i32,
+        stand[2].floor() as i32,
+    ];
+    if in_guarded_house(cell) || !solid_support(world, cell) {
+        return false;
+    }
+    if !clear(world, cell) || !clear(world, [cell[0], cell[1] + 1, cell[2]]) {
+        return false;
+    }
+    if world.constructed([cell[0], cell[1] - 1, cell[2]]) {
+        return false;
+    }
+    let mut flat = 0;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let n = [cell[0] + dx, cell[1], cell[2] + dz];
+        if solid_support(world, n) && clear(world, n) {
+            flat += 1;
+        }
+    }
+    flat >= 3
+}
+
+fn trunk_base(world: &LiveWorld<'_>, log: Cell) -> bool {
+    let below = [log[0], log[1] - 1, log[2]];
+    if world.identifier(below).is_some_and(gear::log) {
+        return false;
+    }
+    solid_support(world, log)
+}
+
+/// First grounded wild trunk within `radius` of `center`, if any.
+fn grounded_trunk_near(world: &LiveWorld<'_>, center: [f32; 3], radius: i32) -> Option<Cell> {
+    let base = center.map(|v| v.floor() as i32);
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            for dy in -5..=7 {
+                let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                if in_guarded_house(cell) {
+                    continue;
+                }
+                if world.identifier(cell).is_some_and(gear::log) && trunk_base(world, cell) {
+                    return Some(cell);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Runs the movement simulator toward an elevated or dropped goal.
+///
+/// Level goals skip the check; the plan search already caps its own falls
+/// at three blocks and prefers walking, digging and pillaring.
+fn verified(world: &LiveWorld<'_>, feet: [f32; 3], goal: [f32; 3]) -> bool {
+    if (goal[1] - feet[1]).abs() <= 1.0 {
+        return true;
+    }
+    let start = sim::PlayerState::new(sim::Vec3::new(
+        feet[0].into(),
+        feet[1].into(),
+        feet[2].into(),
+    ));
+    let verdict = sim::verify_move(
+        world.collision(),
+        &start,
+        sim::Vec3::new(goal[0].into(), goal[1].into(), goal[2].into()),
+        sim::VerifyOptions {
+            max_ticks: 160,
+            jump: goal[1] > feet[1] + 0.5,
+            reach_xz: 1.2,
+        },
+    );
+    verdict.outcome != sim::MoveOutcome::WorldError && verdict.fall_damage == 0
+}
+
+/// Picks one verified flat goal away from the house, nearest first.
+///
+/// Candidates that need a fall dealing damage, or that the simulator
+/// cannot read, are ruled out. Goals in `tried` are skipped.
+pub fn pick_goal(state: &ExploreState, world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    let dirs: [(i32, i32); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let mut best: Option<([f32; 3], bool, f32)> = None;
+    let mut sims = 0;
+    for dist in [18, 26, 34] {
+        for (dx, dz) in dirs {
+            let x = base[0] + dx * dist;
+            let z = base[2] + dz * dist;
+            let Some((stand, swim)) = standing_or_swim(world, x as f32 + 0.5, z as f32 + 0.5, feet[1] + 3.)
+            else {
+                continue;
+            };
+            if swim || stand[1] > feet[1] + 2.5 || stand[1] < feet[1] - 8. {
+                continue;
+            }
+            let cell = stand.map(|v| v.floor() as i32);
+            if state.tried.contains(&cell) || !flat_stand(world, stand) {
+                continue;
+            }
+            if (stand[1] - feet[1]).abs() > 1.0 {
+                if sims >= 6 {
+                    continue;
+                }
+                sims += 1;
+                if !verified(world, feet, stand) {
+                    continue;
+                }
+            }
+            let trunk = grounded_trunk_near(world, stand, 10).is_some();
+            let score = horizontal(feet, stand) - if trunk { 12. } else { 0. };
+            if best.is_none_or(|(_, _, s)| score < s) {
+                best = Some((stand, trunk, score));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(stand, _, _)| stand)
+}
+
+/// What is in view at a candidate stopping point, for the result log.
+pub fn view_of(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<String> {
+    grounded_trunk_near(world, feet, 14)
+        .map(|cell| format!("grounded_trunk@[{}, {}, {}]", cell[0], cell[1], cell[2]))
+}
+
+/// Success check: far enough from the start, on flat ground, with a
+/// grounded trunk or a caller-supplied animal sighting in view.
+pub fn arrival(
+    state: &ExploreState,
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    animal: Option<String>,
+) -> Option<String> {
+    let origin = state.origin?;
+    if horizontal(feet, origin) < 16. {
+        return None;
+    }
+    if !flat_stand(world, feet) {
+        return None;
+    }
+    if let Some(trunk) = view_of(world, feet) {
+        return Some(trunk);
+    }
+    animal
+}
