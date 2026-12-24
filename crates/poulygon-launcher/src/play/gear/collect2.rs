@@ -325,13 +325,15 @@ impl Gear {
             self.collect2.chain_needs_log = false;
         }
         // Death-drop recovery: while the chain holds materials, note
-        // where they were last carried. If they all vanish (a death
-        // drops everything), go back for the drops inside the
-        // five-minute despawn window the owner approved, when that
-        // spot is reachable, before gathering anything new. At 1:32 PM
-        // the chain lost a log and a crafted table this way.
+        // where they were last carried. If they all vanish, go back
+        // for the drops inside the five-minute despawn window the
+        // owner approved, when that spot is reachable, before
+        // gathering anything new. Materials count as lost only on a
+        // real death: the salvage loss record is written at respawn,
+        // while a placed crafting table merely leaves the inventory
+        // and must never read as a loss.
         if self.collect2.chain {
-            let materials = items(player)
+            let mut materials = items(player)
                 .filter(|(_, id, _)| {
                     log(id)
                         || id.ends_with("_planks")
@@ -340,18 +342,23 @@ impl Gear {
                 })
                 .map(|(_, _, n)| n)
                 .sum::<u32>();
+            if self
+                .known_crafting_table(view.stream, view.collisions, feet, self.menu_state.home, now)
+                .is_some()
+            {
+                materials += 1;
+            }
             if materials > 0 {
                 self.collect2.held_pos = Some(feet);
                 self.collect2.held_until = Some(now);
                 self.collect2.recover_pos = None;
                 self.collect2.recover_arrived_at = None;
             } else if self.collect2.recover_pos.is_none() {
-                // Prefer the salvage loss record: it holds the exact
-                // death spot, while held_pos is only the last gather
-                // position and the death usually lands later, under
-                // another skill. The 2:50 PM pickaxe death sat about
-                // 58 blocks from home; a gather-picked recovery inside
-                // the window is the fallback when no loss is fresh.
+                // The salvage loss record is the only loss trigger:
+                // it is written when a death is seen, and it holds the
+                // exact death spot. An empty inventory by itself is
+                // not a death (a placed table reads empty), so there
+                // is no held-position fallback any more.
                 let loss = self.loss_snapshot();
                 let salvage_pos = {
                     let fresh = super::super::progress::stamp()
@@ -360,7 +367,11 @@ impl Gear {
                     let worth = loss["items"].as_object().is_some_and(|m| {
                         m.iter().any(|(id, n)| {
                             n.as_u64().unwrap_or(0) > 0
-                                && (id.ends_with("_pickaxe") || id.ends_with("crafting_table"))
+                                && (log(id)
+                                    || id.ends_with("_planks")
+                                    || id.ends_with("_pickaxe")
+                                    || id.ends_with("crafting_table")
+                                    || id == "minecraft:stick")
                         })
                     });
                     if fresh && worth {
@@ -376,12 +387,6 @@ impl Gear {
                     self.collect2.recover_pos = Some(pos);
                     self.collect2.held_pos = Some(pos);
                     self.collect2.held_until = Some(now);
-                } else if let (Some(pos), Some(until)) =
-                    (self.collect2.held_pos, self.collect2.held_until)
-                    && now.saturating_sub(until) < Duration::from_secs(300)
-                {
-                    tracing::info!(?pos, "Collect2 chain materials lost; returning for the drops");
-                    self.collect2.recover_pos = Some(pos);
                 }
             }
             if let Some(pos) = self.collect2.recover_pos {
@@ -830,6 +835,44 @@ impl Gear {
             let placed = self
                 .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
                 .is_some();
+            // Reuse an owned table before crafting a new one: a table
+            // placed earlier in the chain (or a previous run) stays
+            // ours even after a log run walks out of its local range.
+            // Crafting a fresh table from the first log at every new
+            // tree burns logs that should go to planks and sticks.
+            if tables == 0 && !placed {
+                let distant = self
+                    .table
+                    .filter(|_| self.table_dimension == Some(stream.current_dimension()))
+                    .into_iter()
+                    .chain(
+                        self.camp
+                            .owned
+                            .iter()
+                            .filter(|(_, kind)| kind == "minecraft:crafting_table")
+                            .map(|(cell, _)| *cell),
+                    )
+                    .filter(|cell| matches!(view.id(*cell), Some("minecraft:crafting_table") | None))
+                    .min_by(|a, b| {
+                        let da = (feet[0] - (a[0] as f32 + 0.5))
+                            .hypot(feet[2] - (a[2] as f32 + 0.5));
+                        let db = (feet[0] - (b[0] as f32 + 0.5))
+                            .hypot(feet[2] - (b[2] as f32 + 0.5));
+                        da.total_cmp(&db)
+                    });
+                if let Some(cell) = distant {
+                    let goal = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    self.note("Collect2: returning to the placed crafting table");
+                    return match self.engine_travel(stream, collisions, player, feet, now, goal, 2.2) {
+                        PlanRun::Running | PlanRun::Arrived => MenuOutcome::Active,
+                        PlanRun::Failed => {
+                            self.collect2.plan = None;
+                            self.note("Collect2: placed crafting table unreachable; not crafting a new one");
+                            MenuOutcome::Active
+                        }
+                    };
+                }
+            }
             let item = if tables == 0 && !placed && planks_n >= 4 {
                 "minecraft:crafting_table"
             } else if tables == 0 && !placed && logs > 0 {
@@ -838,7 +881,11 @@ impl Gear {
                 "minecraft:stick"
             } else if sticks < 2 && logs > 0 {
                 "minecraft:planks"
-            } else if tables > 0 && !placed {
+            } else if tables > 0 && !placed && sticks >= 2 && planks_n >= 3 {
+                // Keep a held table in the inventory while gathering
+                // and crafting sticks and planks; place it only once
+                // the pickaxe materials are ready, so a log run to a
+                // new tree never leaves it behind out of reach.
                 super::crafting::PLACE_TABLE_ITEM
             } else if placed && sticks >= 2 && planks_n >= 3 {
                 "minecraft:wooden_pickaxe"
