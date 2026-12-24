@@ -2,7 +2,7 @@
 
 use super::world::{natural_breakable, replaceable_for_place, tool_suffix_for, LiveWorld};
 use super::{standing_or_swim, walk_ok, Cell, Step, StepKind, PATHFIND_DROP};
-use crate::play::observer::navigation::{diagonal_pit, standing_with_drop};
+use crate::play::observer::navigation::diagonal_pit;
 
 const DIRS: [(i32, i32); 8] = [
     (1, 0),
@@ -236,8 +236,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     let nz = ctx.from[2].floor() as i32 + dz * 2;
     let mid_x = ctx.from[0].floor() as i32 + dx;
     let mid_z = ctx.from[2].floor() as i32 + dz;
-    if standing_with_drop(
-        ctx.world.collision(),
+    if ctx.world.stand(
         mid_x as f32 + 0.5,
         mid_z as f32 + 0.5,
         ctx.from[1],
@@ -259,8 +258,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     // half-hearts of fall damage. Refuse gap jumps over drops deeper than
     // a safe fall unless water sits directly below, and refuse uphill gap
     // jumps that need a sprinting start.
-    let safe_mid = standing_with_drop(
-        ctx.world.collision(),
+    let safe_mid = ctx.world.stand(
         mid_x as f32 + 0.5,
         mid_z as f32 + 0.5,
         ctx.from[1],
@@ -276,8 +274,7 @@ fn jump_gap(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     {
         return;
     }
-    let Some(next) = standing_with_drop(
-        ctx.world.collision(),
+    let Some(next) = ctx.world.stand(
         nx as f32 + 0.5,
         nz as f32 + 0.5,
         ctx.from[1] + 0.2,
@@ -429,8 +426,7 @@ fn try_bridge(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
     let nz = fz + dz;
     // Skip columns that already have a dry walk/drop landing within 1.5 blocks.
     // Bridge across water, ponds, and drops deeper than 1.5 blocks.
-    if let Some(stand) = standing_with_drop(
-        ctx.world.collision(),
+    if let Some(stand) = ctx.world.stand(
         nx as f32 + 0.5,
         nz as f32 + 0.5,
         ctx.from[1] + 0.35,
@@ -744,8 +740,7 @@ fn try_fall_column(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     }
     let x = ctx.from[0];
     let z = ctx.from[2];
-    let Some(landing) = standing_with_drop(
-        ctx.world.collision(),
+    let Some(landing) = ctx.world.stand(
         x,
         z,
         ctx.from[1] - 0.2,

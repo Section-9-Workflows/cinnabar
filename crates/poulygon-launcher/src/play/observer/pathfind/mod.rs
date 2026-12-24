@@ -14,7 +14,7 @@ mod world;
 pub(in crate::play) use skills::{Runner, SkillDrive, SkillOutcome};
 pub(in crate::play) use world::swim_toward;
 
-use super::navigation::{passage_with_drop, standing_with_drop};
+use super::navigation::passage_with_drop;
 
 /// Largest planned fall for this search. The house platform sits above
 /// the trees, and an 8-block scan found no landing under those trunks.
@@ -62,7 +62,7 @@ pub(in crate::play) fn standing_or_swim(
     z: f32,
     from_y: f32,
 ) -> Option<([f32; 3], bool)> {
-    let stand = standing_with_drop(world.collision(), x, z, from_y, PATHFIND_DROP);
+    let stand = world.stand(x, z, from_y, PATHFIND_DROP);
     let swim = world.swim_at(x, z, from_y);
     match (stand, swim) {
         (Some(s), Some(w)) => {
@@ -83,7 +83,9 @@ pub(in crate::play) fn walk_ok(
     from: [f32; 3],
     to: [f32; 3],
 ) -> Option<bool> {
-    passage_with_drop(world.collision(), from, to, PATHFIND_DROP)
+    // The landing must match `to`, so nothing below it can change the answer.
+    let max_drop = (from[1] - to[1]).max(0.) + 0.2;
+    passage_with_drop(world.collision(), from, to, max_drop)
 }
 
 pub(in crate::play) fn navigation_standing_from(
@@ -93,7 +95,7 @@ pub(in crate::play) fn navigation_standing_from(
     from_y: f32,
     max_drop: f32,
 ) -> Option<[f32; 3]> {
-    standing_with_drop(world.collision(), x, z, from_y, max_drop)
+    world.stand(x, z, from_y, max_drop)
 }
 
 pub(in crate::play) use search::{plan_to, plan_to_budget, plan_to_drop_budget};
