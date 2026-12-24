@@ -491,7 +491,10 @@ fn step_done(feet: [f32; 3], step: &Step, world: &LiveWorld<'_>) -> bool {
             return false;
         }
     }
-    horizontal(feet, step.to) <= 0.55 && (feet[1] - step.to[1]).abs() <= 1.1
+    // The observer treats a work goal within 0.7 m as reached and stops.
+    // A tighter finish radius leaves the player standing on that goal
+    // while this step never completes.
+    horizontal(feet, step.to) <= 0.85 && (feet[1] - step.to[1]).abs() <= 1.1
 }
 
 fn reachable_log(world: &LiveWorld<'_>, feet: [f32; 3], skip: &[Cell]) -> Option<Cell> {

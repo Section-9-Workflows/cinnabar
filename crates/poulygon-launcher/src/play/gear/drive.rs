@@ -182,6 +182,40 @@ impl Gear {
             }
             return;
         }
+        // The observer marks a work goal within 0.7 m as reached and stops.
+        // Pathfind still needs the player to close that last gap, or the
+        // current step never finishes and gather wood stands still.
+        if self.pathfind_close
+            && self.mine.is_none()
+            && self.use_block.is_none()
+            && self.goal.is_some_and(|goal| {
+                (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
+            })
+        {
+            if let Some(goal) = self.goal {
+                let feet_y = eye[1] - 1.62;
+                let target = [goal[0], eye[1], goal[2]];
+                crate::play::observer::steer(input, rotation, eye, target, delta);
+                let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();
+                if ((yaw - rotation[1] + 180.).rem_euclid(360.) - 180.).abs() < 35. {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    input.buttons.right = false;
+                    input.buttons.left = false;
+                    input.buttons.backward = false;
+                }
+                if goal[1] > feet_y + 0.55 {
+                    input.jump = semantic_input::ActionPhase {
+                        pressed: true,
+                        held: true,
+                        released: false,
+                    };
+                } else {
+                    input.jump = Default::default();
+                }
+            }
+            return;
+        }
         // Close the final 0.85 m onto a crafting-table stand or placement
         // cell: the observer marks goals within 0.7 m as reached without
         // moving, which can leave the player overlapping the placement cell

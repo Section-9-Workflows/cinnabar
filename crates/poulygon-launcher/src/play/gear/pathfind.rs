@@ -76,6 +76,7 @@ impl Gear {
         self.pathfind_pillar = self.pathfind.pillar;
         if let Some(goal) = drive.goal {
             self.goal = Some(goal);
+            self.pathfind_close = true;
         }
         if let Some(mine) = drive.mine {
             self.mine = Some(mine);
@@ -108,6 +109,7 @@ impl Gear {
                 self.pathfind_natural_cut = false;
                 self.pathfind_placed_cut = false;
                 self.pathfind_pillar = false;
+                self.pathfind_close = false;
                 let mut done = active;
                 done.succeeded = true;
                 let record = self.decision_record(&done, "succeeded", None, player);
@@ -120,6 +122,7 @@ impl Gear {
                 self.pathfind_natural_cut = false;
                 self.pathfind_placed_cut = false;
                 self.pathfind_pillar = false;
+                self.pathfind_close = false;
                 self.finish_decision(&reason, now, stream, player, feet)
             }
         }

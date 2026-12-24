@@ -536,6 +536,9 @@ pub struct Gear {
     pub pathfind_placed_cut: bool,
     /// Pathfind is pillaring: keep jump held while the scaffold is placed.
     pub pathfind_pillar: bool,
+    /// Pathfind set a walk goal this tick. Drive the last 0.85 m, because
+    /// the observer stops once a work goal is within 0.7 m.
+    pub pathfind_close: bool,
     wood_site: Option<(i32, [f32; 3])>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
@@ -1819,6 +1822,7 @@ impl Gear {
         self.pathfind_natural_cut = false;
         self.pathfind_placed_cut = false;
         self.pathfind_pillar = false;
+        self.pathfind_close = false;
         self.placing_table = false;
         self.placing_bed = false;
         self.using_bed = false;
