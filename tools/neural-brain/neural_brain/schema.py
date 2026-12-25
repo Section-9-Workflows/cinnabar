@@ -88,10 +88,101 @@ USEFUL_ITEM_TOKENS = (
     "pickaxe", "axe", "shovel", "sword", "hoe", "wool", "bed", "stick",
 )
 
+# Campaign, craft, fixture and food tokens used by outcome_value so real
+# server-confirmed crafts (furnace, chest, torch, charcoal, shield, armor,
+# food) receive positive inventory credit rather than zero.
+CAMPAIGN_ITEM_TOKENS = USEFUL_ITEM_TOKENS + (
+    "furnace", "chest", "torch", "charcoal", "shield", "helmet",
+    "chestplate", "leggings", "boots", "leather", "mutton", "beef",
+    "pork", "chicken", "berries", "cooked", "table", "bucket", "shears",
+    "flint", "string", "arrow", "bow", "fish", "salmon", "cod",
+    "potato", "melon", "stew", "soup",
+)
+
+PLACED_FIXTURE_PREFIXES = ("place_",)
+
 RESOURCE_KEYS = (
     "trees", "ore", "natural_ground", "food_animals", "berries",
     "dropped_items", "crafted_table", "bed", "water",
 )
+
+
+def outcome_value(delta: dict | None, status: str | None,
+                  reason: str | None = None, choice: str | None = None,
+                  params: dict | None = None) -> tuple[float, str]:
+    """Return ``(reward, outcome_class)`` for a real terminal outcome record.
+
+    Server-confirmed ``succeeded`` outcomes always return a strictly positive
+    value (including placed fixtures and state transitions such as
+    ``sleep_in_bed``, ``place_bed``, ``place_furnace``, ``place_chest`` and
+    ``flee``). Real failures always stay negative: hard failures receive a
+    strong negative target and ``superseded`` interruptions receive a mild
+    negative target so failures are never credited as successes.
+    """
+    delta = delta if isinstance(delta, dict) else {}
+    params = params if isinstance(params, dict) else {}
+    status_s = str(status or "unknown")
+    reason_s = str(reason or "")
+    choice_s = str(choice or "")
+    health = delta.get("health")
+    hunger = delta.get("hunger")
+    inv = delta.get("inventory") if isinstance(delta.get("inventory"), dict) else {}
+    health_val = float(health) if isinstance(health, (int, float)) else 0.0
+    hunger_val = float(hunger) if isinstance(hunger, (int, float)) else 0.0
+    gained = sum(
+        int(n) for k, n in inv.items()
+        if isinstance(n, (int, float)) and n > 0
+        and any(t in str(k).lower() for t in CAMPAIGN_ITEM_TOKENS)
+    )
+    item_param = str(params.get("item") or "")
+    placed_fixture = (
+        choice_s == "place_bed"
+        or any(item_param.startswith(p) for p in PLACED_FIXTURE_PREFIXES)
+    )
+
+    if status_s == "succeeded" and choice_s != "continue":
+        # Base completion value for routine travel/search skills (go_home,
+        # follow_route, explore, rest, hide, collect_drops).
+        reward = 1.2
+        # Real useful-item gain, capped so bulk logs/cobble cannot outrank
+        # survival, eating, healing, sleeping or campaign crafting.
+        reward += 0.35 * min(gained, 2)
+        # Real server-confirmed campaign/fixture crafting & placement.
+        if choice_s == "craft" or placed_fixture:
+            reward += 1.05
+        # Real server-confirmed night sleep skips a full hostile night.
+        elif choice_s == "sleep_in_bed":
+            reward += 1.35
+        # Real server-confirmed survival escape from hostiles.
+        elif choice_s == "flee":
+            reward += 1.45
+        # Real server-confirmed eating/healing, with health/hunger delta in
+        # Minecraft 0..20 points (matching the loss unit scale).
+        elif choice_s == "heal":
+            reward += 1.15
+        elif choice_s == "eat":
+            reward += 1.10
+        if health_val > 0:
+            reward += 0.15 * min(4.0, health_val * 20.0)
+        elif health_val < 0:
+            reward += 1.5 * health_val
+        if hunger_val > 0:
+            reward += 0.12 * min(4.0, hunger_val * 20.0)
+        elif hunger_val < 0:
+            reward += 0.5 * hunger_val
+        return max(0.8, min(3.2, reward)), "succeeded"
+
+    if status_s == "failed":
+        if "died" in reason_s:
+            return -10.0, "hard_failed"
+        if reason_s == "superseded":
+            return -0.35, "superseded"
+        return -1.5, "hard_failed"
+
+    if status_s in ("fallback", "expired"):
+        return -1.5, "fallback"
+
+    return -0.5, "hard_failed"
 
 
 def candidate_idx(name) -> int:
