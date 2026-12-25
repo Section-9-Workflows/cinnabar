@@ -534,6 +534,7 @@ pub(super) fn log_site_diagnostics(
     collisions: &PhysicsCollisionRegistries,
     anchor: MonumentAnchor,
     own: &[[i32; 3]],
+    exempt: &[[i32; 3]],
 ) {
     let (motif, plan) =
         build_plan_for_anchor(stream, collisions, anchor, !gear.home_adopted_now(), true, own);
@@ -544,7 +545,9 @@ pub(super) fn log_site_diagnostics(
     let mut safe_non_torch = 0usize;
     let mut stand_ok_non_torch = 0usize;
     let mut no_support = 0usize;
+    let mut near_house = 0usize;
     let mut near_constructed = 0usize;
+    let mut first_blocker: Option<(String, [i32; 3])> = None;
     let mut non_air = 0usize;
     for (p, mat) in plan {
         let owned = own.contains(&p);
@@ -556,17 +559,25 @@ pub(super) fn log_site_diagnostics(
                     torch_air += 1;
                     continue;
                 }
+                if gear.home_adopted_now() && gear.too_close_to_adopted_house(p) {
+                    near_house += 1;
+                    continue;
+                }
                 let ground = [p[0], p[1] - 1, p[2]];
                 let gid = terrain::identifier(stream, collisions, ground);
                 let supported = gid.is_some_and(terrain::natural_solid)
                     || (own.contains(&ground) && gid.is_some_and(is_solid_monument_block));
                 if !supported {
                     no_support += 1;
-                } else if cell_near_constructed(stream, collisions, p, 3, own)
-                    || cell_near_constructed(stream, collisions, ground, 3, own)
+                } else if cell_near_constructed(stream, collisions, p, 3, exempt)
+                    || cell_near_constructed(stream, collisions, ground, 3, exempt)
                 {
                     near_constructed += 1;
-                } else if gear.monument_cell_safe(stream, collisions, p, own) {
+                    if first_blocker.is_none() {
+                        first_blocker = terrain::first_constructed(stream, collisions, p, exempt)
+                            .or_else(|| terrain::first_constructed(stream, collisions, ground, exempt));
+                    }
+                } else if gear.monument_cell_safe(stream, collisions, p, own, exempt) {
                     safe_non_torch += 1;
                     if monument_stand_beside(stream, collisions, p, center).is_some() {
                         stand_ok_non_torch += 1;
@@ -577,6 +588,22 @@ pub(super) fn log_site_diagnostics(
             None => {}
         }
     }
+    eprintln!(
+        "Monument: site anchor={:?} motif={} placed={} air={} torch_air={} safe={} stand_ok={} no_support={} near_house={} near_constructed={} non_air={} exempt={} first_blocker={:?}",
+        anchor.origin,
+        motif.short_label(),
+        placed,
+        air,
+        torch_air,
+        safe_non_torch,
+        stand_ok_non_torch,
+        no_support,
+        near_house,
+        near_constructed,
+        non_air,
+        exempt.len(),
+        first_blocker
+    );
     tracing::info!(
         origin = ?anchor.origin,
         facing = ?anchor.facing,
@@ -587,8 +614,10 @@ pub(super) fn log_site_diagnostics(
         safe_non_torch,
         stand_ok_non_torch,
         no_support,
+        near_house,
         near_constructed,
         non_air,
+        ?first_blocker,
         "Monument site diagnostics"
     );
 }

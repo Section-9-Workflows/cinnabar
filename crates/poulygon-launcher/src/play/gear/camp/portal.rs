@@ -41,7 +41,7 @@ const MIN_PLACEABLE_GROUND: usize = 1;
 /// many immediately placeable ground-tier air cells.
 const PREFERRED_PLACEABLE_GROUND: usize = 4;
 /// Maximum horizontal distance from the monument at which `work_on_monument` is offered.
-const MONUMENT_OFFER_MAX_DISTANCE: f32 = 96.0;
+const MONUMENT_OFFER_MAX_DISTANCE: f32 = 160.0;
 /// Wall-clock cap per natural-ground anchor search to keep frame times bounded.
 const ANCHOR_SCAN_BUDGET: Duration = Duration::from_millis(35);
 /// Throttle between anchor searches when no anchor has been chosen yet.
@@ -87,13 +87,26 @@ impl MonumentState {
 }
 
 impl Gear {
-    /// Cells we placed ourselves. Never exempts an adopted house or any other
-    /// player's build from the monument structure guard.
+    /// Cells we placed in `camp.owned`. Used for counting monument progress and
+    /// verifying solid support; never includes the adopted house or other builds.
     fn own_placed_cells(&self) -> Vec<[i32; 3]> {
         self.camp.owned.iter().map(|(p, _)| *p).collect()
     }
 
-    fn too_close_to_adopted_house(&self, p: [i32; 3]) -> bool {
+    /// Cells placed by this bot (camp blocks plus our own escape/night plugs in
+    /// `dimension`) exempt from the other-player structure guard. Never exempts
+    /// an adopted house or any other player's build.
+    fn own_guard_exempt_cells(&self, dimension: i32) -> Vec<[i32; 3]> {
+        let mut cells = self.own_placed_cells();
+        for &(dim, cell) in &self.own_plugs {
+            if dim == dimension && !cells.contains(&cell) {
+                cells.push(cell);
+            }
+        }
+        cells
+    }
+
+    pub(super) fn too_close_to_adopted_house(&self, p: [i32; 3]) -> bool {
         let px = p[0] as f32 + 0.5;
         let pz = p[2] as f32 + 0.5;
         let close_to = |q: [f32; 3]| (px - q[0]).hypot(pz - q[2]) < HOUSE_CLEARANCE;
@@ -129,12 +142,13 @@ impl Gear {
         false
     }
 
-    fn monument_cell_safe(
+    pub(super) fn monument_cell_safe(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         p: [i32; 3],
         own: &[[i32; 3]],
+        exempt: &[[i32; 3]],
     ) -> bool {
         if terrain::identifier(stream, collisions, p) != Some("minecraft:air") {
             return false;
@@ -151,8 +165,8 @@ impl Gear {
         if !natural_support && !own_solid_support {
             return false;
         }
-        if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, own)
-            || cell_near_constructed(stream, collisions, ground, MONUMENT_GUARD_RADIUS, own)
+        if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, exempt)
+            || cell_near_constructed(stream, collisions, ground, MONUMENT_GUARD_RADIUS, exempt)
         {
             return false;
         }
@@ -191,7 +205,8 @@ impl Gear {
                 {
                     self.camp.monument.next_diag_log = now + MONUMENT_DIAG_INTERVAL;
                     let own = self.own_placed_cells();
-                    log_site_diagnostics(self, stream, collisions, anchor, &own);
+                    let exempt = self.own_guard_exempt_cells(dimension);
+                    log_site_diagnostics(self, stream, collisions, anchor, &own, &exempt);
                 }
                 return;
             }
@@ -238,6 +253,7 @@ impl Gear {
             .flatten();
         if let Some((mouth, inward)) = hillside_site {
             let own = self.own_placed_cells();
+            let exempt = self.own_guard_exempt_cells(dimension);
             let cand = MonumentAnchor {
                 dimension,
                 origin: mouth,
@@ -248,10 +264,10 @@ impl Gear {
                     build_plan_for_anchor(stream, collisions, cand, true, false, &own);
                 let all_clear = plan
                     .iter()
-                    .all(|(p, _)| !cell_near_constructed(stream, collisions, *p, MONUMENT_GUARD_RADIUS, &own));
+                    .all(|(p, _)| !cell_near_constructed(stream, collisions, *p, MONUMENT_GUARD_RADIUS, &exempt));
                 let placeable = plan
                     .iter()
-                    .filter(|(p, _)| self.monument_cell_safe(stream, collisions, *p, &own))
+                    .filter(|(p, _)| self.monument_cell_safe(stream, collisions, *p, &own, &exempt))
                     .count();
                 if all_clear && placeable >= PREFERRED_PLACEABLE_GROUND {
                     self.camp.monument_anchor = Some(cand);
@@ -462,7 +478,7 @@ impl Gear {
                             if p[1] != cy || matches!(mat, Material::Torch) {
                                 continue;
                             }
-                            if self.monument_cell_safe(stream, collisions, *p, &[])
+                            if self.monument_cell_safe(stream, collisions, *p, &[], &[])
                                 && terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
                                     == Some("minecraft:air")
                                 && monument_stand_beside(stream, collisions, *p, home).is_some()
@@ -534,6 +550,7 @@ impl Gear {
         let dimension = stream.current_dimension();
         let anchor = self.active_monument_anchor(dimension)?;
         let own = self.own_placed_cells();
+        let exempt = self.own_guard_exempt_cells(dimension);
         let (motif, plan) =
             build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         let anchor_loaded = terrain::identifier(stream, collisions, anchor.origin).is_some();
@@ -551,7 +568,7 @@ impl Gear {
                 Some("minecraft:air") => {
                     total += 1;
                     if !can_place_more
-                        && self.monument_cell_safe(stream, collisions, p, &own)
+                        && self.monument_cell_safe(stream, collisions, p, &own, &exempt)
                         && monument_stand_beside(stream, collisions, p, center).is_some()
                     {
                         can_place_more = true;
@@ -587,12 +604,14 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<MonumentTarget> {
-        let anchor = self.active_monument_anchor(stream.current_dimension())?;
+        let dimension = stream.current_dimension();
+        let anchor = self.active_monument_anchor(dimension)?;
         let mats = CarriedMaterials::from_player(player);
         if !mats.has_any() {
             return None;
         }
         let own = self.own_placed_cells();
+        let exempt = self.own_guard_exempt_cells(dimension);
         let (_, plan) =
             build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
@@ -602,7 +621,7 @@ impl Gear {
             let Some(item) = mats.for_material(mat) else {
                 continue;
             };
-            if !self.monument_cell_safe(stream, collisions, p, &own) {
+            if !self.monument_cell_safe(stream, collisions, p, &own, &exempt) {
                 continue;
             }
             let Some(stand) = monument_stand_beside(stream, collisions, p, feet) else {
@@ -730,6 +749,10 @@ impl Gear {
             self.camp.monument.aim_wait_since = None;
             self.camp.monument.sent_at = Some(now);
             if let Some(target) = self.camp.monument.target.clone() {
+                eprintln!(
+                    "Monument: placement sent cell={:?} support={:?} block={}",
+                    target.cell, target.ground, target.item
+                );
                 tracing::info!(
                     position = ?target.cell,
                     support = ?target.ground,
@@ -779,6 +802,10 @@ impl Gear {
                 self.last_placed_block =
                     static_monument_block_id(&block_id).map(|id| (target.cell, id));
                 self.jobs.confirmed();
+                eprintln!(
+                    "Monument: placement confirmed cell={:?} block={} requested={}",
+                    target.cell, block_id, target.item
+                );
                 tracing::info!(
                     position = ?target.cell,
                     block = %block_id,
@@ -862,13 +889,14 @@ impl Gear {
         }
 
         let own = self.own_placed_cells();
+        let exempt = self.own_guard_exempt_cells(dimension);
         let current_target = self.camp.monument.target.clone();
         let keep_target = current_target.as_ref().is_some_and(|t| {
             !self
                 .rejected
                 .iter()
                 .any(|(c, until)| *c == t.cell && *until > now)
-                && self.monument_cell_safe(stream, collisions, t.cell, &own)
+                && self.monument_cell_safe(stream, collisions, t.cell, &own, &exempt)
                 && super::super::count(player, |id| id == t.item) > 0
         });
         if !keep_target {
@@ -934,7 +962,7 @@ impl Gear {
         }
 
         // Re-verify cell safety right before equipping and clicking.
-        if !self.monument_cell_safe(stream, collisions, target.cell, &own) {
+        if !self.monument_cell_safe(stream, collisions, target.cell, &own, &exempt) {
             return self.skip_monument_target(player, target.cell, now, "structure_guard");
         }
         self.clear_pathfind_flags();
@@ -982,7 +1010,8 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        let Some(anchor) = self.active_monument_anchor(stream.current_dimension()) else {
+        let dimension = stream.current_dimension();
+        let Some(anchor) = self.active_monument_anchor(dimension) else {
             return false;
         };
         let mats = CarriedMaterials::from_player(player);
@@ -990,13 +1019,14 @@ impl Gear {
             return false;
         }
         let own = self.own_placed_cells();
+        let exempt = self.own_guard_exempt_cells(dimension);
         let (motif, plan) =
             build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
             let Some(item) = mats.for_material(mat) else {
                 continue;
             };
-            if !self.monument_cell_safe(stream, collisions, p, &own) {
+            if !self.monument_cell_safe(stream, collisions, p, &own, &exempt) {
                 continue;
             }
             if monument_stand_beside(stream, collisions, p, feet).is_none() {
