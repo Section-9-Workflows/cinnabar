@@ -16,6 +16,7 @@ use serde_json::json;
 use std::time::Duration;
 
 const CHEST: &str = "minecraft:chest";
+const FURNACE: &str = "minecraft:furnace";
 /// The block still stands this long after the click, so it is not only expected.
 const SETTLED: Duration = Duration::from_secs(1);
 /// Longest walk to one spot before another one is tried.
@@ -33,6 +34,21 @@ impl Gear {
             && !self.camp.owned.iter().any(|(cell, kind)| {
                 kind == CHEST
                     && terrain::identifier(stream, collisions, *cell).is_none_or(|id| id == CHEST)
+            })
+    }
+
+    /// Whether the player still needs a furnace of its own at home.
+    pub(super) fn needs_home_furnace(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        self.home_adopted_now()
+            && self.camp.bed_registered
+            && !self.camp.owned.iter().any(|(cell, kind)| {
+                kind == FURNACE
+                    && terrain::identifier(stream, collisions, *cell)
+                        .is_none_or(super::smelt::is_furnace_block)
             })
     }
 
@@ -185,9 +201,11 @@ impl Gear {
     }
 
     fn record_placed_fixture(&mut self, cell: [i32; 3], block: &'static str, dimension: i32) {
-        self.camp
-            .owned
-            .retain(|(at, kind)| *at != cell && !(kind == CHEST && block == CHEST));
+        self.camp.owned.retain(|(at, kind)| {
+            *at != cell
+                && !(kind == CHEST && block == CHEST)
+                && !(kind == FURNACE && block == FURNACE)
+        });
         self.camp.owned.push((cell, block.to_owned()));
         self.last_placed_block = Some((cell, block));
         self.events.push(json!({

@@ -521,6 +521,10 @@ pub struct Gear {
     hotbar_move: hotbar::HotbarMove,
     /// Equipping carried armor or offhand upgrades beneath the active choice.
     outfit_move: outfit::OutfitMove,
+    /// Expected output currently smelting or waiting in our own furnace.
+    pub(super) furnace_pending_output: Option<&'static str>,
+    /// Cell just broken by `mine` while walking to collect its dropped item.
+    pub(super) mine_drop_cell: Option<(Option<String>, [i32; 3], Duration)>,
     /// When a menu choice last failed with no reachable goal, no route,
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.

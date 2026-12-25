@@ -33,6 +33,7 @@ pub(in crate::play) struct MenuState {
     pub resources: BTreeMap<String, u32>,
     pub nearest: BTreeMap<String, [f32; 3]>,
     pub tree_cells: Vec<[i32; 3]>,
+    pub iron_ore_cells: Vec<[i32; 3]>,
     pub ore_cells: Vec<[i32; 3]>,
     pub stone_cells: Vec<[i32; 3]>,
     pub berry_cells: Vec<[i32; 3]>,
@@ -650,6 +651,7 @@ pub(in crate::play) fn observe_state(
     let mut resources = BTreeMap::<String, u32>::new();
     let mut nearest = BTreeMap::<String, [f32; 3]>::new();
     let mut tree_cells = Vec::new();
+    let mut iron_ore_cells = Vec::new();
     let mut ore_cells = Vec::new();
     let mut stone_cells = Vec::new();
     let mut berry_cells = Vec::new();
@@ -685,7 +687,22 @@ pub(in crate::play) fn observe_state(
                                 tree_cells.push(cell);
                             }
                         }
-                        "ore" => ore_cells.push(cell),
+                        "ore" => {
+                            let guard_started = Instant::now();
+                            let blocked = terrain::constructed_near(stream, collisions, cell, 3)
+                                || terrain::threatens_structure(stream, collisions, cell, &[]);
+                            guard_ms += guard_started.elapsed().as_secs_f64() * 1000.;
+                            guard_checks += 1;
+                            if !blocked {
+                                ore_cells.push(cell);
+                                if matches!(
+                                    id,
+                                    "minecraft:iron_ore" | "minecraft:deepslate_iron_ore"
+                                ) {
+                                    iron_ore_cells.push(cell);
+                                }
+                            }
+                        }
                         "natural_ground" => {
                             if matches!(
                                 id,
@@ -763,7 +780,8 @@ pub(in crate::play) fn observe_state(
         }
     };
     rank(&tree_cells, "trees", true);
-    rank(&ore_cells, "ore", false);
+    rank(&iron_ore_cells, "iron_ore", true);
+    rank(&ore_cells, "ore", true);
     rank(&stone_cells, "stone", true);
     rank(&berry_cells, "berries", false);
     rank(&drop_cells, "dropped_items", false);
@@ -794,6 +812,7 @@ pub(in crate::play) fn observe_state(
         resources,
         nearest,
         tree_cells,
+        iron_ore_cells,
         ore_cells,
         stone_cells,
         berry_cells,
@@ -913,7 +932,8 @@ pub(in crate::play) fn timeout_for(
         "mine" => walk(distance_to(
             state
                 .nearest
-                .get("ore")
+                .get("iron_ore")
+                .or_else(|| state.nearest.get("ore"))
                 .or_else(|| state.nearest.get("stone"))
                 .copied(),
         ))
@@ -941,8 +961,13 @@ pub(in crate::play) fn timeout_for(
         "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
         "flee" | "fight" => 90,
         "dig_out" => 300,
-        // A bed may need planks, a table and a place for it first.
-        "craft" if params.get("item").and_then(|v| v.as_str()) == Some("minecraft:bed") => {
+        // A bed or replacement stone pickaxe may need planks, sticks, a table and a place for it first.
+        "craft"
+            if matches!(
+                params.get("item").and_then(|v| v.as_str()),
+                Some("minecraft:bed" | "minecraft:stone_pickaxe")
+            ) =>
+        {
             walk(distance_to(goal)) + 120
         }
         "craft" => walk(distance_to(goal)) + 60,
@@ -1122,20 +1147,45 @@ pub(in crate::play) fn offer(
             tree_goal,
         );
     }
-    if state.resources.get("ore").copied().unwrap_or(0) > 0 {
-        add(
-            "mine",
-            "Ore within scan range",
-            json!({}),
-            state.nearest.get("ore").copied(),
-        );
-    } else if !state.stone_cells.is_empty() {
-        add(
-            "mine",
-            "Stone within scan range for cobblestone",
-            json!({}),
-            state.nearest.get("stone").copied(),
-        );
+    let has_stone_plus_pick = inv
+        .keys()
+        .any(|id| super::crafting::is_stone_or_better_pickaxe(id));
+    let has_iron_plus_pick = inv.keys().any(|id| {
+        matches!(
+            id.as_str(),
+            "minecraft:iron_pickaxe"
+                | "minecraft:diamond_pickaxe"
+                | "minecraft:netherite_pickaxe"
+        )
+    });
+    if has_pickaxe {
+        let has_mineable_ore = state.ore_cells.iter().any(|&cell| {
+            terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                pickaxe_can_mine_ore(id, has_pickaxe, has_stone_plus_pick, has_iron_plus_pick)
+            })
+        });
+        if has_stone_plus_pick && state.nearest.contains_key("iron_ore") {
+            add(
+                "mine",
+                "Iron ore within scan range",
+                json!({"ore": "minecraft:iron_ore"}),
+                state.nearest.get("iron_ore").copied(),
+            );
+        } else if has_mineable_ore && state.nearest.contains_key("ore") {
+            add(
+                "mine",
+                "Ore within scan range",
+                json!({}),
+                state.nearest.get("ore").copied(),
+            );
+        } else if !state.stone_cells.is_empty() && state.nearest.contains_key("stone") {
+            add(
+                "mine",
+                "Stone within scan range for cobblestone",
+                json!({}),
+                state.nearest.get("stone").copied(),
+            );
+        }
     }
     if gear.route_blocked_hint
         && state.home.is_some_and(|home| feet[1] < home[1] - 4.)
@@ -1229,6 +1279,57 @@ pub(in crate::play) fn offer(
     }
     gear.drop_late_trips(&mut out, feet);
     out
+}
+
+fn mined_item_total(map: &BTreeMap<String, u32>) -> u32 {
+    map.iter()
+        .filter(|(id, _)| {
+            let s = id.as_str();
+            s.ends_with("_ore")
+                || s.starts_with("minecraft:raw_")
+                || matches!(
+                    s,
+                    "minecraft:coal"
+                        | "minecraft:diamond"
+                        | "minecraft:emerald"
+                        | "minecraft:redstone"
+                        | "minecraft:lapis_lazuli"
+                        | "minecraft:quartz"
+                        | "minecraft:cobblestone"
+                        | "minecraft:cobbled_deepslate"
+                        | "minecraft:stone"
+                        | "minecraft:flint"
+                        | "minecraft:gravel"
+                )
+        })
+        .map(|(_, n)| *n)
+        .sum()
+}
+
+fn pickaxe_can_mine_ore(
+    id: &str,
+    has_any_pick: bool,
+    has_stone_plus: bool,
+    has_iron_plus: bool,
+) -> bool {
+    match id {
+        "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => has_any_pick,
+        "minecraft:iron_ore"
+        | "minecraft:deepslate_iron_ore"
+        | "minecraft:copper_ore"
+        | "minecraft:deepslate_copper_ore"
+        | "minecraft:lapis_ore"
+        | "minecraft:deepslate_lapis_ore" => has_stone_plus,
+        "minecraft:gold_ore"
+        | "minecraft:deepslate_gold_ore"
+        | "minecraft:diamond_ore"
+        | "minecraft:deepslate_diamond_ore"
+        | "minecraft:emerald_ore"
+        | "minecraft:deepslate_emerald_ore"
+        | "minecraft:redstone_ore"
+        | "minecraft:deepslate_redstone_ore" => has_iron_plus,
+        _ => has_stone_plus,
+    }
 }
 
 fn has_safe_ground(
@@ -1507,17 +1608,152 @@ impl Gear {
             }
             "gather_wood" => Err("gather_unavailable"),
             "mine" => {
+                let has_any_pick = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
+                if !has_any_pick {
+                    self.mine_drop_cell = None;
+                    return self.finish_decision("no_pickaxe", now, stream, player, feet);
+                }
+                let has_stone_plus_pick =
+                    super::count(player, super::crafting::is_stone_or_better_pickaxe) > 0;
+                let has_iron_plus_pick = super::count(player, |id| {
+                    matches!(
+                        id,
+                        "minecraft:iron_pickaxe"
+                            | "minecraft:diamond_pickaxe"
+                            | "minecraft:netherite_pickaxe"
+                    )
+                }) > 0;
+                // If our pinned ore/stone block just broke, collect its dropped item
+                // before picking another block or failing out.
+                if let Some(pinned) = active.pinned_target
+                    && !terrain::identifier(stream, collisions, pinned)
+                        .is_some_and(super::terrain::natural_solid)
+                {
+                    if let Some(curr) = self.active_decision.as_mut() {
+                        curr.pinned_target = None;
+                    }
+                    self.mine_drop_cell = Some((active.decision_id.clone(), pinned, now));
+                }
+                let inv_now = inventory_snapshot(player);
+                let already_mined = mined_item_total(&inv_now)
+                    > mined_item_total(&active.before_inventory);
+                if already_mined {
+                    self.mine_drop_cell = None;
+                    self.record_brain_execution(choice, now, self.last_tick);
+                    let mut done = active.clone();
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.active_decision = None;
+                    return MenuOutcome::Finished(record);
+                }
+                if let Some((ref drop_dec, drop_cell, broke_at)) = self.mine_drop_cell {
+                    let same_decision = *drop_dec == active.decision_id;
+                    let drop_origin = [
+                        drop_cell[0] as f32 + 0.5,
+                        drop_cell[1] as f32,
+                        drop_cell[2] as f32 + 0.5,
+                    ];
+                    if same_decision && now.saturating_sub(broke_at) < Duration::from_secs(8) {
+                        let nearby_drop = stream
+                            .authority()
+                            .remote_actors()
+                            .filter(|actor| {
+                                !actor.life().dead
+                                    && matches!(
+                                        &actor.kind,
+                                        protocol::ActorKind::Entity { identifier }
+                                            if identifier.as_ref() == "minecraft:item"
+                                    )
+                                    && distance(drop_origin, actor.position) <= 6.
+                                    && !terrain::constructed_near(
+                                        stream,
+                                        collisions,
+                                        actor.position.map(|v| v.floor() as i32),
+                                        2,
+                                    )
+                            })
+                            .min_by(|a, b| {
+                                distance(feet, a.position)
+                                    .total_cmp(&distance(feet, b.position))
+                            })
+                            .map(|actor| actor.position);
+                        if let Some(drop_pos) = nearby_drop {
+                            super::close(player);
+                            match self.go_to_with_pathfind(
+                                stream,
+                                collisions,
+                                player,
+                                feet,
+                                now,
+                                drop_pos,
+                                1.0,
+                                "Pathfind: collecting mined ore",
+                            ) {
+                                super::hunt::HuntPath::Failed(_) => {
+                                    self.mine_drop_cell = None;
+                                }
+                                super::hunt::HuntPath::Active | super::hunt::HuntPath::Arrived => {
+                                    self.pursue(
+                                        Objective::ImproveTools,
+                                        "Brain choice: collect mined ore",
+                                    );
+                                    self.note("Collecting mined ore drop");
+                                    self.record_brain_execution(choice, now, self.last_tick);
+                                    return MenuOutcome::Active;
+                                }
+                            }
+                        } else if now.saturating_sub(broke_at) < Duration::from_secs(2) {
+                            self.goal = Some(drop_origin);
+                            self.pursue(
+                                Objective::ImproveTools,
+                                "Brain choice: collect mined ore",
+                            );
+                            self.note("Waiting for mined ore drop");
+                            self.record_brain_execution(choice, now, self.last_tick);
+                            return MenuOutcome::Active;
+                        } else {
+                            self.mine_drop_cell = None;
+                        }
+                    } else {
+                        self.mine_drop_cell = None;
+                    }
+                }
+                let mineable_ores: Vec<[i32; 3]> = state
+                    .ore_cells
+                    .iter()
+                    .copied()
+                    .filter(|&cell| {
+                        terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                            pickaxe_can_mine_ore(
+                                id,
+                                has_any_pick,
+                                has_stone_plus_pick,
+                                has_iron_plus_pick,
+                            )
+                        })
+                    })
+                    .collect();
                 let target = super::contract_v3::param_block_cell(&active.params).or_else(|| {
                     active.pinned_target.filter(|&cell| {
-                        terrain::identifier(stream, collisions, cell)
-                            .is_some_and(super::terrain::natural_solid)
+                        terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                            super::terrain::natural_solid(id)
+                                && (!id.ends_with("_ore")
+                                    || pickaxe_can_mine_ore(
+                                        id,
+                                        has_any_pick,
+                                        has_stone_plus_pick,
+                                        has_iron_plus_pick,
+                                    ))
+                        })
                     })
                 });
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     (pos, cell)
-                } else if let Some((pos, cell, _)) = self
-                    .reachable_target(stream, collisions, feet, now, &state.ore_cells)
+                } else if let Some((pos, cell, _)) = has_stone_plus_pick
+                    .then(|| self.reachable_target(stream, collisions, feet, now, &state.iron_ore_cells))
+                    .flatten()
+                    .or_else(|| self.reachable_target(stream, collisions, feet, now, &mineable_ores))
                     .or_else(|| {
                         self.reachable_target(stream, collisions, feet, now, &state.stone_cells)
                     })
@@ -1727,32 +1963,9 @@ impl Gear {
                 .map(|(_, n)| *n)
                 .sum()
         };
-        let mined_total = |map: &BTreeMap<String, u32>| -> u32 {
-            map.iter()
-                .filter(|(id, _)| {
-                    let s = id.as_str();
-                    s.ends_with("_ore")
-                        || s.starts_with("minecraft:raw_")
-                        || matches!(
-                            s,
-                            "minecraft:coal"
-                                | "minecraft:diamond"
-                                | "minecraft:emerald"
-                                | "minecraft:redstone"
-                                | "minecraft:lapis_lazuli"
-                                | "minecraft:quartz"
-                                | "minecraft:cobblestone"
-                                | "minecraft:cobbled_deepslate"
-                                | "minecraft:stone"
-                                | "minecraft:flint"
-                                | "minecraft:gravel"
-                        )
-                })
-                .map(|(_, n)| *n)
-                .sum()
-        };
         let logs_gained = log_total(&inv) > log_total(&active.before_inventory);
-        let mined_gained = mined_total(&inv) > mined_total(&active.before_inventory);
+        let mined_gained =
+            mined_item_total(&inv) > mined_item_total(&active.before_inventory);
         let monument_gained = self.campaign.monument_placed > active.before_monument_placed;
         let hunger_up = active
             .before_hunger

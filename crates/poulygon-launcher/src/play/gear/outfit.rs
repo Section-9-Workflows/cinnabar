@@ -151,6 +151,37 @@ pub(super) fn next_leather_needed(player: &PlayerState) -> u32 {
     4
 }
 
+/// True when carrying iron for an offhand shield while no shield or totem is owned.
+pub(super) fn needs_shield_planks(player: &PlayerState) -> bool {
+    best_owned_offhand_tier(player) < 2 && count(player, |id| id == "minecraft:iron_ingot") >= 1
+}
+
+/// Returns the highest-priority iron outfit piece (shield first, then iron armor)
+/// craftable from carried iron ingots and planks for slots not yet wearing or
+/// carrying equal-or-better gear.
+pub(super) fn next_iron_outfit_craft(player: &PlayerState) -> Option<&'static str> {
+    let iron = count(player, |id| id == "minecraft:iron_ingot");
+    let boards = count(player, planks);
+    let offhand = best_owned_offhand_tier(player);
+    let helm = best_owned_armor_tier(player, 0);
+    let chest = best_owned_armor_tier(player, 1);
+    let legs = best_owned_armor_tier(player, 2);
+    let boots = best_owned_armor_tier(player, 3);
+    if offhand < 2 && iron >= 1 && boards >= 6 {
+        Some("minecraft:shield")
+    } else if iron >= 8 && chest < 5 {
+        Some("minecraft:iron_chestplate")
+    } else if iron >= 7 && legs < 5 {
+        Some("minecraft:iron_leggings")
+    } else if iron >= 5 && helm < 5 {
+        Some("minecraft:iron_helmet")
+    } else if iron >= 4 && boots < 5 {
+        Some("minecraft:iron_boots")
+    } else {
+        None
+    }
+}
+
 /// Returns the highest-priority leather armor piece craftable from carried leather
 /// for an armor slot not yet wearing or carrying leather-or-better gear.
 pub(super) fn next_leather_craft(player: &PlayerState) -> Option<&'static str> {
