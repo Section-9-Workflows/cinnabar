@@ -113,6 +113,8 @@ fn is_sleep_blocking_hostile(actor: &client_world::ActorSnapshot) -> bool {
     )
 }
 
+/// The nearest hostile that would make the server refuse sleep in this bed. A
+/// mob near a player still on the way is left to the survival rules.
 fn hostile_near_bed(
     stream: &WorldStream,
     halves: &[[i32; 3]],
@@ -131,10 +133,7 @@ fn hostile_near_bed(
                 && (actor.position[2] - cz).abs() <= MONSTER_REFUSAL_HORIZ
                 && (actor.position[1] - cy).abs() <= MONSTER_REFUSAL_VERT
         });
-        let blocks_player = (actor.position[0] - feet[0]).abs() <= MONSTER_REFUSAL_HORIZ
-            && (actor.position[2] - feet[2]).abs() <= MONSTER_REFUSAL_HORIZ
-            && (actor.position[1] - feet[1]).abs() <= MONSTER_REFUSAL_VERT;
-        if !blocks_bed && !blocks_player {
+        if !blocks_bed {
             continue;
         }
         let dist = horizontal_dist(feet, actor.position);
