@@ -113,6 +113,11 @@ pub(super) struct HuntState {
     /// Committed open-grass sweep waypoint so travel does not flip back and
     /// forth across a waypoint distance threshold.
     sweep_goal: Option<[f32; 3]>,
+    /// Way out of the house this choice walks to. The scan for it depends on the
+    /// player's exact cell, so a new one on each tick turned the feet around.
+    home_exit: Option<[f32; 3]>,
+    /// The way out was walked, or has no route.
+    home_exit_done: bool,
     exploring: bool,
     /// Where sheep were seen, oldest first, kept across decisions and restarts.
     sheep_seen: Vec<SheepSeen>,
@@ -1741,9 +1746,12 @@ impl Gear {
         if self.home_adopted
             && !self.home_revoked
             && self.shelter.as_ref().is_some_and(|site| site.contains(feet))
-            && let Some(exit) = self.home_exit(stream, collisions, feet)
+            && !self.hunt.home_exit_done
+            && let Some(exit) =
+                self.hunt.home_exit.or_else(|| self.home_exit(stream, collisions, feet))
             && horizontal(feet, exit) > 1.
         {
+            self.hunt.home_exit = Some(exit);
             match self.go_to_with_pathfind(
                 stream,
                 collisions,
@@ -1754,8 +1762,8 @@ impl Gear {
                 1.5,
                 "Hunt pathfind: leaving home to search for animals",
             ) {
-                HuntPath::Failed(_) => {}
-                HuntPath::Active | HuntPath::Arrived => {
+                HuntPath::Failed(_) | HuntPath::Arrived => self.hunt.home_exit_done = true,
+                HuntPath::Active => {
                     self.pursue(
                         Objective::StockFood,
                         "Brain choice: leave home to search for animals",
