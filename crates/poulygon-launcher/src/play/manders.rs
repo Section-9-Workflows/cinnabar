@@ -790,7 +790,8 @@ impl MandersLink {
     }
 
     /// Mark the decision that was actually applied at gear execution time and
-    /// spool the complete state-to-action timing record in the client archive.
+    /// spool the complete state-to-action timing record in the client archive. The
+    /// brain gets the same record as a live frame.
     pub fn record_applied(&self, decision_id: &str, tick: Option<u64>) {
         let Ok(mut timing) = self.timing.lock() else {
             return;
@@ -831,6 +832,7 @@ impl MandersLink {
             "roundtrip_ms": timing.received_monotonic_ms - timing.sent_monotonic_ms,
             "apply_delay_ms": applied_monotonic_ms - timing.received_monotonic_ms,
         });
+        self.send_live_best_effort(&record);
         let _ = self.storage.append_json("observations", record);
     }
 
