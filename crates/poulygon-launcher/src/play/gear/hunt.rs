@@ -322,6 +322,26 @@ fn bed_wool_params(
     })
 }
 
+impl Gear {
+    /// Whether a search trip to `goal` leaves time to walk back to our bed
+    /// before dusk. In the dark no time is left. Always true without a
+    /// registered bed.
+    fn home_by_dark(&self, feet: [f32; 3], goal: [f32; 3]) -> bool {
+        /// Straight-line blocks per second over rough ground, as seen live.
+        const TRIP_SPEED: f32 = 2.;
+        let Some(bed) = self.camp.bed_cell().filter(|_| self.camp.bed_registered) else {
+            return true;
+        };
+        let seconds = match self.seconds_until_dusk {
+            Some(seconds) => seconds,
+            None if self.dark => 0.,
+            None => return true,
+        };
+        let bed = bed.map(|v| v as f32 + 0.5);
+        horizontal(feet, goal) + horizontal(goal, bed) <= seconds * TRIP_SPEED
+    }
+}
+
 /// Offer `eat`, `forage_food`, and `hunt_animals` with honest preconditions
 /// derived strictly from executable world and inventory state.
 #[allow(clippy::too_many_arguments)]
@@ -393,9 +413,14 @@ pub(super) fn offer_food_choices(
     let wool_goal = want_wool
         .then(|| wool_travel_goal(stream, collisions, gear, feet, now))
         .flatten();
-    let search_goal = starving
+    let search_goal = want_food
         .then(|| outward_search_goal(stream, collisions, gear, feet, now))
         .flatten();
+    // The trip itself ends on the same check.
+    let too_late = sighting
+        .or(search_goal)
+        .is_some_and(|goal| !gear.home_by_dark(feet, goal));
+    let search_goal = search_goal.filter(|_| starving);
 
     if let Some((goal, reason, params)) =
         gear.recover_drops_offer(stream.current_dimension(), feet, now)
@@ -443,6 +468,8 @@ pub(super) fn offer_food_choices(
                 None,
             );
         }
+    } else if too_late {
+        // No search trip this late.
     } else if let Some(pos) = sighting {
         add(
             "hunt_animals",
@@ -501,6 +528,8 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(animal.position),
         );
+    } else if too_late {
+        // No search trip this late.
     } else if let Some(pos) = sighting {
         add(
             "forage_food",
@@ -1852,6 +1881,11 @@ impl Gear {
                 .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
                 .or_else(|| outward_search_goal(stream, collisions, self, feet, now));
             if let Some(pos) = pos {
+                if !self.home_by_dark(feet, pos) {
+                    self.hunt.sweep_goal = None;
+                    self.reset_hunt_pathfind();
+                    return FoodChoiceStep::Failed("too_late_in_day");
+                }
                 self.hunt.sweep_goal = Some(pos);
                 match self.go_to_with_pathfind(
                     stream,
