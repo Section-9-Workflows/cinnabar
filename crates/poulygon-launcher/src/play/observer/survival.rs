@@ -148,6 +148,19 @@ pub(crate) fn exposed(
     })
 }
 
+/// Whether a mob matters to the player where it stands: in sight, or hidden but
+/// near its level, from where it can walk up. Mobs in the cave under the house
+/// are neither, and kept the player fleeing by day.
+pub(crate) fn can_threaten(
+    world: &sim::PaletteWorld<'_>,
+    feet: [f32; 3],
+    actor: &client_world::ActorSnapshot,
+) -> bool {
+    /// Blocks up or down within which a hidden mob still counts.
+    const SAME_LEVEL: f32 = 4.;
+    (actor.position[1] - feet[1]).abs() < SAME_LEVEL || exposed(world, feet, actor)
+}
+
 /// Prefer a checked local exit before committing the navigator to a distant
 /// heading. Returns the destination and the steps there, or no steps when
 /// nothing walkable leads away.

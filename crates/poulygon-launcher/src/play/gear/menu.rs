@@ -591,6 +591,11 @@ pub(in crate::play) fn observe_state(
     let actors_started = Instant::now();
     let dimension = stream.current_dimension();
     let authority = stream.authority();
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        dimension,
+    );
     let mut threats = Vec::new();
     let mut nearby_players = Vec::new();
     for actor in authority.remote_actors() {
@@ -623,7 +628,10 @@ pub(in crate::play) fn observe_state(
                         | "minecraft:vindicator" | "minecraft:ravager" | "minecraft:evoker"
                 )
         );
-        if hostile && dist <= THREAT_RADIUS {
+        if hostile
+            && dist <= THREAT_RADIUS
+            && crate::play::observer::can_threaten(&world, feet, actor)
+        {
             threats.push(json!({
                 "kind": actor_kind(actor),
                 "distance": dist,
@@ -971,7 +979,11 @@ pub(in crate::play) fn offer(
         .threats
         .iter()
         .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5);
-    let has_target = state.threats.first().is_some();
+    let flee_from = state.threats.iter().any(|t| {
+        super::curfew::position(&t["position"]).is_some_and(|mob| {
+            horizontal(feet, mob) <= crate::play::observer::pathfind::FLEE_CLEAR
+        })
+    });
     let dark = state.night || state.storm;
     let dimension = stream.current_dimension();
     let own_cells = gear.own_structure_cells(dimension);
@@ -1010,7 +1022,7 @@ pub(in crate::play) fn offer(
             p.get(2)?.as_f64()? as f32,
         ])
     });
-    if has_target || gear.hurt_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(15)) {
+    if flee_from {
         let away = nearest_threat.map(|threat| {
             let dx = feet[0] - threat[0];
             let dz = feet[2] - threat[2];
@@ -1023,9 +1035,9 @@ pub(in crate::play) fn offer(
         });
         let refuge = gear.flee_refuge(stream, feet);
         let reason = if refuge.is_some() {
-            "Threat or recent damage; take cover in our house"
+            "Hostile near; take cover in our house"
         } else {
-            "Threat or recent damage"
+            "Hostile near"
         };
         // Already under cover in the house: fleeing has nowhere better to go.
         // The trip there ends within this reach, so it would end at once.
@@ -1093,12 +1105,9 @@ pub(in crate::play) fn offer(
             .is_some();
     let boards = super::count(player, super::planks) + super::count(player, super::log) * 4;
     let bed_needs_wood = bed_wool && boards < if has_table { 3 } else { 7 };
-    // A wood trip begun after a refused sleep took the player out into the night.
-    let trip_time = gear.home_by_dark(feet, tree_goal.unwrap_or(feet));
-    if ((state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
+    if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
         || gear.surface_reached(now)
-        || bed_needs_wood)
-        && trip_time
+        || bed_needs_wood
     {
         add(
             "gather_wood",
@@ -1216,6 +1225,7 @@ pub(in crate::play) fn offer(
             None,
         );
     }
+    gear.drop_late_trips(&mut out, feet);
     out
 }
 
@@ -1791,7 +1801,7 @@ impl Gear {
                             .threats
                             .first()
                             .and_then(|t| t["distance"].as_f64())
-                            .is_some_and(|d| d > 16.);
+                            .is_none_or(|d| d > 16.);
                     sheltered || outran
                 }
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,

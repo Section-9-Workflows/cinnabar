@@ -5,6 +5,7 @@ mod collect2;
 pub(super) mod campaign;
 pub(in crate::play) mod contract_v3;
 mod crafting;
+mod curfew;
 mod drive;
 mod escape;
 mod gather;
@@ -1926,6 +1927,20 @@ impl Gear {
             && self.ready_hotbar(player, stream.local_player_runtime_id(), now, escaping)
         {
             self.note("Keeping primary weapon and tools ready in the hotbar");
+            return;
+        }
+        if alive
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| self.trip_must_end(stream, &active.choice, feet))
+        {
+            self.clear_pathfind_flags();
+            if let menu::MenuOutcome::Finished(record) =
+                self.finish_decision("too_late_in_day", now, stream, player, feet)
+            {
+                self.menu_outcomes.push(record);
+            }
             return;
         }
         if alive

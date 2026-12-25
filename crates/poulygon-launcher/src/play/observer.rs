@@ -10,7 +10,7 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use semantic_input::{ActionPhase, MovementButtons};
 use std::time::Duration;
 pub(super) use survival::hostile;
-pub(crate) use survival::exposed;
+pub(crate) use survival::{can_threaten, exposed};
 pub(super) const ARRIVAL_DISTANCE: f32 = 0.15;
 
 pub struct Observer {

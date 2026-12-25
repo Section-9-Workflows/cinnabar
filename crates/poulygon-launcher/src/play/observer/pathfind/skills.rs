@@ -32,6 +32,8 @@ pub(in crate::play) enum SkillOutcome {
     Failed { reason: String },
 }
 
+/// A flight ends when the nearest mob is farther than this, so none starts there.
+pub(in crate::play) const FLEE_CLEAR: f32 = 16.;
 /// How long a flight keeps its direction before it looks at the mobs again.
 const FLEE_HOLD: Duration = Duration::from_secs(6);
 
@@ -366,12 +368,12 @@ impl Runner {
                 }
             }
             Skill::FleeToSafety => {
-                let Some(threat) = nearest_hostile(stream, feet) else {
+                let Some(threat) = nearest_hostile(stream, world.collision(), feet) else {
                     return SkillOutcome::Succeeded {
                         detail: "no_hostile".into(),
                     };
                 };
-                if horizontal(feet, threat) > 16. {
+                if horizontal(feet, threat) > FLEE_CLEAR {
                     return SkillOutcome::Succeeded {
                         detail: format!("safe {:.1}", horizontal(feet, threat)),
                     };
@@ -2388,13 +2390,20 @@ fn flee_goal(stream: &WorldStream, feet: [f32; 3], threat: [f32; 3]) -> [f32; 3]
     ]
 }
 
-fn nearest_hostile(stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
+fn nearest_hostile(
+    stream: &WorldStream,
+    world: &sim::PaletteWorld<'_>,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
     stream
         .authority()
         .remote_actors()
-        .filter(|a| crate::play::observer::survival::hostile(a))
+        .filter(|a| {
+            crate::play::observer::survival::hostile(a)
+                && a.position.iter().all(|v| v.is_finite())
+                && crate::play::observer::can_threaten(world, feet, a)
+        })
         .map(|a| a.position)
-        .filter(|p| p.iter().all(|v| v.is_finite()))
         .min_by(|a, b| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
 }
 
