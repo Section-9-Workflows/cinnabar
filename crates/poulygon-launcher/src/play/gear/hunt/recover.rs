@@ -26,6 +26,10 @@ const HOSTILE_RADIUS: f32 = 16.;
 const SPOT_IN_VIEW: f32 = 32.;
 /// Items can drift or roll this far from the place of death.
 const DRIFT: f32 = 16.;
+/// After finding no way to the items, wait this long before offering them again.
+const NO_WAY_WAIT: Duration = Duration::from_secs(45);
+/// Forget the items after this many trips that found no way.
+const NO_WAY_TRIES: u32 = 4;
 /// How long to stand at the spot, or at an item, before giving it up.
 const ARRIVED_WAIT: Duration = Duration::from_secs(3);
 /// Blocks not worth a trip by themselves.
@@ -100,6 +104,9 @@ pub(super) struct RecoverWatch {
     carried: BTreeMap<String, u32>,
     /// Since when the player has stood at the current goal of the trip.
     waiting_since: Option<Duration>,
+    /// Trips to this loss that found no way there, and when to offer the next.
+    no_way: u32,
+    retry_at: Option<Duration>,
 }
 
 impl Gear {
@@ -118,6 +125,8 @@ impl Gear {
         }
         lost.hostiles = beside(&self.hunt.recover.near, lost.position);
         self.hunt.recover.waiting_since = None;
+        self.hunt.recover.no_way = 0;
+        self.hunt.recover.retry_at = None;
         self.hunt.lost = Some(lost);
     }
 
@@ -192,7 +201,11 @@ impl Gear {
         &self,
         dimension: i32,
         feet: [f32; 3],
+        now: Duration,
     ) -> Option<([f32; 3], &'static str, Value)> {
+        if self.hunt.recover.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
         let lost = self.hunt.lost.as_ref().filter(|l| l.open(dimension))?;
         let nearest = lost.hostiles.iter().min_by(|a, b| a.1.total_cmp(&b.1));
         let distance = f64::from((distance3(feet, lost.position) * 10.).round()) / 10.;
@@ -222,6 +235,9 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<FoodChoiceStep> {
+        if !self.hunt.recovering && self.hunt.recover.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
         let Some(lost) = self
             .hunt
             .lost
@@ -269,8 +285,16 @@ impl Gear {
                     .push((goal.map(|v| v.floor() as i32), now + Duration::from_secs(60)));
             }
             HuntPath::Failed(reason) => {
-                tracing::info!(?spot, reason, "Hunt gave up on the dropped items");
-                self.hunt.lost = None;
+                // One failed search often says more about where the player
+                // stands than about the items, so keep them for another try.
+                let watch = &mut self.hunt.recover;
+                watch.no_way += 1;
+                watch.retry_at = Some(now + NO_WAY_WAIT);
+                let forget = watch.no_way >= NO_WAY_TRIES;
+                tracing::info!(?spot, reason, forget, "Hunt found no way to the dropped items");
+                if forget {
+                    self.hunt.lost = None;
+                }
                 return Some(FoodChoiceStep::Failed("drops_unreachable"));
             }
             HuntPath::Arrived => {

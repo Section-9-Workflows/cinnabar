@@ -395,7 +395,7 @@ pub(super) fn offer_food_choices(
         .flatten();
 
     if let Some((goal, reason, params)) =
-        gear.recover_drops_offer(stream.current_dimension(), feet)
+        gear.recover_drops_offer(stream.current_dimension(), feet, now)
     {
         add("hunt_animals", reason, params, Some(goal));
     } else if let Some(animal) = live_hunt {
