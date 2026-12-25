@@ -1019,7 +1019,10 @@ pub(in crate::play) fn offer(
             "Threat or recent damage"
         };
         // Already under cover in the house: fleeing has nowhere better to go.
-        if !gear.walled_in && refuge.is_none_or(|home| horizontal(feet, home) > 2.) {
+        // The trip there ends within this reach, so it would end at once.
+        let under_cover = refuge
+            .is_some_and(|home| crate::play::observer::pathfind::home_reached(feet, home));
+        if !gear.walled_in && !under_cover {
             add("flee", reason, json!({}), refuge.or(away));
         }
     }

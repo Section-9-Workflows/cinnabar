@@ -29,6 +29,8 @@ pub(in crate::play) struct LiveWorld<'a> {
 /// One step among berry bushes costs half a heart or more, so a long walk around
 /// is the better route.
 const HURT_COST: u32 = 60;
+/// A few extra steps: enough to walk one block further in, not for a long detour.
+const LEDGE_COST: u32 = 6;
 
 impl<'a> LiveWorld<'a> {
     pub fn open(stream: &'a WorldStream, collisions: &'a PhysicsCollisionRegistries) -> Self {
@@ -257,6 +259,19 @@ impl<'a> LiveWorld<'a> {
             )
         );
         if inside || on_top { HURT_COST } else { 0 }
+    }
+
+    /// Extra cost of a stand right beside a drop of more than three blocks. A
+    /// jump lands there with speed left over, and the feet slid off the edge.
+    pub fn ledge_penalty(&self, point: [f32; 3]) -> u32 {
+        let feet = point.map(|v| v.floor() as i32);
+        let drop = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
+            (0..=4).all(|down| {
+                self.identifier([feet[0] + dx, feet[1] - down, feet[2] + dz])
+                    == Some("minecraft:air")
+            })
+        });
+        if drop { LEDGE_COST } else { 0 }
     }
 
     pub fn hostile_near(&self, point: [f32; 3], radius: f32) -> bool {
