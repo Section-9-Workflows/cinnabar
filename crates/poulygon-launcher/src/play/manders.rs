@@ -30,7 +30,13 @@ const PROTOCOL_VERSION: u32 = 1;
 const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
+const DEFAULT_OBSERVATION_INTERVAL_MS: u64 = 250;
+const LEGACY_OBSERVATION_INTERVAL_MS: u64 = 1000;
+const MIN_OBSERVATION_INTERVAL_MS: u64 = 100;
+const MAX_OBSERVATION_INTERVAL_MS: u64 = 1000;
+const SHARP_EVENT_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const CLOSE_HOSTILE_ENTER_DISTANCE: f64 = 6.0;
+const CLOSE_HOSTILE_EXIT_DISTANCE: f64 = 7.0;
 const MAX_TRACKED_OBSERVATIONS: usize = 64;
 const MAX_TRACKED_TIMINGS: usize = 16;
 const STALE_IN_FLIGHT_OBS_MS: f64 = 15_000.0;
@@ -160,9 +166,171 @@ mod wake {
     }
 }
 
-/// Enable state-change-triggered observations in addition to the 1 s timer.
+/// Enable sharp-event observations ahead of the periodic timer.
 fn state_change_observations() -> bool {
-    std::env::var_os("POULYGON_STATE_OBSERVATIONS").is_some_and(|v| v == "1")
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("POULYGON_STATE_OBSERVATIONS").is_some_and(|v| v == "1")
+            || std::env::var_os("POULYGON_HEADLESS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Base interval between periodic observations.
+///
+/// Reads `POULYGON_OBSERVATION_INTERVAL_MS` when set (clamped to
+/// 100..=1000 ms). Otherwise defaults to 250 ms whenever
+/// `POULYGON_STATE_OBSERVATIONS=1` or `POULYGON_HEADLESS=1`, and keeps 1000 ms
+/// for desktop runs without either flag.
+fn observation_interval() -> Duration {
+    use std::sync::OnceLock;
+    static INTERVAL: OnceLock<Duration> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        if let Ok(raw) = std::env::var("POULYGON_OBSERVATION_INTERVAL_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(
+                    ms.clamp(MIN_OBSERVATION_INTERVAL_MS, MAX_OBSERVATION_INTERVAL_MS),
+                );
+            }
+        }
+        if state_change_observations() {
+            Duration::from_millis(DEFAULT_OBSERVATION_INTERVAL_MS)
+        } else {
+            Duration::from_millis(LEGACY_OBSERVATION_INTERVAL_MS)
+        }
+    })
+}
+
+/// Last sent sharp-event state used to trigger immediate extra observations
+/// on damage, close hostiles, death or respawn, and skill endings.
+#[derive(Default)]
+struct SharpEventState {
+    initialized: bool,
+    alive: Option<bool>,
+    server_alive: Option<bool>,
+    health: Option<f64>,
+    last_damage_age: Option<f64>,
+    /// Runtime IDs of hostiles currently tracked as close (with hysteresis).
+    close_hostile_ids: Vec<u64>,
+    /// Fallback close-hostile count when runtime IDs are absent.
+    close_hostile_count: usize,
+    active_choice_id: Option<String>,
+    last_skill_ended_at: Option<f64>,
+}
+
+impl SharpEventState {
+    /// Inspect `observation` against the last sent state and return a sharp
+    /// event label when an immediate observation is warranted, plus the next
+    /// state snapshot to store once the observation is sent.
+    fn evaluate(&self, observation: &serde_json::Value) -> (Option<&'static str>, Self) {
+        let raw_alive = observation.get("alive").and_then(|v| v.as_bool());
+        let raw_server_alive = observation.get("server_alive").and_then(|v| v.as_bool());
+        let health = observation.get("health").and_then(|v| v.as_f64());
+        let last_damage_age = observation
+            .get("last_damage")
+            .and_then(|v| v.get("age_seconds"))
+            .and_then(|v| v.as_f64());
+
+        let mut close_hostile_ids = Vec::new();
+        let mut new_close_hostile = false;
+        let mut close_hostile_count = 0usize;
+        let mut any_runtime_id = false;
+        if let Some(threats) = observation.get("threats").and_then(|v| v.as_array()) {
+            for threat in threats {
+                let Some(dist) = threat.get("distance").and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                if dist <= CLOSE_HOSTILE_ENTER_DISTANCE {
+                    close_hostile_count += 1;
+                }
+                if let Some(rid) = threat.get("runtime_id").and_then(|v| v.as_u64()) {
+                    any_runtime_id = true;
+                    let was_close = self.close_hostile_ids.contains(&rid);
+                    if dist <= CLOSE_HOSTILE_ENTER_DISTANCE
+                        || (was_close && dist <= CLOSE_HOSTILE_EXIT_DISTANCE)
+                    {
+                        if !close_hostile_ids.contains(&rid) {
+                            close_hostile_ids.push(rid);
+                        }
+                        if !was_close && dist <= CLOSE_HOSTILE_ENTER_DISTANCE {
+                            new_close_hostile = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_runtime_id && close_hostile_count > self.close_hostile_count {
+            new_close_hostile = true;
+        }
+
+        let active_choice_id = observation.get("active_choice").and_then(|v| {
+            if v.is_null() {
+                return None;
+            }
+            v.get("decision_id")
+                .and_then(|id| id.as_str())
+                .or_else(|| v.get("choice").and_then(|c| c.as_str()))
+                .map(str::to_owned)
+        });
+        let last_skill_ended_at = observation
+            .get("last_skill_outcome")
+            .and_then(|v| v.get("ended_at"))
+            .and_then(|v| v.as_f64());
+
+        let next = Self {
+            initialized: true,
+            alive: raw_alive.or(self.alive),
+            server_alive: raw_server_alive.or(self.server_alive),
+            health: health.or(self.health),
+            last_damage_age,
+            close_hostile_ids,
+            close_hostile_count,
+            active_choice_id: active_choice_id.clone(),
+            last_skill_ended_at,
+        };
+
+        if !self.initialized {
+            return (None, next);
+        }
+
+        let died = (self.server_alive == Some(true) && raw_server_alive == Some(false))
+            || (self.alive == Some(true) && raw_alive == Some(false));
+        if died {
+            return (Some("death"), next);
+        }
+
+        let respawned = (self.server_alive == Some(false) || self.alive == Some(false))
+            && raw_alive == Some(true);
+        if respawned {
+            return (Some("respawn"), next);
+        }
+
+        let health_dropped = matches!(
+            (self.health, health),
+            (Some(prev_h), Some(cur_h)) if cur_h + 0.001 < prev_h
+        );
+        let fresh_damage = last_damage_age.is_some_and(|age| {
+            age < 0.5
+                && self
+                    .last_damage_age
+                    .is_none_or(|prev_age| age + 0.05 < prev_age)
+        });
+        if health_dropped || fresh_damage {
+            return (Some("damage"), next);
+        }
+
+        if new_close_hostile {
+            return (Some("close_hostile"), next);
+        }
+
+        let skill_ended = (self.active_choice_id.is_some() && active_choice_id.is_none())
+            || (last_skill_ended_at.is_some() && last_skill_ended_at != self.last_skill_ended_at);
+        if skill_ended {
+            return (Some("skill_ended"), next);
+        }
+
+        (None, next)
+    }
 }
 
 fn now_epoch_secs() -> f64 {
@@ -380,8 +548,8 @@ pub struct MandersLink {
     last_sites_id: Option<String>,
     sites_seq: u64,
     obs_since_sites_snap: u32,
-    /// Last observation signature for flag-gated state-change sends.
-    last_state_sig: Option<u64>,
+    /// Last sent sharp-event state for immediate extra observations.
+    sharp_state: SharpEventState,
     /// Contract v3 life-episode boundary tracker (steps advance 1 per emitted observation).
     episode: super::gear::contract_v3::EpisodeTracker,
     /// Last server-confirmed inventory observed while alive, attached to death outcomes.
@@ -443,7 +611,7 @@ impl MandersLink {
                 last_sites_id: None,
                 sites_seq: 0,
                 obs_since_sites_snap: 0,
-                last_state_sig: None,
+                sharp_state: SharpEventState::default(),
                 episode: Default::default(),
                 last_alive_inventory: BTreeMap::new(),
                 teacher_provenance: None,
@@ -498,7 +666,7 @@ impl MandersLink {
             last_sites_id: None,
             sites_seq: 0,
             obs_since_sites_snap: 0,
-            last_state_sig: None,
+            sharp_state: SharpEventState::default(),
             episode: Default::default(),
             last_alive_inventory: BTreeMap::new(),
             teacher_provenance: None,
@@ -752,40 +920,33 @@ impl MandersLink {
         }
         let now = Instant::now();
         let elapsed = self.last_sent.map_or(Duration::MAX, |at| now.duration_since(at));
-        let state_sig = state_change_observations().then(|| {
-            let mut h = u64::from(0xcbf29ce484222325_u64);
-            for key in [
-                "position",
-                "health",
-                "hunger",
-                "alive",
-                "life_state",
-                "objective",
-                "navigation",
-                "inventory",
-                "candidates",
-                "campaign",
-            ] {
-                let bytes = serde_json::to_vec(&observation.get(key)).unwrap_or_default();
-                for b in bytes {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x100000001b3_u64);
-                }
-            }
-            h
-        });
-        let state_changed = state_sig.is_some_and(|sig| self.last_state_sig != Some(sig))
-            && elapsed >= STATE_CHANGE_MIN_INTERVAL;
-        if elapsed < Duration::from_secs(1) && !state_changed {
+        let interval = observation_interval();
+        let sharp_enabled = state_change_observations();
+        let min_interval = if sharp_enabled {
+            SHARP_EVENT_MIN_INTERVAL.min(interval)
+        } else {
+            interval
+        };
+        if elapsed < min_interval {
+            return;
+        }
+        let (sharp_event, next_sharp) = if sharp_enabled {
+            self.sharp_state.evaluate(&observation)
+        } else {
+            (None, SharpEventState::default())
+        };
+        let periodic_due = elapsed >= interval;
+        let sharp_triggered = sharp_event.is_some();
+        if !periodic_due && !sharp_triggered {
             return;
         }
         self.last_sent = Some(now);
-        if let Some(sig) = state_sig {
-            self.last_state_sig = Some(sig);
+        if sharp_enabled {
+            self.sharp_state = next_sharp;
         }
         let t = observation.get("t").and_then(|v| v.as_f64()).unwrap_or(0.);
-        observation["state_change_triggered"] =
-            serde_json::json!(state_changed);
+        observation["state_change_triggered"] = serde_json::json!(sharp_triggered);
+        observation["observation_trigger"] = serde_json::json!(sharp_event.unwrap_or("periodic"));
         let obs_alive = observation
             .get("alive")
             .and_then(|v| v.as_bool())
