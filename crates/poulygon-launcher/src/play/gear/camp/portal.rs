@@ -222,17 +222,6 @@ impl Gear {
             .filter(|a| a.dimension == dimension)
     }
 
-    fn has_placed_monument_block(
-        &self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        anchor: MonumentAnchor,
-    ) -> bool {
-        let (_, plan) = build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now());
-        plan.iter()
-            .any(|(p, _)| self.camp.owned.iter().any(|(q, _)| *q == *p))
-    }
-
     /// Selects and persists a verified natural-ground monument anchor near home
     /// so the monument never touches an adopted house or any other player's
     /// build and stays fixed across restarts.
@@ -249,28 +238,8 @@ impl Gear {
         if !home_ok {
             return;
         }
-        let own = self.own_placed_cells();
-        if let Some(anchor) = self.active_monument_anchor(dimension) {
-            if !self.has_placed_monument_block(stream, collisions, anchor)
-                && terrain::identifier(stream, collisions, anchor.origin).is_some()
-            {
-                let (_, plan) =
-                    build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now());
-                let any_safe = plan
-                    .iter()
-                    .any(|(p, _)| self.monument_cell_safe(stream, collisions, *p, &own));
-                if !any_safe {
-                    tracing::info!(
-                        origin = ?anchor.origin,
-                        facing = ?anchor.facing,
-                        "Unstarted monument anchor no longer has safe air cells; rescanning"
-                    );
-                    self.camp.monument_anchor = None;
-                }
-            }
-            if self.active_monument_anchor(dimension).is_some() {
-                return;
-            }
+        if self.active_monument_anchor(dimension).is_some() {
+            return;
         }
         if now < self.camp.monument.next_anchor_scan {
             return;
@@ -291,6 +260,7 @@ impl Gear {
             })
             .flatten();
         if let Some((mouth, inward)) = hillside_site {
+            let own = self.own_placed_cells();
             let cand = MonumentAnchor {
                 dimension,
                 origin: mouth,
@@ -358,7 +328,7 @@ impl Gear {
                         continue;
                     }
                     checked_cols += 1;
-                    let min_y = (home_cell[1] - 8).max(58);
+                    let min_y = (home_cell[1] - 3).max(60);
                     let max_y = home_cell[1] + 16;
                     // Scan top-down so we land on the open sunlit surface rather than a cave floor.
                     let Some(cy) = (min_y..=max_y).rfind(|&y| {
@@ -675,15 +645,15 @@ impl Gear {
             self.camp.monument.started_at = Some(active.started_at);
             self.clear_pathfind_flags();
         }
-        self.ensure_monument_anchor(stream, collisions, feet, now);
-        let dimension = stream.current_dimension();
-        let Some(anchor) = self.active_monument_anchor(dimension) else {
-            return Err("no_plan");
-        };
 
-        // Detect when the movement layer transmitted the armed placement click.
+        // Detect when the movement layer transmitted the armed placement click,
+        // or when the server already updated the target cell from air to our block.
+        let armed_confirmed = self.camp.monument.target.as_ref().is_some_and(|t| {
+            terrain::identifier(stream, collisions, t.cell)
+                .is_some_and(|id| id == t.item || is_monument_block(id, t.mat))
+        });
         if let Some(armed_next) = self.camp.monument.armed_next_action
-            && self.next_action > armed_next
+            && (self.next_action > armed_next || armed_confirmed)
         {
             self.camp.monument.armed_next_action = None;
             self.camp.monument.aim_wait_since = None;
@@ -774,6 +744,12 @@ impl Gear {
             self.camp.pending_since = None;
             return self.skip_monument_target(player, target.cell, now, "monument_unconfirmed");
         }
+
+        self.ensure_monument_anchor(stream, collisions, feet, now);
+        let dimension = stream.current_dimension();
+        let Some(anchor) = self.active_monument_anchor(dimension) else {
+            return Err("no_plan");
+        };
 
         // Take down our own night walls before walking out to the monument.
         if self.clearing_own_walls(stream, collisions, player, feet) {
