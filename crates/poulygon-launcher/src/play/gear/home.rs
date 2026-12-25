@@ -57,6 +57,7 @@ fn blocked(
     collisions: &PhysicsCollisionRegistries,
     cell: [i32; 3],
 ) -> bool {
+    use sim::CollisionWorld;
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
