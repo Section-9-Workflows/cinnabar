@@ -1023,7 +1023,8 @@ pub(in crate::play) fn offer(
             add("flee", reason, json!({}), refuge.or(away));
         }
     }
-    if threat_reach && (has_sword || has_axe) {
+    // Behind its own walls the player can neither hit nor be hit.
+    if threat_reach && !gear.walled_in && (has_sword || has_axe) {
         add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
     }
     let at_home_doorstep = gear.shelter.as_ref().is_some_and(|site| {
