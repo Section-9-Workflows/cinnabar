@@ -23,6 +23,8 @@ use std::time::Duration;
 const BED_AIM_TIMEOUT: Duration = Duration::from_secs(4);
 const BED_POSITION_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const BED_APPROACH_STALL_TIMEOUT: Duration = Duration::from_secs(16);
+/// The wake-up after a slept night arrived up to 0.8 s before the clock showed day.
+const WAKE_CLOCK_GRACE: Duration = Duration::from_secs(3);
 const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
 const HOME_BED_DIST: f32 = 12.5;
 const HOME_BED_DY: f32 = 4.0;
@@ -542,6 +544,11 @@ impl Gear {
                 "dawn" => Ok(true),
                 "damage" => Err("woken_by_damage"),
                 _ if !dark || self.after_dawn => Ok(true),
+                _ if now.saturating_sub(woke_at) < WAKE_CLOCK_GRACE => {
+                    self.goal = None;
+                    self.note("Awake; waiting for the server clock");
+                    Ok(false)
+                }
                 _ => Err("sleep_interrupted"),
             };
         }
