@@ -910,6 +910,15 @@ pub(in crate::play) fn timeout_for(
                 .copied(),
         ))
             + if has_pickaxe { 60 } else { 90 },
+        // The sheep can be 150 blocks away, and a bed takes three of them. At
+        // 300 seconds a trip ended among the sheep with two wool.
+        "hunt_animals"
+            if state.bed.is_none()
+                && super::health::wool_of_one_colour(player) < 3
+                && !inv.keys().any(|id| super::crafting::is_bed(id)) =>
+        {
+            540
+        }
         "hunt_animals" => 300,
         "forage_food" => {
             let target = goal.or_else(|| {
@@ -932,7 +941,7 @@ pub(in crate::play) fn timeout_for(
         "eat" | "heal" | "rest" => 60,
         _ => 90,
     };
-    Duration::from_secs(seconds.clamp(30, 300))
+    Duration::from_secs(seconds.clamp(30, 540))
 }
 
 /// Every choice currently executable, derived from real state. The local
