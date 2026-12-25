@@ -701,6 +701,21 @@ impl Gear {
             return Ok(false);
         }
 
+        // `tend_night_walls` digs our own walls out first. A route that runs on
+        // the same ticks digs its own block and changes the tool, and then
+        // neither block breaks.
+        if let Some(&wall) = self.own_walls_around(stream, collisions, feet).last() {
+            close(player);
+            self.clear_pathfind_flags();
+            self.goal = None;
+            if !self.fighting_armed
+                && let Some(suffix) = terrain::identifier(stream, collisions, wall)
+                    .and_then(crate::play::observer::pathfind::tool_suffix_for)
+            {
+                super::select_tool(player, suffix);
+            }
+            return Ok(false);
+        }
         if let Some(target) = halves
             .iter()
             .copied()

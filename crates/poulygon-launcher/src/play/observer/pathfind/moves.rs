@@ -904,7 +904,7 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     for cy in [fy, fy + 1] {
         let cell = [nx, cy, nz];
         if (ctx.world.constructed(cell) || guarded_leaf(ctx.world, cell))
-            && !is_container(ctx.world.identifier(cell))
+            && !never_broken(ctx.world.identifier(cell))
         {
             breaks.push(cell);
         }
@@ -954,7 +954,7 @@ fn landing_after_break(
             y -= 1;
             continue;
         }
-        if is_container(world.identifier(cell)) {
+        if never_broken(world.identifier(cell)) {
             return None;
         }
         // First solid cell is the floor. Stand on it. The west lip sits
@@ -970,7 +970,7 @@ fn landing_after_break(
                 continue;
             }
             if (world.constructed(body) || guarded_leaf(world, body))
-                && !is_container(world.identifier(body))
+                && !never_broken(world.identifier(body))
             {
                 breaks.push(body);
                 continue;
@@ -1127,6 +1127,12 @@ fn open_cell(world: &LiveWorld<'_>, cell: Cell) -> bool {
                     | "minecraft:vine"
             )
     })
+}
+
+/// A block that no route breaks, even to get the player unstuck. The bed is
+/// where the player sleeps, and a container holds somebody's items.
+fn never_broken(id: Option<&str>) -> bool {
+    is_container(id) || id.is_some_and(|id| id == "minecraft:bed" || id.ends_with("_bed"))
 }
 
 fn is_container(id: Option<&str>) -> bool {

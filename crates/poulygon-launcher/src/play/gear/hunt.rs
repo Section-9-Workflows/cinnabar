@@ -1090,14 +1090,16 @@ impl Gear {
     /// Opportunistically eat a bite of pre-carried safe food during a long hunt
     /// or forage trip when hunger drops low, without touching newly gained drops
     /// or interrupting close-range melee.
-    fn maybe_eat_mid_trip(
+    pub(super) fn maybe_eat_mid_trip(
         &mut self,
         active: &menu::ActiveDecision,
         stream: &WorldStream,
         player: &mut PlayerState,
         close_to_prey: bool,
     ) {
-        if close_to_prey || self.hunt.kill_site.is_some() {
+        // Another trip does not wait for the drops of the last kill.
+        let hunting = matches!(active.choice.as_str(), "hunt_animals" | "forage_food");
+        if close_to_prey || (hunting && self.hunt.kill_site.is_some()) {
             return;
         }
         let Some(hunger) = player.facts.hunger() else {

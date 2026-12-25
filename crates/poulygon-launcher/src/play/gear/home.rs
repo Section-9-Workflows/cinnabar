@@ -475,6 +475,26 @@ impl Gear {
             .is_some_and(|walls| walls.trip == trip && walls.stand.is_some())
     }
 
+    /// The walls the player placed around `feet` at home. The last one comes out
+    /// first: the roof, then the sides.
+    pub(super) fn own_walls_around(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Vec<[i32; 3]> {
+        if !self.at_home(feet) {
+            return Vec::new();
+        }
+        let base = cell_of(feet);
+        side_cells(base)
+            .into_iter()
+            .map(|(cell, _)| cell)
+            .chain(std::iter::once(roof_cell(base)))
+            .filter(|cell| self.own_home_wall(stream, collisions, *cell))
+            .collect()
+    }
+
     /// Notes whether the player is walled in at home, and takes its own walls
     /// down by day or when the brain chooses to leave. Only blocks the player
     /// placed itself come out.
@@ -489,12 +509,7 @@ impl Gear {
             return;
         }
         let base = cell_of(feet);
-        let own: Vec<_> = side_cells(base)
-            .into_iter()
-            .map(|(cell, _)| cell)
-            .chain(std::iter::once(roof_cell(base)))
-            .filter(|cell| self.own_home_wall(stream, collisions, *cell))
-            .collect();
+        let own = self.own_walls_around(stream, collisions, feet);
         if own.is_empty() {
             return;
         }

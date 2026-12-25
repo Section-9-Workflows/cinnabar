@@ -365,6 +365,17 @@ impl Gear {
             self.use_block = Some(use_block);
             self.use_face = drive.use_face;
         }
+        // A meal started after a kill ended as soon as the trip home began, and
+        // the player then walked home hungry with beef in its pack.
+        if matches!(active.choice.as_str(), "go_home" | "follow_route" | "explore")
+            && matches!(outcome, SkillOutcome::Active)
+            && drive.mine.is_none()
+            && drive.use_block.is_none()
+            && !drive.need_scaffold
+            && !self.fighting_armed
+        {
+            self.maybe_eat_mid_trip(&active, stream, player, false);
+        }
         self.pursue(objective, reason);
         self.note(drive.note);
         match outcome {
