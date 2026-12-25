@@ -319,6 +319,7 @@ impl Gear {
                 );
             }
             let own = self.own_placed_cells();
+            let exempt = self.own_guard_exempt_cells(dimension);
             for facing in [[0, -1], [1, 0], [-1, 0], [0, 1]] {
                 let cand = MonumentAnchor {
                     dimension,
@@ -337,7 +338,7 @@ impl Gear {
                             collisions,
                             *p,
                             MONUMENT_GUARD_RADIUS,
-                            &own,
+                            &exempt,
                         )
                 });
                 if !footprint_safe {
@@ -348,7 +349,7 @@ impl Gear {
                     .filter(|(p, mat)| {
                         p[1] == PREFERRED_HILLSIDE_ORIGIN[1]
                             && !matches!(mat, Material::Torch)
-                            && self.monument_cell_safe(stream, collisions, *p, &own)
+                            && self.monument_cell_safe(stream, collisions, *p, &own, &exempt)
                             && terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
                                 == Some("minecraft:air")
                             && monument_stand_beside(stream, collisions, *p, home).is_some()
