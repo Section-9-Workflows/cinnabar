@@ -4,6 +4,7 @@
 //! hide, rest and build_shelter treat it as our own refuge. A revoked home is
 //! remembered for this session and in persisted progress; afterwards full
 //! protection applies to its blocks again.
+mod fixture_spots;
 use super::super::home_claim::{HomeClaim, HomeClaimSource};
 use super::{Gear, equip, items};
 use chunk_pipeline::WorldStream;
@@ -11,6 +12,8 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use serde_json::{Value, json};
 use std::time::Duration;
+
+pub(super) use fixture_spots::FixtureSpot;
 
 /// Horizontal radius searched for the built structure and its best interior cell.
 const HOME_RADIUS: i32 = 8;
@@ -493,6 +496,32 @@ impl Gear {
             .chain(std::iter::once(roof_cell(base)))
             .filter(|cell| self.own_home_wall(stream, collisions, *cell))
             .collect()
+    }
+
+    /// Whether the player's own night walls still stand around it. Then this
+    /// takes up the tool for the next one, and `tend_night_walls` digs it out. A
+    /// route that runs on the same ticks digs its own block and changes the
+    /// tool, and then neither block breaks.
+    pub(super) fn clearing_own_walls(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+    ) -> bool {
+        let Some(wall) = self.own_walls_around(stream, collisions, feet).pop() else {
+            return false;
+        };
+        super::close(player);
+        self.clear_pathfind_flags();
+        self.goal = None;
+        if !self.fighting_armed
+            && let Some(suffix) = super::terrain::identifier(stream, collisions, wall)
+                .and_then(super::super::observer::pathfind::tool_suffix_for)
+        {
+            super::select_tool(player, suffix);
+        }
+        true
     }
 
     /// Notes whether the player is walled in at home, and takes its own walls

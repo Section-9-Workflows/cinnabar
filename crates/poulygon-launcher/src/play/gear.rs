@@ -389,6 +389,8 @@ pub struct Gear {
     excavation_safe: bool,
     placing_table: bool,
     placing_bed: bool,
+    /// Own fixture the player places at home this tick.
+    placing_fixture: Option<&'static str>,
     using_bed: bool,
     pub mine: Option<[i32; 3]>,
     pub mine_exact: bool,
@@ -1848,6 +1850,7 @@ impl Gear {
         self.pathfind_close = false;
         self.placing_table = false;
         self.placing_bed = false;
+        self.placing_fixture = None;
         self.using_bed = false;
         self.eating = false;
         self.hunt_target = None;

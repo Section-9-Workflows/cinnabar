@@ -308,7 +308,7 @@ impl Gear {
 
     /// Returns both cells of our own bed when loaded (foot + companion head),
     /// or `[bed]` when only one cell is known/loaded.
-    fn owned_bed_halves(
+    pub(super) fn owned_bed_halves(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -701,19 +701,7 @@ impl Gear {
             return Ok(false);
         }
 
-        // `tend_night_walls` digs our own walls out first. A route that runs on
-        // the same ticks digs its own block and changes the tool, and then
-        // neither block breaks.
-        if let Some(&wall) = self.own_walls_around(stream, collisions, feet).last() {
-            close(player);
-            self.clear_pathfind_flags();
-            self.goal = None;
-            if !self.fighting_armed
-                && let Some(suffix) = terrain::identifier(stream, collisions, wall)
-                    .and_then(crate::play::observer::pathfind::tool_suffix_for)
-            {
-                super::select_tool(player, suffix);
-            }
+        if self.clearing_own_walls(stream, collisions, player, feet) {
             return Ok(false);
         }
         if let Some(target) = halves

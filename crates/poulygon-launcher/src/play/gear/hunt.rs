@@ -48,6 +48,9 @@ const MELEE_RANGE: f32 = 3.5;
 const STAND_AND_SWING: f32 = 1.2;
 /// An animal in reach this long without being hurt is left alone.
 const NO_HIT_GIVEUP: Duration = Duration::from_secs(12);
+/// Most blocks to cut on the way to one animal. A tunnel wears out the pickaxe,
+/// and the animal has moved on by its end.
+const MAX_DIGS_PER_ANIMAL: usize = 10;
 
 /// Result of one tick executing `eat`, `forage_food`, or `hunt_animals`.
 pub(super) enum FoodChoiceStep {
@@ -126,6 +129,8 @@ pub(super) struct HuntState {
     /// Animal in reach, and when it came into reach or was last seen hurt.
     in_reach: Option<(u64, Duration)>,
     route_blocked_since: Option<Duration>,
+    /// Blocks cut on the way to one animal.
+    dug_for: Option<(u64, Vec<[i32; 3]>)>,
     forage_block: Option<[i32; 3]>,
     forage_block_since: Option<Duration>,
     decision_key: Option<String>,
@@ -173,6 +178,20 @@ impl HuntState {
         }
     }
 
+    /// Counts the blocks cut on the way to animal `id`, `cell` among them.
+    fn digs_for(&mut self, id: u64, cell: [i32; 3]) -> usize {
+        if self.dug_for.as_ref().is_none_or(|(at, _)| *at != id) {
+            self.dug_for = Some((id, Vec::new()));
+        }
+        let Some((_, cells)) = &mut self.dug_for else {
+            return 0;
+        };
+        if !cells.contains(&cell) {
+            cells.push(cell);
+        }
+        cells.len()
+    }
+
     /// Take what outlives one decision and one life: sheep ground, searched
     /// ground, animals out of reach and items dropped at a death.
     pub(super) fn take_memory(&mut self) -> Self {
@@ -180,6 +199,7 @@ impl HuntState {
             unreachable_animals: std::mem::take(&mut self.unreachable_animals),
             wild_seen: std::mem::take(&mut self.wild_seen),
             sheep_seen: std::mem::take(&mut self.sheep_seen),
+            berry_patches: std::mem::take(&mut self.berry_patches),
             sheep_backoff_until: self.sheep_backoff_until,
             searched: std::mem::take(&mut self.searched),
             lost: self.lost.take(),
@@ -1820,6 +1840,19 @@ impl Gear {
                         select_best_weapon(player, stream);
                     }
                     HuntPath::Active => {
+                        if let Some(cell) = self.mine
+                            && self.hunt.digs_for(actor.runtime_id, cell) > MAX_DIGS_PER_ANIMAL
+                        {
+                            tracing::info!(
+                                actor = actor.runtime_id,
+                                ?feet,
+                                position = ?actor.position,
+                                "Hunt stops a long dig toward an animal"
+                            );
+                            self.mine = None;
+                            self.drop_unreachable_animal(actor.runtime_id, now);
+                            continue;
+                        }
                         // The route picks what it needs in hand for a cut or a
                         // block. Taking the sword on the same tick changed the
                         // hand on every tick, and the cut never started.

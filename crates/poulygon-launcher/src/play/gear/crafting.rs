@@ -3,6 +3,7 @@
 //! A finished inventory request is not necessarily a successful craft: every
 //! submitted recipe waits for server confirmation or rejection before reporting
 //! success or failure.
+pub(super) mod fixture;
 pub(super) mod table;
 use super::menu::{ActiveDecision, MenuState};
 use super::{Gear, Objective, close, count, door, equip, items, log, planks, sword, terrain};
@@ -30,6 +31,9 @@ const LOCAL_TABLE_MAX_DIST: f32 = 14.;
 const LOCAL_TABLE_MAX_DY: f32 = 4.;
 
 pub(super) const PLACE_TABLE_ITEM: &str = "place_crafting_table";
+const PLACE_CHEST_ITEM: &str = "place_chest";
+/// Planks for one storage chest.
+const CHEST_BOARDS: u32 = 8;
 
 pub(super) struct Craft {
     request: i32,
@@ -97,6 +101,8 @@ enum CraftStep<'a> {
     CraftingTable,
     PlaceCraftingTable,
     Bed,
+    Chest,
+    PlaceChest,
     Door,
     Tool(&'static str),
     Custom(&'a str),
@@ -110,6 +116,8 @@ impl<'a> CraftStep<'a> {
             "minecraft:crafting_table" => Self::CraftingTable,
             PLACE_TABLE_ITEM => Self::PlaceCraftingTable,
             "bed" | "minecraft:bed" => Self::Bed,
+            "minecraft:chest" => Self::Chest,
+            PLACE_CHEST_ITEM => Self::PlaceChest,
             "door" | "minecraft:door" | "minecraft:wooden_door" => Self::Door,
             "minecraft:wooden_pickaxe" => Self::Tool("minecraft:wooden_pickaxe"),
             "minecraft:wooden_sword" => Self::Tool("minecraft:wooden_sword"),
@@ -131,6 +139,8 @@ impl<'a> CraftStep<'a> {
             Self::CraftingTable => "minecraft:crafting_table",
             Self::PlaceCraftingTable => PLACE_TABLE_ITEM,
             Self::Bed => "minecraft:bed",
+            Self::Chest => "minecraft:chest",
+            Self::PlaceChest => PLACE_CHEST_ITEM,
             Self::Door => "minecraft:door",
             Self::Tool(id) => id,
             Self::Custom(other) => other,
@@ -144,6 +154,8 @@ impl<'a> CraftStep<'a> {
             Self::CraftingTable => "Craft a crafting table from carried planks",
             Self::PlaceCraftingTable => "Place crafting table on clear ground",
             Self::Bed => "Craft a bed from matching wool and planks at the crafting table",
+            Self::Chest => "Craft our own storage chest at the crafting table",
+            Self::PlaceChest => "Place our own storage chest inside the adopted house",
             Self::Door => "Craft a wooden door at the crafting table",
             Self::Tool("minecraft:wooden_pickaxe") => "Craft a wooden pickaxe at the crafting table",
             Self::Tool("minecraft:wooden_sword") => "Craft a wooden sword at the crafting table",
@@ -159,7 +171,7 @@ impl<'a> CraftStep<'a> {
     }
 
     fn needs_workbench(self) -> bool {
-        matches!(self, Self::Bed | Self::Door | Self::Tool(_))
+        matches!(self, Self::Bed | Self::Chest | Self::Door | Self::Tool(_))
     }
 }
 
@@ -261,6 +273,8 @@ fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
         CraftStep::CraftingTable => count(player, planks) >= 4,
         CraftStep::PlaceCraftingTable => count(player, |id| id == "minecraft:crafting_table") >= 1,
         CraftStep::Bed => matching_wool_count(player) >= 3 && count(player, planks) >= 3,
+        CraftStep::Chest => count(player, planks) >= CHEST_BOARDS,
+        CraftStep::PlaceChest => count(player, |id| id == "minecraft:chest") >= 1,
         CraftStep::Door => count(player, planks) >= 6,
         CraftStep::Tool("minecraft:wooden_pickaxe") => count(player, planks) >= 3 && sticks(2),
         CraftStep::Tool("minecraft:wooden_sword") => count(player, planks) >= 2 && sticks(1),
@@ -374,6 +388,11 @@ impl Gear {
         let need_wooden_pick = !has_any_pick && pick_boards > 0;
         let need_door = !has_door_or_refuge && has_any_sword && has_any_pick;
 
+        let need_own_chest = self.needs_home_chest(stream, collisions);
+        let chests_carried = count(player, |id| id == "minecraft:chest");
+        let need_chest =
+            need_own_chest && chests_carried == 0 && boards + logs * 4 >= CHEST_BOARDS;
+
         let need_pick = need_iron_pick || need_stone_pick || need_wooden_pick;
         let need_sword = need_iron_sword || need_stone_sword || need_wooden_sword;
         let total_sticks_needed =
@@ -388,7 +407,8 @@ impl Gear {
             + if need_wooden_pick { pick_boards } else { 0 }
             + if need_wooden_sword { sword_boards } else { 0 }
             + if need_axe { axe_boards } else { 0 }
-            + u32::from(need_door) * 6;
+            + u32::from(need_door) * 6
+            + u32::from(need_chest) * CHEST_BOARDS;
 
         let place_goal = self.craft_home_anchor(menu_home).filter(|home| {
             horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
@@ -429,17 +449,25 @@ impl Gear {
         if need_place_table {
             return Some((CraftStep::PlaceCraftingTable, place_goal));
         }
+        if need_own_chest
+            && chests_carried > 0
+            && let Some(spot) =
+                self.home_fixture_spots(stream, collisions, feet, now).against_wall
+        {
+            return Some((CraftStep::PlaceChest, Some(spot.stand)));
+        }
         let workbench_recipe_ready = |wanted: &str| {
             player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
                 || find_craftable_recipe(player, wanted).is_some()
         };
-        // 5-10. Bed first when 3 matching wool are held, then sword, pickaxe, axe, and door.
+        // 5-10. Bed first when 3 matching wool are held, then sword, pickaxe, axe, door and chest.
         for (ready, step) in [
             (need_bed && boards >= 3, CraftStep::Bed),
             (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
             (need_pick && sticks >= 2 && (pick_boards == 0 || boards >= pick_boards), CraftStep::Tool(pick_id)),
             (need_axe && sticks >= 2 && (axe_boards == 0 || boards >= axe_boards), CraftStep::Tool(axe_id)),
             (need_door && boards >= 6, CraftStep::Door),
+            (need_chest && boards >= CHEST_BOARDS, CraftStep::Chest),
         ] {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
                 return Some((step, table_goal));
@@ -609,6 +637,15 @@ impl Gear {
             CraftStep::PlaceCraftingTable => {
                 self.execute_place_table(stream, collisions, player, feet, route_blocked, now)
             }
+            CraftStep::PlaceChest => self.execute_place_fixture(
+                stream,
+                collisions,
+                player,
+                feet,
+                "minecraft:chest",
+                false,
+                now,
+            ),
             _ => self.execute_recipe_craft(
                 stream,
                 collisions,
@@ -1062,6 +1099,8 @@ impl Gear {
             self.table_unverified_until = now + Duration::from_secs(10);
             self.craft_state.place_sent_at = Some(now);
             self.craft_state.place_attempts = self.craft_state.place_attempts.saturating_add(1);
+        } else if placement && let Some(block) = self.placing_fixture {
+            self.fixture_used(block, now);
         } else if !placement && self.table == Some(target) {
             self.table_use_attempts = self.table_use_attempts.saturating_add(1);
         } else {

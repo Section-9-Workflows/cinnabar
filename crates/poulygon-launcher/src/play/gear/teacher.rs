@@ -289,12 +289,20 @@ impl Gear {
             "water_breakout"
         } else if self.placing_bed || self.using_bed {
             "place_bed"
-        } else if self.waiting_craft.is_some() || self.placing_table {
+        } else if self.waiting_craft.is_some()
+            || self.placing_table
+            || self.placing_fixture.is_some()
+        {
             if let Some(craft) = self.waiting_craft.as_ref() {
                 let station = self.table.map(|_| "minecraft:crafting_table");
                 params.insert(
                     "recipe".to_owned(),
                     json!({ "output": craft.output(), "station": station }),
+                );
+            } else if let Some(block) = self.placing_fixture {
+                params.insert(
+                    "recipe".to_owned(),
+                    json!({ "output": block, "station": Value::Null }),
                 );
             } else if self.placing_table {
                 params.insert(
