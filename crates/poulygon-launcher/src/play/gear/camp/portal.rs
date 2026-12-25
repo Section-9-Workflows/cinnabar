@@ -348,7 +348,10 @@ impl Gear {
                 self.shelter
                     .as_ref()
                     .filter(|s| s.dimension == dimension)
-                    .map(|s| (s.mouth, s.inward))
+                    .map(|s| {
+                        let next = s.cell(1, 0, 0);
+                        (s.mouth, [next[0] - s.mouth[0], next[2] - s.mouth[2]])
+                    })
             })
             .flatten();
         if let Some((mouth, inward)) = hillside_site {
