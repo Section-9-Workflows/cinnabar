@@ -1240,6 +1240,17 @@ impl Runner {
             self.edge = step.kind == StepKind::Walk
                 && (step.to[1] - feet[1]).abs() <= 0.3
                 && drop_ahead(world, feet, self.velocity);
+            // Brake against the step first: the drive jumps only for a goal
+            // above the feet.
+            if step.kind == StepKind::Jump
+                && self.plan.is_some()
+                && !world.in_water_at(feet)
+                && jump_drifts_over_drop(world, feet, step.to, self.velocity)
+                && let Some(goal) = gear.goal.as_mut()
+            {
+                goal[1] = feet[1];
+                self.edge = true;
+            }
             self.sprint =
                 level_run && !self.edge && self.plan.is_some() && !world.in_water_at(feet);
             return SkillOutcome::Active;
@@ -1442,6 +1453,37 @@ fn drop_ahead(world: &LiveWorld<'_>, feet: [f32; 3], velocity: [f32; 2]) -> bool
             Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water")
         )
     })
+}
+
+/// Whether a jump taken now would carry the player past the side of its
+/// landing and over a drop. Only a player on the ground can still brake.
+fn jump_drifts_over_drop(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    landing: [f32; 3],
+    velocity: [f32; 2],
+) -> bool {
+    const AIR_TIME: f32 = 0.5;
+    const MIN_DRIFT: f32 = 1.2;
+    let under = [feet[0], feet[1] - 0.1, feet[2]].map(|v| v.floor() as i32);
+    if world.identifier(under).is_none_or(|id| id == "minecraft:air") {
+        return false;
+    }
+    let (dx, dz) = (landing[0] - feet[0], landing[2] - feet[2]);
+    let length = dx.hypot(dz);
+    if length < 0.05 {
+        return false;
+    }
+    // Speed across the line from the feet to the landing.
+    let across = (velocity[0] * dz - velocity[1] * dx) / length;
+    if across.abs() < MIN_DRIFT {
+        return false;
+    }
+    let side = [dz / length * across * AIR_TIME, -dx / length * across * AIR_TIME];
+    let x = (landing[0] + side[0]).floor() as i32;
+    let z = (landing[2] + side[1]).floor() as i32;
+    let y = (landing[1] + 0.01).floor() as i32;
+    (0..=4).all(|down| world.identifier([x, y - down, z]) == Some("minecraft:air"))
 }
 
 /// Whether this step and the two after it are level walks in one direction.
