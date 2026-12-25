@@ -9,6 +9,16 @@ const HOME_REACH: i32 = 24;
 /// How long one answer about a placed cut holds before it is checked again.
 const PLACED_CUT_RECHECK: Duration = Duration::from_secs(2);
 const CHECKED_LANDING: &str = "Descending onto the checked landing";
+/// How close a walk has to end to a stand before the last step takes over.
+pub(super) const STEP_RADIUS: f32 = 0.85;
+
+/// Whether the last step can take the player from `feet` onto `stand`: level
+/// with it, or one block down. The walk itself stops this close and moves the
+/// player no further, so both must use the same distance.
+pub(super) fn one_step_away(feet: [f32; 3], stand: [f32; 3]) -> bool {
+    (stand[0] - feet[0]).hypot(stand[2] - feet[2]) <= STEP_RADIUS
+        && (-1.1..=0.6).contains(&(stand[1] - feet[1]))
+}
 
 impl Gear {
     /// Whether the player is meant to step off an edge right now.
@@ -17,6 +27,7 @@ impl Gear {
             || self.status == CHECKED_LANDING
             || self.ledge_exit.is_some()
             || self.stepping_into_cover()
+            || self.bed_stepping()
             || (self.pathfind_close && self.steering().dropping)
             || self.status == "Collect2: dropping"
     }
@@ -268,9 +279,7 @@ impl Gear {
             && let Some(goal) = self.goal
         {
             let feet_y = eye[1] - 1.62;
-            if (goal[0] - eye[0]).hypot(goal[2] - eye[2]) <= 0.85
-                && (goal[1] - feet_y).abs() <= 0.6
-            {
+            if one_step_away([eye[0], feet_y, eye[2]], goal) {
                 let target = [goal[0], eye[1], goal[2]];
                 crate::play::observer::steer(input, rotation, eye, target, delta);
                 let yaw = (-(goal[0] - eye[0])).atan2(goal[2] - eye[2]).to_degrees();

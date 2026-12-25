@@ -27,9 +27,6 @@ const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
 const HOME_BED_DIST: f32 = 12.5;
 const HOME_BED_DY: f32 = 4.0;
 const BED_SLEEP_MAX_DIST: f32 = 48.0;
-/// The walk has to end where the last step onto the stand takes over. A wider
-/// radius leaves the player short of the bed with nothing moving it.
-const BED_STAND_RADIUS: f32 = 0.85;
 /// Bedrock's monster-refusal box around the bed is 8 blocks horizontally and 5 vertically.
 const MONSTER_REFUSAL_HORIZ: f32 = 8.5;
 const MONSTER_REFUSAL_VERT: f32 = 5.5;
@@ -500,8 +497,9 @@ impl Gear {
                 false
             }
             crate::play::observer::pathfind::SkillOutcome::Succeeded { .. } => {
+                // It moves the player no further. The caller steers the rest.
                 self.clear_pathfind_flags();
-                true
+                false
             }
             crate::play::observer::pathfind::SkillOutcome::Active => true,
         }
@@ -718,8 +716,7 @@ impl Gear {
             .filter_map(|&cell| stand_near_table(stream, collisions, cell, feet))
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
-        let close_to_stand =
-            horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
+        let close_to_stand = super::drive::one_step_away(feet, stand);
         let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
         if self
             .bed_state
@@ -743,6 +740,7 @@ impl Gear {
             self.events.push(json!({
                 "kind": "sleep_refused",
                 "reason": "bed_unreachable",
+                "stand": stand,
                 "bed": bed,
                 "position": feet,
             }));
@@ -760,7 +758,7 @@ impl Gear {
             player,
             feet,
             stand,
-            BED_STAND_RADIUS,
+            super::drive::STEP_RADIUS,
             now,
             "Pathfind: walking to registered bed for sleep",
         ) {

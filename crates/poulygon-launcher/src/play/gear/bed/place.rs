@@ -4,11 +4,11 @@ use super::super::crafting::table::{
     can_interact_block, cell_center, horizontal_dist, is_interactive_ground, overlaps_player,
     replaceable_for_table, stand_near_table,
 };
+use super::super::drive::{STEP_RADIUS, one_step_away};
 use super::super::menu::{ActiveDecision, MenuState};
 use super::super::{Gear, Objective, close, count, door, equip, items, terrain};
 use super::{
-    BED_AIM_TIMEOUT, BED_APPROACH_STALL_TIMEOUT, BED_POSITION_STALL_TIMEOUT, BED_STAND_RADIUS,
-    BedOffer,
+    BED_AIM_TIMEOUT, BED_APPROACH_STALL_TIMEOUT, BED_POSITION_STALL_TIMEOUT, BedOffer,
     CARDINAL_DIRS, HOME_BED_DIST, HOME_BED_DY, classify_bed_refusal, is_bed_block,
 };
 use chunk_pipeline::WorldStream;
@@ -412,8 +412,7 @@ impl Gear {
             && facing_aligns_for_bed(feet, foot, head);
         if !in_position {
             self.bed_state.aim_wait_since = None;
-            let close_to_stand =
-                horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
+            let close_to_stand = one_step_away(feet, stand);
             let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
             if self
                 .bed_state
@@ -463,7 +462,7 @@ impl Gear {
                 player,
                 feet,
                 stand,
-                BED_STAND_RADIUS,
+                STEP_RADIUS,
                 now,
                 "Pathfind: stepping to bed placement spot",
             ) {
@@ -615,8 +614,7 @@ impl Gear {
             .filter_map(|&cell| stand_near_table(stream, collisions, cell, feet))
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
-        let close_to_stand =
-            horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
+        let close_to_stand = one_step_away(feet, stand);
         let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
         if self
             .bed_state
@@ -655,7 +653,7 @@ impl Gear {
             player,
             feet,
             stand,
-            BED_STAND_RADIUS,
+            STEP_RADIUS,
             now,
             "Pathfind: walking to bed to set respawn point",
         ) {
