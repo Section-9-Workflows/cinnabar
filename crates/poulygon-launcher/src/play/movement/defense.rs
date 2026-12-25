@@ -175,6 +175,7 @@ impl super::Movement {
                 name = ?mining_target.as_ref().and_then(|t| collisions.block_identifier(stream.network_id_mode(), t.runtime_id)),
                 authority = ?player.facts.server_authoritative_block_breaking(), "Attack input");
         }
+        let sampled = sample.is_some();
         let attack = sample.map(|sample| {
             (
                 crosshair,
@@ -237,6 +238,17 @@ impl super::Movement {
         admitted
             .mining
             .settle_inventory(player.inventory.ledger_mut());
+        if manual.is_none() && admitted.actor_attack.is_none() && now >= self.attack_block_logged {
+            self.attack_block_logged = now + Duration::from_secs(1);
+            tracing::info!(
+                ?target,
+                ?crosshair,
+                sampled,
+                press_pending = self.melee.press_pending(),
+                pending_ticks = self.ticker.pending_count(),
+                "Automatic swing not admitted"
+            );
+        }
         if let Some(tick) = admitted.rotation_tick {
             let pitch = (-direction[1])
                 .atan2(direction[0].hypot(direction[2]))

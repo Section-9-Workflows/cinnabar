@@ -108,6 +108,15 @@ fn admit(
                 }
                 runtime.queue.entries.pop_front();
             }
+            // The frame that owned this tick was not offered here, and the tick was sent
+            // without the press. Kept, the entry would hold back every later press.
+            Work::Predicted { tick, .. } | Work::Start { tick, .. }
+                if tick <= movement.completed_tick()
+                    && movement.unsent_sample_at(tick).is_none() =>
+            {
+                tracing::info!(tick, "Dropped a mining press whose tick was already sent");
+                runtime.queue.entries.pop_front();
+            }
             Work::Predicted { tick, payload } => {
                 if movement.unsent_sample_at(tick).is_none()
                     || !payload.attach(movement, tick, &mut result.mining)
