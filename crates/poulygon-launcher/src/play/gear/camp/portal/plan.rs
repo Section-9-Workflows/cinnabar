@@ -6,6 +6,7 @@
 use super::super::super::terrain;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
+use player_state::PlayerState;
 use serde::{Deserialize, Serialize};
 
 /// Persisted origin and facing of the monument so restarts build the same site.
@@ -14,6 +15,14 @@ pub(in super::super::super) struct MonumentAnchor {
     pub dimension: i32,
     pub origin: [i32; 3],
     pub facing: [i32; 2],
+}
+
+/// Server-confirmed monument block placement record, persisted in `Camp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonumentPlacement {
+    pub time: u64,
+    pub position: [i32; 3],
+    pub block: String,
 }
 
 impl MonumentAnchor {
@@ -280,5 +289,89 @@ pub(super) fn static_monument_block_id(id: &str) -> Option<&'static str> {
         "minecraft:birch_log" => Some("minecraft:birch_log"),
         "minecraft:log" => Some("minecraft:log"),
         _ => None,
+    }
+}
+
+pub(super) fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+pub(super) fn is_fluid(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:water"
+            | "minecraft:flowing_water"
+            | "minecraft:lava"
+            | "minecraft:flowing_lava"
+    )
+}
+
+/// Checks whether any non-own constructed block sits within `radius` or
+/// structure-guard range of `p`. Uses the empty-exempt fast path (`TerrainCache`)
+/// whenever no block in `own` lies near `p`, avoiding uncached full-box scans.
+pub(super) fn cell_near_constructed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    p: [i32; 3],
+    radius: i32,
+    own: &[[i32; 3]],
+) -> bool {
+    let check_radius = radius.max(3);
+    let has_local_own = own.iter().any(|q| {
+        (q[0] - p[0]).abs() <= check_radius
+            && (q[2] - p[2]).abs() <= check_radius
+            && (q[1] - p[1]).abs() <= 12
+    });
+    let exempt: &[[i32; 3]] = if has_local_own { own } else { &[] };
+    terrain::constructed_near_exempt(stream, collisions, p, radius, exempt)
+        || terrain::threatens_structure(stream, collisions, p, exempt)
+}
+
+pub(super) struct CarriedMaterials {
+    stone: Option<String>,
+    timber: Option<String>,
+    accent: Option<String>,
+    has_torch: bool,
+}
+
+impl CarriedMaterials {
+    pub(super) fn from_player(player: &PlayerState) -> Self {
+        let stone = super::super::super::items(player)
+            .find(|(_, id, _)| *id == "minecraft:cobblestone")
+            .or_else(|| {
+                super::super::super::items(player).find(|(_, id, _)| super::super::super::planks(id))
+            })
+            .map(|(_, id, _)| id.to_owned());
+        let timber = super::super::super::items(player)
+            .find(|(_, id, _)| super::super::super::planks(id))
+            .or_else(|| {
+                super::super::super::items(player).find(|(_, id, _)| *id == "minecraft:cobblestone")
+            })
+            .map(|(_, id, _)| id.to_owned());
+        let accent = super::super::super::items(player)
+            .find(|(_, id, _)| super::super::super::log(id))
+            .map(|(_, id, _)| id.to_owned())
+            .or_else(|| timber.clone())
+            .or_else(|| stone.clone());
+        let has_torch = super::super::super::count(player, |id| id == "minecraft:torch") > 0;
+        Self {
+            stone,
+            timber,
+            accent,
+            has_torch,
+        }
+    }
+
+    pub(super) fn has_any(&self) -> bool {
+        self.stone.is_some() || self.timber.is_some() || self.accent.is_some() || self.has_torch
+    }
+
+    pub(super) fn for_material(&self, mat: Material) -> Option<&str> {
+        match mat {
+            Material::Stone => self.stone.as_deref(),
+            Material::Timber => self.timber.as_deref(),
+            Material::Accent => self.accent.as_deref(),
+            Material::Torch => self.has_torch.then_some("minecraft:torch"),
+        }
     }
 }

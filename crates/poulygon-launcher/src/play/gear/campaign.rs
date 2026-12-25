@@ -68,6 +68,10 @@ pub struct CampaignPlan {
     pub monument_motif: Option<&'static str>,
     pub monument_placed: usize,
     pub monument_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monument_anchor: Option<[i32; 3]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub monument_placements: Vec<super::camp::MonumentPlacement>,
     /// One-shot realm-chat line set when the campaign advances a chapter.
     /// Consumed by the play loop, which sends it through the normal player
     /// chat path; never persisted, so restarts do not repeat it.
@@ -556,6 +560,12 @@ impl Gear {
             monument_motif: portal.map(|(motif, _, _, _)| motif),
             monument_placed: portal.map_or(monument_seed.map_or(0, |(placed, _)| placed), |(_, placed, _, _)| placed),
             monument_total: portal.map_or(monument_seed.map_or(0, |(_, total)| total), |(_, _, total, _)| total),
+            monument_anchor: self
+                .camp
+                .monument_anchor
+                .filter(|a| a.dimension == stream.current_dimension())
+                .map(|a| a.origin),
+            monument_placements: self.camp.monument_placements.clone(),
             next_refresh,
             last_objective: Some(self.objective),
             next_portal_scan,

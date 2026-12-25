@@ -1278,8 +1278,9 @@ pub(in crate::play) fn offer(
     {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }
-    if let Some((goal, reason)) = gear.monument_offer(stream, collisions, player, feet, now) {
-        add("work_on_monument", reason, json!({}), Some(goal));
+    if let Some((goal, reason, params)) = gear.monument_offer(stream, collisions, player, feet, now)
+    {
+        add("work_on_monument", reason, params, Some(goal));
     }
     gear.drop_late_trips(&mut out, feet);
     out

@@ -6,6 +6,7 @@ mod portal;
 mod sight;
 mod stores;
 mod supplies;
+pub use portal::MonumentPlacement;
 use super::{Gear, Objective, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
@@ -43,6 +44,8 @@ pub struct Camp {
     /// Dedicated natural-ground anchor for the hillside monument, persisted so
     /// restarts keep building on the same verified site.
     pub(super) monument_anchor: Option<portal::MonumentAnchor>,
+    /// Server-confirmed monument blocks placed at plan cells that were air before.
+    pub(super) monument_placements: Vec<portal::MonumentPlacement>,
     #[serde(skip)]
     pub(super) monument: portal::MonumentState,
     #[serde(skip)]

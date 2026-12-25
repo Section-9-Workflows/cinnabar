@@ -6,14 +6,15 @@
 mod plan;
 
 pub(in super::super) use plan::MonumentAnchor;
+pub use plan::MonumentPlacement;
 use plan::{
-    Material, build_plan_for_anchor, is_monument_block, is_solid_monument_block,
-    static_monument_block_id,
+    CarriedMaterials, Material, build_plan_for_anchor, cell_near_constructed, horizontal,
+    is_fluid, is_monument_block, is_solid_monument_block, static_monument_block_id,
 };
 use super::super::crafting::table::overlaps_player;
 use super::super::menu::ActiveDecision;
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Instant;
 
 /// Guard radius around every monument cell against non-own constructed blocks.
@@ -26,13 +27,16 @@ const DOOR_PATH_LENGTH: f32 = 24.0;
 const DOOR_PATH_HALF_WIDTH: f32 = 4.5;
 /// Minimum and maximum horizontal distance from home for a dedicated monument site.
 const ANCHOR_MIN_RADIUS: i32 = 12;
-const ANCHOR_MAX_RADIUS: i32 = 44;
+const ANCHOR_MAX_RADIUS: i32 = 48;
 /// Minimum immediately placeable ground-tier air cells required for a new anchor.
-const MIN_PLACEABLE_GROUND: usize = 4;
+const MIN_PLACEABLE_GROUND: usize = 1;
+/// Stop expanding anchor search rings early once we have a flat site with this
+/// many immediately placeable ground-tier air cells.
+const PREFERRED_PLACEABLE_GROUND: usize = 4;
 /// Maximum horizontal distance from the monument at which `work_on_monument` is offered.
 const MONUMENT_OFFER_MAX_DISTANCE: f32 = 96.0;
 /// Wall-clock cap per natural-ground anchor search to keep frame times bounded.
-const ANCHOR_SCAN_BUDGET: Duration = Duration::from_millis(12);
+const ANCHOR_SCAN_BUDGET: Duration = Duration::from_millis(35);
 /// Throttle between anchor searches when no anchor has been chosen yet.
 const ANCHOR_SCAN_INTERVAL: Duration = Duration::from_secs(4);
 /// Minimum settle time after a click before counting a server-confirmed block.
@@ -86,67 +90,6 @@ pub(in super::super) struct PortalSummary {
     pub placed: usize,
     pub total: usize,
     pub can_place_more: bool,
-}
-
-fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] - b[0]).hypot(a[2] - b[2])
-}
-
-fn is_fluid(id: &str) -> bool {
-    matches!(
-        id,
-        "minecraft:water"
-            | "minecraft:flowing_water"
-            | "minecraft:lava"
-            | "minecraft:flowing_lava"
-    )
-}
-
-struct CarriedMaterials {
-    stone: Option<String>,
-    timber: Option<String>,
-    accent: Option<String>,
-    has_torch: bool,
-}
-
-impl CarriedMaterials {
-    fn from_player(player: &PlayerState) -> Self {
-        let stone = super::super::items(player)
-            .find(|(_, id, _)| *id == "minecraft:cobblestone")
-            .or_else(|| super::super::items(player).find(|(_, id, _)| super::super::planks(id)))
-            .map(|(_, id, _)| id.to_owned());
-        let timber = super::super::items(player)
-            .find(|(_, id, _)| super::super::planks(id))
-            .or_else(|| {
-                super::super::items(player).find(|(_, id, _)| *id == "minecraft:cobblestone")
-            })
-            .map(|(_, id, _)| id.to_owned());
-        let accent = super::super::items(player)
-            .find(|(_, id, _)| super::super::log(id))
-            .map(|(_, id, _)| id.to_owned())
-            .or_else(|| timber.clone())
-            .or_else(|| stone.clone());
-        let has_torch = super::super::count(player, |id| id == "minecraft:torch") > 0;
-        Self {
-            stone,
-            timber,
-            accent,
-            has_torch,
-        }
-    }
-
-    fn has_any(&self) -> bool {
-        self.stone.is_some() || self.timber.is_some() || self.accent.is_some() || self.has_torch
-    }
-
-    fn for_material(&self, mat: Material) -> Option<&str> {
-        match mat {
-            Material::Stone => self.stone.as_deref(),
-            Material::Timber => self.timber.as_deref(),
-            Material::Accent => self.accent.as_deref(),
-            Material::Torch => self.has_torch.then_some("minecraft:torch"),
-        }
-    }
 }
 
 /// Stand beside `target` at a gap that avoids overlapping `target` even within
@@ -265,15 +208,8 @@ impl Gear {
         if !natural_support && !own_solid_support {
             return false;
         }
-        if terrain::constructed_near_exempt(stream, collisions, p, MONUMENT_GUARD_RADIUS, own)
-            || terrain::threatens_structure(stream, collisions, p, own)
-            || terrain::constructed_near_exempt(
-                stream,
-                collisions,
-                ground,
-                MONUMENT_GUARD_RADIUS,
-                own,
-            )
+        if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, own)
+            || cell_near_constructed(stream, collisions, ground, MONUMENT_GUARD_RADIUS, own)
         {
             return false;
         }
@@ -362,20 +298,14 @@ impl Gear {
             };
             if terrain::identifier(stream, collisions, cand.origin).is_some() {
                 let (motif, plan) = build_plan_for_anchor(stream, collisions, cand, true);
-                let all_clear = plan.iter().all(|(p, _)| {
-                    !terrain::constructed_near_exempt(
-                        stream,
-                        collisions,
-                        *p,
-                        MONUMENT_GUARD_RADIUS,
-                        &own,
-                    ) && !terrain::threatens_structure(stream, collisions, *p, &own)
-                });
+                let all_clear = plan
+                    .iter()
+                    .all(|(p, _)| !cell_near_constructed(stream, collisions, *p, MONUMENT_GUARD_RADIUS, &own));
                 let placeable = plan
                     .iter()
                     .filter(|(p, _)| self.monument_cell_safe(stream, collisions, *p, &own))
                     .count();
-                if all_clear && placeable >= MIN_PLACEABLE_GROUND {
+                if all_clear && placeable >= PREFERRED_PLACEABLE_GROUND {
                     self.camp.monument_anchor = Some(cand);
                     tracing::info!(
                         origin = ?cand.origin,
@@ -403,6 +333,10 @@ impl Gear {
 
         let started = Instant::now();
         let mut best: Option<(f32, MonumentAnchor, &'static str, usize, f32)> = None;
+        let mut checked_cols = 0usize;
+        let mut surface_found = 0usize;
+        let mut clear_origin = 0usize;
+        let mut footprint_safe_count = 0usize;
         'rings: for radius in (ANCHOR_MIN_RADIUS..=ANCHOR_MAX_RADIUS).step_by(2) {
             for dx in (-radius..=radius).step_by(2) {
                 for dz in (-radius..=radius).step_by(2) {
@@ -423,9 +357,11 @@ impl Gear {
                     {
                         continue;
                     }
-                    let min_y = (home_cell[1] - 6).max(58);
-                    let max_y = home_cell[1] + 10;
-                    let Some(cy) = (min_y..=max_y).find(|&y| {
+                    checked_cols += 1;
+                    let min_y = (home_cell[1] - 8).max(58);
+                    let max_y = home_cell[1] + 16;
+                    // Scan top-down so we land on the open sunlit surface rather than a cave floor.
+                    let Some(cy) = (min_y..=max_y).rfind(|&y| {
                         terrain::identifier(stream, collisions, [cx, y - 1, cz])
                             .is_some_and(terrain::natural_solid)
                             && terrain::identifier(stream, collisions, [cx, y, cz])
@@ -437,6 +373,13 @@ impl Gear {
                     }) else {
                         continue;
                     };
+                    let sky_ok = stream
+                        .solved_light_at([cx as f32 + 0.5, cy as f32 + 0.5, cz as f32 + 0.5])
+                        .is_none_or(|(_, sky)| sky >= 10);
+                    if !sky_ok {
+                        continue;
+                    }
+                    surface_found += 1;
                     let origin = [cx, cy, cz];
                     let wet = (-1..=1).any(|wx| {
                         (-1..=1).any(|wz| {
@@ -446,12 +389,10 @@ impl Gear {
                             })
                         })
                     });
-                    if wet
-                        || terrain::constructed_near_exempt(stream, collisions, origin, 5, &own)
-                        || terrain::threatens_structure(stream, collisions, origin, &own)
-                    {
+                    if wet || cell_near_constructed(stream, collisions, origin, 5, &[]) {
                         continue;
                     }
+                    clear_origin += 1;
                     for facing in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
                         let cand = MonumentAnchor {
                             dimension,
@@ -464,24 +405,24 @@ impl Gear {
                                 && terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
                                     .is_some()
                                 && (!self.home_adopted_now() || !self.too_close_to_adopted_house(*p))
-                                && !terrain::constructed_near_exempt(
+                                && !cell_near_constructed(
                                     stream,
                                     collisions,
                                     *p,
                                     MONUMENT_GUARD_RADIUS,
-                                    &own,
+                                    &[],
                                 )
-                                && !terrain::threatens_structure(stream, collisions, *p, &own)
                         });
                         if !footprint_safe {
                             continue;
                         }
+                        footprint_safe_count += 1;
                         let mut placeable_ground = 0usize;
                         for (p, mat) in &plan {
                             if p[1] != cy || matches!(mat, Material::Torch) {
                                 continue;
                             }
-                            if self.monument_cell_safe(stream, collisions, *p, &own)
+                            if self.monument_cell_safe(stream, collisions, *p, &[])
                                 && terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
                                     == Some("minecraft:air")
                                 && monument_stand_beside(stream, collisions, *p, home).is_some()
@@ -493,15 +434,19 @@ impl Gear {
                             continue;
                         }
                         let score = dist
-                            + (cy - home_cell[1]).abs() as f32 * 2.0
-                            - placeable_ground as f32 * 4.0;
+                            + (cy - home_cell[1]).abs() as f32 * 1.5
+                            - placeable_ground as f32 * 8.0;
                         if best.as_ref().is_none_or(|(b, _, _, _, _)| score < *b) {
                             best = Some((score, cand, motif.short_label(), placeable_ground, dist));
                         }
                     }
                 }
             }
-            if best.is_some() && radius >= 24 {
+            if best
+                .as_ref()
+                .is_some_and(|(_, _, _, ground, _)| *ground >= PREFERRED_PLACEABLE_GROUND)
+                && radius >= 24
+            {
                 break;
             }
         }
@@ -514,6 +459,7 @@ impl Gear {
                 motif,
                 placeable_ground,
                 distance,
+                elapsed_ms = started.elapsed().as_millis() as u64,
                 "Monument natural-ground anchor selected"
             );
             self.events.push(json!({
@@ -524,6 +470,16 @@ impl Gear {
                 "motif": motif,
                 "placeable_ground": placeable_ground,
             }));
+        } else {
+            tracing::info!(
+                ?home_cell,
+                checked_cols,
+                surface_found,
+                clear_origin,
+                footprint_safe_count,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Monument natural-ground anchor scan found no candidate"
+            );
         }
     }
 
@@ -633,7 +589,7 @@ impl Gear {
         player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
-    ) -> Option<([f32; 3], &'static str)> {
+    ) -> Option<([f32; 3], &'static str, Value)> {
         let home_ok =
             self.refuge_ready(stream, collisions) || self.adopted_home_verified(stream, collisions);
         if !home_ok {
@@ -649,7 +605,15 @@ impl Gear {
             if horizontal(feet, target.stand) > MONUMENT_OFFER_MAX_DISTANCE {
                 return None;
             }
-            return Some((target.stand, "Place monument block on natural ground"));
+            return Some((
+                target.stand,
+                "Place monument block on natural ground",
+                json!({
+                    "anchor": anchor.origin,
+                    "target": target.cell,
+                    "block": target.item,
+                }),
+            ));
         }
         if self.campaign.monument_total == 0
             || self.campaign.monument_placed >= self.campaign.monument_total
@@ -660,7 +624,11 @@ impl Gear {
         if horizontal(feet, goal) > MONUMENT_OFFER_MAX_DISTANCE {
             return None;
         }
-        Some((goal, "Walk to monument site and place block"))
+        Some((
+            goal,
+            "Walk to monument site and place block",
+            json!({ "anchor": anchor.origin }),
+        ))
     }
 
     fn skip_monument_target(
@@ -752,6 +720,18 @@ impl Gear {
                 let block_id = actual.unwrap_or(&target.item).to_owned();
                 if !self.camp.owned.iter().any(|(q, _)| *q == target.cell) {
                     self.camp.owned.push((target.cell, block_id.clone()));
+                }
+                if !self
+                    .camp
+                    .monument_placements
+                    .iter()
+                    .any(|p| p.position == target.cell)
+                {
+                    self.camp.monument_placements.push(MonumentPlacement {
+                        time: crate::play::progress::stamp(),
+                        position: target.cell,
+                        block: block_id.clone(),
+                    });
                 }
                 self.camp.pending_place = None;
                 self.camp.pending_since = None;
