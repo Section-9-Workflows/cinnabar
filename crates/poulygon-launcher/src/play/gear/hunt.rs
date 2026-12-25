@@ -83,6 +83,20 @@ struct SheepSeen {
     checked: u64,
 }
 
+/// Berry patches kept, and the blocks that count as one patch.
+const BERRY_PATCHES: usize = 12;
+const BERRY_PATCH_RADIUS: f32 = 16.;
+/// A picked patch is worth another walk after this many seconds.
+const BERRY_REGROW_SECONDS: u64 = 600;
+
+/// A place where ripe wild berries grew.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct BerryPatch {
+    pos: [f32; 3],
+    /// Epoch second it was last picked or found bare, or 0 while ripe.
+    checked: u64,
+}
+
 #[derive(Clone, Debug)]
 struct TrackedPrey {
     runtime_id: u64,
@@ -127,6 +141,8 @@ pub(super) struct HuntState {
     exploring: bool,
     /// Where sheep were seen, oldest first, kept across decisions and restarts.
     sheep_seen: Vec<SheepSeen>,
+    /// Wild berry patches, oldest first, kept across decisions and restarts.
+    berry_patches: Vec<BerryPatch>,
     /// Sheep the hunt is leaving alone, each logged once.
     sheep_skipped: Vec<u64>,
     /// Ground searched for sheep, each with the epoch second it is worth
@@ -215,6 +231,45 @@ impl HuntState {
         }
         self.sheep_seen.push(SheepSeen { pos, checked: 0 });
         self.sheep_backoff_until = None;
+    }
+
+    /// Remember ripe wild berries, so a hungry player can come back to them.
+    pub(super) fn note_berries(&mut self, pos: [f32; 3]) {
+        if let Some(patch) = self
+            .berry_patches
+            .iter_mut()
+            .find(|patch| horizontal(patch.pos, pos) <= BERRY_PATCH_RADIUS)
+        {
+            patch.checked = 0;
+            return;
+        }
+        if self.berry_patches.len() >= BERRY_PATCHES {
+            self.berry_patches.remove(0);
+        }
+        tracing::info!(?pos, "Remembering a wild berry patch");
+        self.berry_patches.push(BerryPatch { pos, checked: 0 });
+    }
+
+    /// The nearest berry patch out of view that should have fruit again.
+    fn berry_ground(&self, feet: [f32; 3]) -> Option<[f32; 3]> {
+        let time = crate::play::progress::stamp();
+        self.berry_patches
+            .iter()
+            .filter(|patch| {
+                time.saturating_sub(patch.checked) >= BERRY_REGROW_SECONDS
+                    && horizontal(patch.pos, feet) > BERRY_PATCH_RADIUS
+            })
+            .map(|patch| patch.pos)
+            .min_by(|a, b| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
+    }
+
+    /// Record that this patch was picked, is bare, or has no route.
+    fn berries_gone(&mut self, pos: [f32; 3]) {
+        for patch in &mut self.berry_patches {
+            if horizontal(patch.pos, pos) <= BERRY_PATCH_RADIUS {
+                patch.checked = crate::play::progress::stamp();
+            }
+        }
     }
 
     /// The newest place a sheep was seen that is worth another look.
@@ -539,6 +594,17 @@ pub(super) fn offer_food_choices(
             json!({}),
             Some(animal.position),
         );
+    } else if let Some(pos) = gear
+        .hunt
+        .berry_ground(feet)
+        .filter(|patch| want_food && gear.home_by_dark(feet, *patch))
+    {
+        add(
+            "forage_food",
+            "Remembered wild berry patch",
+            json!({}),
+            Some(pos),
+        );
     } else if too_late {
         // No search trip this late.
     } else if let Some(pos) = sighting {
@@ -605,6 +671,7 @@ impl Gear {
             "sheep_seen": self.hunt.sheep_seen,
             "searched": self.hunt.searched,
             "lost_drops": self.lost_drops_memory(),
+            "berry_patches": self.hunt.berry_patches,
         })
     }
 
@@ -621,6 +688,9 @@ impl Gear {
         if let Ok(searched) = serde_json::from_value(saved["searched"].clone()) {
             self.hunt.searched = searched;
         }
+        if let Ok(patches) = serde_json::from_value(saved["berry_patches"].clone()) {
+            self.hunt.berry_patches = patches;
+        }
         self.restore_lost_drops(saved);
     }
 
@@ -629,6 +699,7 @@ impl Gear {
         self.rejected
             .push((ground.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
         self.hunt.note_searched(ground);
+        self.hunt.berries_gone(ground);
         self.hunt.grass_scan.set(None);
     }
 
@@ -807,7 +878,8 @@ impl Gear {
         feet: [f32; 3],
         toward: [f32; 3],
     ) {
-        if self.mine.is_some() || self.use_block.is_some() {
+        // Picked bushes grow new berries, and a broken one does not.
+        if self.mine.is_some() || self.use_block.is_some() || self.hunt.forage_block.is_some() {
             return;
         }
         let (dx, dz) = (toward[0] - feet[0], toward[2] - feet[2]);
@@ -1291,6 +1363,7 @@ impl Gear {
                 let valid = health::wild_food_block(stream, collisions, block).is_some()
                     && !terrain::constructed_near(stream, collisions, block, 3);
                 if !valid {
+                    self.hunt.berries_gone(block.map(|v| v as f32));
                     self.hunt.forage_block = None;
                     self.hunt.forage_block_since = None;
                 } else if route_blocked
@@ -1309,6 +1382,7 @@ impl Gear {
                     nearest_wild_food_block(stream, collisions, feet, &self.rejected, now)
             {
                 self.hunt.forage_block = Some(cell);
+                self.hunt.note_berries(cell.map(|v| v as f32));
                 self.hunt.forage_block_since = Some(now);
             }
             if let Some(cell) = self.hunt.forage_block
@@ -1926,6 +2000,11 @@ impl Gear {
                     .any(|(pt, until)| *until > now && *pt == cell)
             });
             let pos = held
+                .or_else(|| {
+                    self.hunt
+                        .berry_ground(feet)
+                        .filter(|patch| !hunt_mode && self.home_by_dark(feet, *patch))
+                })
                 .or_else(|| self.sightings.nearest_sighting(stream, collisions, feet, now))
                 .or_else(|| outward_search_goal(stream, collisions, self, feet, now));
             if let Some(pos) = pos {

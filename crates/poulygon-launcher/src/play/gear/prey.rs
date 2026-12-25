@@ -110,6 +110,9 @@ impl Gear {
             return;
         }
         self.sightings.next_look = now + Duration::from_secs(1);
+        if let Some(berries) = self.menu_state.nearest.get("berries") {
+            self.hunt.note_berries(*berries);
+        }
         let dimension = stream.current_dimension();
         // A place already in view with no animal left there is forgotten.
         self.sightings.seen.retain(|s| {
