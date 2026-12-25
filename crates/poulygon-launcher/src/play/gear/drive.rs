@@ -643,7 +643,17 @@ impl Gear {
             }
             return;
         }
-        if !in_water {
+        // Swimming in place makes a cut five times slower. In shallow water the
+        // player stands on the bottom while it cuts.
+        let floor_near = || {
+            let [x, y, z] = [eye[0], eye[1] - 1.62, eye[2]].map(|v| v.floor() as i32);
+            (0..=2).any(|down| {
+                super::terrain::identifier(stream, collisions, [x, y - down, z]).is_some_and(
+                    |id| !matches!(id, "minecraft:air" | "minecraft:water" | "minecraft:flowing_water"),
+                )
+            })
+        };
+        if !in_water || (self.pathfind_natural_cut && self.mine.is_some() && floor_near()) {
             input.movement = [0.; 2];
             input.buttons = Default::default();
             input.jump = Default::default();

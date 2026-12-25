@@ -1472,7 +1472,7 @@ fn apply_step(
 ) {
     match step.kind {
         StepKind::Dig | StepKind::BreakPlaced => {
-            if let Some(cell) = next_dig_cell(world, feet, step) {
+            if let Some(cell) = next_dig_cell(world, feet, step, runner.mine_hold_cell) {
                 // A planned break 13 blocks below the shelf is not in
                 // mine reach. Walk toward the opening instead of standing
                 // on a mine that drive cannot start.
@@ -2491,7 +2491,7 @@ fn mining_in_reach(
     let Some(cell) = runner.plan.as_ref().and_then(|plan| {
         plan.steps
             .get(runner.step_index)
-            .and_then(|step| next_dig_cell(world, feet, step))
+            .and_then(|step| next_dig_cell(world, feet, step, runner.mine_hold_cell))
     }) else {
         runner.mine_hold_cell = None;
         runner.mine_hold_at = None;
@@ -2522,9 +2522,27 @@ fn mining_in_reach(
 /// The block of a dig step to cut next: the one nearest the eye. The planner
 /// lists a column from the bottom up, and on a step down the lowest block is
 /// hidden behind the one above it, so mining it first never started.
-fn next_dig_cell(world: &LiveWorld<'_>, feet: [f32; 3], step: &Step) -> Option<Cell> {
+///
+/// A block already being cut stays the choice until it breaks. A player bobbing
+/// in water came nearest to one block and then the other, and each change
+/// started the cut and its time limit over.
+fn next_dig_cell(
+    world: &LiveWorld<'_>,
+    feet: [f32; 3],
+    step: &Step,
+    cutting: Option<Cell>,
+) -> Option<Cell> {
     if !matches!(step.kind, StepKind::Dig | StepKind::BreakPlaced) {
         return None;
+    }
+    if let Some(cell) = cutting
+        && step.dig.contains(&cell)
+        && in_mine_reach(feet, cell)
+        && world
+            .identifier(cell)
+            .is_some_and(|id| id != "minecraft:air")
+    {
+        return Some(cell);
     }
     let eye = [feet[0], feet[1] + 1.62, feet[2]];
     let distance = |cell: &Cell| -> f32 {
