@@ -23,13 +23,19 @@ const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 pub(super) const NIGHT_WALL: &str = "Walling in for the night";
 /// Farther than this from the middle of the cell, the body overlaps a wall.
 const CENTERED: f32 = 0.15;
-/// Longest one stay works on its walls before it waits without them.
+/// How far from the middle of the house to look for a night spot.
+const STAND_SEARCH: i32 = 4;
+/// The walk to the night spot ends this close to the middle of its cell.
+const STAND_RADIUS: f32 = 0.4;
+/// With no spot found, look again after this long.
+const REPLAN_AFTER: Duration = Duration::from_secs(3);
+/// Longest one spot is worked on before another one is tried.
 const WALLING_LIMIT: Duration = Duration::from_secs(45);
 /// Each side of a cell, with the face of the block beyond it that looks back.
 const SIDES: [([i32; 2], u8); 4] = [([1, 0], 4), ([-1, 0], 5), ([0, 1], 2), ([0, -1], 3)];
 
 /// The walls of one night stay: the go_home choice they belong to, when work on
-/// them began, and the cell to stand in, if one near the player can be closed.
+/// this plan began, and the cell to stand in, if one in the house can be closed.
 #[derive(Clone, Copy)]
 pub(super) struct NightWalls {
     trip: Duration,
@@ -72,16 +78,47 @@ fn blocked(
         .is_ok_and(|boxes| !boxes.value.is_empty())
 }
 
-/// A full block that a wall block can be placed against. Blocks that open or
-/// hold items are left out, because a click would use them.
-fn support(id: Option<&str>) -> bool {
-    id.is_some_and(|id| {
-        super::terrain::natural_solid(id)
-            || super::escape::is_own_plug_block(id)
-            || super::planks(id)
-            || id.ends_with("_bricks")
-            || id.ends_with("_log")
-    })
+/// A full block that a wall block can be placed against. A click would use some
+/// blocks instead of placing against them, and those are left out.
+fn support(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+) -> bool {
+    use sim::CollisionWorld;
+    const USED_BY_A_CLICK: [&str; 27] = [
+        "chest", "barrel", "table", "furnace", "smoker", "loom", "stonecutter", "shulker",
+        "jukebox", "note", "lectern", "dispenser", "dropper", "crafter", "beacon", "command",
+        "anvil", "door", "gate", "button", "lever", "bed", "cauldron", "campfire", "hive",
+        "nest", "sign",
+    ];
+    let Some(id) = super::terrain::identifier(stream, collisions, cell) else {
+        return false;
+    };
+    if id != "minecraft:bedrock" && USED_BY_A_CLICK.iter().any(|part| id.contains(part)) {
+        return false;
+    }
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let [x, y, z] = cell.map(f64::from);
+    world
+        .collision_boxes(sim::Aabb::new(
+            sim::Vec3::new(x + 0.05, y + 0.05, z + 0.05),
+            sim::Vec3::new(x + 0.95, y + 0.95, z + 0.95),
+        ))
+        .is_ok_and(|boxes| {
+            boxes.value.iter().any(|solid| {
+                solid.min.x <= x + 0.01
+                    && solid.min.y <= y + 0.01
+                    && solid.min.z <= z + 0.01
+                    && solid.max.x >= x + 0.99
+                    && solid.max.y >= y + 0.99
+                    && solid.max.z >= z + 0.99
+            })
+        })
 }
 
 /// The block and face to click so that a block lands in `cell`, a side cell of
@@ -98,7 +135,7 @@ fn wall_support(
         .map(|(d, face)| ([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]], face))
         .find(|(p, _)| {
             (p[0], p[2]) != (base[0], base[2])
-                && support(super::terrain::identifier(stream, collisions, *p))
+                && support(stream, collisions, *p)
         })
 }
 
@@ -111,7 +148,7 @@ fn walls_needed(
 ) -> Option<usize> {
     let id = |cell| super::terrain::identifier(stream, collisions, cell);
     let [x, y, z] = base;
-    if !support(id([x, y - 1, z])) || !air_id(id(base)) || !air_id(id([x, y + 1, z])) {
+    if !support(stream, collisions, [x, y - 1, z]) || !air_id(id(base)) || !air_id(id([x, y + 1, z])) {
         return None;
     }
     let mut needed = 0;
@@ -261,35 +298,50 @@ impl Gear {
         trip: Duration,
         now: Duration,
     ) -> bool {
-        let base = cell_of(feet);
         let carried: usize = items(player)
             .filter(|(_, id, _)| super::escape::is_own_plug_block(id))
             .map(|(_, _, count)| count as usize)
             .sum();
-        let walls = match self.night_walls.filter(|walls| walls.trip == trip) {
-            Some(walls) => walls,
-            None => {
-                let stand = std::iter::once([0, 0])
-                    .chain(SIDES.map(|(side, _)| side))
-                    .map(|[dx, dz]| [base[0] + dx, base[1], base[2] + dz])
-                    .find(|cell| {
-                        walls_needed(stream, collisions, *cell).is_some_and(|n| n <= carried)
-                    });
-                let walls = NightWalls { trip, began: now, stand };
-                self.night_walls = Some(walls);
-                self.events.push(json!({
-                    "kind": "night_walls_planned", "stand": stand, "carried": carried,
-                }));
-                walls
-            }
-        };
-        let Some(stand) = walls.stand else {
+        let kept = self.night_walls.filter(|walls| {
+            walls.trip == trip
+                && (walls.stand.is_some() || now.saturating_sub(walls.began) < REPLAN_AFTER)
+        });
+        let walls = kept.unwrap_or_else(|| {
+            let stand = self.night_stand(stream, collisions, feet, carried, now);
+            tracing::info!(?stand, ?feet, carried, "Night walls planned");
+            NightWalls { trip, began: now, stand }
+        });
+        self.night_walls = Some(walls);
+        let Some(stand) = walls.stand.filter(|_| !self.walled_in) else {
             return false;
         };
-        if self.walled_in || now.saturating_sub(walls.began) > WALLING_LIMIT {
+        if now.saturating_sub(walls.began) > WALLING_LIMIT {
+            self.give_up_night_stand(stand, trip, now, "too_slow");
             return false;
         }
-        let center = [stand[0] as f32 + 0.5, feet[1], stand[2] as f32 + 0.5];
+        let center = [stand[0] as f32 + 0.5, stand[1] as f32, stand[2] as f32 + 0.5];
+        if cell_of(feet) != stand {
+            // Standing under the spot, on the floor below it.
+            let below = (feet[0] - center[0]).hypot(feet[2] - center[2]) <= STAND_RADIUS
+                && feet[1] < center[1] - 0.6;
+            if below
+                || !self.bed_walk_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    center,
+                    STAND_RADIUS,
+                    now,
+                    "Pathfind: walking to the night spot",
+                )
+            {
+                self.give_up_night_stand(stand, trip, now, "unreachable");
+                return false;
+            }
+            return true;
+        }
+        self.clear_pathfind_flags();
         if (feet[0] - center[0]).abs().max((feet[2] - center[2]).abs()) > CENTERED {
             self.goal = Some(center);
             self.note(NIGHT_WALL);
@@ -317,6 +369,62 @@ impl Gear {
             }
         }
         true
+    }
+
+    /// The cell in the house that takes the least work to close: few open sides
+    /// and a short walk.
+    fn night_stand(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        carried: usize,
+        now: Duration,
+    ) -> Option<[i32; 3]> {
+        let home = cell_of(self.home_center()?);
+        let base = cell_of(feet);
+        let mut best: Option<(i32, [i32; 3])> = None;
+        for dx in -STAND_SEARCH..=STAND_SEARCH {
+            for dz in -STAND_SEARCH..=STAND_SEARCH {
+                for dy in -1..=1 {
+                    let cell = [home[0] + dx, home[1] + dy, home[2] + dz];
+                    if self.rejected.iter().any(|(p, until)| *p == cell && *until > now) {
+                        continue;
+                    }
+                    let Some(needed) =
+                        walls_needed(stream, collisions, cell).filter(|n| *n <= carried)
+                    else {
+                        continue;
+                    };
+                    let walk: i32 = (0..3).map(|i| (cell[i] - base[i]).abs()).sum();
+                    let cost = needed as i32 * 2 + walk;
+                    if best.is_none_or(|(least, _)| cost < least) {
+                        best = Some((cost, cell));
+                    }
+                }
+            }
+        }
+        best.map(|(_, cell)| cell)
+    }
+
+    /// Sets a night spot aside, so the next plan takes another one.
+    fn give_up_night_stand(
+        &mut self,
+        stand: [i32; 3],
+        trip: Duration,
+        now: Duration,
+        reason: &str,
+    ) {
+        tracing::info!(?stand, reason, "Night walls given up at this spot");
+        self.rejected.push((stand, now + Duration::from_secs(120)));
+        self.night_walls = Some(NightWalls { trip, began: now, stand: None });
+        self.clear_pathfind_flags();
+    }
+
+    /// Whether the running go_home choice is at work on its night walls.
+    pub(super) fn walling(&self, trip: Duration) -> bool {
+        self.night_walls
+            .is_some_and(|walls| walls.trip == trip && walls.stand.is_some())
     }
 
     /// Notes whether the player is walled in at home, and takes its own walls

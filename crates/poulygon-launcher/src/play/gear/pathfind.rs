@@ -225,14 +225,18 @@ impl Gear {
             return MenuOutcome::None;
         };
         // A trip home after dark ends inside, not at the doorway.
+        let walling = self.walling(active.started_at);
         let indoors = (self.dark && active.choice == "go_home")
-            .then(|| self.flee_refuge(stream, feet))
+            .then(|| {
+                // Walls half built are better finished than left to a mob.
+                self.flee_refuge(stream, feet)
+                    .or_else(|| self.home_center().filter(|_| walling))
+            })
             .flatten();
         if let Some(home) = indoors
-            && (self.walled_in || home_reached(feet, home))
+            && (self.walled_in || walling || home_reached(feet, home))
             && now.saturating_sub(active.started_at) < NIGHT_STAY
         {
-            self.clear_pathfind_flags();
             self.goal = None;
             self.staying_home = true;
             if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
@@ -244,6 +248,8 @@ impl Gear {
                 "Brain choice: stay in the house until daylight",
             );
             if !self.wall_in_for_night(stream, collisions, player, feet, active.started_at, now) {
+                self.clear_pathfind_flags();
+                self.goal = None;
                 self.note("Staying in the house until daylight");
             }
             return MenuOutcome::Active;
