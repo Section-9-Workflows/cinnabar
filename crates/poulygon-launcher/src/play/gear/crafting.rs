@@ -350,6 +350,14 @@ impl Gear {
         let need_table = placed_table.is_none() && tables_carried == 0;
         let need_place_table = placed_table.is_none() && tables_carried > 0;
         let need_bed = !has_bed && wool >= 3;
+        // Planks for the bed do not go into a second table while ours stands at home.
+        let bed_table_at_home = need_bed
+            && self.craft_home_anchor(menu_home).is_some_and(|home| {
+                self.camp.owned.iter().any(|(cell, kind)| {
+                    kind == "minecraft:crafting_table"
+                        && horizontal_dist(home, cell_center(*cell)) <= HOME_TABLE_APPROACH_DIST
+                })
+            });
         let (sword_id, sword_boards) = super::starter::starter_tool(player, false);
         let (pick_id, pick_boards) = super::starter::starter_tool(player, true);
         let (axe_id, axe_boards) = starter_axe(player);
@@ -401,6 +409,7 @@ impl Gear {
         }
         // 2. Planks -> crafting table before sticks so even a single log builds a table.
         if need_table
+            && !bed_table_at_home
             && boards >= 4
             && find_craftable_recipe(player, "minecraft:crafting_table").is_some()
         {
