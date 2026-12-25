@@ -518,6 +518,16 @@ impl Gear {
         {
             return Some((CraftStep::Sticks, None));
         }
+        // 3b. Boards for the home chest once no tool is missing. They need no table,
+        // so neither a spare table nor the furnace may hide them.
+        if need_chest
+            && !(need_pick || need_sword || need_axe)
+            && logs > 0
+            && boards < CHEST_BOARDS
+            && find_craftable_recipe(player, "minecraft:planks").is_some()
+        {
+            return Some((CraftStep::Planks, None));
+        }
         // 4. Place carried crafting table inside the adopted house when nearby,
         // or on clear local ground when away across the crater.
         if need_place_table {
