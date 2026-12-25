@@ -494,8 +494,10 @@ impl Gear {
                 }
                 let stand = [cell[0] as f32 + 0.5, cell[1] as f32 + 1., cell[2] as f32 + 0.5];
                 match self.engine_travel(stream, collisions, player, feet, now, stand, 1.4) {
-                    PlanRun::Running | PlanRun::Arrived => return MenuOutcome::Active,
-                    PlanRun::Failed => {
+                    PlanRun::Running => return MenuOutcome::Active,
+                    // Arrived and still out of reach: from the edge of a hole
+                    // the walk goes no closer.
+                    PlanRun::Arrived | PlanRun::Failed => {
                         self.collect2.scaffold_failed.push((cell, now + Duration::from_secs(60)));
                         self.collect2.scaffold_cell = None;
                         self.collect2.plan = None;
