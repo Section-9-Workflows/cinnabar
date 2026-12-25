@@ -1006,7 +1006,10 @@ pub(in crate::play) fn offer(
         add("heal", "Health below full with recovery means", json!({}), None);
     }
     if (health_low || hunger_low)
-        && (state.shelter_closed || gear.in_closed_refuge || (health_low && !heal_means))
+        && (state.shelter_closed
+            || gear.in_closed_refuge
+            // In the open, rest helps only a player who is fed enough to heal.
+            || (health_low && !heal_means && state.hunger.is_none_or(|h| h >= 0.9)))
     {
         add("rest", "Protected in own refuge or resting to recover", json!({}), None);
     }
