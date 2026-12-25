@@ -17,8 +17,7 @@ fn is_trip(choice: &str) -> bool {
     )
 }
 
-/// The position in a menu or state value.
-pub(super) fn position(value: &Value) -> Option<[f32; 3]> {
+fn position(value: &Value) -> Option<[f32; 3]> {
     let cell = value.as_array()?;
     Some([
         cell.first()?.as_f64()? as f32,

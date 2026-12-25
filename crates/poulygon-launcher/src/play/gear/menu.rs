@@ -979,11 +979,10 @@ pub(in crate::play) fn offer(
         .threats
         .iter()
         .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5);
-    let flee_from = state.threats.iter().any(|t| {
-        super::curfew::position(&t["position"]).is_some_and(|mob| {
-            horizontal(feet, mob) <= crate::play::observer::pathfind::FLEE_CLEAR
-        })
-    });
+    let hurt_recently =
+        gear.hurt_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(15));
+    let flee_from =
+        crate::play::observer::pathfind::flight_needed(stream, collisions, feet, hurt_recently);
     let dark = state.night || state.storm;
     let dimension = stream.current_dimension();
     let own_cells = gear.own_structure_cells(dimension);

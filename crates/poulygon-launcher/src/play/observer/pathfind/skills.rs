@@ -32,8 +32,15 @@ pub(in crate::play) enum SkillOutcome {
     Failed { reason: String },
 }
 
-/// A flight ends when the nearest mob is farther than this, so none starts there.
-pub(in crate::play) const FLEE_CLEAR: f32 = 16.;
+/// A flight ends when the nearest mob is farther than this.
+const FLEE_CLEAR: f32 = 16.;
+/// A flight starts only this near a mob. With one distance for both, a mob at
+/// the edge started a new flight every second.
+const FLEE_START: f32 = 12.;
+/// How far below its start a flight may run. One from a mob at the house dropped
+/// into the cave below it, where more mobs were.
+const FLEE_DESCENT: f32 = 4.;
+
 /// How long a flight keeps its direction before it looks at the mobs again.
 const FLEE_HOLD: Duration = Duration::from_secs(6);
 
@@ -396,7 +403,10 @@ impl Runner {
                     &world,
                     feet,
                     run.goal,
-                    move |p| horizontal(p, run.threat) > 16.,
+                    move |p| {
+                        horizontal(p, run.threat) > FLEE_CLEAR
+                            && p[1] >= run.goal[1] - FLEE_DESCENT
+                    },
                     gear,
                     player,
                 );
@@ -989,9 +999,11 @@ impl Runner {
                     )
                 })
                 .filter(|plan| {
-                    plan.steps.last().is_some_and(|step| {
-                        plan.reached || horizontal(step.to, goal) + 3. <= horizontal(feet, goal)
-                    })
+                    plan.steps.iter().all(|step| step.to[1] >= goal[1] - FLEE_DESCENT)
+                        && plan.steps.last().is_some_and(|step| {
+                            plan.reached
+                                || horizontal(step.to, goal) + 3. <= horizontal(feet, goal)
+                        })
                 });
             let running = on_foot.is_some();
             let mut plan = on_foot.unwrap_or_else(|| {
@@ -2388,6 +2400,20 @@ fn flee_goal(stream: &WorldStream, feet: [f32; 3], threat: [f32; 3]) -> [f32; 3]
         feet[1],
         feet[2] + push[1] / length * 16.,
     ]
+}
+
+/// Whether a flight has a mob to run from. After a recent hit it may come from
+/// any mob the flight would still run from.
+pub(in crate::play) fn flight_needed(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    hurt_recently: bool,
+) -> bool {
+    let range = if hurt_recently { FLEE_CLEAR } else { FLEE_START };
+    let world = LiveWorld::open(stream, collisions);
+    nearest_hostile(stream, world.collision(), feet)
+        .is_some_and(|mob| horizontal(feet, mob) <= range)
 }
 
 fn nearest_hostile(
