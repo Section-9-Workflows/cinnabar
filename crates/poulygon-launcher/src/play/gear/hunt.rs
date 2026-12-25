@@ -323,10 +323,10 @@ fn bed_wool_params(
 }
 
 impl Gear {
-    /// Whether a search trip to `goal` leaves time to walk back to our bed
+    /// Whether a trip to `goal` leaves time to walk back to our bed
     /// before dusk. In the dark no time is left. Always true without a
     /// registered bed.
-    fn home_by_dark(&self, feet: [f32; 3], goal: [f32; 3]) -> bool {
+    pub(super) fn home_by_dark(&self, feet: [f32; 3], goal: [f32; 3]) -> bool {
         /// Straight-line blocks per second over rough ground, as seen live.
         const TRIP_SPEED: f32 = 2.;
         let Some(bed) = self.camp.bed_cell().filter(|_| self.camp.bed_registered) else {

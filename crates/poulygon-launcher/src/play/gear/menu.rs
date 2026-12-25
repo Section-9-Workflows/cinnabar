@@ -1093,9 +1093,12 @@ pub(in crate::play) fn offer(
             .is_some();
     let boards = super::count(player, super::planks) + super::count(player, super::log) * 4;
     let bed_needs_wood = bed_wool && boards < if has_table { 3 } else { 7 };
-    if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
+    // A wood trip begun after a refused sleep took the player out into the night.
+    let trip_time = gear.home_by_dark(feet, tree_goal.unwrap_or(feet));
+    if ((state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
         || gear.surface_reached(now)
-        || bed_needs_wood
+        || bed_needs_wood)
+        && trip_time
     {
         add(
             "gather_wood",
