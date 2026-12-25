@@ -2,7 +2,141 @@ use super::Gear;
 use serde_json::Value;
 use std::time::Duration;
 
+/// Wild tree stands observed in recorded Overworld play. Used as fallback
+/// wood-trip targets when no wild trunk sits inside the local scan, and
+/// skipped for 30 minutes if visited with no remaining trunk.
+const SCOUTED_OVERWORLD_TREES: [[f32; 3]; 6] = [
+    [-84.5, 62.0, 11.5],
+    [-100.5, 62.0, -22.5],
+    [-143.5, 71.0, -41.5],
+    [-148.5, 71.0, -39.5],
+    [-77.5, 87.0, -58.5],
+    [-55.8, 89.0, -85.5],
+];
+
+const WOOD_SITE_EXHAUST_TTL: Duration = Duration::from_secs(1800);
+const MAX_REMEMBERED_TREES: usize = 24;
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
 impl Gear {
+    /// Record a reachable wild tree stand seen during live play so later
+    /// wood offers can route back to it once outside the 12-block menu scan.
+    pub(in crate::play) fn note_tree_sighting(
+        &mut self,
+        dimension: i32,
+        stand: [f32; 3],
+        now: Duration,
+    ) {
+        if !stand.iter().all(|v| v.is_finite() && v.abs() < 30_000_000.) {
+            return;
+        }
+        self.exhausted_wood_sites.retain(|(dim, pos, until)| {
+            *until > now && !(*dim == dimension && horizontal(*pos, stand) <= 14.)
+        });
+        if let Some(entry) = self
+            .remembered_trees
+            .iter_mut()
+            .find(|(dim, pos, _)| *dim == dimension && horizontal(*pos, stand) <= 10.)
+        {
+            entry.1 = stand;
+            entry.2 = now;
+            return;
+        }
+        if self.remembered_trees.len() >= MAX_REMEMBERED_TREES {
+            if let Some((oldest, _)) = self
+                .remembered_trees
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, at))| *at)
+            {
+                self.remembered_trees.remove(oldest);
+            }
+        }
+        self.remembered_trees.push((dimension, stand, now));
+    }
+
+    /// Mark a visited area as having no remaining wild trunk for 30 minutes
+    /// so neither menu offers nor wood trips loop back to a cleared stump.
+    pub(super) fn mark_wood_site_exhausted(
+        &mut self,
+        dimension: i32,
+        pos: [f32; 3],
+        now: Duration,
+    ) {
+        self.exhausted_wood_sites.retain(|(_, _, until)| *until > now);
+        self.remembered_trees
+            .retain(|(dim, p, _)| !(*dim == dimension && horizontal(*p, pos) <= 14.));
+        if let Some(entry) = self
+            .exhausted_wood_sites
+            .iter_mut()
+            .find(|(dim, p, _)| *dim == dimension && horizontal(*p, pos) <= 12.)
+        {
+            entry.1 = pos;
+            entry.2 = now + WOOD_SITE_EXHAUST_TTL;
+            return;
+        }
+        if self.exhausted_wood_sites.len() >= 32 {
+            self.exhausted_wood_sites.remove(0);
+        }
+        self.exhausted_wood_sites
+            .push((dimension, pos, now + WOOD_SITE_EXHAUST_TTL));
+    }
+
+    pub(super) fn is_wood_site_exhausted(
+        &self,
+        dimension: i32,
+        pos: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        self.exhausted_wood_sites.iter().any(|(dim, p, until)| {
+            *dim == dimension && *until > now && horizontal(*p, pos) <= 16.
+        })
+    }
+
+    /// Nearest remembered, saved, or scouted wild tree site in `dimension`
+    /// at least `min_dist` away that is not exhausted and still leaves time
+    /// to return to bed before dusk.
+    pub(super) fn best_far_wood_site(
+        &self,
+        dimension: i32,
+        feet: [f32; 3],
+        min_dist: f32,
+        now: Duration,
+    ) -> Option<[f32; 3]> {
+        let mut best: Option<(f32, [f32; 3])> = None;
+        let mut consider = |pos: [f32; 3]| {
+            let dist = horizontal(feet, pos);
+            if dist < min_dist
+                || self.is_wood_site_exhausted(dimension, pos, now)
+                || !self.home_by_dark_with_margin(feet, pos, 24.)
+            {
+                return;
+            }
+            if best.is_none_or(|(old, _)| dist < old) {
+                best = Some((dist, pos));
+            }
+        };
+        for &(dim, pos, _) in &self.remembered_trees {
+            if dim == dimension {
+                consider(pos);
+            }
+        }
+        if let Some((dim, pos)) = self.wood_site {
+            if dim == dimension {
+                consider(pos);
+            }
+        }
+        if dimension == 0 {
+            for pos in SCOUTED_OVERWORLD_TREES {
+                consider(pos);
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
     pub fn remember_wood(&mut self, value: &Value) {
         if let (Some(dimension), Ok(position)) = (
             value["dimension"].as_i64(),

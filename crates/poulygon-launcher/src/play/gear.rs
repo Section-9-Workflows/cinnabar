@@ -529,9 +529,9 @@ pub struct Gear {
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
     pub(super) last_unreachable_failure_at: Option<Duration>,
-    /// Cached verified-explore-goal check for the menu: (when, feet cell, found).
+    /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
     pub(super) explore_offer_cache:
-        std::cell::Cell<Option<(Duration, [i32; 3], bool)>>,
+        std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
     pub(in crate::play) pathfind: crate::play::observer::pathfind::Runner,
     /// Plans a survival retreat that interrupts a trip, so the trip's own
     /// route in `pathfind` is only paused.
@@ -560,6 +560,11 @@ pub struct Gear {
     /// the observer stops once a work goal is within 0.7 m.
     pub pathfind_close: bool,
     wood_site: Option<(i32, [f32; 3])>,
+    /// Reachable wild tree stands seen during play: (dimension, stand, seen_at).
+    pub(super) remembered_trees: Vec<(i32, [f32; 3], Duration)>,
+    /// Remembered or scouted wood sites recently visited with no remaining trunk:
+    /// (dimension, site, retry_after).
+    pub(super) exhausted_wood_sites: Vec<(i32, [f32; 3], Duration)>,
     /// Surface ground this bot has actually reached by escaping the
     /// crater or a cave. Later escapes prefer this learned exit over
     /// an untested patch of rim, and deaths nearby invalidate it.
@@ -1241,6 +1246,8 @@ impl Gear {
             table,
             table_dimension,
             wood_site: self.wood_site,
+            remembered_trees: std::mem::take(&mut self.remembered_trees),
+            exhausted_wood_sites: std::mem::take(&mut self.exhausted_wood_sites),
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
             pending_trail,
@@ -1280,6 +1287,8 @@ impl Gear {
             table,
             table_dimension,
             wood_site: self.wood_site,
+            remembered_trees: std::mem::take(&mut self.remembered_trees),
+            exhausted_wood_sites: std::mem::take(&mut self.exhausted_wood_sites),
             safe_exit: self.safe_exit,
             own_plugs: self.own_plugs.clone(),
             pending_trail,

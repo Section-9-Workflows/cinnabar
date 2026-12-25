@@ -737,6 +737,10 @@ pub fn run(
                         horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
                     });
                     game.gear.set_menu_state(state.clone());
+                    if let Some(&tree_stand) = state.nearest.get("trees") {
+                        game.gear
+                            .note_tree_sighting(dimension, tree_stand, started.elapsed());
+                    }
                     game.gear.observe_bed_notice(&game.ui);
                     game.gear.check_bed_offer_refusals(
                         &game.stream,

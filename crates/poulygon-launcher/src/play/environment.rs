@@ -50,7 +50,7 @@ impl Environment {
         }
         let phase = self.phase();
         let dusk = NIGHTFALL - 0.1;
-        if (dusk..1.).contains(&phase) || phase >= NIGHTFALL {
+        if (dusk..DAYBREAK).contains(&phase) {
             return None;
         }
         Some(((dusk - phase).rem_euclid(1.) * 1200.) as f32)

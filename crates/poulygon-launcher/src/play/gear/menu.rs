@@ -1096,10 +1096,11 @@ pub(in crate::play) fn offer(
             None,
         );
     }
-    let waits_inside = gear.dark && gear.flee_refuge(stream, feet).is_some();
+    let curfew_now = gear.home_adopted_now() && !gear.home_by_dark(feet, feet);
+    let waits_inside = (gear.dark || curfew_now) && gear.flee_refuge(stream, feet).is_some();
     // By day a trip home from the house's own grounds changes nothing, and it
     // took over hunts that had only just stepped outside.
-    let already_home = if gear.dark {
+    let already_home = if gear.dark || curfew_now {
         gear.home_trip_done(feet)
     } else {
         gear.at_home(feet)
@@ -1119,7 +1120,14 @@ pub(in crate::play) fn offer(
             state.home,
         );
     }
-    let tree_goal = state.nearest.get("trees").copied();
+    let local_tree_goal = state.nearest.get("trees").copied();
+    let far_tree_goal = if local_tree_goal.is_none() {
+        gear.best_far_wood_site(dimension, feet, 0., now)
+    } else {
+        None
+    };
+    let tree_goal = local_tree_goal.or(far_tree_goal);
+    let has_local_wild_tree = !state.tree_cells.is_empty() || local_tree_goal.is_some();
     // Wool for a bed without the wood to finish it. Three planks make the bed;
     // four more make a table when none is close enough to use.
     let bed_wool = !gear.camp.bed_registered
@@ -1132,7 +1140,8 @@ pub(in crate::play) fn offer(
             .is_some();
     let boards = super::count(player, super::planks) + super::count(player, super::log) * 4;
     let bed_needs_wood = bed_wool && boards < if has_table { 3 } else { 7 };
-    if (state.resources.get("trees").copied().unwrap_or(0) > 0 && (has_axe || !has_sword))
+    if has_local_wild_tree
+        || far_tree_goal.is_some()
         || gear.surface_reached(now)
         || bed_needs_wood
     {
@@ -1140,8 +1149,12 @@ pub(in crate::play) fn offer(
             "gather_wood",
             if bed_needs_wood {
                 "Wood trip for the bed: the wool is carried and planks are short"
+            } else if has_local_wild_tree {
+                "Wild tree within scan range"
+            } else if far_tree_goal.is_some() {
+                "Remembered or scouted tree site reachable before dusk"
             } else {
-                "Tree within scan range or wood trip after reaching the surface"
+                "Wood trip after reaching the surface"
             },
             json!({}),
             tree_goal,
@@ -1227,37 +1240,36 @@ pub(in crate::play) fn offer(
     // and only after the player has moved a few blocks.
     let feet_cell = feet.map(|v| v.floor() as i32);
     let verified_goal = match gear.explore_offer_cache.get() {
-        Some((at, cell, found))
+        Some((at, cell, goal))
             if now.saturating_sub(at) < Duration::from_secs(10)
                 && (cell[0] - feet_cell[0]).abs() <= 4
                 && (cell[1] - feet_cell[1]).abs() <= 4
                 && (cell[2] - feet_cell[2]).abs() <= 4 =>
         {
-            found
+            goal
         }
         _ => {
-            let found = crate::play::observer::pathfind::explore_pick_goal(
+            let goal = crate::play::observer::pathfind::explore_pick_goal(
                 &crate::play::observer::pathfind::ExploreState::default(),
                 &crate::play::observer::pathfind::LiveWorld::open(stream, collisions),
                 feet,
-            )
-            .is_some();
-            gear.explore_offer_cache.set(Some((now, feet_cell, found)));
-            found
+            );
+            gear.explore_offer_cache.set(Some((now, feet_cell, goal)));
+            goal
         }
     };
-    if safe_to_travel || after_unreachable || verified_goal {
+    if safe_to_travel || after_unreachable || verified_goal.is_some() {
         add(
             "explore",
             if after_unreachable && !safe_to_travel {
                 "Recent choice could not reach a target"
-            } else if verified_goal && !safe_to_travel {
+            } else if verified_goal.is_some() && !safe_to_travel {
                 "Verified explore goal available"
             } else {
                 "Safe to travel to new ground"
             },
             json!({}),
-            None,
+            verified_goal,
         );
     }
     if let Some(site) = state

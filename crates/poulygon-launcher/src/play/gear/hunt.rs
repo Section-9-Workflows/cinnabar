@@ -418,6 +418,17 @@ impl Gear {
     /// before dusk. In the dark no time is left. Always true without a
     /// registered bed.
     pub(super) fn home_by_dark(&self, feet: [f32; 3], goal: [f32; 3]) -> bool {
+        self.home_by_dark_with_margin(feet, goal, 0.)
+    }
+
+    /// Like `home_by_dark`, requiring `extra_blocks` of spare travel distance
+    /// before dusk so newly offered trips do not immediately hit curfew.
+    pub(super) fn home_by_dark_with_margin(
+        &self,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        extra_blocks: f32,
+    ) -> bool {
         /// Straight-line blocks per second over rough ground, as seen live.
         const TRIP_SPEED: f32 = 2.;
         let Some(bed) = self.camp.bed_cell().filter(|_| self.camp.bed_registered) else {
@@ -429,7 +440,7 @@ impl Gear {
             None => return true,
         };
         let bed = bed.map(|v| v as f32 + 0.5);
-        horizontal(feet, goal) + horizontal(goal, bed) <= seconds * TRIP_SPEED
+        horizontal(feet, goal) + horizontal(goal, bed) + extra_blocks <= seconds * TRIP_SPEED
     }
 }
 

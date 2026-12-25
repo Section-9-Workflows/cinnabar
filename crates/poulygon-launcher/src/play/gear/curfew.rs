@@ -45,19 +45,29 @@ impl Gear {
     }
 
     /// Takes trips off the menu that leave no time to be home by dusk. The menu
-    /// stays as it is when it offers neither the way home nor the bed.
+    /// stays as it is when it offers neither the way home nor the bed, unless
+    /// the player is already on home grounds.
     pub(super) fn drop_late_trips(&self, menu: &mut Vec<Value>, feet: [f32; 3]) {
         let way_home = menu
             .iter()
-            .any(|offer| matches!(offer["id"].as_str(), Some("go_home" | "sleep_in_bed")));
+            .any(|offer| matches!(offer["id"].as_str(), Some("go_home" | "sleep_in_bed")))
+            || (self.home_adopted_now() && self.at_home(feet));
         if !way_home {
             return;
         }
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
-            let goal = position(&offer["goal"]).unwrap_or(feet);
+            let explicit_goal = position(&offer["goal"]);
+            let goal = explicit_goal.unwrap_or(feet);
+            // Newly offered trips require a margin over the running-trip
+            // cutoff so rough terrain or a step away from home does not trip
+            // `too_late_in_day` right after the brain picks the choice.
+            let extra_blocks = match (choice, explicit_goal) {
+                ("explore", None) => 48.,
+                _ => 24.,
+            };
             !is_trip(choice)
-                || self.home_by_dark(feet, goal)
+                || self.home_by_dark_with_margin(feet, goal, extra_blocks)
                 || (choice == "collect_drops" && self.at_home(goal))
         });
     }
