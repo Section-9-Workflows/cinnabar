@@ -40,6 +40,11 @@ pub struct Camp {
     #[serde(skip)]
     pub bed_search_leg: Option<[f32; 3]>,
     pub second_exit_ready: bool,
+    /// Dedicated natural-ground anchor for the hillside monument, persisted so
+    /// restarts keep building on the same verified site.
+    pub(super) monument_anchor: Option<portal::MonumentAnchor>,
+    #[serde(skip)]
+    pub(super) monument: portal::MonumentState,
     #[serde(skip)]
     pub next_action: Duration,
     #[serde(skip)]

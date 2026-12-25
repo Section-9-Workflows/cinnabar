@@ -240,9 +240,16 @@ impl Gear {
         let next_refresh = now + Duration::from_millis(250);
         let current_mouth = self.shelter.as_ref().map(|s| s.mouth);
         let owned_len = self.camp.owned.len();
-        let (cached_portal, next_portal_scan) = if now >= self.campaign.next_portal_scan
+        if now >= self.campaign.next_portal_scan
             || self.campaign.cached_owned_len != owned_len
             || self.campaign.cached_mouth != current_mouth
+        {
+            self.ensure_monument_anchor(stream, collisions, feet, now);
+        }
+        let anchor_origin = self.camp.monument_anchor.map(|a| a.origin).or(current_mouth);
+        let (cached_portal, next_portal_scan) = if now >= self.campaign.next_portal_scan
+            || self.campaign.cached_owned_len != owned_len
+            || self.campaign.cached_mouth != anchor_origin
         {
             let fresh = self
                 .portal_summary(stream, collisions)
@@ -554,7 +561,22 @@ impl Gear {
             next_portal_scan,
             cached_portal,
             cached_owned_len: owned_len,
-            cached_mouth: current_mouth,
+            cached_mouth: anchor_origin,
         };
+    }
+
+    /// Forces an immediate campaign and monument scan refresh, used right after
+    /// server confirmation of a newly placed monument block.
+    pub(super) fn refresh_campaign_now(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        self.campaign.next_refresh = Duration::ZERO;
+        self.campaign.next_portal_scan = Duration::ZERO;
+        self.refresh_campaign(stream, collisions, player, feet, now);
     }
 }

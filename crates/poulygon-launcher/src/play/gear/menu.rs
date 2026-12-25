@@ -1278,16 +1278,8 @@ pub(in crate::play) fn offer(
     {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }
-    if gear.refuge_ready(stream, collisions)
-        && gear.campaign.monument_total > 0
-        && gear.campaign.monument_placed < gear.campaign.monument_total
-    {
-        add(
-            "work_on_monument",
-            "Monument plan has remaining blocks",
-            json!({}),
-            None,
-        );
+    if let Some((goal, reason)) = gear.monument_offer(stream, collisions, player, feet, now) {
+        add("work_on_monument", reason, json!({}), Some(goal));
     }
     gear.drop_late_trips(&mut out, feet);
     out
@@ -1949,11 +1941,10 @@ impl Gear {
                 }
             }
             "work_on_monument" => {
-                if self.camp_work(stream, collisions, player, feet, now) {
-                    self.pursue(Objective::BuildHome, "Brain choice: work on monument");
-                    Ok("working on monument")
-                } else {
-                    Err("no_plan")
+                match self.execute_work_on_monument(stream, collisions, player, feet, &active, now) {
+                    Ok(true) => Ok("monument_succeeded"),
+                    Ok(false) => Ok("monument_in_progress"),
+                    Err(reason) => Err(reason),
                 }
             }
             "continue" => {
@@ -2035,7 +2026,7 @@ impl Gear {
                 "fight" => state.threats.is_empty(),
                 "build_shelter" => self.in_closed_refuge,
                 "place_bed" => reason == "place_bed_succeeded",
-                "work_on_monument" => monument_gained,
+                "work_on_monument" => reason == "monument_succeeded" || monument_gained,
                 _ => false,
             }),
             Err(reason) => Err(reason.to_owned()),
