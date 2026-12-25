@@ -3338,6 +3338,11 @@ impl Gear {
             player,
             count(player, sword) > 0 && count(player, |id| id.ends_with("_pickaxe")) == 0,
         );
+        // A wooden axe takes three planks, and so does the bed.
+        let saving_for_bed = self.home_adopted_now()
+            && !self.camp.bed_registered
+            && count(player, crafting::is_bed) == 0
+            && count(player, planks) < 6;
         let wanted = if count(player, sword) == 0 {
             self.pursue(
                 Objective::EquipWeapon,
@@ -3351,6 +3356,9 @@ impl Gear {
             );
             tool.0
         } else if count(player, door) == 0
+            // The adopted house keeps its own openings, and a door would take
+            // the planks its bed needs.
+            && !self.home_adopted_now()
             && !self
                 .shelter
                 .as_ref()
@@ -3365,7 +3373,10 @@ impl Gear {
         {
             self.outfit_objective();
             self.next_outfit_craft(player).unwrap()
-        } else if (refuge || patch_waiting) && count(player, |id| id.ends_with("_axe")) == 0 {
+        } else if (refuge || patch_waiting)
+            && !(saving_for_bed && cobble < 3)
+            && count(player, |id| id.ends_with("_axe")) == 0
+        {
             self.pursue(
                 Objective::ImproveTools,
                 "Food and shelter are available; reduce gathering time",
