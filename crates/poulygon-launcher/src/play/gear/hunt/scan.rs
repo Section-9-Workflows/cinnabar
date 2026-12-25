@@ -618,11 +618,12 @@ pub(super) fn pick_live_animal<'a>(
 ) -> Option<&'a client_world::ActorSnapshot> {
     let dy_limit = animal_vertical_limit(home, feet);
     let want_leather = super::super::outfit::needs_leather(player);
-    // Sheep first for food and wool, then a standing cell, then closer
-    // height and the nearest remaining animal. Skip animals hunt just
-    // marked unreachable so forage does not sit on the same blocked mob.
-    // A wool hunt ignores non-sheep, and ignores other colours once two of
-    // one colour are held.
+    let starving = health::critically_hungry(player);
+    // Sheep first for wool, cows first for leather unless food is urgent, then
+    // a standing cell, closer height and the nearest remaining animal. Skip
+    // animals hunt just marked unreachable so forage does not sit on the same
+    // blocked mob. A wool hunt ignores non-sheep, and ignores other colours
+    // once two of one colour are held.
     let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
         let roaming =
@@ -644,13 +645,16 @@ pub(super) fn pick_live_animal<'a>(
         }
         let sheep_rank = if want_wool {
             sheep_colour_rank(player, actor)
+        } else if want_leather && !starving {
+            u8::from(kind != "minecraft:cow")
         } else {
-            u8::from(kind != "minecraft:sheep")
+            // For food alone the nearest animal is the best one.
+            0
         };
         let stand_rank = u8::from(
             health::relocation_standing_cell(stream, collisions, actor.position).is_none(),
         );
-        let cow_bonus = if want_leather && kind == "minecraft:cow" {
+        let cow_bonus = if want_leather && !starving && kind == "minecraft:cow" {
             -6.0
         } else {
             0.0

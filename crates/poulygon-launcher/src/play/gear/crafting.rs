@@ -424,8 +424,7 @@ impl Gear {
             + if need_wooden_pick { pick_boards } else { 0 }
             + if need_wooden_sword { sword_boards } else { 0 }
             + if need_axe { axe_boards } else { 0 }
-            + u32::from(need_door) * 6
-            + u32::from(need_chest) * CHEST_BOARDS;
+            + u32::from(need_door) * 6;
 
         let place_goal = self.craft_home_anchor(menu_home).filter(|home| {
             horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
@@ -491,6 +490,14 @@ impl Gear {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
                 return Some((step, table_goal));
             }
+        }
+        // 12. Boards for the chest come last, so they never hide a tool that is ready.
+        if need_chest
+            && logs > 0
+            && boards < CHEST_BOARDS
+            && find_craftable_recipe(player, "minecraft:planks").is_some()
+        {
+            return Some((CraftStep::Planks, None));
         }
         None
     }
