@@ -9,8 +9,8 @@ pub(in super::super) use plan::{MonumentAnchor, PortalSummary};
 pub use plan::MonumentPlacement;
 use plan::{
     CarriedMaterials, Material, MonumentTarget, build_plan_for_anchor, cell_near_constructed,
-    horizontal, is_fluid, is_monument_block, is_solid_monument_block, monument_stand_beside,
-    static_monument_block_id,
+    horizontal, is_fluid, is_monument_block, is_solid_monument_block, log_site_diagnostics,
+    monument_stand_beside, static_monument_block_id,
 };
 use super::super::crafting::table::overlaps_player;
 use super::super::menu::ActiveDecision;
@@ -57,6 +57,9 @@ const MONUMENT_AIM_TIMEOUT: Duration = Duration::from_secs(6);
 /// Maximum failed cell attempts within one `work_on_monument` decision.
 const MAX_MONUMENT_ATTEMPTS: u8 = 4;
 
+/// Throttle between monument offer diagnostics when chunks are loaded.
+const MONUMENT_DIAG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Transient per-decision state for `work_on_monument`.
 #[derive(Default)]
 pub(in super::super) struct MonumentState {
@@ -69,6 +72,7 @@ pub(in super::super) struct MonumentState {
     sent_at: Option<Duration>,
     attempts: u8,
     next_anchor_scan: Duration,
+    next_diag_log: Duration,
 }
 
 impl MonumentState {
@@ -182,6 +186,13 @@ impl Gear {
             let move_off_crater = self.camp.monument_placements.is_empty()
                 && anchor.origin[1] < MIN_SURFACE_ANCHOR_Y;
             if !move_off_crater {
+                if now >= self.camp.monument.next_diag_log
+                    && terrain::identifier(stream, collisions, anchor.origin).is_some()
+                {
+                    self.camp.monument.next_diag_log = now + MONUMENT_DIAG_INTERVAL;
+                    let own = self.own_placed_cells();
+                    log_site_diagnostics(self, stream, collisions, anchor, &own);
+                }
                 return;
             }
             let chunks_loaded = self.home_center().is_some_and(|home| {
@@ -233,7 +244,8 @@ impl Gear {
                 facing: inward,
             };
             if terrain::identifier(stream, collisions, cand.origin).is_some() {
-                let (motif, plan) = build_plan_for_anchor(stream, collisions, cand, true);
+                let (motif, plan) =
+                    build_plan_for_anchor(stream, collisions, cand, true, false, &own);
                 let all_clear = plan
                     .iter()
                     .all(|(p, _)| !cell_near_constructed(stream, collisions, *p, MONUMENT_GUARD_RADIUS, &own));
@@ -297,7 +309,8 @@ impl Gear {
                     origin: PREFERRED_HILLSIDE_ORIGIN,
                     facing,
                 };
-                let (motif, plan) = build_plan_for_anchor(stream, collisions, cand, false);
+                let (motif, plan) =
+                    build_plan_for_anchor(stream, collisions, cand, false, false, &own);
                 let footprint_safe = plan.iter().all(|(p, _)| {
                     terrain::identifier(stream, collisions, *p).is_some()
                         && terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
@@ -425,7 +438,8 @@ impl Gear {
                             origin,
                             facing,
                         };
-                        let (motif, plan) = build_plan_for_anchor(stream, collisions, cand, false);
+                        let (motif, plan) =
+                            build_plan_for_anchor(stream, collisions, cand, false, false, &[]);
                         let footprint_safe = plan.iter().all(|(p, _)| {
                             terrain::identifier(stream, collisions, *p).is_some()
                                 && terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
@@ -519,11 +533,11 @@ impl Gear {
     ) -> Option<PortalSummary> {
         let dimension = stream.current_dimension();
         let anchor = self.active_monument_anchor(dimension)?;
+        let own = self.own_placed_cells();
         let (motif, plan) =
-            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now());
+            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         let anchor_loaded = terrain::identifier(stream, collisions, anchor.origin).is_some();
         let center = anchor.center_pos();
-        let own = self.own_placed_cells();
         let mut placed = 0usize;
         let mut total = 0usize;
         let mut can_place_more = false;
@@ -579,7 +593,8 @@ impl Gear {
             return None;
         }
         let own = self.own_placed_cells();
-        let (_, plan) = build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now());
+        let (_, plan) =
+            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
             if self.rejected.iter().any(|(c, until)| *c == p && *until > now) {
                 continue;
@@ -976,7 +991,7 @@ impl Gear {
         }
         let own = self.own_placed_cells();
         let (motif, plan) =
-            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now());
+            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
             let Some(item) = mats.for_material(mat) else {
                 continue;

@@ -130,11 +130,19 @@ fn find_hilltop_crest(
     None
 }
 
+/// Maximum vertical depth of a stone foundation pier beneath a sloped `h == 0`
+/// monument column before giving up on that column.
+const MAX_PIER_DEPTH: i32 = 8;
+/// Lowest Y allowed for a foundation pier block.
+const MIN_PIER_Y: i32 = 56;
+
 pub(super) fn build_plan_for_anchor(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     anchor: MonumentAnchor,
     include_hilltop: bool,
+    include_piers: bool,
+    own: &[[i32; 3]],
 ) -> (Motif, Vec<([i32; 3], Material)>) {
     let motif = Motif::from_mouth(anchor.origin);
     let mut plan: Vec<([i32; 3], Material)> = Vec::with_capacity(48);
@@ -256,6 +264,61 @@ pub(super) fn build_plan_for_anchor(
                 [crest[0] + dx, crest[1] + 1, crest[2] + dz],
                 Material::Torch,
             ));
+        }
+    }
+
+    // Foundation plinth piers: on sloped hillsides, ground-tier (`h == 0`) columns
+    // can float above natural ground. Emit pure-air stone pier cells bottom-up
+    // from natural solid ground beneath each floating `h == 0` cell so lower tiers
+    // support and unlock the rest of the monument without modifying terrain.
+    if include_piers {
+        let mut piers: Vec<([i32; 3], Material)> = Vec::new();
+        let mut seen_columns: Vec<(i32, i32)> = Vec::new();
+        for &(p, mat) in &plan {
+            if p[1] != anchor.origin[1] || matches!(mat, Material::Torch) {
+                continue;
+            }
+            let col = (p[0], p[2]);
+            if seen_columns.contains(&col) {
+                continue;
+            }
+            seen_columns.push(col);
+            let p_id = terrain::identifier(stream, collisions, p);
+            let p_is_open_or_ours = p_id == Some("minecraft:air")
+                || (own.contains(&p) && p_id.is_some_and(is_solid_monument_block));
+            if !p_is_open_or_ours {
+                continue;
+            }
+            let min_y = (p[1] - MAX_PIER_DEPTH).max(MIN_PIER_Y);
+            let mut col_pier: Vec<[i32; 3]> = Vec::new();
+            let mut grounded = false;
+            for y in (min_y..p[1]).rev() {
+                let cell = [p[0], y, p[2]];
+                match terrain::identifier(stream, collisions, cell) {
+                    Some("minecraft:air") => col_pier.push(cell),
+                    Some(id) if own.contains(&cell) && is_solid_monument_block(id) => {
+                        col_pier.push(cell);
+                    }
+                    Some(id) if terrain::natural_solid(id) => {
+                        grounded = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if grounded && !col_pier.is_empty() {
+                for cell in col_pier.into_iter().rev() {
+                    if !piers.iter().any(|(q, _)| *q == cell)
+                        && !plan.iter().any(|(q, _)| *q == cell)
+                    {
+                        piers.push((cell, Material::Stone));
+                    }
+                }
+            }
+        }
+        if !piers.is_empty() {
+            piers.extend(plan);
+            plan = piers;
         }
     }
 
@@ -397,7 +460,8 @@ pub(in super::super::super) struct PortalSummary {
 
 /// Stand beside `target` at a gap that avoids overlapping `target` even within
 /// the walker's 0.7 m arrival tolerance while keeping a clear top-face raycast
-/// onto `[target[0], target[1] - 1, target[2]]`.
+/// onto `[target[0], target[1] - 1, target[2]]`. Scans multiple elevations so
+/// sloped hillside ledges above or slightly below `target` remain usable.
 pub(super) fn monument_stand_beside(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -410,6 +474,7 @@ pub(super) fn monument_stand_beside(
         stream.current_dimension(),
     );
     let ground = [target[0], target[1] - 1, target[2]];
+    let target_y = target[1] as f32;
     let mut best: Option<([f32; 3], f32)> = None;
     for dx in -3_i32..=3 {
         for dz in -3_i32..=3 {
@@ -418,27 +483,112 @@ pub(super) fn monument_stand_beside(
             }
             let cx = target[0] as f32 + dx as f32 + 0.5;
             let cz = target[2] as f32 + dz as f32 + 0.5;
-            let Some(stand) =
-                crate::play::observer::navigation::standing(&world, cx, cz, target[1] as f32)
-            else {
-                continue;
-            };
-            if (stand[1] - target[1] as f32).abs() > 1.2 || overlaps_player(stand, target) {
-                continue;
-            }
-            let gap =
-                (stand[0] - (target[0] as f32 + 0.5)).hypot(stand[2] - (target[2] as f32 + 0.5));
-            if !(1.45..=3.2).contains(&gap) {
-                continue;
-            }
-            if !Gear::sees_top(stream, collisions, ground, stand).0 {
-                continue;
-            }
-            let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2]) + (gap - 2.0).abs();
-            if best.is_none_or(|(_, b)| cost < b) {
-                best = Some((stand, cost));
+            for offset in [0.0_f32, 1.0, 2.0, -1.0] {
+                let Some(stand) = crate::play::observer::navigation::standing_with_drop(
+                    &world,
+                    cx,
+                    cz,
+                    target_y + offset,
+                    2.5,
+                ) else {
+                    continue;
+                };
+                let dy = stand[1] - target_y;
+                if !(-1.55..=2.5).contains(&dy) || overlaps_player(stand, target) {
+                    continue;
+                }
+                let stand_support = [
+                    stand[0].floor() as i32,
+                    (stand[1] - 0.1).floor() as i32,
+                    stand[2].floor() as i32,
+                ];
+                if terrain::identifier(stream, collisions, stand_support)
+                    .is_some_and(|id| id.ends_with("_leaves"))
+                {
+                    continue;
+                }
+                let gap = (stand[0] - (target[0] as f32 + 0.5))
+                    .hypot(stand[2] - (target[2] as f32 + 0.5));
+                if !(1.15..=3.8).contains(&gap) {
+                    continue;
+                }
+                if !Gear::sees_top(stream, collisions, ground, stand).0 {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + dy.abs() * 2.0
+                    + (gap - 2.0).abs();
+                if best.is_none_or(|(_, b)| cost < b) {
+                    best = Some((stand, cost));
+                }
             }
         }
     }
     best.map(|(p, _)| p)
+}
+
+/// Logs a concise cell-by-cell status summary for the active monument anchor.
+pub(super) fn log_site_diagnostics(
+    gear: &Gear,
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    anchor: MonumentAnchor,
+    own: &[[i32; 3]],
+) {
+    let (motif, plan) =
+        build_plan_for_anchor(stream, collisions, anchor, !gear.home_adopted_now(), true, own);
+    let center = anchor.center_pos();
+    let mut placed = 0usize;
+    let mut air = 0usize;
+    let mut torch_air = 0usize;
+    let mut safe_non_torch = 0usize;
+    let mut stand_ok_non_torch = 0usize;
+    let mut no_support = 0usize;
+    let mut near_constructed = 0usize;
+    let mut non_air = 0usize;
+    for (p, mat) in plan {
+        let owned = own.contains(&p);
+        match terrain::identifier(stream, collisions, p) {
+            Some(id) if owned && is_monument_block(id, mat) => placed += 1,
+            Some("minecraft:air") => {
+                air += 1;
+                if matches!(mat, Material::Torch) {
+                    torch_air += 1;
+                    continue;
+                }
+                let ground = [p[0], p[1] - 1, p[2]];
+                let gid = terrain::identifier(stream, collisions, ground);
+                let supported = gid.is_some_and(terrain::natural_solid)
+                    || (own.contains(&ground) && gid.is_some_and(is_solid_monument_block));
+                if !supported {
+                    no_support += 1;
+                } else if cell_near_constructed(stream, collisions, p, 3, own)
+                    || cell_near_constructed(stream, collisions, ground, 3, own)
+                {
+                    near_constructed += 1;
+                } else if gear.monument_cell_safe(stream, collisions, p, own) {
+                    safe_non_torch += 1;
+                    if monument_stand_beside(stream, collisions, p, center).is_some() {
+                        stand_ok_non_torch += 1;
+                    }
+                }
+            }
+            Some(_) => non_air += 1,
+            None => {}
+        }
+    }
+    tracing::info!(
+        origin = ?anchor.origin,
+        facing = ?anchor.facing,
+        motif = motif.short_label(),
+        placed,
+        air,
+        torch_air,
+        safe_non_torch,
+        stand_ok_non_torch,
+        no_support,
+        near_constructed,
+        non_air,
+        "Monument site diagnostics"
+    );
 }
