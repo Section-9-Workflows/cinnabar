@@ -534,6 +534,8 @@ pub struct Gear {
     collect2: collect2::Collector,
     /// Pathfind asked to mine a natural block, including next to a build.
     pub pathfind_natural_cut: bool,
+    /// The defence is swinging at a mob in reach, so the hand keeps the weapon.
+    pub(super) fighting_armed: bool,
     /// The walls the player builds around itself for a night at home.
     night_walls: Option<home::NightWalls>,
     /// Every side is closed, at home, at least partly with the player's own blocks.

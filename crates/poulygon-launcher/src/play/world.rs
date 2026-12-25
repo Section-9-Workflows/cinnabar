@@ -614,6 +614,7 @@ pub fn run(
                         .set_teacher_provenance(game.gear.teacher_provenance());
                 }
                 let gear_started = Instant::now();
+                game.gear.fighting_armed = game.movement.fighting_armed;
                 game.gear.update(
                     &game.stream,
                     &resources.collisions,

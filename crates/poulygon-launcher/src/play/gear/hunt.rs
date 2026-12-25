@@ -762,8 +762,11 @@ impl Gear {
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
-        drive: SkillDrive<'_>,
+        mut drive: SkillDrive<'_>,
     ) {
+        if self.fighting_armed {
+            drive.keep_weapon();
+        }
         self.pathfind_natural_cut = self.pathfind.natural_cut;
         self.pathfind_placed_cut = self.pathfind.placed_cut;
         self.pathfind_pillar = self.pathfind.pillar;

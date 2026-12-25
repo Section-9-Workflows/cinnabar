@@ -38,6 +38,8 @@ pub struct Movement {
     attack_block_logged: Duration,
     pub(super) attack_sounds: Vec<gameplay::melee::AttackSound>,
     assisted_target: Option<u64>,
+    /// The defence has a mob in reach and a weapon for it.
+    pub(super) fighting_armed: bool,
     hunt_target: Option<u64>,
     pub(super) retaliation: retaliation::Retaliation,
     respawn_search: bool,
@@ -124,6 +126,7 @@ impl Movement {
             attack_block_logged: Duration::ZERO,
             attack_sounds: Vec::new(),
             assisted_target: None,
+            fighting_armed: false,
             hunt_target: None,
             retaliation: Default::default(),
             respawn_search: false,
@@ -339,6 +342,7 @@ impl Movement {
                     !creeper && dist <= 2.6
                 })
             });
+        self.fighting_armed = assist.is_some() && weapon.is_some();
         if self.assisted_target != assist.map(|(id, _)| id) {
             self.assisted_target = assist.map(|(id, _)| id);
             tracing::info!(target = ?self.assisted_target, "Automatic melee defense target");

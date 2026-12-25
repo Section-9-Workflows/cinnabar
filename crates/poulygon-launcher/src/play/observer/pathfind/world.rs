@@ -31,6 +31,10 @@ pub(in crate::play) struct LiveWorld<'a> {
 const HURT_COST: u32 = 60;
 /// A few extra steps: enough to walk one block further in, not for a long detour.
 const LEDGE_COST: u32 = 6;
+/// One cave step costs as much as this many more steps in the open.
+const CAVE_COST: u32 = 8;
+/// Highest feet cell that can count as a cave.
+const CAVE_TOP: i32 = 60;
 
 impl<'a> LiveWorld<'a> {
     pub fn open(stream: &'a WorldStream, collisions: &'a PhysicsCollisionRegistries) -> Self {
@@ -210,8 +214,20 @@ impl<'a> LiveWorld<'a> {
         None
     }
 
-    pub fn light_penalty(&self, _point: [f32; 3]) -> u32 {
-        0
+    /// Extra cost of a stand in a cave: below sea level with rock overhead. Mobs
+    /// live there by day too, and routes home led a hurt player through them.
+    pub fn cave_penalty(&self, point: [f32; 3]) -> u32 {
+        let [x, y, z] = point.map(|v| v.floor() as i32);
+        let roofed = y <= CAVE_TOP
+            && [4, 8].iter().any(|up| {
+                self.identifier([x, y + up, z]).is_some_and(|id| {
+                    !non_solid_passable(id)
+                        && !id.ends_with("_leaves")
+                        && !id.ends_with("_log")
+                        && !matches!(id, "minecraft:water" | "minecraft:flowing_water")
+                })
+            });
+        if roofed { CAVE_COST } else { 0 }
     }
 
     /// Extra cost of a stand near a hostile. The band reaches past the distance

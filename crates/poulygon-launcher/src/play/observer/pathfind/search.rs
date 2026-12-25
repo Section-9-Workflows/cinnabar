@@ -204,8 +204,11 @@ fn plan_with(
             break;
         }
         let h = heuristic(point, goal);
-        if h < best_h {
-            best_h = h;
+        // A route that cannot reach the goal should not stop in a cave because
+        // that is a little closer.
+        let end_h = h.saturating_add(world.cave_penalty(point) * 3);
+        if end_h < best_h {
+            best_h = end_h;
             best_index = index;
         }
         if index != 0 && h < partial_h {

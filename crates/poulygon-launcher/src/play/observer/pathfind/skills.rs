@@ -1500,6 +1500,18 @@ pub(in crate::play) struct SkillDrive<'a> {
     pub note: &'a str,
 }
 
+impl SkillDrive<'_> {
+    /// Leaves out this tick's cut or block. With a mob in reach the hand holds
+    /// the weapon; taking a block in between let every second swing go.
+    pub fn keep_weapon(&mut self) {
+        self.mine = None;
+        self.mine_exact = false;
+        self.use_block = None;
+        self.use_face = None;
+        self.need_scaffold = false;
+    }
+}
+
 /// Whether the player's speed carries it over a drop of more than three blocks
 /// within the next moment.
 fn drop_ahead(world: &LiveWorld<'_>, feet: [f32; 3], velocity: [f32; 2]) -> bool {

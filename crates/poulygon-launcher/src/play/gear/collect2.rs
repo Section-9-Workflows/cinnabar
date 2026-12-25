@@ -1300,6 +1300,9 @@ impl Gear {
             note: "Collect2: walking",
         };
         let outcome = self.pathfind.tick(stream, collisions, player, feet, now, &mut drive);
+        if self.fighting_armed {
+            drive.keep_weapon();
+        }
         self.pathfind_natural_cut = self.pathfind.natural_cut;
         self.pathfind_placed_cut = self.pathfind.placed_cut;
         self.pathfind_pillar = self.pathfind.pillar;
