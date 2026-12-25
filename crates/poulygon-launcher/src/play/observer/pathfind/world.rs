@@ -427,7 +427,14 @@ pub(in crate::play) fn tool_suffix_for(id: &str) -> Option<&'static str> {
             | "minecraft:clay"
     ) {
         Some("_shovel")
-    } else if natural_breakable(id) {
+    } else if natural_breakable(id)
+        || id.ends_with("_bricks")
+        || matches!(
+            id,
+            "minecraft:cobblestone" | "minecraft:cobbled_deepslate" | "minecraft:stonebrick"
+        )
+    {
+        // By hand, one cobblestone of a night wall took ten seconds.
         Some("_pickaxe")
     } else {
         None
