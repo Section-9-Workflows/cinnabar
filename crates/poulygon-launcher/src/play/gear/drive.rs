@@ -653,19 +653,35 @@ impl Gear {
             return;
         }
         // Swimming in place makes a cut five times slower. In shallow water the
-        // player stands on the bottom while it cuts.
-        let floor_near = || {
+        // player stands on the bottom while it cuts, but only for a block it can
+        // still see from there. It sank out of view of a higher one, came back up
+        // and started the cut again each second.
+        let settles = || {
             let [x, y, z] = [eye[0], eye[1] - 1.62, eye[2]].map(|v| v.floor() as i32);
-            (0..=2).any(|down| {
-                super::terrain::identifier(stream, collisions, [x, y - down, z]).is_some_and(
-                    |id| !matches!(id, "minecraft:air" | "minecraft:water" | "minecraft:flowing_water"),
-                )
-            })
+            (0..=2)
+                .find(|down| {
+                    super::terrain::identifier(stream, collisions, [x, y - down, z]).is_some_and(
+                        |id| {
+                            !matches!(
+                                id,
+                                "minecraft:air" | "minecraft:water" | "minecraft:flowing_water"
+                            )
+                        },
+                    )
+                })
+                .is_some_and(|down| target[1] <= y - down + 2)
         };
-        if !in_water || (self.pathfind_natural_cut && self.mine.is_some() && floor_near()) {
+        let water_cut = in_water && self.pathfind_natural_cut && self.mine.is_some();
+        let stand = water_cut && settles();
+        let float = water_cut && !stand && target[1] as f32 > eye[1] - 1.62;
+        if !in_water || stand || float {
             input.movement = [0.; 2];
             input.buttons = Default::default();
-            input.jump = Default::default();
+            input.jump = semantic_input::ActionPhase {
+                pressed: float,
+                held: float,
+                released: false,
+            };
         }
         if bridge_placing {
             input.sneak = semantic_input::ActionPhase {
