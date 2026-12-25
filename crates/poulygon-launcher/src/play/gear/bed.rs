@@ -582,7 +582,7 @@ impl Gear {
         if let Some((mob, dist)) = hostile_near_bed(stream, &halves, feet) {
             self.sleep.pending_bed = None;
             self.sleep.requested_at = None;
-            self.sleep.attempts = self.sleep.attempts.saturating_add(1);
+            // The server refused nothing, so this uses up no attempt.
             self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
             self.events.push(json!({
                 "kind": "sleep_refused",
@@ -593,15 +593,6 @@ impl Gear {
                 "attempts": self.sleep.attempts,
                 "position": feet,
             }));
-            if self.sleep.attempts >= SLEEP_MAX_ATTEMPTS {
-                self.sleep.fallback = true;
-                self.events.push(json!({
-                    "kind": "sleep_fallback",
-                    "reason": "monsters_nearby",
-                    "attempts": self.sleep.attempts,
-                    "position": feet,
-                }));
-            }
             self.goal = home_fallback;
             self.note("Hostile too close to bed; falling back to the adopted house");
             return Err("monsters_nearby");
