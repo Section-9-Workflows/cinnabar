@@ -326,13 +326,11 @@ impl Gear {
                     )
                 );
             // Every way to cut a placed block meets here, whoever planned it.
-            // It needs a player who is boxed in. The old crater rule keeps
-            // its own test, except near the adopted house.
-            let minimum_escape = self.minimum_escape_mine == Some(target);
+            // It needs a player who is boxed in.
             if let Some(id) = target_id
                 && super::terrain::is_constructed(id)
                 && !plug_allowed
-                && (pathfind_placed || minimum_escape)
+                && pathfind_placed
             {
                 let near_home = self.home_adopted_now()
                     && self.shelter.as_ref().is_some_and(|site| {
@@ -351,8 +349,7 @@ impl Gear {
                         let world = crate::play::observer::pathfind::LiveWorld::open(
                             stream, collisions,
                         );
-                        (minimum_escape && !near_home)
-                            || crate::play::observer::pathfind::boxed_in(&world, feet, player)
+                        crate::play::observer::pathfind::boxed_in(&world, feet, player)
                     },
                     |(_, _, cut, _)| cut,
                 );
@@ -360,7 +357,7 @@ impl Gear {
                     self.placed_cut_check = Some((target, stand, cut, std::time::Instant::now()));
                     tracing::info!(
                         position = ?target, block = id, ?feet, allowed = cut, near_home,
-                        minimum_escape, "Placed block cut checked"
+                        "Placed block cut checked"
                     );
                 }
                 if !cut {
@@ -389,7 +386,7 @@ impl Gear {
                     }));
                 }
             }
-            let blocker = (!allowed && self.minimum_escape_mine != Some(target)).then(|| {
+            let blocker = (!allowed).then(|| {
                 super::terrain::first_constructed(stream, collisions, target, &own_cells)
             }).flatten();
             if let Some((id, cell)) = blocker {

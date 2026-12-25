@@ -421,9 +421,6 @@ pub struct Gear {
     /// A gather_wood trip toward a scanned tree or natural ground: final
     /// destination, current short leg and start time.
     wood_trip: Option<([f32; 3], [f32; 3], Duration)>,
-    /// A constructed cell the owner's minimum-escape rule allows breaking
-    /// while trapped, with no walking, swimming or natural-dig way out.
-    minimum_escape_mine: Option<[i32; 3]>,
     /// The built structure we adopted as our home, and the session flag that
     /// a claim revoked it for good.
     home_adopted: bool,
