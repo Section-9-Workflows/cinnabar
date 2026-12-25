@@ -27,6 +27,9 @@ const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
 const HOME_BED_DIST: f32 = 12.5;
 const HOME_BED_DY: f32 = 4.0;
 const BED_SLEEP_MAX_DIST: f32 = 48.0;
+/// The walk has to end where the last step onto the stand takes over. A wider
+/// radius leaves the player short of the bed with nothing moving it.
+const BED_STAND_RADIUS: f32 = 0.85;
 /// Bedrock's monster-refusal box around the bed is 8 blocks horizontally and 5 vertically.
 const MONSTER_REFUSAL_HORIZ: f32 = 8.5;
 const MONSTER_REFUSAL_VERT: f32 = 5.5;
@@ -54,6 +57,14 @@ pub(super) struct BedState {
     notice_seq_at_click: u64,
     /// Rate limit for withholding/refusal diagnostics so logs stay readable.
     last_refusal_log: Option<(&'static str, Duration)>,
+}
+
+impl BedState {
+    /// The walk to the bed has not begun while our night walls stand.
+    pub(super) fn wait_for_walls(&mut self) {
+        self.position_wait_since = None;
+        self.route_blocked_since = None;
+    }
 }
 
 /// Honest, currently executable menu offer for `place_bed` or `sleep_in_bed`.
@@ -717,7 +728,7 @@ impl Gear {
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand =
-            horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+            horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
         let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
         if self
             .bed_state
@@ -758,7 +769,7 @@ impl Gear {
             player,
             feet,
             stand,
-            1.5,
+            BED_STAND_RADIUS,
             now,
             "Pathfind: walking to registered bed for sleep",
         ) {

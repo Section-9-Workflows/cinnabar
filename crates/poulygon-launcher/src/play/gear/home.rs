@@ -521,6 +521,7 @@ impl Gear {
         self.pathfind_pillar = false;
         self.mine = Some(cell);
         self.mine_exact = true;
+        self.bed_state.wait_for_walls();
         self.note("Taking our own night walls down");
     }
 

@@ -7,7 +7,8 @@ use super::super::crafting::table::{
 use super::super::menu::{ActiveDecision, MenuState};
 use super::super::{Gear, Objective, close, count, door, equip, items, terrain};
 use super::{
-    BED_AIM_TIMEOUT, BED_APPROACH_STALL_TIMEOUT, BED_POSITION_STALL_TIMEOUT, BedOffer,
+    BED_AIM_TIMEOUT, BED_APPROACH_STALL_TIMEOUT, BED_POSITION_STALL_TIMEOUT, BED_STAND_RADIUS,
+    BedOffer,
     CARDINAL_DIRS, HOME_BED_DIST, HOME_BED_DY, classify_bed_refusal, is_bed_block,
 };
 use chunk_pipeline::WorldStream;
@@ -412,7 +413,7 @@ impl Gear {
         if !in_position {
             self.bed_state.aim_wait_since = None;
             let close_to_stand =
-                horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+                horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
             let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
             if self
                 .bed_state
@@ -462,7 +463,7 @@ impl Gear {
                 player,
                 feet,
                 stand,
-                0.85,
+                BED_STAND_RADIUS,
                 now,
                 "Pathfind: stepping to bed placement spot",
             ) {
@@ -615,7 +616,7 @@ impl Gear {
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand =
-            horizontal_dist(feet, stand) <= 0.85 && (feet[1] - stand[1]).abs() <= 0.6;
+            horizontal_dist(feet, stand) <= BED_STAND_RADIUS && (feet[1] - stand[1]).abs() <= 0.6;
         let dist = horizontal_dist(feet, stand) + (feet[1] - stand[1]).abs();
         if self
             .bed_state
@@ -654,7 +655,7 @@ impl Gear {
             player,
             feet,
             stand,
-            1.5,
+            BED_STAND_RADIUS,
             now,
             "Pathfind: walking to bed to set respawn point",
         ) {
