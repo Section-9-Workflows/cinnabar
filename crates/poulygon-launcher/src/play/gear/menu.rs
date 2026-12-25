@@ -924,6 +924,10 @@ pub(in crate::play) fn timeout_for(
         "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
         "flee" | "fight" => 90,
         "dig_out" => 300,
+        // A bed may need planks, a table and a place for it first.
+        "craft" if params.get("item").and_then(|v| v.as_str()) == Some("minecraft:bed") => {
+            walk(distance_to(goal)) + 120
+        }
         "craft" => walk(distance_to(goal)) + 60,
         "eat" | "heal" | "rest" => 60,
         _ => 90,

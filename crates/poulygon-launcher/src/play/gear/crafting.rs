@@ -64,6 +64,8 @@ pub(super) struct CraftState {
     /// item param from the previous observation advances cleanly without
     /// drifting mid-craft.
     resolved_item: Option<String>,
+    /// This step only prepares the bed the choice is for.
+    for_bed: bool,
     phase_started: Option<Duration>,
     window_open_since: Option<Duration>,
     recipe_missing_since: Option<Duration>,
@@ -386,6 +388,10 @@ impl Gear {
         });
         let table_goal = placed_table.map(cell_center);
 
+        // 0. Everything for a bed is carried, table included: one choice does it all.
+        if need_bed && boards + logs * 4 >= 3 + u32::from(need_table) * 4 {
+            return Some((CraftStep::Bed, table_goal.or(place_goal)));
+        }
         // 1. Logs -> planks as soon as logs arrive and any chain step needs planks.
         if logs > 0
             && boards < planks_needed
@@ -431,6 +437,30 @@ impl Gear {
             }
         }
         None
+    }
+
+    /// The next step towards a bed: planks, a table, placing it, then the bed.
+    fn next_bed_step(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> CraftStep<'static> {
+        let boards = count(player, planks);
+        let table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some();
+        if !table && count(player, |id| id == "minecraft:crafting_table") > 0 {
+            CraftStep::PlaceCraftingTable
+        } else if boards < if table { 3 } else { 4 } {
+            CraftStep::Planks
+        } else if table {
+            CraftStep::Bed
+        } else {
+            CraftStep::CraftingTable
+        }
     }
 
     /// Honest precondition check for offering `"craft"` in the behavior menu.
@@ -549,8 +579,16 @@ impl Gear {
                 self.craft_state = CraftState::default();
                 return Err("no_craftable_step");
             };
+            let item = if CraftStep::from_item(&item) == CraftStep::Bed {
+                let step = self.next_bed_step(stream, collisions, player, feet, now);
+                self.craft_state.for_bed = step != CraftStep::Bed;
+                step.item_id().to_owned()
+            } else {
+                item
+            };
             self.craft_state.resolved_item = Some(item);
         }
+        let for_bed = self.craft_state.for_bed;
         let item_owned = self
             .craft_state
             .resolved_item
@@ -558,7 +596,7 @@ impl Gear {
             .unwrap_or_default();
         let step = CraftStep::from_item(&item_owned);
         self.pursue(Objective::ImproveTools, step.reason());
-        match step {
+        let done = match step {
             CraftStep::PlaceCraftingTable => {
                 self.execute_place_table(stream, collisions, player, feet, route_blocked, now)
             }
@@ -571,7 +609,9 @@ impl Gear {
                 route_blocked,
                 now,
             ),
-        }
+        }?;
+        // A step on the way to the bed does not finish the choice.
+        Ok(done && !for_bed)
     }
 
     fn execute_recipe_craft(

@@ -131,6 +131,9 @@ pub(super) struct HuntState {
     recover: recover::RecoverWatch,
     /// This decision has been fetching dropped items.
     recovering: bool,
+    /// Whether the bed's wool was already carried when this choice began. Such a
+    /// hunt is for food, so the wool does not end it.
+    began_with_wool: Option<bool>,
 }
 
 impl HuntState {
@@ -1032,6 +1035,10 @@ impl Gear {
         {
             return step;
         }
+        let began_with_wool = *self
+            .hunt
+            .began_with_wool
+            .get_or_insert_with(|| health::wool_of_one_colour(player) >= 3);
         let inv = menu::inventory_snapshot(player);
         let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
@@ -1227,7 +1234,7 @@ impl Gear {
             }
         }
 
-        if hunt_mode && health::wool_of_one_colour(player) >= 3 {
+        if hunt_mode && !began_with_wool && health::wool_of_one_colour(player) >= 3 {
             if let Some(step) =
                 self.carry_wool_home(stream, collisions, player, feet, now)
             {
