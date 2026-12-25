@@ -230,6 +230,18 @@ impl Gear {
         self.home_adopted && !self.home_revoked
     }
 
+    /// True when `self.shelter` is either an unrevoked adopted house or a
+    /// self-built hillside shelter (never a revoked adopted house).
+    pub(super) fn has_own_home(&self) -> bool {
+        self.shelter.is_some() && (self.home_adopted_now() || !self.home_adopted)
+    }
+
+    /// True when our current shelter is ready to return to and shelter inside
+    /// (adopted house or a dug-out/doored self-built hillside shelter).
+    pub(super) fn home_ready_for_return(&self) -> bool {
+        self.home_adopted_now() || (self.has_own_home() && self.shelter_habitable)
+    }
+
     /// True when the adopted house is in the current dimension and, whenever
     /// its chunks are loaded, real constructed wall blocks still surround its
     /// remembered anchor.
@@ -304,8 +316,7 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         cell: [i32; 3],
     ) -> bool {
-        self.home_adopted
-            && !self.home_revoked
+        self.has_own_home()
             && self.at_home(cell.map(|v| v as f32 + 0.5))
             && self
                 .own_plugs
@@ -534,7 +545,7 @@ impl Gear {
         feet: [f32; 3],
     ) {
         self.walled_in = false;
-        if !self.home_adopted || self.home_revoked || !self.at_home(feet) {
+        if !self.has_own_home() || !self.at_home(feet) {
             return;
         }
         let base = cell_of(feet);
@@ -787,6 +798,7 @@ impl Gear {
         self.home_revoked = true;
         self.home_adopted = false;
         self.shelter = None;
+        self.shelter_habitable = false;
         self.home_entrance = None;
         self.wood_trip = None;
         self.goal = None;

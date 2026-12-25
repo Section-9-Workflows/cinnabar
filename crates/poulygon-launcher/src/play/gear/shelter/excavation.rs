@@ -9,7 +9,7 @@ pub(super) const SITE_PATIENCE: Duration = Duration::from_secs(120);
 
 impl Shelter {
     /// The landing in front of the mouth, where excavation starts.
-    pub(super) fn landing(&self) -> [f32; 3] {
+    pub(in crate::play::gear) fn landing(&self) -> [f32; 3] {
         let p = self.cell(-1, 0, 0);
         [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]
     }

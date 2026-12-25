@@ -462,7 +462,9 @@ impl Gear {
         let need_iron_pick = !has_iron_or_better_pick && iron >= 3;
         let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
         let need_wooden_pick = !has_any_pick && pick_boards > 0;
-        let need_door = !has_door_or_refuge && has_any_sword && has_any_pick;
+        let need_door = !has_door_or_refuge
+            && ((self.shelter.is_some() && !self.home_adopted_now())
+                || (has_any_sword && has_any_pick));
 
         let need_own_chest = self.needs_home_chest(stream, collisions);
         let chests_carried = count(player, |id| id == "minecraft:chest");

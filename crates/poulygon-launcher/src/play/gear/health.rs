@@ -385,6 +385,154 @@ impl Gear {
         }
     }
 
+    /// Picks the food item `nourish` would actually eat right now, honoring
+    /// hunger fullness, urgency thresholds, emergency/last-resort guards, and
+    /// Bedrock item-use profiles.
+    fn nourish_food(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        escaping: bool,
+    ) -> Option<(u8, String)> {
+        let hunger = player.facts.hunger()?;
+        if !player
+            .facts
+            .game_mode_capabilities()
+            .is_some_and(|caps| caps.can_use_items)
+        {
+            return None;
+        }
+        let cur = u32::from(hunger.current());
+        let max = u32::from(hunger.maximum()).max(1);
+        let full = cur >= max;
+        let regenerating = cur * 10 >= max * 9;
+        let hp = self.health_fraction.unwrap_or(1.0);
+        // Scale hunger deficit to standard 0..20 Bedrock food points.
+        let deficit = ((max.saturating_sub(cur)) * 20) / max;
+        let urgent_eat = hp <= 0.75 || cur * 10 <= max * 7;
+        let wants_eat = !full
+            && (if escaping {
+                urgent_eat
+            } else {
+                urgent_eat
+                    || (hp < 0.92 && !full)
+                    || (deficit >= 2 && super::count(player, safe_food) >= 4)
+            });
+        if !wants_eat {
+            return None;
+        }
+        // In sealed cover a wounded player with food can use the
+        // last-resort items to restart regeneration instead of leaving
+        // the shaft into the mobs waiting above it.
+        let cover_recovery = self.covered() && self.health_recovery && !regenerating;
+        let starving = cur * 10 <= max * 6 || (hp <= 0.5 && !regenerating) || cover_recovery;
+        let pick = |predicate: fn(&str) -> bool| {
+            items(player)
+                .filter(|(slot, id, _)| {
+                    predicate(id)
+                        && player
+                            .inventory
+                            .ledger()
+                            .backing_stack(*slot)
+                            .is_some_and(|stack| {
+                                let profile =
+                                    stream.authority().item_use_profile(stack.network_id);
+                                profile.consumption == assets::item_use::ItemConsumption::Eat
+                                    && gameplay::item_use::classify(profile, false, 0).is_some()
+                            })
+                })
+                .min_by_key(|(_, id, _)| {
+                    let golden = matches!(
+                        *id,
+                        "minecraft:golden_apple" | "minecraft:enchanted_golden_apple"
+                    );
+                    if golden {
+                        // Save golden apples for genuine danger (<= 40% HP).
+                        return if hp <= 0.4 { (0, 0) } else { (4, 0) };
+                    }
+                    let val = nutrition(id);
+                    let raw_penalty = u32::from(!reserve_food(id));
+                    if deficit >= 6 {
+                        // Hungry: prefer high-nutrition cooked food first.
+                        (1 + raw_penalty, 20u32.saturating_sub(val))
+                    } else {
+                        // Topping off: prefer a food whose nutrition closely matches deficit without waste.
+                        let waste = val.saturating_sub(deficit);
+                        (1 + raw_penalty, waste * 2 + deficit.saturating_sub(val))
+                    }
+                })
+                .map(|(slot, id, _)| (slot, id.to_owned()))
+        };
+        pick(safe_food)
+            .or_else(|| starving.then(|| pick(emergency_food)).flatten())
+            .or_else(|| {
+                let scaled = cur.saturating_mul(20) / max;
+                let quiet = self
+                    .hurt_at
+                    .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10));
+                // Only a creeper's blast can reach through a sealed plug.
+                let creeper_close = stream.authority().remote_actors().any(|a| {
+                    !a.life().dead
+                        && matches!(
+                            &a.kind,
+                            protocol::ActorKind::Entity { identifier }
+                                if identifier.as_ref() == "minecraft:creeper"
+                        )
+                        && (a.position[0] - feet[0])
+                            .hypot(a.position[1] - feet[1])
+                            .hypot(a.position[2] - feet[2])
+                            < 5.
+                });
+                let cell = feet.map(|v| v.floor() as i32);
+                let sealed_cell = Gear::sides_closed(stream, collisions, cell)
+                    && terrain::identifier(stream, collisions, [cell[0], cell[1] + 2, cell[2]])
+                        .is_some_and(|id| id != "minecraft:air");
+                let last_resort_ok = self.covered()
+                    && !escaping
+                    && self.health_recovery
+                    && super::count(player, safe_food) == 0
+                    && super::count(player, emergency_food) == 0
+                    && hp > 0.
+                    && hp <= 0.15
+                    && (16..18).contains(&scaled)
+                    && quiet
+                    && !creeper_close
+                    && sealed_cell;
+                last_resort_ok
+                    .then(|| pick(last_resort_food))
+                    .flatten()
+            })
+    }
+
+    /// Whether `nourish` currently has a real recovery action (a usable food
+    /// item it will eat now, or resting while hunger permits regeneration).
+    pub(super) fn can_nourish(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        escaping: bool,
+    ) -> bool {
+        let Some(hunger) = player.facts.hunger() else {
+            return false;
+        };
+        if self
+            .nourish_food(stream, collisions, player, feet, now, escaping)
+            .is_some()
+        {
+            return true;
+        }
+        let cur = u32::from(hunger.current());
+        let max = u32::from(hunger.maximum()).max(1);
+        let regenerating = cur * 10 >= max * 9;
+        !escaping && self.health_recovery && regenerating
+    }
+
     /// Eat carried food proactively to stay above regeneration and sprint thresholds,
     /// including while retreating from threats.
     pub(super) fn nourish(
@@ -438,155 +586,58 @@ impl Gear {
         };
         let cur = u32::from(hunger.current());
         let max = u32::from(hunger.maximum()).max(1);
-        let full = cur >= max;
         let regenerating = cur * 10 >= max * 9;
-        let hp = self.health_fraction.unwrap_or(1.0);
-        // Scale hunger deficit to standard 0..20 Bedrock food points.
-        let deficit = ((max.saturating_sub(cur)) * 20) / max;
-        let urgent_eat = hp <= 0.75 || cur * 10 <= max * 7;
-        let wants_eat = !full
-            && (if escaping {
-                urgent_eat
-            } else {
-                urgent_eat
-                    || (hp < 0.92 && !full)
-                    || (deficit >= 2 && super::count(player, safe_food) >= 4)
-            });
-        if wants_eat {
-            // In sealed cover a wounded player with food can use the
-            // last-resort items to restart regeneration instead of leaving
-            // the shaft into the mobs waiting above it.
-            let cover_recovery = self.covered() && self.health_recovery && !regenerating;
-            let starving =
-                cur * 10 <= max * 6 || (hp <= 0.5 && !regenerating) || cover_recovery;
-            let pick = |predicate: fn(&str) -> bool| {
-                items(player)
-                    .filter(|(slot, id, _)| {
-                        predicate(id)
-                            && player
-                                .inventory
-                                .ledger()
-                                .backing_stack(*slot)
-                                .is_some_and(|stack| {
-                                    let profile =
-                                        stream.authority().item_use_profile(stack.network_id);
-                                    profile.consumption == assets::item_use::ItemConsumption::Eat
-                                        && gameplay::item_use::classify(profile, false, 0).is_some()
-                                })
-                    })
-                    .min_by_key(|(_, id, _)| {
-                        let golden = matches!(
-                            *id,
-                            "minecraft:golden_apple" | "minecraft:enchanted_golden_apple"
-                        );
-                        if golden {
-                            // Save golden apples for genuine danger (<= 40% HP).
-                            return if hp <= 0.4 { (0, 0) } else { (4, 0) };
-                        }
-                        let val = nutrition(id);
-                        let raw_penalty = u32::from(!reserve_food(id));
-                        if deficit >= 6 {
-                            // Hungry: prefer high-nutrition cooked food first.
-                            (1 + raw_penalty, 20u32.saturating_sub(val))
-                        } else {
-                            // Topping off: prefer a food whose nutrition closely matches deficit without waste.
-                            let waste = val.saturating_sub(deficit);
-                            (1 + raw_penalty, waste * 2 + deficit.saturating_sub(val))
-                        }
-                    })
-                    .map(|(slot, id, _)| (slot, id.to_owned()))
-            };
-            let food = pick(safe_food)
-                .or_else(|| starving.then(|| pick(emergency_food)).flatten())
-                .or_else(|| {
-                    let scaled = cur.saturating_mul(20) / max;
-                    let quiet = self
-                        .hurt_at
-                        .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10));
-                    // Only a creeper's blast can reach through a sealed plug.
-                    let creeper_close = stream.authority().remote_actors().any(|a| {
-                        !a.life().dead
-                            && matches!(
-                                &a.kind,
-                                protocol::ActorKind::Entity { identifier }
-                                    if identifier.as_ref() == "minecraft:creeper"
-                            )
-                            && (a.position[0] - feet[0])
-                                .hypot(a.position[1] - feet[1])
-                                .hypot(a.position[2] - feet[2])
-                                < 5.
-                    });
-                    let cell = feet.map(|v| v.floor() as i32);
-                    let sealed_cell = Gear::sides_closed(stream, collisions, cell)
-                        && terrain::identifier(
-                        stream, collisions, [cell[0], cell[1] + 2, cell[2]],
-                    )
-                    .is_some_and(|id| id != "minecraft:air");
-                    let last_resort_ok = self.covered()
-                        && !escaping
-                        && self.health_recovery
-                        && super::count(player, safe_food) == 0
-                        && super::count(player, emergency_food) == 0
-                        && hp > 0.
-                        && hp <= 0.15
-                        && (16..18).contains(&scaled)
-                        && quiet
-                        && !creeper_close
-                        && sealed_cell;
-                    last_resort_ok
-                        .then(|| pick(last_resort_food))
-                        .flatten()
-                });
-            if let Some((slot, id)) = food {
-                if last_resort_food(&id) && slot < protocol::HOTBAR_SLOT_COUNT {
-                    self.last_resort_request =
-                        Some((slot, super::count(player, last_resort_food), now));
-                }
-                if !escaping {
-                    self.pursue(
-                        super::Objective::RecoverHealth,
-                        "Eat carried food to stay healthy and keep regeneration active",
-                    );
-                }
-                if slot >= protocol::HOTBAR_SLOT_COUNT {
-                    equip(player, slot, stream.local_player_runtime_id());
-                    self.note("Recovery: moving food into the hotbar");
-                    self.last_progress = now;
-                    return true;
-                }
-                close(player);
-                if player.inventory.ledger().pending_request_count() != 0
-                    || player.inventory.ledger().window_kind().is_some()
-                {
-                    self.note("Recovery: preparing food inventory");
-                    return true;
-                }
-                if equip(player, slot, stream.local_player_runtime_id()) {
-                    let mode = player.facts.player_game_mode();
-                    let usable = player
-                        .inventory
-                        .presented_hotbar_stack(slot, mode)
-                        .map(|stack| stream.authority().item_use_profile(stack.network_id))
-                        .is_some_and(|p| {
-                            gameplay::item_use::classify(p, false, 0).is_some()
-                                && matches!(p.consumption, assets::item_use::ItemConsumption::Eat)
-                        });
-                    self.eating = usable;
-                    self.note(&format!(
-                        "Recovery: {} {}",
-                        if usable {
-                            "eating"
-                        } else {
-                            "food use unavailable for"
-                        },
-                        id.trim_start_matches("minecraft:")
-                    ));
-                } else {
-                    self.note("Recovery: moving food into the hotbar");
-                }
+        if let Some((slot, id)) =
+            self.nourish_food(stream, collisions, player, feet, now, escaping)
+        {
+            if last_resort_food(&id) && slot < protocol::HOTBAR_SLOT_COUNT {
+                self.last_resort_request =
+                    Some((slot, super::count(player, last_resort_food), now));
+            }
+            if !escaping {
+                self.pursue(
+                    super::Objective::RecoverHealth,
+                    "Eat carried food to stay healthy and keep regeneration active",
+                );
+            }
+            if slot >= protocol::HOTBAR_SLOT_COUNT {
+                equip(player, slot, stream.local_player_runtime_id());
+                self.note("Recovery: moving food into the hotbar");
                 self.last_progress = now;
                 return true;
             }
+            close(player);
+            if player.inventory.ledger().pending_request_count() != 0
+                || player.inventory.ledger().window_kind().is_some()
+            {
+                self.note("Recovery: preparing food inventory");
+                return true;
+            }
+            if equip(player, slot, stream.local_player_runtime_id()) {
+                let mode = player.facts.player_game_mode();
+                let usable = player
+                    .inventory
+                    .presented_hotbar_stack(slot, mode)
+                    .map(|stack| stream.authority().item_use_profile(stack.network_id))
+                    .is_some_and(|p| {
+                        gameplay::item_use::classify(p, false, 0).is_some()
+                            && matches!(p.consumption, assets::item_use::ItemConsumption::Eat)
+                    });
+                self.eating = usable;
+                self.note(&format!(
+                    "Recovery: {} {}",
+                    if usable {
+                        "eating"
+                    } else {
+                        "food use unavailable for"
+                    },
+                    id.trim_start_matches("minecraft:")
+                ));
+            } else {
+                self.note("Recovery: moving food into the hotbar");
+            }
+            self.last_progress = now;
+            return true;
         }
         if !escaping && self.health_recovery && regenerating {
             self.pursue(

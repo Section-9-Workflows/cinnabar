@@ -989,8 +989,6 @@ pub(in crate::play) fn offer(
     now: Duration,
 ) -> Vec<Value> {
     let inv = inventory_snapshot(player);
-    let has_food = inv.keys().any(|id| super::health::edible_food(id));
-    let has_potion = inv.keys().any(|id| id.contains("potion") || id.contains("splash_potion"));
     let hunger_low = state.hunger.is_some_and(|h| h < 0.999);
     let health_low = state.health.is_some_and(|h| h < 0.99);
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
@@ -1026,7 +1024,14 @@ pub(in crate::play) fn offer(
     };
     add("continue", "Keep the current local work step", json!({}), gear.goal);
     super::hunt::offer_food_choices(stream, collisions, player, gear, feet, state, now, &mut add);
-    let heal_means = has_food || has_potion;
+    let heal_means = gear.can_nourish(
+        stream,
+        collisions,
+        player,
+        feet,
+        now,
+        gear.was_escaping || flee_from,
+    );
     if health_low && heal_means {
         add("heal", "Health below full with recovery means", json!({}), None);
     }
@@ -1060,7 +1065,7 @@ pub(in crate::play) fn offer(
                 feet[2] + dz / len * 12.,
             ]
         });
-        let refuge = gear.flee_refuge(stream, feet);
+        let refuge = gear.flee_refuge(stream, collisions, feet);
         let reason = if refuge.is_some() {
             "Hostile near; take cover in our house"
         } else {
@@ -1096,29 +1101,36 @@ pub(in crate::play) fn offer(
             None,
         );
     }
-    let curfew_now = gear.home_adopted_now() && !gear.home_by_dark(feet, feet);
-    let waits_inside = (gear.dark || curfew_now) && gear.flee_refuge(stream, feet).is_some();
+    let curfew_now = gear.home_ready_for_return() && !gear.home_by_dark(feet, feet);
+    let waits_inside =
+        (gear.dark || curfew_now) && gear.flee_refuge(stream, collisions, feet).is_some();
     // By day a trip home from the house's own grounds changes nothing, and it
     // took over hunts that had only just stepped outside.
     let already_home = if gear.dark || curfew_now {
-        gear.home_trip_done(feet)
+        if gear.home_adopted_now() {
+            gear.home_trip_done(feet)
+        } else {
+            gear.in_closed_refuge || gear.walled_in
+        }
     } else {
         gear.at_home(feet)
     };
-    if home_dist.is_some_and(|d| d > 3.) && (waits_inside || !already_home) {
-        add(
-            "go_home",
-            "Remembered refuge away from current position",
-            json!({}),
-            state.home,
-        );
-    } else if waits_inside {
-        add(
-            "go_home",
-            "Stay inside our house until daylight",
-            json!({}),
-            state.home,
-        );
+    if gear.home_ready_for_return() {
+        if home_dist.is_some_and(|d| d > 3.) && (waits_inside || !already_home) {
+            add(
+                "go_home",
+                "Remembered refuge away from current position",
+                json!({}),
+                state.home,
+            );
+        } else if waits_inside {
+            add(
+                "go_home",
+                "Stay inside our house until daylight",
+                json!({}),
+                state.home,
+            );
+        }
     }
     let local_tree_goal = state.nearest.get("trees").copied();
     let far_tree_goal = if local_tree_goal.is_none() {
@@ -1214,8 +1226,39 @@ pub(in crate::play) fn offer(
     if let Some(offer) = gear.craft_offer(stream, collisions, player, feet, state, now) {
         add("craft", offer.reason, json!({"item": offer.item}), offer.goal);
     }
-    if natural_near && gear.shelter.is_none() {
-        add("build_shelter", "Natural ground and no finished refuge", json!({}), None);
+    let has_finished_refuge = gear.refuge_ready(stream, collisions)
+        || gear.adopted_home_verified(stream, collisions);
+    let shelter_needs_door_only = gear.shelter.as_ref().is_some_and(|site| {
+        !gear.home_adopted_now()
+            && site.dimension == dimension
+            && site.loaded(stream, collisions)
+            && site.intact_shell(stream, collisions)
+            && site.room_clear(stream, collisions)
+            && !site.has_door(stream, collisions)
+            && super::count(player, super::door) == 0
+    });
+    if !has_finished_refuge
+        && !shelter_needs_door_only
+        && !gear.walled_in
+        && (natural_near || gear.shelter.is_some())
+    {
+        let shelter_goal = gear.shelter.as_ref().map(|site| {
+            if site.room_clear(stream, collisions) && super::count(player, super::door) > 0 {
+                site.center()
+            } else {
+                site.landing()
+            }
+        });
+        add(
+            "build_shelter",
+            if gear.shelter.is_some() {
+                "Finish digging or closing our hillside refuge"
+            } else {
+                "Natural ground and no finished refuge"
+            },
+            json!({}),
+            shelter_goal,
+        );
     }
     if let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now) {
         add("place_bed", offer.reason, json!({}), offer.goal);
@@ -1272,10 +1315,12 @@ pub(in crate::play) fn offer(
             verified_goal,
         );
     }
-    if let Some(site) = state
-        .home
-        .filter(|_| home_dist.is_some_and(|d| d > 4.) && !dark && !gear.at_home(feet))
-    {
+    if let Some(site) = state.home.filter(|_| {
+        gear.home_ready_for_return()
+            && home_dist.is_some_and(|d| d > 4.)
+            && !dark
+            && !gear.at_home(feet)
+    }) {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }
     if let Some((goal, reason, params)) = gear.monument_offer(stream, collisions, player, feet, now)
@@ -1856,7 +1901,20 @@ impl Gear {
             "build_shelter" => {
                 if self.build_shelter(stream, collisions, player, feet, now) {
                     self.pursue(Objective::BuildHome, "Brain choice: build shelter");
-                    Ok("building shelter")
+                    let excavated_without_door = !self.home_adopted_now()
+                        && self.shelter.as_ref().is_some_and(|site| {
+                            site.dimension == dimension
+                                && site.loaded(stream, collisions)
+                                && site.intact_shell(stream, collisions)
+                                && site.room_clear(stream, collisions)
+                                && !site.has_door(stream, collisions)
+                                && super::count(player, super::door) == 0
+                        });
+                    if excavated_without_door {
+                        Ok("shelter_excavated")
+                    } else {
+                        Ok("building shelter")
+                    }
                 } else {
                     Err("no_ground")
                 }
@@ -1991,9 +2049,19 @@ impl Gear {
                 "sleep_in_bed" => reason == "sleep_succeeded",
                     "hide" => self.hide.is_some() && (self.hide_at_floor || self.hide_cuts.len() >= 3),
                 "go_home" => {
-                    let entrance = self.home_entrance();
-                    state.home.is_some_and(|home| horizontal(feet, home) <= 2.)
-                        || entrance.is_some_and(|door| horizontal(feet, door) <= 2.)
+                    if self.home_adopted_now() {
+                        let entrance = self.home_entrance();
+                        state.home.is_some_and(|home| horizontal(feet, home) <= 2.)
+                            || entrance.is_some_and(|door| horizontal(feet, door) <= 2.)
+                    } else if self.dark {
+                        (self.in_closed_refuge || self.walled_in)
+                            && now.saturating_sub(active.started_at) >= Duration::from_secs(60)
+                    } else {
+                        self.in_closed_refuge
+                            || self.shelter.as_ref().is_some_and(|site| {
+                                site.contains(feet) && !site.has_door(stream, collisions)
+                            })
+                    }
                 },
                 "follow_route" => {
                     let target = match active.params.get("site").and_then(|v| v.as_str()) {
@@ -2013,7 +2081,7 @@ impl Gear {
                 "explore" => moved >= 18.,
                 "flee" => {
                     let sheltered = self
-                        .flee_refuge(stream, feet)
+                        .flee_refuge(stream, collisions, feet)
                         .is_some_and(|home| horizontal(feet, home) <= 2.);
                     let outran = moved >= 8.
                         && state
@@ -2025,7 +2093,7 @@ impl Gear {
                 }
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
-                "build_shelter" => self.in_closed_refuge,
+                "build_shelter" => self.in_closed_refuge || reason == "shelter_excavated",
                 "place_bed" => reason == "place_bed_succeeded",
                 "work_on_monument" => reason == "monument_succeeded" || monument_gained,
                 _ => false,

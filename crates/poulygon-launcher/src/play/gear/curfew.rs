@@ -1,6 +1,7 @@
 //! Trips that would keep the player from being in its bed at night.
 use super::Gear;
 use chunk_pipeline::WorldStream;
+use gameplay::movement::PhysicsCollisionRegistries;
 use serde_json::Value;
 
 /// Choices that take the player away from the house.
@@ -28,19 +29,22 @@ fn position(value: &Value) -> Option<[f32; 3]> {
 
 impl Gear {
     /// Whether a running trip has to end so that the player is home by dusk.
-    /// Never without a registered bed, nor when the menu may lack the way home.
+    /// Never without a registered bed or habitable shelter, nor when the menu
+    /// may lack the way home.
     pub(super) fn trip_must_end(
         &self,
         stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         choice: &str,
         feet: [f32; 3],
     ) -> bool {
         is_trip(choice)
-            && self.home_adopted_now()
+            && self.home_ready_for_return()
             && !self.home_by_dark(feet, feet)
             && (!self.at_home(feet)
                 || self.dark
-                    && (self.flee_refuge(stream, feet).is_some() || !self.home_trip_done(feet)))
+                    && (self.flee_refuge(stream, collisions, feet).is_some()
+                        || !self.home_trip_done(feet)))
             && !(choice == "collect_drops" && self.at_home(feet))
     }
 
@@ -51,7 +55,7 @@ impl Gear {
         let way_home = menu
             .iter()
             .any(|offer| matches!(offer["id"].as_str(), Some("go_home" | "sleep_in_bed")))
-            || (self.home_adopted_now() && self.at_home(feet));
+            || (self.home_ready_for_return() && self.at_home(feet));
         if !way_home {
             return;
         }

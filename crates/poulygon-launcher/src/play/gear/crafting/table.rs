@@ -261,16 +261,18 @@ impl Gear {
         }
     }
 
-    /// Preferred home anchor for crafting-table placement, respecting home
-    /// revocation claims.
+    /// Preferred home anchor for crafting-table and bed placement, respecting
+    /// revocation of an adopted house while still anchoring on our own
+    /// self-built hillside shelter.
     pub(in crate::play::gear) fn craft_home_anchor(
         &self,
         menu_home: Option<[f32; 3]>,
     ) -> Option<[f32; 3]> {
-        if self.home_revoked {
+        if self.home_revoked && !self.has_own_home() {
             return None;
         }
-        self.home_center().or(menu_home)
+        self.home_center()
+            .or_else(|| (!self.home_revoked).then_some(menu_home).flatten())
     }
 
     /// Returns one of our own placed crafting tables within local walking reach

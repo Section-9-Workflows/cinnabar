@@ -149,6 +149,10 @@ pub struct Gear {
     /// dropping out whenever the distance or light gate flickers.
     refuge_return_until: Duration,
     pub(super) in_closed_refuge: bool,
+    /// True once our current shelter has been verified habitable (adopted house
+    /// or a self-built hillside dugout with intact shell and cleared room),
+    /// preserved while its chunks are unloaded so return/curfew still work.
+    pub(super) shelter_habitable: bool,
     recovery: escape::Recovery,
     /// Emergency dig-in state: (started, floor elevation to reach,
     /// floor elevation where the hide began).
@@ -1240,6 +1244,7 @@ impl Gear {
             camp,
             enabled: self.enabled,
             shelter,
+            shelter_habitable: self.shelter_habitable,
             home_adopted: self.home_adopted,
             home_revoked: self.home_revoked,
             home_entrance: self.home_entrance,
@@ -1281,6 +1286,7 @@ impl Gear {
             camp,
             enabled,
             shelter,
+            shelter_habitable: self.shelter_habitable,
             home_adopted: self.home_adopted,
             home_revoked: self.home_revoked,
             home_entrance: self.home_entrance,
@@ -1874,6 +1880,21 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        match self.shelter.as_ref() {
+            None => self.shelter_habitable = false,
+            Some(_) if self.home_adopted_now() => self.shelter_habitable = true,
+            Some(site)
+                if site.dimension == stream.current_dimension()
+                    && site.loaded(stream, collisions) =>
+            {
+                self.shelter_habitable = site.intact_shell(stream, collisions)
+                    && (site.room_clear(stream, collisions) || self.walled_in);
+            }
+            Some(site) if site.dimension != stream.current_dimension() => {
+                self.shelter_habitable = false;
+            }
+            Some(_) => {}
+        }
         // The same rule as for local work below. With dusk left out here, the
         // menu offered a night stay at dusk that ended as soon as it began.
         self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
@@ -1958,7 +1979,7 @@ impl Gear {
             && self
                 .active_decision
                 .as_ref()
-                .is_some_and(|active| self.trip_must_end(stream, &active.choice, feet))
+                .is_some_and(|active| self.trip_must_end(stream, collisions, &active.choice, feet))
         {
             self.clear_pathfind_flags();
             if let menu::MenuOutcome::Finished(record) =
@@ -2102,6 +2123,21 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        match self.shelter.as_ref() {
+            None => self.shelter_habitable = false,
+            Some(_) if self.home_adopted_now() => self.shelter_habitable = true,
+            Some(site)
+                if site.dimension == stream.current_dimension()
+                    && site.loaded(stream, collisions) =>
+            {
+                self.shelter_habitable = site.intact_shell(stream, collisions)
+                    && (site.room_clear(stream, collisions) || self.walled_in);
+            }
+            Some(site) if site.dimension != stream.current_dimension() => {
+                self.shelter_habitable = false;
+            }
+            Some(_) => {}
+        }
         // Shut in at dawn, stay in for the dawn hold as a dug-in player does:
         // leaving for tools the second night ended met the night's mobs at
         // the door and cost half the player's health.

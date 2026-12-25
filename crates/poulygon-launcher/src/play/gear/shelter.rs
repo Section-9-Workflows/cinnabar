@@ -44,7 +44,11 @@ fn soil(id: &str) -> bool {
 }
 
 impl Shelter {
-    fn loaded(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+    pub(super) fn loaded(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
         self.dimension == stream.current_dimension()
             && (0..=3).all(|d| {
                 (-1..=1).all(|a| {
@@ -55,7 +59,11 @@ impl Shelter {
             })
     }
 
-    fn room_clear(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+    pub(super) fn room_clear(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
         (0..ROOM_DEPTH).all(|d| {
             (0..2).all(|h| {
                 let id = terrain::identifier(stream, collisions, self.cell(d, h, 0));
@@ -179,7 +187,11 @@ impl Shelter {
         )
     }
 
-    fn intact_shell(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
+    pub(super) fn intact_shell(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
         if !self.cavity.is_empty() {
             return self.safe_cavity(stream, collisions, &self.cavity);
         }
@@ -740,6 +752,13 @@ impl Gear {
                 ]);
             }
         }
+        self.shelter_habitable = self.home_adopted
+            || value["complete"] == true
+            || value["door_present"] == true
+            || (value["shell_verified"] == true
+                && value["required_cells"]
+                    .as_u64()
+                    .is_some_and(|req| req > 0 && value["clear_cells"].as_u64() == Some(req)));
         self.shelter = Some(Shelter {
             cavity: serde_json::from_value(value["cavity"].clone()).unwrap_or_default(),
             exit: serde_json::from_value(value["exit"].clone()).unwrap_or_default(),

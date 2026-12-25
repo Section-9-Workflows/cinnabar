@@ -178,22 +178,36 @@ impl Progress {
                 num("total"),
             );
         }
-        if self.home_not_ours() {
+        let home_not_ours = self.home_not_ours();
+        if home_not_ours {
             gear.set_home_revoked();
-            return;
         }
         // A shelter the bot has actually closed itself inside is its
         // learned home; planned candidates in the shelters map are not.
         // Guard against a corrupted non-cavity dirt site stored in home_site
         // by preferring a valid adopted shelter with a real interior cavity.
+        // When `home_not_ours` is set, never restore any adopted site, while
+        // still restoring self-built shelters and non-home world knowledge.
         let usable_home = |s: &serde_json::Value| {
+            if home_not_ours && s["adopted"] == true {
+                return false;
+            }
             s["complete"] == true
+                || (s["adopted"] != true
+                    && s["door_present"] == true
+                    && s["shell_verified"] == true
+                    && s["required_cells"]
+                        .as_u64()
+                        .is_some_and(|req| req > 0 && s["clear_cells"].as_u64() == Some(req)))
                 || (s["adopted"] == true
                     && s["cavity"]
                         .as_array()
                         .is_some_and(|cells| !cells.is_empty()))
         };
         let best_adopted = || {
+            if home_not_ours {
+                return None;
+            }
             self.data["shelters"]
                 .as_object()
                 .into_iter()
@@ -227,7 +241,8 @@ impl Progress {
             // door on the surface is a home worth returning to; prefer
             // the developed one nearest the learned work area.
             .filter(|s| {
-                s["door_present"] == true
+                (!home_not_ours || s["adopted"] != true)
+                    && s["door_present"] == true
                     && s["mouth"][1].as_i64().is_some_and(|y| y >= 60)
                     && s["known_cells"].as_u64().unwrap_or(0)
                         == s["required_cells"].as_u64().unwrap_or(0)
@@ -769,8 +784,17 @@ impl Progress {
             && site["cavity"]
                 .as_array()
                 .is_some_and(|cells| !cells.is_empty());
+        let own_doored_shelter = site["adopted"] != true
+            && site["door_present"] == true
+            && site["shell_verified"] == true
+            && site["required_cells"]
+                .as_u64()
+                .is_some_and(|req| req > 0 && site["clear_cells"].as_u64() == Some(req));
         if site.is_object()
-            && (site["complete"] == true || gear.in_closed_refuge || adopted_with_cavity)
+            && (site["complete"] == true
+                || gear.in_closed_refuge
+                || adopted_with_cavity
+                || own_doored_shelter)
             && self.data["home_site"] != site
         {
             self.dirty_save = true;

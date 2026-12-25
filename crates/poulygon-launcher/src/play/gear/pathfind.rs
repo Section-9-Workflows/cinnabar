@@ -179,11 +179,28 @@ impl Gear {
         self.pathfind_close && self.brain_flee() && self.pathfind.fleeing_on_route()
     }
 
-    /// Where a flight that starts at our house should end: inside it. Fleeing
-    /// outward took the player from cover into the mobs outside. Nothing when
-    /// the house is not ours or a hostile is already in it.
-    pub(super) fn flee_refuge(&self, stream: &WorldStream, feet: [f32; 3]) -> Option<[f32; 3]> {
-        if !self.home_adopted || self.home_revoked || !self.at_home(feet) {
+    /// Where a flight that starts at our house or self-built shelter should
+    /// end: inside it. Fleeing outward took the player from cover into the mobs
+    /// outside. Nothing when no habitable refuge is ours or a hostile is
+    /// already in it.
+    pub(super) fn flee_refuge(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let usable = self.home_adopted_now()
+            || self.shelter.as_ref().is_some_and(|site| {
+                !self.home_adopted
+                    && site.dimension == stream.current_dimension()
+                    && (if site.loaded(stream, collisions) {
+                        site.intact_shell(stream, collisions)
+                            && (site.room_clear(stream, collisions) || self.walled_in)
+                    } else {
+                        self.shelter_habitable
+                    })
+            });
+        if !usable || !self.at_home(feet) {
             return None;
         }
         let home = self.home_center().or_else(|| self.home_entrance())?;
@@ -194,7 +211,7 @@ impl Gear {
             };
             crate::play::observer::hostile(actor) && (near(home) || near(feet))
         });
-        (!intruder || self.walled_in).then_some(home)
+        (!intruder || self.walled_in || self.in_closed_refuge).then_some(home)
     }
 
     /// Whether a trip to the doorway would end where the player already stands.
@@ -233,11 +250,30 @@ impl Gear {
             return MenuOutcome::None;
         };
         // A trip home after dark ends inside, not at the doorway.
+        if self.dark
+            && active.choice == "go_home"
+            && self.in_closed_refuge
+            && now.saturating_sub(active.started_at) < NIGHT_STAY
+        {
+            self.clear_pathfind_flags();
+            self.goal = None;
+            self.staying_home = true;
+            if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
+                self.indoors_since = Some((active.started_at, now));
+            }
+            self.holding_now = true;
+            self.pursue(
+                super::Objective::SecureShelter,
+                "Brain choice: stay in our shelter until daylight",
+            );
+            self.note("Sheltered behind a closed door until daylight");
+            return MenuOutcome::Active;
+        }
         let walling = self.walling(active.started_at);
         let indoors = (self.dark && active.choice == "go_home")
             .then(|| {
                 // Walls half built are better finished than left to a mob.
-                self.flee_refuge(stream, feet)
+                self.flee_refuge(stream, collisions, feet)
                     .or_else(|| self.home_center().filter(|_| walling))
             })
             .flatten();
@@ -245,6 +281,16 @@ impl Gear {
             && (self.walled_in || walling || home_reached(feet, home))
             && now.saturating_sub(active.started_at) < NIGHT_STAY
         {
+            // A self-built shelter with a door uses its door instead of
+            // plugging the doorway with dirt.
+            if !self.home_adopted_now()
+                && self
+                    .shelter
+                    .as_ref()
+                    .is_some_and(|site| site.has_door(stream, collisions))
+            {
+                return MenuOutcome::None;
+            }
             self.goal = None;
             self.staying_home = true;
             if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
@@ -273,18 +319,38 @@ impl Gear {
                 )
             }
             "go_home" => {
-                let Some(home) = indoors
-                    .or_else(|| self.home_entrance())
-                    .or_else(|| self.home_center())
-                else {
-                    return MenuOutcome::None;
-                };
-                self.pathfind.start_go_home(home, now);
-                (
-                    "Pathfind: going home",
-                    super::Objective::SecureShelter,
-                    "Brain choice: go home to adopted house",
-                )
+                if !self.home_adopted_now() {
+                    let Some(site) = self.shelter.as_ref() else {
+                        return MenuOutcome::None;
+                    };
+                    let landing = site.landing();
+                    let near_landing = site.loaded(stream, collisions)
+                        && (feet[0] - landing[0]).hypot(feet[2] - landing[2]) <= 6.
+                        && (feet[1] - landing[1]).abs() <= 3.;
+                    if site.contains(feet) || near_landing {
+                        self.clear_pathfind_flags();
+                        return MenuOutcome::None;
+                    }
+                    self.pathfind.start_go_home(landing, now);
+                    (
+                        "Pathfind: going home",
+                        super::Objective::SecureShelter,
+                        "Brain choice: go home",
+                    )
+                } else {
+                    let Some(home) = indoors
+                        .or_else(|| self.home_entrance())
+                        .or_else(|| self.home_center())
+                    else {
+                        return MenuOutcome::None;
+                    };
+                    self.pathfind.start_go_home(home, now);
+                    (
+                        "Pathfind: going home",
+                        super::Objective::SecureShelter,
+                        "Brain choice: go home to adopted house",
+                    )
+                }
             }
             // The route home is the same trip as go_home, on the same search.
             "follow_route"
@@ -301,7 +367,7 @@ impl Gear {
                 )
             }
             "flee" => {
-                match self.flee_refuge(stream, feet) {
+                match self.flee_refuge(stream, collisions, feet) {
                     Some(home) => self.pathfind.start_go_home(home, now),
                     None => self.pathfind.start_flee(now),
                 }
@@ -387,6 +453,9 @@ impl Gear {
                 self.pathfind_placed_cut = false;
                 self.pathfind_pillar = false;
                 self.pathfind_close = false;
+                if active.choice == "go_home" && !self.home_adopted_now() {
+                    return MenuOutcome::Active;
+                }
                 let mut done = active;
                 done.succeeded = true;
                 let record = self.decision_record(&done, "succeeded", None, player);

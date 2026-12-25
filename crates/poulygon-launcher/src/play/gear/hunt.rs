@@ -431,7 +431,18 @@ impl Gear {
     ) -> bool {
         /// Straight-line blocks per second over rough ground, as seen live.
         const TRIP_SPEED: f32 = 2.;
-        let Some(bed) = self.camp.bed_cell().filter(|_| self.camp.bed_registered) else {
+        let Some(anchor) = self
+            .camp
+            .bed_cell()
+            .filter(|_| self.camp.bed_registered)
+            .map(|bed| bed.map(|v| v as f32 + 0.5))
+            .or_else(|| {
+                self.shelter
+                    .as_ref()
+                    .filter(|_| !self.home_adopted && self.shelter_habitable)
+                    .map(|site| site.center())
+            })
+        else {
             return true;
         };
         let seconds = match self.seconds_until_dusk {
@@ -439,8 +450,7 @@ impl Gear {
             None if self.dark => 0.,
             None => return true,
         };
-        let bed = bed.map(|v| v as f32 + 0.5);
-        horizontal(feet, goal) + horizontal(goal, bed) + extra_blocks <= seconds * TRIP_SPEED
+        horizontal(feet, goal) + horizontal(goal, anchor) + extra_blocks <= seconds * TRIP_SPEED
     }
 }
 
