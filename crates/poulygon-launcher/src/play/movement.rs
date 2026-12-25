@@ -34,6 +34,8 @@ pub struct Movement {
     swings: gameplay::melee::SwingTracker,
     mining: gameplay::survival_mining::SurvivalMiningRuntime,
     attack_after: Duration,
+    /// Next time a held-back automatic swing may be logged.
+    attack_block_logged: Duration,
     pub(super) attack_sounds: Vec<gameplay::melee::AttackSound>,
     assisted_target: Option<u64>,
     hunt_target: Option<u64>,
@@ -119,6 +121,7 @@ impl Movement {
             swings: Default::default(),
             mining: Default::default(),
             attack_after: Duration::ZERO,
+            attack_block_logged: Duration::ZERO,
             attack_sounds: Vec::new(),
             assisted_target: None,
             hunt_target: None,

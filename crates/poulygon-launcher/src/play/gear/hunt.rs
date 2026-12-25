@@ -44,6 +44,10 @@ const RETARGET_DISTANCE: f32 = 6.0;
 const EAT_THREAT_DISTANCE: f32 = 5.0;
 /// Melee range where hunt stops pathfind and attacks.
 const MELEE_RANGE: f32 = 3.5;
+/// This close to an animal the hunt stands still to swing.
+const STAND_AND_SWING: f32 = 1.2;
+/// An animal in reach this long without being hurt is left alone.
+const NO_HIT_GIVEUP: Duration = Duration::from_secs(12);
 
 /// Result of one tick executing `eat`, `forage_food`, or `hunt_animals`.
 pub(super) enum FoodChoiceStep {
@@ -105,6 +109,8 @@ pub(super) struct HuntState {
     /// Animals hunt has targeted, each seen roaming wild at the time.
     wild_seen: Vec<u64>,
     approach: Option<(u64, f32, Duration)>,
+    /// Animal in reach, and when it came into reach or was last seen hurt.
+    in_reach: Option<(u64, Duration)>,
     route_blocked_since: Option<Duration>,
     forage_block: Option<[i32; 3]>,
     forage_block_since: Option<Duration>,
@@ -1631,7 +1637,26 @@ impl Gear {
                 && in_water(feet)
                 && in_water(actor.position);
             let close_to_prey = (hdist <= MELEE_RANGE && dy <= 2.) || swim_to_prey;
-            select_best_weapon(player, stream);
+            if close_to_prey {
+                let since = match self.hunt.in_reach {
+                    Some((id, since)) if id == actor.runtime_id && !actor.hurt_overlay_active() => {
+                        since
+                    }
+                    _ => now,
+                };
+                self.hunt.in_reach = Some((actor.runtime_id, since));
+                if now.saturating_sub(since) > NO_HIT_GIVEUP {
+                    tracing::info!(
+                        actor = actor.runtime_id,
+                        ?feet,
+                        position = ?actor.position,
+                        "Hunt stood in reach of an animal without a hit"
+                    );
+                    self.hunt.in_reach = None;
+                    self.drop_unreachable_animal(actor.runtime_id, now);
+                    continue;
+                }
+            }
 
             if self.home_adopted
                 && !self.home_revoked
@@ -1682,7 +1707,13 @@ impl Gear {
                     }
                 } else {
                     self.reset_hunt_pathfind();
-                    self.goal = Some(actor.position);
+                    // Inside the animal every step turns the aim, so stand
+                    // still and swing from there.
+                    self.goal = Some(if !swim_to_prey && hdist <= STAND_AND_SWING {
+                        feet
+                    } else {
+                        actor.position
+                    });
                     self.pathfind_close = swim_to_prey;
                     self.cut_bush_ahead(stream, collisions, feet, actor.position);
                 }
@@ -1709,10 +1740,19 @@ impl Gear {
                         self.goal = Some(stand);
                         select_best_weapon(player, stream);
                     }
-                    HuntPath::Active => {}
+                    HuntPath::Active => {
+                        // The route picks what it needs in hand for a cut or a
+                        // block. Taking the sword on the same tick changed the
+                        // hand on every tick, and the cut never started.
+                        if self.mine.is_none() && self.use_block.is_none() {
+                            select_best_weapon(player, stream);
+                        }
+                    }
                 }
             }
-            self.maybe_eat_mid_trip(active, stream, player, close_to_prey);
+            if self.mine.is_none() && self.use_block.is_none() {
+                self.maybe_eat_mid_trip(active, stream, player, close_to_prey);
+            }
             self.pursue(
                 Objective::StockFood,
                 if hunt_mode {

@@ -98,6 +98,8 @@ pub(in crate::play) struct Runner {
     last_step_dist: Option<f32>,
     mine_hold_cell: Option<Cell>,
     mine_hold_at: Option<Duration>,
+    /// The cell being dug, when that began, and the last tick that dug it.
+    dig_wait: Option<(Cell, Duration, Duration)>,
     collect_decision: Option<String>,
     explore: ExploreState,
     pub natural_cut: bool,
@@ -129,7 +131,10 @@ impl Runner {
         let yielded = self.yielded;
         // Routes are kept by goal, so a change of skill does not spoil them.
         let deep = std::mem::take(&mut self.deep);
+        // A target that moves restarts the skill, but not a dig that is stuck.
+        let dig_wait = self.dig_wait;
         *self = Self::default();
+        self.dig_wait = dig_wait;
         self.night = night;
         self.health_fraction = health_fraction;
         self.yielded = yielded;
@@ -162,6 +167,37 @@ impl Runner {
             self.step_index = 0;
             self.last_step_dist = None;
         }
+    }
+
+    /// Whether one cell has been dug for longer than any natural block takes.
+    /// With the head under water the limit is short enough to keep some air.
+    fn dig_is_stuck(
+        &mut self,
+        world: &LiveWorld<'_>,
+        feet: [f32; 3],
+        cell: Cell,
+        now: Duration,
+    ) -> bool {
+        const DRY: Duration = Duration::from_secs(15);
+        const UNDER_WATER: Duration = Duration::from_secs(8);
+        /// A longer pause than this starts the count again.
+        const PAUSE: Duration = Duration::from_secs(2);
+        let since = match self.dig_wait {
+            Some((held, since, last)) if held == cell && now.saturating_sub(last) < PAUSE => since,
+            _ => now,
+        };
+        self.dig_wait = Some((cell, since, now));
+        let head = [feet[0], feet[1] + 1.62, feet[2]].map(|v| v.floor() as i32);
+        let wet = matches!(
+            world.identifier(head),
+            Some("minecraft:water" | "minecraft:flowing_water")
+        );
+        let stuck = now.saturating_sub(since) > if wet { UNDER_WATER } else { DRY };
+        if stuck {
+            self.dig_wait = None;
+            tracing::info!(?cell, ?feet, wet, "Pathfind gives up a dig that does not break");
+        }
+        stuck
     }
 
     /// True while a flight follows a planned route.
@@ -1245,6 +1281,19 @@ impl Runner {
             // gather wood then stands on the same plank shelf.
             let level_run = level_run_ahead(feet, &plan.steps[self.step_index..]);
             apply_step(gear, player, world, feet, &step, self);
+            if step.kind == StepKind::Dig
+                && let Some(cell) = gear.mine
+                && self.dig_is_stuck(world, feet, cell, gear.now)
+            {
+                remember_blocked_step(&mut self.blocked_steps, step.to);
+                self.plan = None;
+                self.natural_cut = false;
+                gear.mine = None;
+                gear.mine_exact = false;
+                gear.goal = Some(nearest_shore(world, feet).unwrap_or(feet));
+                gear.note = "Pathfind: leaving a dig that does not break";
+                return SkillOutcome::Active;
+            }
             if matches!(
                 step.kind,
                 StepKind::Walk | StepKind::Jump | StepKind::Fall | StepKind::Swim | StepKind::Climb

@@ -95,7 +95,24 @@ impl super::Movement {
             self.melee.observe_input(input.pressed, input.held);
         }
         let context = self.attack_context(stream, world, player, target, manual, now);
-        let Some((crosshair, origin, direction, selection, timing)) = context else {
+        if manual.is_none()
+            && let Some(target) = target
+            && now >= self.attack_after
+            && now >= self.attack_block_logged
+            && let Err(reason) = &context
+        {
+            self.attack_block_logged = now + Duration::from_secs(1);
+            let mode = player.facts.player_game_mode();
+            tracing::info!(
+                target,
+                reason,
+                selected = ?player.inventory.selected_hotbar_slot(mode),
+                pending = ?player.inventory.pending_hotbar_selection(),
+                weapon = ?Self::weapon_slot(stream, player),
+                "Automatic swing held back"
+            );
+        }
+        let Ok((crosshair, origin, direction, selection, timing)) = context else {
             self.melee.cancel();
             self.mining
                 .step_ticks(
@@ -257,34 +274,34 @@ impl super::Movement {
         target: Option<u64>,
         manual: Option<semantic_input::ActionPhase>,
         now: Duration,
-    ) -> Option<(
+    ) -> Result<(
         Crosshair,
         [f32; 3],
         [f32; 3],
         gameplay::mining::FrozenMiningSelection,
         Option<protocol::ItemAttackTiming>,
-    )> {
-        if (manual.is_none() && (target.is_none() || now < self.attack_after))
-            || press_admission(
-                true,
-                player.facts.player_game_mode(),
-                self.physics.live_using_item(),
-            )
-            .is_err()
-        {
-            return None;
+    ), &'static str> {
+        if manual.is_none() && (target.is_none() || now < self.attack_after) {
+            return Err("no_target_or_cooldown");
         }
-        let selection = gameplay::mining::hand_interaction_selection(player)?;
+        press_admission(
+            true,
+            player.facts.player_game_mode(),
+            self.physics.live_using_item(),
+        )?;
+        let selection = gameplay::mining::hand_interaction_selection(player)
+            .ok_or("hotbar_selection_pending")?;
         let (_, origin, direction) = self
             .physics
             .aim_poses_after(None, self.ticker.completed_tick())
-            .next()?;
-        let caps = player.facts.game_mode_capabilities()?;
+            .next()
+            .ok_or("no_aim_pose")?;
+        let caps = player.facts.game_mode_capabilities().ok_or("no_game_mode")?;
         let reach = gameplay::mining::survival_reach(protocol::PlayerInputMode::Mouse);
         let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
         let block = world
             .block_interaction_ray_current(vector(origin), vector(direction), reach)
-            .ok()?;
+            .map_err(|_| "ray_failed")?;
         let authority = stream.authority();
         let hit = pick_actor_by(
             authority.remote_actors(),
@@ -303,7 +320,7 @@ impl super::Movement {
             (a.is_owned_or_tamed() || matches!(a.kind, protocol::ActorKind::Player { .. }))
                 && !self.retaliation.permits(a, now)
         }) {
-            return None;
+            return Err("protected_actor");
         }
         if manual.is_none()
             && !actor.is_some_and(|a| {
@@ -314,7 +331,11 @@ impl super::Movement {
                             && super::super::gear::health::prey(a)))
             })
         {
-            return None;
+            return Err(match crosshair {
+                Crosshair::Actor(_) => "crosshair_on_other_actor",
+                Crosshair::Block => "crosshair_on_block",
+                _ => "crosshair_misses",
+            });
         }
         let timing = player
             .selected_backing_stack()
@@ -323,7 +344,7 @@ impl super::Movement {
                 item.identifier
                     .and_then(|id| authority.item_attack_timing(&id).cloned())
             });
-        Some((crosshair, origin, direction, selection, timing))
+        Ok((crosshair, origin, direction, selection, timing))
     }
 }
 
