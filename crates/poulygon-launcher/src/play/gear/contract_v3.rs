@@ -344,6 +344,7 @@ impl Gear {
         let sticks = count(player, |id| id == "minecraft:stick");
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
+        let leather = count(player, |id| id == "minecraft:leather");
         let wool = matching_wool_count(player);
         let table_in_reach = self
             .known_crafting_table(stream, collisions, feet, state.home, now)
@@ -410,6 +411,10 @@ impl Gear {
                 true,
             ),
             entry("minecraft:door", &[("minecraft:planks", 6, boards)], true),
+            entry("minecraft:leather_boots", &[("minecraft:leather", 4, leather)], true),
+            entry("minecraft:leather_helmet", &[("minecraft:leather", 5, leather)], true),
+            entry("minecraft:leather_leggings", &[("minecraft:leather", 7, leather)], true),
+            entry("minecraft:leather_chestplate", &[("minecraft:leather", 8, leather)], true),
         ]
     }
 

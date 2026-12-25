@@ -7,11 +7,28 @@
 //! any stronger piece it crafts or loots.
 
 use super::super::overlay::OutfitSlot;
-use super::{Gear, Objective, count, equip, items, planks};
+use super::{Gear, Objective, close, count, equip, items, planks};
 use chunk_pipeline::WorldStream;
 use inventory::inventory_ledger::{InventoryTarget, PlayerInventorySlot};
 use player_state::PlayerState;
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+/// How long background outfit equipping waits before backing off.
+const OUTFIT_MOVE_WAIT: Duration = Duration::from_secs(6);
+/// Cooldown before retrying an outfit equip that timed out or errored.
+const OUTFIT_MOVE_RETRY: Duration = Duration::from_secs(30);
+/// Minimum spacing between outfit equip submissions while waiting on confirmation.
+const OUTFIT_SUBMIT_INTERVAL: Duration = Duration::from_millis(600);
+
+/// Progress of equipping carried armor or offhand gear beneath the active choice.
+#[derive(Default)]
+pub(super) struct OutfitMove {
+    since: Option<Duration>,
+    retry_at: Option<Duration>,
+    pending: Option<(InventoryTarget, String)>,
+    next_submit: Duration,
+}
 
 /// Maps an item identifier to `(armor_slot 0..=3, outfit_tier)` where
 /// `0 = helmet, 1 = chestplate, 2 = leggings, 3 = boots`.
@@ -134,6 +151,86 @@ pub(super) fn next_leather_needed(player: &PlayerState) -> u32 {
     4
 }
 
+/// Returns the highest-priority leather armor piece craftable from carried leather
+/// for an armor slot not yet wearing or carrying leather-or-better gear.
+pub(super) fn next_leather_craft(player: &PlayerState) -> Option<&'static str> {
+    let leather = count(player, |id| id == "minecraft:leather");
+    let helm = best_owned_armor_tier(player, 0);
+    let chest = best_owned_armor_tier(player, 1);
+    let legs = best_owned_armor_tier(player, 2);
+    let boots = best_owned_armor_tier(player, 3);
+    if leather >= 8 && chest < 2 {
+        Some("minecraft:leather_chestplate")
+    } else if leather >= 7 && legs < 2 {
+        Some("minecraft:leather_leggings")
+    } else if leather >= 5 && helm < 2 {
+        Some("minecraft:leather_helmet")
+    } else if leather >= 4 && boots < 2 {
+        Some("minecraft:leather_boots")
+    } else {
+        None
+    }
+}
+
+/// Returns server-confirmed worn armor and offhand items keyed by slot name.
+pub(super) fn worn_outfit_map(player: &PlayerState) -> BTreeMap<&'static str, String> {
+    let ledger = player.inventory.ledger();
+    let specs = [
+        ("helmet", InventoryTarget::Armor(0)),
+        ("chestplate", InventoryTarget::Armor(1)),
+        ("leggings", InventoryTarget::Armor(2)),
+        ("boots", InventoryTarget::Armor(3)),
+        ("offhand", InventoryTarget::Offhand),
+    ];
+    let mut out = BTreeMap::new();
+    for (name, target) in specs {
+        if let Some(PlayerInventorySlot::Present(stack)) =
+            ledger.authoritative_gear_slot_state(target)
+        {
+            let id = ledger
+                .negotiated_item_entry(stack.network_id)
+                .map(|entry| entry.identifier.to_string())
+                .unwrap_or_else(|| format!("network_id:{}", stack.network_id));
+            out.insert(name, id);
+        }
+    }
+    out
+}
+
+/// Best carried wearable upgrade stronger than what is currently worn.
+fn best_unequipped_upgrade(player: &PlayerState) -> Option<(InventoryTarget, bool, u8, String)> {
+    for armor_slot in 0..4u8 {
+        let target = InventoryTarget::Armor(armor_slot);
+        let (known, empty, worn) = worn_state(player, target);
+        if !known {
+            continue;
+        }
+        let best = items(player)
+            .filter_map(|(inv_slot, id, _)| {
+                let (s, tier) = armor_piece(id)?;
+                (s == armor_slot && tier > worn).then_some((inv_slot, tier, id))
+            })
+            .max_by_key(|&(_, tier, _)| tier);
+        if let Some((inv_slot, _, id)) = best {
+            return Some((target, empty, inv_slot, id.to_owned()));
+        }
+    }
+    let target = InventoryTarget::Offhand;
+    let (known, empty, worn) = worn_state(player, target);
+    if known {
+        let best = items(player)
+            .filter_map(|(inv_slot, id, _)| {
+                let tier = offhand_tier(id);
+                (tier > worn).then_some((inv_slot, tier, id))
+            })
+            .max_by_key(|&(_, tier, _)| tier);
+        if let Some((inv_slot, _, id)) = best {
+            return Some((target, empty, inv_slot, id.to_owned()));
+        }
+    }
+    None
+}
+
 /// True when inventory already carries a wearable upgrade stronger than what is currently worn.
 pub(super) fn has_unequipped_upgrade(player: &PlayerState) -> bool {
     for armor_slot in 0..4u8 {
@@ -211,6 +308,169 @@ pub(super) fn hud_badges(player: &PlayerState) -> [OutfitSlot; 5] {
 }
 
 impl Gear {
+    /// Equips any carried armor or offhand upgrade as inventory mechanics
+    /// beneath the active choice, closing personal inventory once confirmed.
+    /// Returns whether the tick waits for the equip transfer to finish.
+    pub(super) fn ready_outfit(
+        &mut self,
+        player: &mut PlayerState,
+        runtime_id: u64,
+        now: Duration,
+        escaping: bool,
+    ) -> bool {
+        let busy_choice = self.active_decision.as_ref().is_some_and(|active| {
+            matches!(active.choice.as_str(), "craft" | "smelt" | "fight" | "flee")
+        });
+        if busy_choice
+            || escaping
+            || self.eating
+            || self.waiting_craft.is_some()
+            || player.inventory.ledger().window_kind().is_some()
+        {
+            if self.outfit_move.since.is_some()
+                && !busy_choice
+                && !self.eating
+                && self.waiting_craft.is_none()
+                && player.inventory.ledger().window_kind().is_none()
+            {
+                close(player);
+            }
+            self.outfit_move.since = None;
+            self.outfit_move.pending = None;
+            return false;
+        }
+        if self.outfit_move.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let confirmed = player.inventory.ledger().pending_request_count() == 0
+            && self
+                .outfit_move
+                .pending
+                .as_ref()
+                .is_some_and(|(pending_target, pending_id)| {
+                    matches!(
+                        player
+                            .inventory
+                            .ledger()
+                            .authoritative_gear_slot_state(*pending_target),
+                        Some(PlayerInventorySlot::Present(stack))
+                            if player
+                                .inventory
+                                .ledger()
+                                .negotiated_item_entry(stack.network_id)
+                                .is_some_and(|entry| entry.identifier.as_ref() == pending_id.as_str())
+                    )
+                });
+        if confirmed
+            && let Some((pending_target, pending_id)) = self.outfit_move.pending.take()
+        {
+            tracing::info!(
+                item = %pending_id,
+                target = ?pending_target,
+                "Confirmed equipped outfit piece"
+            );
+            self.events.push(serde_json::json!({
+                "kind": "outfit_equipped",
+                "item": pending_id,
+                "target": format!("{pending_target:?}"),
+            }));
+        }
+        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(player) else {
+            if self.outfit_move.since.is_none() {
+                return false;
+            }
+            if player.inventory.ledger().pending_request_count() == 0 {
+                close(player);
+                self.outfit_move = OutfitMove::default();
+            }
+            return true;
+        };
+        let since = *self.outfit_move.since.get_or_insert(now);
+        if now.saturating_sub(since) >= OUTFIT_MOVE_WAIT {
+            tracing::warn!(item = %id, ?target, "Outfit piece did not equip in time");
+            close(player);
+            self.outfit_move = OutfitMove {
+                since: None,
+                retry_at: Some(now + OUTFIT_MOVE_RETRY),
+                pending: None,
+                next_submit: Duration::ZERO,
+            };
+            return false;
+        }
+        if player.inventory.ledger().pending_request_count() != 0
+            || player.inventory.ledger().resync_required()
+        {
+            self.note(&format!(
+                "Waiting to equip {}",
+                id.trim_start_matches("minecraft:")
+            ));
+            return true;
+        }
+        if !empty && inv_slot >= protocol::HOTBAR_SLOT_COUNT {
+            equip(player, inv_slot, runtime_id);
+            self.note(&format!(
+                "Preparing {} for outfit upgrade",
+                id.trim_start_matches("minecraft:")
+            ));
+            return true;
+        }
+        player
+            .inventory
+            .ledger_mut()
+            .request_personal_open(runtime_id);
+        if !player.inventory.ledger().screen_accepts_gestures() {
+            self.note("Opening inventory to equip outfit");
+            return true;
+        }
+        if now < self.outfit_move.next_submit {
+            self.note(&format!(
+                "Equipping {}",
+                id.trim_start_matches("minecraft:")
+            ));
+            return true;
+        }
+        let result = if empty {
+            player.inventory_commands().begin_transfer_count(
+                InventoryTarget::Player(inv_slot),
+                target,
+                1,
+            )
+        } else {
+            player
+                .inventory_commands()
+                .begin_hotbar_swap(target, inv_slot)
+        };
+        match result {
+            Ok(request) => {
+                tracing::info!(request, item = %id, ?target, "Equipping outfit piece");
+                self.events.push(serde_json::json!({
+                    "kind": "outfit_equip_requested",
+                    "request": request,
+                    "item": id,
+                    "target": format!("{target:?}"),
+                }));
+                self.outfit_move.pending = Some((target, id.clone()));
+                self.outfit_move.next_submit = now + OUTFIT_SUBMIT_INTERVAL;
+                self.note(&format!(
+                    "Equipping {}",
+                    id.trim_start_matches("minecraft:")
+                ));
+                true
+            }
+            Err(error) => {
+                tracing::warn!(?error, item = %id, ?target, "Outfit equip unavailable");
+                close(player);
+                self.outfit_move = OutfitMove {
+                    since: None,
+                    retry_at: Some(now + OUTFIT_MOVE_RETRY),
+                    pending: None,
+                    next_submit: Duration::ZERO,
+                };
+                false
+            }
+        }
+    }
+
     /// Automatically equips any carried armor piece or offhand shield/totem stronger
     /// than what is currently worn, opening personal inventory so Bedrock Realms accepts
     /// the transfer or swap.
@@ -226,41 +486,7 @@ impl Gear {
         {
             return false;
         }
-        // Check armor slots 0..=3 first, then offhand shield/totem.
-        let mut upgrade: Option<(InventoryTarget, bool, u8, String)> = None;
-        for armor_slot in 0..4u8 {
-            let target = InventoryTarget::Armor(armor_slot);
-            let (known, empty, worn) = worn_state(player, target);
-            if !known {
-                continue;
-            }
-            let best = items(player)
-                .filter_map(|(inv_slot, id, _)| {
-                    let (s, tier) = armor_piece(id)?;
-                    (s == armor_slot && tier > worn).then_some((inv_slot, tier, id))
-                })
-                .max_by_key(|&(_, tier, _)| tier);
-            if let Some((inv_slot, _, id)) = best {
-                upgrade = Some((target, empty, inv_slot, id.to_owned()));
-                break;
-            }
-        }
-        if upgrade.is_none() {
-            let target = InventoryTarget::Offhand;
-            let (known, empty, worn) = worn_state(player, target);
-            if known {
-                let best = items(player)
-                    .filter_map(|(inv_slot, id, _)| {
-                        let tier = offhand_tier(id);
-                        (tier > worn).then_some((inv_slot, tier, id))
-                    })
-                    .max_by_key(|&(_, tier, _)| tier);
-                if let Some((inv_slot, _, id)) = best {
-                    upgrade = Some((target, empty, inv_slot, id.to_owned()));
-                }
-            }
-        }
-        let Some((target, empty, inv_slot, id)) = upgrade else {
+        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(player) else {
             return false;
         };
         let runtime_id = stream.local_player_runtime_id();
@@ -393,5 +619,9 @@ impl Gear {
 
     pub fn outfit_badges(&self, player: &PlayerState) -> [OutfitSlot; 5] {
         hud_badges(player)
+    }
+
+    pub fn worn_outfit(&self, player: &PlayerState) -> BTreeMap<&'static str, String> {
+        worn_outfit_map(player)
     }
 }

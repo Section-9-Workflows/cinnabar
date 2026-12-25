@@ -105,6 +105,7 @@ enum CraftStep<'a> {
     PlaceChest,
     Door,
     Tool(&'static str),
+    Armor(&'static str),
     Custom(&'a str),
 }
 
@@ -128,6 +129,10 @@ impl<'a> CraftStep<'a> {
             "minecraft:iron_axe" => Self::Tool("minecraft:iron_axe"),
             "minecraft:iron_pickaxe" => Self::Tool("minecraft:iron_pickaxe"),
             "minecraft:iron_sword" => Self::Tool("minecraft:iron_sword"),
+            "minecraft:leather_helmet" => Self::Armor("minecraft:leather_helmet"),
+            "minecraft:leather_chestplate" => Self::Armor("minecraft:leather_chestplate"),
+            "minecraft:leather_leggings" => Self::Armor("minecraft:leather_leggings"),
+            "minecraft:leather_boots" => Self::Armor("minecraft:leather_boots"),
             other => Self::Custom(other),
         }
     }
@@ -142,7 +147,7 @@ impl<'a> CraftStep<'a> {
             Self::Chest => "minecraft:chest",
             Self::PlaceChest => PLACE_CHEST_ITEM,
             Self::Door => "minecraft:door",
-            Self::Tool(id) => id,
+            Self::Tool(id) | Self::Armor(id) => id,
             Self::Custom(other) => other,
         }
     }
@@ -166,12 +171,20 @@ impl<'a> CraftStep<'a> {
             Self::Tool("minecraft:iron_axe") => "Craft an iron axe at the crafting table",
             Self::Tool("minecraft:iron_pickaxe") => "Craft an iron pickaxe at the crafting table",
             Self::Tool("minecraft:iron_sword") => "Craft an iron sword at the crafting table",
+            Self::Armor("minecraft:leather_helmet") => "Craft a leather cap from leather at the crafting table",
+            Self::Armor("minecraft:leather_chestplate") => "Craft a leather tunic from leather at the crafting table",
+            Self::Armor("minecraft:leather_leggings") => "Craft leather pants from leather at the crafting table",
+            Self::Armor("minecraft:leather_boots") => "Craft leather boots from leather at the crafting table",
+            Self::Armor(_) => "Craft armor at the crafting table",
             Self::Tool(_) | Self::Custom(_) => "Craft requested item from carried materials",
         }
     }
 
     fn needs_workbench(self) -> bool {
-        matches!(self, Self::Bed | Self::Chest | Self::Door | Self::Tool(_))
+        matches!(
+            self,
+            Self::Bed | Self::Chest | Self::Door | Self::Tool(_) | Self::Armor(_)
+        )
     }
 }
 
@@ -285,7 +298,11 @@ fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
         CraftStep::Tool("minecraft:iron_pickaxe") => count(player, |id| id == "minecraft:iron_ingot") >= 3 && sticks(2),
         CraftStep::Tool("minecraft:iron_sword") => count(player, |id| id == "minecraft:iron_ingot") >= 2 && sticks(1),
         CraftStep::Tool("minecraft:iron_axe") => count(player, |id| id == "minecraft:iron_ingot") >= 3 && sticks(2),
-        CraftStep::Tool(_) | CraftStep::Custom(_) => true,
+        CraftStep::Armor("minecraft:leather_boots") => count(player, |id| id == "minecraft:leather") >= 4,
+        CraftStep::Armor("minecraft:leather_helmet") => count(player, |id| id == "minecraft:leather") >= 5,
+        CraftStep::Armor("minecraft:leather_leggings") => count(player, |id| id == "minecraft:leather") >= 7,
+        CraftStep::Armor("minecraft:leather_chestplate") => count(player, |id| id == "minecraft:leather") >= 8,
+        CraftStep::Tool(_) | CraftStep::Armor(_) | CraftStep::Custom(_) => true,
     }
 }
 
@@ -460,7 +477,8 @@ impl Gear {
             player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
                 || find_craftable_recipe(player, wanted).is_some()
         };
-        // 5-10. Bed first when 3 matching wool are held, then sword, pickaxe, axe, door and chest.
+        let leather_armor = super::outfit::next_leather_craft(player);
+        // 5-11. Bed first when 3 matching wool are held, then sword, pickaxe, axe, door, chest, and leather armor.
         for (ready, step) in [
             (need_bed && boards >= 3, CraftStep::Bed),
             (need_sword && sticks >= 1 && (sword_boards == 0 || boards >= sword_boards), CraftStep::Tool(sword_id)),
@@ -468,6 +486,7 @@ impl Gear {
             (need_axe && sticks >= 2 && (axe_boards == 0 || boards >= axe_boards), CraftStep::Tool(axe_id)),
             (need_door && boards >= 6, CraftStep::Door),
             (need_chest && boards >= CHEST_BOARDS, CraftStep::Chest),
+            (leather_armor.is_some(), CraftStep::Armor(leather_armor.unwrap_or("minecraft:leather_boots"))),
         ] {
             if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
                 return Some((step, table_goal));

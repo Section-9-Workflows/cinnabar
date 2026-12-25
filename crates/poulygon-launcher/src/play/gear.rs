@@ -519,6 +519,8 @@ pub struct Gear {
     pub(super) active_decision: Option<menu::ActiveDecision>,
     /// Moving a tool from the backpack to the hotbar during a brain choice.
     hotbar_move: hotbar::HotbarMove,
+    /// Equipping carried armor or offhand upgrades beneath the active choice.
+    outfit_move: outfit::OutfitMove,
     /// When a menu choice last failed with no reachable goal, no route,
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
@@ -1927,6 +1929,11 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive
+            && self.ready_outfit(player, stream.local_player_runtime_id(), now, escaping)
+        {
+            return;
+        }
         if alive
             && self.active_decision.is_some()
             && self.ready_hotbar(player, stream.local_player_runtime_id(), now, escaping)

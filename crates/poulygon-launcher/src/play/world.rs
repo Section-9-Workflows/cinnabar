@@ -771,6 +771,7 @@ pub fn run(
                             *inventory.entry(id).or_default() += u32::from(stack.count);
                         }
                     }
+                    let worn_outfit = game.gear.worn_outfit(&game.player);
                     let storage_snap = game.storage.snapshot();
                     let state_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -890,6 +891,7 @@ pub fn run(
                         ("bed", serde_json::json!(state.bed)),
                         ("bed_distance", serde_json::json!(state.bed_distance)),
                         ("sleeping", serde_json::json!(game.gear.sleeping())),
+                        ("worn_outfit", serde_json::json!(worn_outfit)),
                     ] {
                         observation[key] = value;
                     }
