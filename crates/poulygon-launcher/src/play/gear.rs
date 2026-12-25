@@ -1849,11 +1849,13 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
-        self.dark = prefer_refuge;
         self.in_closed_refuge = self
             .shelter
             .as_ref()
             .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        // The same rule as for local work below. With dusk left out here, the
+        // menu offered a night stay at dusk that ended as soon as it began.
+        self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
         self.refresh_own_table(stream, collisions, feet, now);
         // Passive execution state upkeep (no choice override): keep stillness,
         // escape patience timestamps, flooded-shaft cleanup, and stock logs
