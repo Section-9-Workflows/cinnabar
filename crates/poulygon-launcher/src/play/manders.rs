@@ -7,7 +7,7 @@
 //! segments are uploaded separately via `spool-v1` and deleted locally ONLY after
 //! the brain confirms durable cloud archive acknowledgement with matching SHA-256.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +31,9 @@ const SITES_CHECKPOINT_INTERVAL: u32 = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
+const MAX_TRACKED_OBSERVATIONS: usize = 64;
+const MAX_TRACKED_TIMINGS: usize = 16;
+const STALE_IN_FLIGHT_OBS_MS: f64 = 15_000.0;
 
 /// Enable state-change-triggered observations in addition to the 1 s timer.
 fn state_change_observations() -> bool {
@@ -56,9 +59,38 @@ fn now_monotonic_ms() -> f64 {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ObservationStateStamp {
+    pub seq: u64,
+    pub state_at: f64,
+    pub state_monotonic_ms: f64,
+    pub state_tick: Option<u64>,
+    pub queued_at: f64,
+    pub queued_monotonic_ms: f64,
+    pub sent_at: f64,
+    pub sent_monotonic_ms: f64,
+    pub sent_tick: Option<u64>,
+}
+
+struct OutboundFrame {
+    payload: String,
+    obs_stamp: Option<(ObservationStateStamp, bool)>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct DecisionTiming {
     pub decision_id: String,
     pub answered_observation_seq: Option<u64>,
+    pub answered_observation_match: Option<&'static str>,
+    pub answered_state_at: f64,
+    pub answered_state_monotonic_ms: f64,
+    pub answered_state_tick: Option<u64>,
+    pub answered_queued_at: f64,
+    pub answered_queued_monotonic_ms: f64,
+    pub answered_sent_at: f64,
+    pub answered_sent_monotonic_ms: f64,
+    pub answered_sent_tick: Option<u64>,
+    pub brain_received_at: Option<f64>,
+    pub brain_answered_at: Option<f64>,
     pub state_at: f64,
     pub state_monotonic_ms: f64,
     pub state_tick: Option<u64>,
@@ -71,6 +103,98 @@ pub struct DecisionTiming {
     pub applied_at: Option<f64>,
     pub applied_monotonic_ms: Option<f64>,
     pub applied_tick: Option<u64>,
+}
+
+#[derive(Default)]
+struct TimingStore {
+    latest: DecisionTiming,
+    by_id: VecDeque<DecisionTiming>,
+}
+
+impl TimingStore {
+    fn record_received(&mut self, entry: DecisionTiming) {
+        if let Some(existing) = self
+            .by_id
+            .iter_mut()
+            .rev()
+            .find(|t| t.decision_id == entry.decision_id)
+        {
+            if existing.received_at == 0. {
+                existing.received_at = entry.received_at;
+                existing.received_monotonic_ms = entry.received_monotonic_ms;
+                existing.brain_received_at = entry.brain_received_at;
+                existing.brain_answered_at = entry.brain_answered_at;
+                if self.latest.decision_id == entry.decision_id {
+                    self.latest = existing.clone();
+                }
+            }
+            return;
+        }
+        if self.by_id.len() >= MAX_TRACKED_TIMINGS {
+            self.by_id.pop_front();
+        }
+        self.latest = entry.clone();
+        self.by_id.push_back(entry);
+    }
+
+    fn mark_consumed(&mut self, decision_id: &str, tick: Option<u64>) -> Option<u64> {
+        let mut answered_seq = None;
+        if let Some(entry) = self
+            .by_id
+            .iter_mut()
+            .rev()
+            .find(|t| t.decision_id == decision_id)
+        {
+            if entry.received_tick.is_none() {
+                if entry.received_at == 0. {
+                    entry.received_at = now_epoch_secs();
+                    entry.received_monotonic_ms = now_monotonic_ms();
+                }
+                entry.received_tick = tick;
+            }
+            answered_seq = entry.answered_observation_seq;
+            if self.latest.decision_id == decision_id {
+                self.latest = entry.clone();
+            }
+        }
+        answered_seq
+    }
+
+    fn take_unapplied(
+        &mut self,
+        decision_id: &str,
+        applied_at: f64,
+        applied_monotonic_ms: f64,
+        tick: Option<u64>,
+    ) -> Option<DecisionTiming> {
+        let entry = self
+            .by_id
+            .iter_mut()
+            .rev()
+            .find(|t| t.decision_id == decision_id)?;
+        if entry.applied_at.is_some()
+            || entry.answered_state_monotonic_ms == 0.
+            || entry.received_monotonic_ms == 0.
+        {
+            return None;
+        }
+        entry.applied_at = Some(applied_at);
+        entry.applied_monotonic_ms = Some(applied_monotonic_ms);
+        entry.applied_tick = tick;
+        let out = entry.clone();
+        if self.latest.decision_id == decision_id {
+            self.latest = out.clone();
+        }
+        Some(out)
+    }
+
+    fn is_pending(&self, decision_id: &str) -> bool {
+        self.latest.decision_id == decision_id && self.latest.received_tick.is_none()
+    }
+
+    fn clear_latest(&mut self) {
+        self.latest = DecisionTiming::default();
+    }
 }
 
 /// Previous observation, kept so the link can label outcomes
@@ -112,7 +236,7 @@ pub struct TeacherProvenance {
 }
 
 pub struct MandersLink {
-    out: Option<SyncSender<String>>,
+    out: Option<SyncSender<OutboundFrame>>,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
     done_rx: Option<Receiver<()>>,
@@ -122,8 +246,8 @@ pub struct MandersLink {
     /// Observation sequence the most recently spooled observation carries.
     /// A brain decision answers the observation that was live when it arrived.
     last_obs_seq: AtomicU64,
-    /// Timing of the decision currently awaiting application, guarded by `timing`.
-    timing: Arc<Mutex<DecisionTiming>>,
+    /// Per-decision timing state keyed by `decision_id`, guarded by `timing`.
+    timing: Arc<Mutex<TimingStore>>,
     session: String,
     prev: Option<PrevObs>,
     last_sites_sha: Option<String>,
@@ -185,7 +309,7 @@ impl MandersLink {
                 last_decision: Arc::new(Mutex::new(None)),
                 last_sent: None,
                 last_obs_seq: AtomicU64::new(0),
-                timing: Arc::new(Mutex::new(DecisionTiming::default())),
+                timing: Arc::new(Mutex::new(TimingStore::default())),
                 session,
                 prev: None,
                 last_sites_sha: None,
@@ -198,10 +322,10 @@ impl MandersLink {
                 teacher_provenance: None,
             };
         };
-        let (sender, receiver) = sync_channel::<String>(64);
+        let (sender, receiver) = sync_channel::<OutboundFrame>(64);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let decisions = Arc::new(Mutex::new(None));
-        let timing = Arc::new(Mutex::new(DecisionTiming::default()));
+        let timing = Arc::new(Mutex::new(TimingStore::default()));
         let thread_decisions = Arc::clone(&decisions);
         let thread_timing = Arc::clone(&timing);
         let thread_session = session.clone();
@@ -346,11 +470,29 @@ impl MandersLink {
 
     fn send_live_best_effort(&self, message: &serde_json::Value) {
         if let Some(out) = &self.out {
-            let _ = out.try_send(message.to_string());
+            let _ = out.try_send(OutboundFrame {
+                payload: message.to_string(),
+                obs_stamp: None,
+            });
         }
     }
 
     fn record_and_send(&self, mut message: serde_json::Value) -> bool {
+        let is_observation = message.get("kind").and_then(|k| k.as_str()) == Some("observation");
+        let (queued_at, queued_monotonic_ms) = if is_observation {
+            let at = now_epoch_secs();
+            let mono = now_monotonic_ms();
+            if let Some(obj) = message.as_object_mut() {
+                obj.insert("observation_sent_at".into(), serde_json::json!(at));
+                obj.insert(
+                    "observation_sent_monotonic_ms".into(),
+                    serde_json::json!(mono),
+                );
+            }
+            (at, mono)
+        } else {
+            (0., 0.)
+        };
         match self.storage.append_json("observations", message.clone()) {
             Ok(seq) => {
                 self.last_obs_seq.store(seq, Ordering::Release);
@@ -362,7 +504,47 @@ impl MandersLink {
                     );
                     obj.insert("epoch".into(), serde_json::json!(self.storage.epoch()));
                 }
-                self.send_live_best_effort(&message);
+                let obs_stamp = if is_observation {
+                    let state_tick = message
+                        .get("observation_state_tick")
+                        .and_then(|v| v.as_u64());
+                    let sent_tick = message
+                        .get("observation_sent_tick")
+                        .and_then(|v| v.as_u64())
+                        .or(state_tick);
+                    let expects_decision = message
+                        .get("candidates")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|arr| !arr.is_empty());
+                    Some((
+                        ObservationStateStamp {
+                            seq,
+                            state_at: message
+                                .get("observation_state_at")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.),
+                            state_monotonic_ms: message
+                                .get("observation_state_monotonic_ms")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.),
+                            state_tick,
+                            queued_at,
+                            queued_monotonic_ms,
+                            sent_at: queued_at,
+                            sent_monotonic_ms: queued_monotonic_ms,
+                            sent_tick,
+                        },
+                        expects_decision,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(out) = &self.out {
+                    let _ = out.try_send(OutboundFrame {
+                        payload: message.to_string(),
+                        obs_stamp,
+                    });
+                }
                 true
             }
             Err(err) => {
@@ -698,64 +880,39 @@ impl MandersLink {
         let Ok(timing) = self.timing.lock() else {
             return false;
         };
-        timing.received_tick.is_none() && timing.decision_id == id
+        timing.is_pending(&id)
     }
 
     /// Snapshot of the current state-to-action timing for observation records.
     pub fn timing_snapshot(&self) -> DecisionTiming {
         self.timing
             .lock()
-            .map(|t| t.clone())
+            .map(|t| t.latest.clone())
             .unwrap_or_default()
-    }
-
-    /// Capture the exact instant the game state was read, before sending.
-    pub fn observe_state_read(
-        &self,
-        state_at: f64,
-        state_monotonic_ms: f64,
-        state_tick: Option<u64>,
-        sent_at: f64,
-        sent_monotonic_ms: f64,
-        sent_tick: Option<u64>,
-    ) {
-        if let Ok(mut timing) = self.timing.lock()
-            && timing.applied_at.is_none()
-            && sent_monotonic_ms > timing.sent_monotonic_ms
-        {
-            timing.state_at = state_at;
-            timing.state_monotonic_ms = state_monotonic_ms;
-            timing.state_tick = state_tick;
-            timing.sent_at = sent_at;
-            timing.sent_monotonic_ms = sent_monotonic_ms;
-            timing.sent_tick = sent_tick;
-        }
     }
 
     /// Latest brain decision as (candidate, mode, expires_in_ms,
     /// answered_observation_seq, decision_id), parsed fresh each call. The
     /// caller applies drive-mode decisions only to candidates it offered.
-    /// `answered_observation_seq` is the observation that was live when the
-    /// decision arrived; `decision_id` is the raw id from the brain frame.
+    /// `answered_observation_seq` is the observation that the decision answered
+    /// (falling back to the latest spooled sequence if unavailable);
+    /// `decision_id` is the raw id from the brain frame.
     pub fn decision(
         &self,
         tick: Option<u64>,
     ) -> Option<(String, String, u64, Option<u64>, Option<String>)> {
         let text = self.last_decision.lock().ok()?.clone()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let seq = self.last_obs_seq.load(Ordering::Acquire);
+        let fallback_seq = self.last_obs_seq.load(Ordering::Acquire);
         let decision_id = value
             .get("decision_id")
             .and_then(|id| id.as_str())
             .map(str::to_string);
-        if let Ok(mut timing) = self.timing.lock()
-            && decision_id.as_deref() == Some(timing.decision_id.as_str())
-            && timing.received_tick.is_none()
-        {
-            timing.received_at = now_epoch_secs();
-            timing.received_monotonic_ms = now_monotonic_ms();
-            timing.received_tick = tick;
-        }
+        let answered_seq = decision_id
+            .as_deref()
+            .and_then(|id| self.timing.lock().ok()?.mark_consumed(id, tick))
+            .or_else(|| value.get("obs_seq").and_then(|v| v.as_u64()))
+            .or((fallback_seq != 0).then_some(fallback_seq));
         Some((
             value.get("candidate")?.as_str()?.to_string(),
             value
@@ -767,7 +924,7 @@ impl MandersLink {
                 .get("expires_in_ms")
                 .and_then(|e| e.as_u64())
                 .unwrap_or(1500),
-            (seq != 0).then_some(seq),
+            answered_seq,
             decision_id,
         ))
     }
@@ -793,44 +950,71 @@ impl MandersLink {
     /// spool the complete state-to-action timing record in the client archive. The
     /// brain gets the same record as a live frame.
     pub fn record_applied(&self, decision_id: &str, tick: Option<u64>) {
-        let Ok(mut timing) = self.timing.lock() else {
-            return;
-        };
-        if timing.decision_id != decision_id || timing.applied_at.is_some() {
-            return;
-        }
         let applied_at = now_epoch_secs();
         let applied_monotonic_ms = now_monotonic_ms();
-        if timing.state_monotonic_ms == 0. || timing.received_monotonic_ms == 0. {
+        let Some(timing) = self
+            .timing
+            .lock()
+            .ok()
+            .and_then(|mut store| store.take_unapplied(decision_id, applied_at, applied_monotonic_ms, tick))
+        else {
             return;
-        }
-        timing.applied_at = Some(applied_at);
-        timing.applied_monotonic_ms = Some(applied_monotonic_ms);
-        timing.applied_tick = tick;
+        };
+        let brain_decide_ms = match (timing.brain_received_at, timing.brain_answered_at) {
+            (Some(rx), Some(ans)) => Some((ans - rx) * 1000.0),
+            _ => None,
+        };
+        let build_delay_ms =
+            timing.answered_queued_monotonic_ms - timing.answered_state_monotonic_ms;
+        let queue_delay_ms =
+            timing.answered_sent_monotonic_ms - timing.answered_queued_monotonic_ms;
+        let send_delay_ms =
+            timing.answered_sent_monotonic_ms - timing.answered_state_monotonic_ms;
+        let roundtrip_ms = timing.received_monotonic_ms - timing.answered_sent_monotonic_ms;
+        let apply_delay_ms = applied_monotonic_ms - timing.received_monotonic_ms;
+        let state_to_decision_ms =
+            timing.received_monotonic_ms - timing.answered_state_monotonic_ms;
+        let sent_to_applied_ms = applied_monotonic_ms - timing.answered_sent_monotonic_ms;
+        let latency_ms = applied_monotonic_ms - timing.answered_state_monotonic_ms;
         let record = serde_json::json!({
             "v": PROTOCOL_VERSION,
             "kind": "decision_timing",
             "session": self.session,
+            "client_build": client_build_id(),
             "decision_id": timing.decision_id,
             "answered_observation_seq": timing.answered_observation_seq,
-            "state_at": timing.state_at,
-            "state_monotonic_ms": timing.state_monotonic_ms,
-            "state_tick": timing.state_tick,
-            "sent_at": timing.sent_at,
-            "sent_monotonic_ms": timing.sent_monotonic_ms,
-            "sent_tick": timing.sent_tick,
+            "answered_observation_match": timing.answered_observation_match,
+            "answered_state_at": timing.answered_state_at,
+            "answered_state_monotonic_ms": timing.answered_state_monotonic_ms,
+            "answered_state_tick": timing.answered_state_tick,
+            "answered_queued_at": timing.answered_queued_at,
+            "answered_queued_monotonic_ms": timing.answered_queued_monotonic_ms,
+            "answered_sent_at": timing.answered_sent_at,
+            "answered_sent_monotonic_ms": timing.answered_sent_monotonic_ms,
+            "answered_sent_tick": timing.answered_sent_tick,
+            "brain_received_at": timing.brain_received_at,
+            "brain_answered_at": timing.brain_answered_at,
+            "brain_decide_ms": brain_decide_ms,
+            "state_at": timing.answered_state_at,
+            "state_monotonic_ms": timing.answered_state_monotonic_ms,
+            "state_tick": timing.answered_state_tick,
+            "sent_at": timing.answered_sent_at,
+            "sent_monotonic_ms": timing.answered_sent_monotonic_ms,
+            "sent_tick": timing.answered_sent_tick,
             "decision_received_at": timing.received_at,
             "decision_received_monotonic_ms": timing.received_monotonic_ms,
             "decision_received_tick": timing.received_tick,
             "action_applied_at": applied_at,
             "action_applied_monotonic_ms": applied_monotonic_ms,
             "action_applied_tick": timing.applied_tick,
-            "state_to_decision_ms": timing.received_monotonic_ms - timing.state_monotonic_ms,
-            "sent_to_applied_ms": applied_monotonic_ms - timing.sent_monotonic_ms,
-            "latency_ms": applied_monotonic_ms - timing.state_monotonic_ms,
-            "send_delay_ms": timing.sent_monotonic_ms - timing.state_monotonic_ms,
-            "roundtrip_ms": timing.received_monotonic_ms - timing.sent_monotonic_ms,
-            "apply_delay_ms": applied_monotonic_ms - timing.received_monotonic_ms,
+            "build_delay_ms": build_delay_ms,
+            "queue_delay_ms": queue_delay_ms,
+            "state_to_decision_ms": state_to_decision_ms,
+            "sent_to_applied_ms": sent_to_applied_ms,
+            "latency_ms": latency_ms,
+            "send_delay_ms": send_delay_ms,
+            "roundtrip_ms": roundtrip_ms,
+            "apply_delay_ms": apply_delay_ms,
         });
         self.send_live_best_effort(&record);
         let _ = self.storage.append_json("observations", record);
@@ -843,9 +1027,7 @@ impl MandersLink {
             *guard = None;
         }
         if let Ok(mut timing) = self.timing.lock() {
-            let monotonic = timing.sent_monotonic_ms;
-            *timing = DecisionTiming::default();
-            timing.sent_monotonic_ms = monotonic;
+            timing.clear_latest();
         }
     }
 }
@@ -945,9 +1127,9 @@ fn run_link(
     url: String,
     token: String,
     session: String,
-    receiver: Receiver<String>,
+    receiver: Receiver<OutboundFrame>,
     decisions: Arc<Mutex<Option<String>>>,
-    timing: Arc<Mutex<DecisionTiming>>,
+    timing: Arc<Mutex<TimingStore>>,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -1067,9 +1249,9 @@ fn session_loop(
     url: &str,
     token: &str,
     session: &str,
-    receiver: &Receiver<String>,
+    receiver: &Receiver<OutboundFrame>,
     decisions: &Arc<Mutex<Option<String>>>,
-    timing: &Arc<Mutex<DecisionTiming>>,
+    timing: &Arc<Mutex<TimingStore>>,
     storage: &Arc<StorageManager>,
     shutdown: &Arc<AtomicBool>,
     last_log: &mut Option<(String, u64)>,
@@ -1095,14 +1277,35 @@ fn session_loop(
     let mut in_flight_seg: Option<(String, Instant)> = None;
     let mut upload_backoff_until = Instant::now();
     let mut upload_backoff_secs = 2u64;
+    let mut sent_obs_history: VecDeque<ObservationStateStamp> =
+        VecDeque::with_capacity(MAX_TRACKED_OBSERVATIONS);
+    let mut in_flight_obs: VecDeque<ObservationStateStamp> =
+        VecDeque::with_capacity(MAX_TRACKED_OBSERVATIONS);
 
     while !shutdown.load(Ordering::Acquire) {
         loop {
             match receiver.try_recv() {
-                Ok(text) => {
+                Ok(frame) => {
+                    let wire_stamp = frame.obs_stamp.map(|(mut stamp, expects_decision)| {
+                        stamp.sent_at = now_epoch_secs();
+                        stamp.sent_monotonic_ms = now_monotonic_ms();
+                        (stamp, expects_decision)
+                    });
                     socket
-                        .send(Message::text(text))
+                        .send(Message::text(frame.payload))
                         .map_err(|e| format!("send live: {e}"))?;
+                    if let Some((stamp, expects_decision)) = wire_stamp {
+                        if sent_obs_history.len() >= MAX_TRACKED_OBSERVATIONS {
+                            sent_obs_history.pop_front();
+                        }
+                        sent_obs_history.push_back(stamp.clone());
+                        if expects_decision {
+                            if in_flight_obs.len() >= MAX_TRACKED_OBSERVATIONS {
+                                in_flight_obs.pop_front();
+                            }
+                            in_flight_obs.push_back(stamp);
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -1177,30 +1380,75 @@ fn session_loop(
                             if shutdown.load(Ordering::Acquire) {
                                 return Ok(());
                             }
+                            let received_at = now_epoch_secs();
+                            let received_monotonic_ms = now_monotonic_ms();
                             let _ = storage.append_json("decisions", value.clone());
-                            if let Ok(mut slot) = decisions.lock() {
-                                *slot = Some(text.to_string());
-                            }
                             let id = value
                                 .get("decision_id")
                                 .and_then(|id| id.as_str())
                                 .unwrap_or_default()
                                 .to_string();
-                            if let Ok(mut timing) = timing.lock() {
-                                if timing.decision_id != id {
-                                    *timing = DecisionTiming {
-                                        decision_id: id,
-                                        answered_observation_seq: value
-                                            .get("obs_seq")
-                                            .and_then(|v| v.as_u64()),
-                                        received_at: now_epoch_secs(),
-                                        received_monotonic_ms: now_monotonic_ms(),
-                                        ..DecisionTiming::default()
-                                    };
-                                } else if timing.received_at == 0. {
-                                    timing.received_at = now_epoch_secs();
-                                    timing.received_monotonic_ms = now_monotonic_ms();
+                            let wire_obs_seq = value.get("obs_seq").and_then(|v| v.as_u64());
+                            let brain_received_at =
+                                value.get("obs_received_at").and_then(|v| v.as_f64());
+                            let brain_answered_at =
+                                value.get("answered_at").and_then(|v| v.as_f64());
+                            let (matched_stamp, match_kind) = if let Some(obs_seq) = wire_obs_seq {
+                                while in_flight_obs.front().is_some_and(|s| s.seq <= obs_seq) {
+                                    in_flight_obs.pop_front();
                                 }
+                                let found = sent_obs_history
+                                    .iter()
+                                    .rev()
+                                    .find(|s| s.seq == obs_seq)
+                                    .cloned();
+                                (found, Some("obs_seq"))
+                            } else {
+                                while in_flight_obs.len() > 1
+                                    && in_flight_obs.front().is_some_and(|s| {
+                                        received_monotonic_ms - s.sent_monotonic_ms
+                                            > STALE_IN_FLIGHT_OBS_MS
+                                    })
+                                {
+                                    in_flight_obs.pop_front();
+                                }
+                                (in_flight_obs.pop_front(), Some("wire_fifo"))
+                            };
+                            let stamp = matched_stamp.unwrap_or_default();
+                            let answered_seq =
+                                wire_obs_seq.or((stamp.seq != 0).then_some(stamp.seq));
+                            let entry = DecisionTiming {
+                                decision_id: id,
+                                answered_observation_seq: answered_seq,
+                                answered_observation_match: (stamp.seq != 0)
+                                    .then_some(match_kind)
+                                    .flatten(),
+                                answered_state_at: stamp.state_at,
+                                answered_state_monotonic_ms: stamp.state_monotonic_ms,
+                                answered_state_tick: stamp.state_tick,
+                                answered_queued_at: stamp.queued_at,
+                                answered_queued_monotonic_ms: stamp.queued_monotonic_ms,
+                                answered_sent_at: stamp.sent_at,
+                                answered_sent_monotonic_ms: stamp.sent_monotonic_ms,
+                                answered_sent_tick: stamp.sent_tick,
+                                brain_received_at,
+                                brain_answered_at,
+                                state_at: stamp.state_at,
+                                state_monotonic_ms: stamp.state_monotonic_ms,
+                                state_tick: stamp.state_tick,
+                                sent_at: stamp.sent_at,
+                                sent_monotonic_ms: stamp.sent_monotonic_ms,
+                                sent_tick: stamp.sent_tick,
+                                received_at,
+                                received_monotonic_ms,
+                                received_tick: None,
+                                ..DecisionTiming::default()
+                            };
+                            if let Ok(mut store) = timing.lock() {
+                                store.record_received(entry);
+                            }
+                            if let Ok(mut slot) = decisions.lock() {
+                                *slot = Some(text.to_string());
                             }
                         }
                         Some("segment_ack") => {

@@ -690,6 +690,16 @@ pub fn run(
                 );
                 let observation_started = Instant::now();
                 if game.manders.enabled() {
+                    if let Some(exec) = game.gear.executed_brain.as_ref() {
+                        if let Some(id) = exec.decision_id.as_deref() {
+                            game.manders.record_applied(id, exec.tick);
+                        }
+                    }
+                    let state_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.);
+                    let state_monotonic_ms = game.manders.monotonic_now_ms();
                     let objective = game.gear.objective.id();
                     let autonomy_active = alive && game.gear.enabled;
                     let feet = game.movement.feet().unwrap_or(game.position);
@@ -773,11 +783,6 @@ pub fn run(
                     }
                     let worn_outfit = game.gear.worn_outfit(&game.player);
                     let storage_snap = game.storage.snapshot();
-                    let state_at = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.);
-                    let state_monotonic_ms = game.manders.monotonic_now_ms();
                     let mut observation = serde_json::json!({
                         "frame": sequence,
                         "t": started.elapsed().as_secs_f64(),
@@ -895,29 +900,13 @@ pub fn run(
                     ] {
                         observation[key] = value;
                     }
-                    let sent_at = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.);
-                    let sent_monotonic_ms = game.manders.monotonic_now_ms();
-                    game.manders.observe_state_read(
-                        state_at,
-                        state_monotonic_ms,
-                        Some(sequence),
-                        sent_at,
-                        sent_monotonic_ms,
-                        Some(sequence),
-                    );
                     let timing = game.manders.timing_snapshot();
                     let executed = game.gear.executed_brain.as_ref();
-                    observation["observation_state_tick"] =
-                        serde_json::json!(timing.state_tick);
-                    observation["observation_state_at"] = serde_json::json!(timing.state_at);
+                    observation["observation_state_tick"] = serde_json::json!(Some(sequence));
+                    observation["observation_state_at"] = serde_json::json!(state_at);
                     observation["observation_state_monotonic_ms"] =
-                        serde_json::json!(timing.state_monotonic_ms);
-                    observation["observation_sent_at"] = serde_json::json!(timing.sent_at);
-                    observation["observation_sent_monotonic_ms"] =
-                        serde_json::json!(timing.sent_monotonic_ms);
+                        serde_json::json!(state_monotonic_ms);
+                    observation["observation_sent_tick"] = serde_json::json!(Some(sequence));
                     observation["decision_received_tick"] =
                         serde_json::json!(timing.received_tick);
                     observation["decision_received_at"] = serde_json::json!(timing.received_at);
@@ -966,11 +955,6 @@ pub fn run(
                     }
                     let send_started = Instant::now();
                     game.manders.observe(observation);
-                    if let Some(exec) = game.gear.executed_brain.as_ref() {
-                        if let Some(id) = exec.decision_id.clone() {
-                            game.manders.record_applied(&id, exec.tick);
-                        }
-                    }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
                     game.emit_menu_outcomes(started.elapsed(), feet, alive);
                     send_ms = send_started.elapsed().as_secs_f64() * 1000.;
