@@ -34,6 +34,131 @@ const STATE_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(750);
 const MAX_TRACKED_OBSERVATIONS: usize = 64;
 const MAX_TRACKED_TIMINGS: usize = 16;
 const STALE_IN_FLIGHT_OBS_MS: f64 = 15_000.0;
+#[cfg(unix)]
+const LINK_POLL_TIMEOUT_MS: i32 = 250;
+
+#[cfg(unix)]
+mod wake {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub struct WakeSender(Option<OwnedFd>);
+    pub struct WakeReceiver(Option<OwnedFd>);
+
+    pub fn noop() -> WakeSender {
+        WakeSender(None)
+    }
+
+    pub fn pair() -> (WakeSender, WakeReceiver) {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return (WakeSender(None), WakeReceiver(None));
+        }
+        // SAFETY: `pipe` succeeded, returning two valid owned descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [&read_fd, &write_fd] {
+            let raw = fd.as_raw_fd();
+            // SAFETY: setting O_NONBLOCK and FD_CLOEXEC on our owned pipe fds.
+            unsafe {
+                let flags = libc::fcntl(raw, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(raw, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(raw, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        (WakeSender(Some(write_fd)), WakeReceiver(Some(read_fd)))
+    }
+
+    impl WakeSender {
+        pub fn notify(&self) {
+            let Some(fd) = &self.0 else {
+                return;
+            };
+            let byte: u8 = 1;
+            // SAFETY: non-blocking 1-byte write to our valid wake pipe.
+            let _ = unsafe { libc::write(fd.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    impl WakeReceiver {
+        pub fn drain(&self) {
+            let Some(fd) = &self.0 else {
+                return;
+            };
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: non-blocking read into our stack buffer from our valid pipe.
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+
+        pub fn wait_readable(&self, socket: &std::net::TcpStream, timeout_ms: i32) {
+            let sock_fd = socket.as_raw_fd();
+            match &self.0 {
+                Some(wake_fd) => {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: sock_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `fds` points to 2 valid `pollfd` structs.
+                    let _ = unsafe {
+                        libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms)
+                    };
+                }
+                None => {
+                    let mut fd = libc::pollfd {
+                        fd: sock_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `fd` points to 1 valid `pollfd` struct.
+                    let _ = unsafe { libc::poll(&mut fd, 1, timeout_ms.min(5)) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+mod wake {
+    pub struct WakeSender;
+    pub struct WakeReceiver;
+
+    pub fn noop() -> WakeSender {
+        WakeSender
+    }
+
+    pub fn pair() -> (WakeSender, WakeReceiver) {
+        (WakeSender, WakeReceiver)
+    }
+
+    impl WakeSender {
+        pub fn notify(&self) {}
+    }
+
+    impl WakeReceiver {
+        pub fn drain(&self) {}
+
+        pub fn wait_readable(&self, _socket: &std::net::TcpStream, _timeout_ms: i32) {}
+    }
+}
 
 /// Enable state-change-triggered observations in addition to the 1 s timer.
 fn state_change_observations() -> bool {
@@ -237,6 +362,7 @@ pub struct TeacherProvenance {
 
 pub struct MandersLink {
     out: Option<SyncSender<OutboundFrame>>,
+    wake: wake::WakeSender,
     storage: Arc<StorageManager>,
     shutdown: Arc<AtomicBool>,
     done_rx: Option<Receiver<()>>,
@@ -303,6 +429,7 @@ impl MandersLink {
         let Some((url, token)) = load_config() else {
             return Self {
                 out: None,
+                wake: wake::noop(),
                 storage,
                 shutdown,
                 done_rx: None,
@@ -323,6 +450,7 @@ impl MandersLink {
             };
         };
         let (sender, receiver) = sync_channel::<OutboundFrame>(64);
+        let (wake_tx, wake_rx) = wake::pair();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let decisions = Arc::new(Mutex::new(None));
         let timing = Arc::new(Mutex::new(TimingStore::default()));
@@ -346,6 +474,7 @@ impl MandersLink {
                     token,
                     thread_session,
                     receiver,
+                    wake_rx,
                     thread_decisions,
                     thread_timing,
                     thread_storage,
@@ -355,6 +484,7 @@ impl MandersLink {
             .is_ok();
         Self {
             out: Some(sender),
+            wake: wake_tx,
             storage,
             shutdown,
             done_rx: spawned.then_some(done_rx),
@@ -470,10 +600,15 @@ impl MandersLink {
 
     fn send_live_best_effort(&self, message: &serde_json::Value) {
         if let Some(out) = &self.out {
-            let _ = out.try_send(OutboundFrame {
-                payload: message.to_string(),
-                obs_stamp: None,
-            });
+            if out
+                .try_send(OutboundFrame {
+                    payload: message.to_string(),
+                    obs_stamp: None,
+                })
+                .is_ok()
+            {
+                self.wake.notify();
+            }
         }
     }
 
@@ -540,10 +675,15 @@ impl MandersLink {
                     None
                 };
                 if let Some(out) = &self.out {
-                    let _ = out.try_send(OutboundFrame {
-                        payload: message.to_string(),
-                        obs_stamp,
-                    });
+                    if out
+                        .try_send(OutboundFrame {
+                            payload: message.to_string(),
+                            obs_stamp,
+                        })
+                        .is_ok()
+                    {
+                        self.wake.notify();
+                    }
                 }
                 true
             }
@@ -1109,6 +1249,7 @@ impl Drop for MandersLink {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         drop(self.out.take());
+        self.wake.notify();
         // Review 10 #1 + Review 11 #1/#2: bound link shutdown wait inside the shared 15 s
         // shutdown deadline (capped at 3 s) and record incomplete producer status on timeout.
         if let Some(rx) = self.done_rx.take() {
@@ -1128,6 +1269,7 @@ fn run_link(
     token: String,
     session: String,
     receiver: Receiver<OutboundFrame>,
+    wake_rx: wake::WakeReceiver,
     decisions: Arc<Mutex<Option<String>>>,
     timing: Arc<Mutex<TimingStore>>,
     storage: Arc<StorageManager>,
@@ -1141,6 +1283,7 @@ fn run_link(
                 &token,
                 &session,
                 &receiver,
+                &wake_rx,
                 &decisions,
                 &timing,
                 &storage,
@@ -1185,7 +1328,8 @@ fn connect(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
         .ok_or_else(|| format!("no address for {host}:{port}"))?;
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    // S5: use generous timeout during TLS + WebSocket handshake; tighten to 250ms only afterwards.
+    let _ = stream.set_nodelay(true);
+    // S5: use generous timeout during TLS + WebSocket handshake; tighten only afterwards.
     stream
         .set_read_timeout(Some(CONNECT_TIMEOUT))
         .map_err(|e| format!("set handshake read timeout: {e}"))?;
@@ -1209,18 +1353,60 @@ fn connect(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
     let (mut socket, _response) =
         client_tls_with_config(request, stream, Some(WebSocketConfig::default()), connector)
             .map_err(|e| format!("websocket handshake: {e}"))?;
+    #[cfg(unix)]
+    let post_handshake_read_timeout = Duration::from_millis(250);
+    #[cfg(not(unix))]
+    let post_handshake_read_timeout = Duration::from_millis(5);
     match socket.get_mut() {
         MaybeTlsStream::Plain(s) => {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = s.set_read_timeout(Some(post_handshake_read_timeout));
         }
         MaybeTlsStream::Rustls(s) => {
             let _ = s
                 .get_mut()
-                .set_read_timeout(Some(Duration::from_millis(250)));
+                .set_read_timeout(Some(post_handshake_read_timeout));
         }
         _ => {}
     }
     Ok(socket)
+}
+
+#[cfg(unix)]
+fn tcp_stream(socket: &WebSocket<MaybeTlsStream<TcpStream>>) -> Option<&TcpStream> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(s) => Some(s),
+        MaybeTlsStream::Rustls(s) => Some(s.get_ref()),
+        _ => None,
+    }
+}
+
+fn send_outbound_frame(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    frame: OutboundFrame,
+    sent_obs_history: &mut VecDeque<ObservationStateStamp>,
+    in_flight_obs: &mut VecDeque<ObservationStateStamp>,
+) -> Result<(), String> {
+    let wire_stamp = frame.obs_stamp.map(|(mut stamp, expects_decision)| {
+        stamp.sent_at = now_epoch_secs();
+        stamp.sent_monotonic_ms = now_monotonic_ms();
+        (stamp, expects_decision)
+    });
+    socket
+        .send(Message::text(frame.payload))
+        .map_err(|e| format!("send live: {e}"))?;
+    if let Some((stamp, expects_decision)) = wire_stamp {
+        if sent_obs_history.len() >= MAX_TRACKED_OBSERVATIONS {
+            sent_obs_history.pop_front();
+        }
+        sent_obs_history.push_back(stamp.clone());
+        if expects_decision {
+            if in_flight_obs.len() >= MAX_TRACKED_OBSERVATIONS {
+                in_flight_obs.pop_front();
+            }
+            in_flight_obs.push_back(stamp);
+        }
+    }
+    Ok(())
 }
 
 fn send_hello(
@@ -1250,6 +1436,7 @@ fn session_loop(
     token: &str,
     session: &str,
     receiver: &Receiver<OutboundFrame>,
+    wake_rx: &wake::WakeReceiver,
     decisions: &Arc<Mutex<Option<String>>>,
     timing: &Arc<Mutex<TimingStore>>,
     storage: &Arc<StorageManager>,
@@ -1281,31 +1468,25 @@ fn session_loop(
         VecDeque::with_capacity(MAX_TRACKED_OBSERVATIONS);
     let mut in_flight_obs: VecDeque<ObservationStateStamp> =
         VecDeque::with_capacity(MAX_TRACKED_OBSERVATIONS);
+    #[cfg(unix)]
+    let mut pending_frame: Option<OutboundFrame> = None;
+    #[cfg(not(unix))]
+    let _ = wake_rx;
 
     while !shutdown.load(Ordering::Acquire) {
+        #[cfg(unix)]
+        if let Some(frame) = pending_frame.take() {
+            send_outbound_frame(&mut socket, frame, &mut sent_obs_history, &mut in_flight_obs)?;
+        }
         loop {
             match receiver.try_recv() {
                 Ok(frame) => {
-                    let wire_stamp = frame.obs_stamp.map(|(mut stamp, expects_decision)| {
-                        stamp.sent_at = now_epoch_secs();
-                        stamp.sent_monotonic_ms = now_monotonic_ms();
-                        (stamp, expects_decision)
-                    });
-                    socket
-                        .send(Message::text(frame.payload))
-                        .map_err(|e| format!("send live: {e}"))?;
-                    if let Some((stamp, expects_decision)) = wire_stamp {
-                        if sent_obs_history.len() >= MAX_TRACKED_OBSERVATIONS {
-                            sent_obs_history.pop_front();
-                        }
-                        sent_obs_history.push_back(stamp.clone());
-                        if expects_decision {
-                            if in_flight_obs.len() >= MAX_TRACKED_OBSERVATIONS {
-                                in_flight_obs.pop_front();
-                            }
-                            in_flight_obs.push_back(stamp);
-                        }
-                    }
+                    send_outbound_frame(
+                        &mut socket,
+                        frame,
+                        &mut sent_obs_history,
+                        &mut in_flight_obs,
+                    )?;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -1357,185 +1538,244 @@ fn session_loop(
                 .send(Message::text(heartbeat.to_string()))
                 .map_err(|e| format!("send heartbeat: {e}"))?;
         }
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                let text: &str = &text;
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-                    match value.get("kind").and_then(|k| k.as_str()) {
-                        Some("welcome") => {
-                            spool_v1 = value
-                                .get("capabilities")
-                                .and_then(|c| c.as_array())
-                                .is_some_and(|arr| {
-                                    arr.iter().any(|v| v.as_str() == Some("spool-v1"))
-                                });
-                        }
-                        Some("home_claim") => {
-                            super::home_claim::push_link_claim(&value);
-                        }
-                        Some("chat_reply") => {
-                            super::chat_reply::push_link_reply(&value);
-                        }
-                        Some("decision") => {
-                            if shutdown.load(Ordering::Acquire) {
-                                return Ok(());
+        #[cfg(unix)]
+        let nonblocking_reads = tcp_stream(&socket)
+            .and_then(|s| s.set_nonblocking(true).ok())
+            .is_some();
+        #[cfg(not(unix))]
+        let nonblocking_reads = false;
+
+        let read_result: Result<(), String> = loop {
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    let text: &str = &text;
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                        match value.get("kind").and_then(|k| k.as_str()) {
+                            Some("welcome") => {
+                                spool_v1 = value
+                                    .get("capabilities")
+                                    .and_then(|c| c.as_array())
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|v| v.as_str() == Some("spool-v1"))
+                                    });
                             }
-                            let received_at = now_epoch_secs();
-                            let received_monotonic_ms = now_monotonic_ms();
-                            let _ = storage.append_json("decisions", value.clone());
-                            let id = value
-                                .get("decision_id")
-                                .and_then(|id| id.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let wire_obs_seq = value.get("obs_seq").and_then(|v| v.as_u64());
-                            let brain_received_at =
-                                value.get("obs_received_at").and_then(|v| v.as_f64());
-                            let brain_answered_at =
-                                value.get("answered_at").and_then(|v| v.as_f64());
-                            let (matched_stamp, match_kind) = if let Some(obs_seq) = wire_obs_seq {
-                                while in_flight_obs.front().is_some_and(|s| s.seq <= obs_seq) {
-                                    in_flight_obs.pop_front();
+                            Some("home_claim") => {
+                                super::home_claim::push_link_claim(&value);
+                            }
+                            Some("chat_reply") => {
+                                super::chat_reply::push_link_reply(&value);
+                            }
+                            Some("decision") => {
+                                if shutdown.load(Ordering::Acquire) {
+                                    break Ok(());
                                 }
-                                let found = sent_obs_history
-                                    .iter()
-                                    .rev()
-                                    .find(|s| s.seq == obs_seq)
-                                    .cloned();
-                                (found, Some("obs_seq"))
-                            } else {
-                                while in_flight_obs.len() > 1
-                                    && in_flight_obs.front().is_some_and(|s| {
-                                        received_monotonic_ms - s.sent_monotonic_ms
-                                            > STALE_IN_FLIGHT_OBS_MS
-                                    })
-                                {
-                                    in_flight_obs.pop_front();
+                                let received_at = now_epoch_secs();
+                                let received_monotonic_ms = now_monotonic_ms();
+                                let _ = storage.append_json("decisions", value.clone());
+                                let id = value
+                                    .get("decision_id")
+                                    .and_then(|id| id.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let wire_obs_seq =
+                                    value.get("obs_seq").and_then(|v| v.as_u64());
+                                let brain_received_at =
+                                    value.get("obs_received_at").and_then(|v| v.as_f64());
+                                let brain_answered_at =
+                                    value.get("answered_at").and_then(|v| v.as_f64());
+                                let (matched_stamp, match_kind) =
+                                    if let Some(obs_seq) = wire_obs_seq {
+                                        while in_flight_obs
+                                            .front()
+                                            .is_some_and(|s| s.seq <= obs_seq)
+                                        {
+                                            in_flight_obs.pop_front();
+                                        }
+                                        let found = sent_obs_history
+                                            .iter()
+                                            .rev()
+                                            .find(|s| s.seq == obs_seq)
+                                            .cloned();
+                                        (found, Some("obs_seq"))
+                                    } else {
+                                        while in_flight_obs.len() > 1
+                                            && in_flight_obs.front().is_some_and(|s| {
+                                                received_monotonic_ms - s.sent_monotonic_ms
+                                                    > STALE_IN_FLIGHT_OBS_MS
+                                            })
+                                        {
+                                            in_flight_obs.pop_front();
+                                        }
+                                        (in_flight_obs.pop_front(), Some("wire_fifo"))
+                                    };
+                                let stamp = matched_stamp.unwrap_or_default();
+                                let answered_seq =
+                                    wire_obs_seq.or((stamp.seq != 0).then_some(stamp.seq));
+                                let entry = DecisionTiming {
+                                    decision_id: id,
+                                    answered_observation_seq: answered_seq,
+                                    answered_observation_match: (stamp.seq != 0)
+                                        .then_some(match_kind)
+                                        .flatten(),
+                                    answered_state_at: stamp.state_at,
+                                    answered_state_monotonic_ms: stamp.state_monotonic_ms,
+                                    answered_state_tick: stamp.state_tick,
+                                    answered_queued_at: stamp.queued_at,
+                                    answered_queued_monotonic_ms: stamp.queued_monotonic_ms,
+                                    answered_sent_at: stamp.sent_at,
+                                    answered_sent_monotonic_ms: stamp.sent_monotonic_ms,
+                                    answered_sent_tick: stamp.sent_tick,
+                                    brain_received_at,
+                                    brain_answered_at,
+                                    state_at: stamp.state_at,
+                                    state_monotonic_ms: stamp.state_monotonic_ms,
+                                    state_tick: stamp.state_tick,
+                                    sent_at: stamp.sent_at,
+                                    sent_monotonic_ms: stamp.sent_monotonic_ms,
+                                    sent_tick: stamp.sent_tick,
+                                    received_at,
+                                    received_monotonic_ms,
+                                    received_tick: None,
+                                    ..DecisionTiming::default()
+                                };
+                                if let Ok(mut store) = timing.lock() {
+                                    store.record_received(entry);
                                 }
-                                (in_flight_obs.pop_front(), Some("wire_fifo"))
-                            };
-                            let stamp = matched_stamp.unwrap_or_default();
-                            let answered_seq =
-                                wire_obs_seq.or((stamp.seq != 0).then_some(stamp.seq));
-                            let entry = DecisionTiming {
-                                decision_id: id,
-                                answered_observation_seq: answered_seq,
-                                answered_observation_match: (stamp.seq != 0)
-                                    .then_some(match_kind)
-                                    .flatten(),
-                                answered_state_at: stamp.state_at,
-                                answered_state_monotonic_ms: stamp.state_monotonic_ms,
-                                answered_state_tick: stamp.state_tick,
-                                answered_queued_at: stamp.queued_at,
-                                answered_queued_monotonic_ms: stamp.queued_monotonic_ms,
-                                answered_sent_at: stamp.sent_at,
-                                answered_sent_monotonic_ms: stamp.sent_monotonic_ms,
-                                answered_sent_tick: stamp.sent_tick,
-                                brain_received_at,
-                                brain_answered_at,
-                                state_at: stamp.state_at,
-                                state_monotonic_ms: stamp.state_monotonic_ms,
-                                state_tick: stamp.state_tick,
-                                sent_at: stamp.sent_at,
-                                sent_monotonic_ms: stamp.sent_monotonic_ms,
-                                sent_tick: stamp.sent_tick,
-                                received_at,
-                                received_monotonic_ms,
-                                received_tick: None,
-                                ..DecisionTiming::default()
-                            };
-                            if let Ok(mut store) = timing.lock() {
-                                store.record_received(entry);
-                            }
-                            if let Ok(mut slot) = decisions.lock() {
-                                *slot = Some(text.to_string());
-                            }
-                        }
-                        Some("segment_ack") => {
-                            let sid = value
-                                .get("segment_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            let status = value
-                                .get("status")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            let ack_sha = value
-                                .get("sha256")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            if in_flight_seg.as_ref().is_some_and(|(cur, _)| cur == sid) {
-                                in_flight_seg = None;
-                            }
-                            if ack_is_archived(&value, status) {
-                                let remote_ack = remote_ack_of(&value);
-                                match storage.acknowledge_segment_with_ack(
-                                    sid,
-                                    ack_sha,
-                                    remote_ack.as_ref(),
-                                ) {
-                                    Ok(true) => {
-                                        upload_backoff_secs = 2;
-                                    }
-                                    Ok(false) => {
-                                        log_link_event(
-                                            storage,
-                                            last_log,
-                                            &format!("ack hash mismatch ignored for {sid}"),
-                                        );
-                                        upload_backoff_until = Instant::now()
-                                            + Duration::from_secs(upload_backoff_secs);
-                                        upload_backoff_secs = (upload_backoff_secs * 2).min(60);
-                                    }
-                                    Err(err) => {
-                                        log_link_event(
-                                            storage,
-                                            last_log,
-                                            &format!("ack delete failed for {sid}: {err}"),
-                                        );
-                                        upload_backoff_until = Instant::now()
-                                            + Duration::from_secs(upload_backoff_secs);
-                                        upload_backoff_secs = (upload_backoff_secs * 2).min(60);
-                                    }
+                                if let Ok(mut slot) = decisions.lock() {
+                                    *slot = Some(text.to_string());
                                 }
-                            } else if status == "rejected" || status == "conflict" {
-                                let reason = value
-                                    .get("reason")
+                            }
+                            Some("segment_ack") => {
+                                let sid = value
+                                    .get("segment_id")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or(status);
-                                let _ = storage.quarantine_segment(sid, reason);
-                                log_link_event(
-                                    storage,
-                                    last_log,
-                                    &format!("segment {sid} quarantined ({status}: {reason})"),
-                                );
-                                upload_backoff_secs = 2;
-                            } else {
-                                log_link_event(
-                                    storage,
-                                    last_log,
-                                    &format!("segment {sid} not archived ({status}); retrying"),
-                                );
-                                upload_backoff_until =
-                                    Instant::now() + Duration::from_secs(upload_backoff_secs);
-                                upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                    .unwrap_or_default();
+                                let status = value
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let ack_sha = value
+                                    .get("sha256")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                if in_flight_seg.as_ref().is_some_and(|(cur, _)| cur == sid) {
+                                    in_flight_seg = None;
+                                }
+                                if ack_is_archived(&value, status) {
+                                    let remote_ack = remote_ack_of(&value);
+                                    match storage.acknowledge_segment_with_ack(
+                                        sid,
+                                        ack_sha,
+                                        remote_ack.as_ref(),
+                                    ) {
+                                        Ok(true) => {
+                                            upload_backoff_secs = 2;
+                                        }
+                                        Ok(false) => {
+                                            log_link_event(
+                                                storage,
+                                                last_log,
+                                                &format!("ack hash mismatch ignored for {sid}"),
+                                            );
+                                            upload_backoff_until = Instant::now()
+                                                + Duration::from_secs(upload_backoff_secs);
+                                            upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                        }
+                                        Err(err) => {
+                                            log_link_event(
+                                                storage,
+                                                last_log,
+                                                &format!("ack delete failed for {sid}: {err}"),
+                                            );
+                                            upload_backoff_until = Instant::now()
+                                                + Duration::from_secs(upload_backoff_secs);
+                                            upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                        }
+                                    }
+                                } else if status == "rejected" || status == "conflict" {
+                                    let reason = value
+                                        .get("reason")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(status);
+                                    let _ = storage.quarantine_segment(sid, reason);
+                                    log_link_event(
+                                        storage,
+                                        last_log,
+                                        &format!("segment {sid} quarantined ({status}: {reason})"),
+                                    );
+                                    upload_backoff_secs = 2;
+                                } else {
+                                    log_link_event(
+                                        storage,
+                                        last_log,
+                                        &format!(
+                                            "segment {sid} not archived ({status}); retrying"
+                                        ),
+                                    );
+                                    upload_backoff_until = Instant::now()
+                                        + Duration::from_secs(upload_backoff_secs);
+                                    upload_backoff_secs = (upload_backoff_secs * 2).min(60);
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    if !nonblocking_reads {
+                        break Ok(());
                     }
                 }
+                Ok(Message::Close(_)) => break Err("brain closed the session".into()),
+                Ok(_) => {
+                    if !nonblocking_reads {
+                        break Ok(());
+                    }
+                }
+                Err(tungstenite::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break Ok(());
+                }
+                Err(error) => break Err(format!("read: {error}")),
             }
-            Ok(Message::Close(_)) => return Err("brain closed the session".into()),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(format!("read: {error}")),
+        };
+        #[cfg(unix)]
+        if nonblocking_reads {
+            if let Some(s) = tcp_stream(&socket) {
+                let _ = s.set_nonblocking(false);
+            }
+        }
+        read_result?;
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
         }
         let _ = socket.flush();
-        std::thread::sleep(Duration::from_millis(10));
+
+        #[cfg(unix)]
+        {
+            wake_rx.drain();
+            match receiver.try_recv() {
+                Ok(frame) => {
+                    pending_frame = Some(frame);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(s) = tcp_stream(&socket) {
+                wake_rx.wait_readable(s, LINK_POLL_TIMEOUT_MS);
+            }
+        }
     }
     Ok(())
 }
