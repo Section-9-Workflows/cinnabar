@@ -23,6 +23,9 @@ use std::time::Duration;
 const BED_AIM_TIMEOUT: Duration = Duration::from_secs(4);
 const BED_POSITION_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const BED_APPROACH_STALL_TIMEOUT: Duration = Duration::from_secs(16);
+/// Share of the day at which the server first allows sleep: tick 12542 of 24000.
+/// Our night begins a few seconds earlier, and a click then was refused.
+const SLEEP_OPENS: f32 = 12_542. / 24_000.;
 /// The wake-up after a slept night arrived up to 0.8 s before the clock showed day.
 const WAKE_CLOCK_GRACE: Duration = Duration::from_secs(3);
 const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
@@ -72,10 +75,11 @@ fn beside_bed(at: [f32; 3], halves: &[[i32; 3]], reach: f32) -> bool {
 }
 
 impl BedState {
-    /// The walk to the bed has not begun while our night walls stand.
+    /// Neither the walk to the bed nor the aim has begun while our night walls stand.
     pub(super) fn wait_for_walls(&mut self) {
         self.position_wait_since = None;
         self.route_blocked_since = None;
+        self.aim_wait_since = None;
     }
 }
 
@@ -404,7 +408,8 @@ impl Gear {
         if stream.current_dimension() != 0 {
             return Some("wrong_dimension");
         }
-        if !dark || state.after_dawn {
+        let too_early = state.time_of_day.is_some_and(|time| time < SLEEP_OPENS);
+        if !dark || state.after_dawn || (too_early && !state.storm) {
             return Some("not_night");
         }
         if !self.camp.bed_registered {
