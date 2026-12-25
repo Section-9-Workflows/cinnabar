@@ -23,6 +23,9 @@ use scan::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
+/// How long to try a ripe bush in reach before another one is picked.
+const HARVEST_PATIENCE: Duration = Duration::from_secs(8);
+
 /// Maximum horizontal distance to collect dropped food, wool, or leather.
 const DROP_COLLECT_RADIUS: f32 = 16.;
 /// Radius around a kill site to finish collecting remaining drops.
@@ -133,6 +136,8 @@ pub(super) struct HuntState {
     dug_for: Option<(u64, Vec<[i32; 3]>)>,
     forage_block: Option<[i32; 3]>,
     forage_block_since: Option<Duration>,
+    /// Ripe bush in reach, and when its harvest began.
+    harvesting: Option<([i32; 3], Duration)>,
     decision_key: Option<String>,
     pathfind_goal: Option<[f32; 3]>,
     /// Committed open-grass sweep waypoint so travel does not flip back and
@@ -1390,6 +1395,7 @@ impl Gear {
                 if !valid {
                     self.hunt.berries_gone(block.map(|v| v as f32));
                     self.hunt.forage_block = None;
+                    self.hunt.harvesting = None;
                     self.hunt.forage_block_since = None;
                 } else if route_blocked
                     && self
@@ -1440,12 +1446,27 @@ impl Gear {
                             if horizontal(feet, stand) <= 1.8
                                 && (feet[1] - stand[1]).abs() <= 2. =>
                         {
+                            let since = match self.hunt.harvesting {
+                                Some((bush, since)) if bush == cell => since,
+                                _ => now,
+                            };
+                            self.hunt.harvesting = Some((cell, since));
+                            // The bush is still ripe, so no click has reached it.
+                            if now.saturating_sub(since) >= HARVEST_PATIENCE {
+                                tracing::info!(?cell, ?feet, "Leaving a berry bush out of view");
+                                self.rejected.push((cell, now + Duration::from_secs(120)));
+                                self.hunt.harvesting = None;
+                                self.hunt.forage_block = None;
+                                self.hunt.forage_block_since = None;
+                                return FoodChoiceStep::Active;
+                            }
                             self.use_block = Some((cell, false));
                             self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
                             self.note("Foraging: harvesting ripe wild berries");
                             return FoodChoiceStep::Active;
                         }
                         HuntPath::Arrived | HuntPath::Active => {
+                            self.hunt.harvesting = None;
                             self.pursue(Objective::StockFood, "Brain choice: harvest wild berries");
                             self.note("Foraging: walking to ripe wild berries");
                             return FoodChoiceStep::Active;

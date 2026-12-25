@@ -537,7 +537,10 @@ impl Gear {
                     .flatten()
                     .is_some_and(|hit| hit.block_pos == target)
             };
-            if self.mine.is_none() || in_view(center) {
+            // Grass or another bush can hide the middle of a berry bush too.
+            let bush = super::terrain::identifier(stream, collisions, target)
+                == Some("minecraft:sweet_berry_bush");
+            if (self.mine.is_none() && !bush) || in_view(center) {
                 center
             } else {
                 (0..6)
