@@ -56,6 +56,8 @@ pub struct Observer {
     /// The brain's flee choice is moving the player on a planned route. The
     /// retreat then only reports the threat, so one owner sets the direction.
     pub(super) flee_drives: bool,
+    /// Whether the brain's current choice is to flee.
+    pub(super) brain_flee: bool,
     /// The brain's trip is walking a planned route, with no digging or placing.
     pub(super) walking_trip: bool,
     /// The current flee is driven by a ranged threat; serpentine the path.
@@ -126,6 +128,7 @@ impl Observer {
             recovery_action: false,
             escaping: false,
             flee_drives: false,
+            brain_flee: false,
             walking_trip: false,
             ranged_pressure: false,
             engaging: false,
@@ -360,6 +363,16 @@ impl Observer {
                 squared < (attack_reach - 0.2).max(0.0).powi(2)
             });
         self.in_melee = close_combat;
+        // A flight stops only for a mob within reach. Live, an armed player
+        // turned back to a skeleton six blocks away while its flight ran the
+        // other way, and it stood pinned under the arrows until it died.
+        if self.brain_flee
+            && !close_combat
+            && response.as_ref().is_some_and(|r| r.engage.is_some())
+        {
+            response = None;
+            self.combat_target = None;
+        }
         // A flight walking its own route keeps it. Live, each change of the
         // retreat's answer cleared that route and a drowned gained three blocks.
         let flight_keeps_route =

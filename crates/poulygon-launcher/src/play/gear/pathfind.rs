@@ -161,14 +161,16 @@ impl Gear {
         self.pathfind_close && self.pathfind.walked_lately()
     }
 
+    /// Whether the brain's current choice is to flee.
+    pub(in crate::play) fn brain_flee(&self) -> bool {
+        self.active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "flee")
+    }
+
     /// Whether the brain's own flee choice has a route under the feet.
     pub(in crate::play) fn brain_flee_drives(&self) -> bool {
-        self.pathfind_close
-            && self
-                .active_decision
-                .as_ref()
-                .is_some_and(|active| active.choice == "flee")
-            && self.pathfind.fleeing_on_route()
+        self.pathfind_close && self.brain_flee() && self.pathfind.fleeing_on_route()
     }
 
     /// Where a flight that starts at our house should end: inside it. Fleeing
