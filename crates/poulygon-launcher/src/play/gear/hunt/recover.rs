@@ -18,8 +18,9 @@ const DESPAWN_SECONDS: f32 = 285.;
 /// Items only age while a player keeps their ground loaded. This far from the
 /// spot the player is counted as keeping it loaded.
 const LOADED_DISTANCE: f32 = 96.;
-/// Stop offering the trip this long after the death, whatever was loaded.
-const WINDOW_SECONDS: u64 = 1200;
+/// Stop offering the trip this long after the death, whatever was loaded. Other
+/// players can keep the ground loaded too, which the player cannot see.
+const WINDOW_SECONDS: u64 = 3600;
 /// Hostiles this close to the dropped items are counted in the offer.
 const HOSTILE_RADIUS: f32 = 16.;
 /// From here the client sees the hostiles beside the items for itself.
