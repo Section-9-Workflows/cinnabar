@@ -371,9 +371,12 @@ pub(super) fn is_fluid(id: &str) -> bool {
     )
 }
 
-/// Checks whether any non-own constructed block sits within `radius` or
-/// structure-guard range of `p`. Uses the empty-exempt fast path (`TerrainCache`)
+/// Checks whether any non-own constructed block sits within `radius` (and
+/// `dy in -2..=4`) of `p`. Uses the empty-exempt fast path (`TerrainCache`)
 /// whenever no block in `own` lies near `p`, avoiding uncached full-box scans.
+/// Unlike digging/excavation guards, monument placement never breaks blocks and
+/// only places into air, so deep underground excavation buffers (`threatens_structure`)
+/// do not apply.
 pub(super) fn cell_near_constructed(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -381,15 +384,13 @@ pub(super) fn cell_near_constructed(
     radius: i32,
     own: &[[i32; 3]],
 ) -> bool {
-    let check_radius = radius.max(3);
     let has_local_own = own.iter().any(|q| {
-        (q[0] - p[0]).abs() <= check_radius
-            && (q[2] - p[2]).abs() <= check_radius
-            && (q[1] - p[1]).abs() <= 12
+        (q[0] - p[0]).abs() <= radius
+            && (q[2] - p[2]).abs() <= radius
+            && (q[1] - p[1]).abs() <= 4
     });
     let exempt: &[[i32; 3]] = if has_local_own { own } else { &[] };
     terrain::constructed_near_exempt(stream, collisions, p, radius, exempt)
-        || terrain::threatens_structure(stream, collisions, p, exempt)
 }
 
 pub(super) struct CarriedMaterials {
@@ -548,6 +549,7 @@ pub(super) fn log_site_diagnostics(
     let mut near_house = 0usize;
     let mut near_constructed = 0usize;
     let mut first_blocker: Option<(String, [i32; 3])> = None;
+    let mut first_safe: Option<[i32; 3]> = None;
     let mut non_air = 0usize;
     for (p, mat) in plan {
         let owned = own.contains(&p);
@@ -581,6 +583,9 @@ pub(super) fn log_site_diagnostics(
                     safe_non_torch += 1;
                     if monument_stand_beside(stream, collisions, p, center).is_some() {
                         stand_ok_non_torch += 1;
+                        if first_safe.is_none() {
+                            first_safe = Some(p);
+                        }
                     }
                 }
             }
@@ -589,7 +594,7 @@ pub(super) fn log_site_diagnostics(
         }
     }
     eprintln!(
-        "Monument: site anchor={:?} motif={} placed={} air={} torch_air={} safe={} stand_ok={} no_support={} near_house={} near_constructed={} non_air={} exempt={} first_blocker={:?}",
+        "Monument: site anchor={:?} motif={} placed={} air={} torch_air={} safe={} stand_ok={} no_support={} near_house={} near_constructed={} non_air={} exempt={} first_safe={:?} first_blocker={:?}",
         anchor.origin,
         motif.short_label(),
         placed,
@@ -602,6 +607,7 @@ pub(super) fn log_site_diagnostics(
         near_constructed,
         non_air,
         exempt.len(),
+        first_safe,
         first_blocker
     );
     tracing::info!(
