@@ -344,6 +344,8 @@ impl Gear {
         let sticks = count(player, |id| id == "minecraft:stick");
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
+        let coal_or_charcoal =
+            count(player, |id| matches!(id, "minecraft:coal" | "minecraft:charcoal"));
         let leather = count(player, |id| id == "minecraft:leather");
         let wool = matching_wool_count(player);
         let table_in_reach = self
@@ -412,6 +414,14 @@ impl Gear {
             ),
             entry("minecraft:door", &[("minecraft:planks", 6, boards)], true),
             entry("minecraft:furnace", &[("minecraft:cobblestone", 8, cobble)], true),
+            entry(
+                "minecraft:torch",
+                &[
+                    ("minecraft:charcoal", 1, coal_or_charcoal),
+                    ("minecraft:stick", 1, sticks),
+                ],
+                false,
+            ),
             entry(
                 "minecraft:shield",
                 &[("minecraft:iron_ingot", 1, iron), ("minecraft:planks", 6, boards)],

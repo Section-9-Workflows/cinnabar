@@ -1,4 +1,4 @@
-//! Owned-furnace discovery and smelting for raw iron and raw meat.
+//! Owned-furnace discovery and smelting for raw iron, charcoal, and raw meat.
 //!
 //! Uses only furnaces recorded in `self.camp.owned`, never touching the
 //! adopted house's existing furnaces or other players' containers.
@@ -20,6 +20,7 @@ use std::time::Duration;
 pub(super) const FURNACE_ITEM: &str = "minecraft:furnace";
 pub(super) const PLACE_FURNACE_ITEM: &str = "place_furnace";
 pub(super) const FURNACE_COBBLE: u32 = 8;
+pub(super) const CHARCOAL_ITEM: &str = "minecraft:charcoal";
 
 const SMELT_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const FUEL_WARMUP_WAIT: Duration = Duration::from_secs(3);
@@ -42,37 +43,61 @@ pub(super) fn is_furnace_block(id: &str) -> bool {
     matches!(id, "minecraft:furnace" | "minecraft:lit_furnace")
 }
 
+/// Overworld logs burn and smelt into charcoal; Nether stems do not.
+pub(super) fn is_burnable_log(id: &str) -> bool {
+    is_log(id) && !id.contains("crimson") && !id.contains("warped")
+}
+
+fn is_burnable_planks(id: &str) -> bool {
+    planks(id) && !id.contains("crimson") && !id.contains("warped")
+}
+
 pub(super) fn smelt_input_for_output(output: &str) -> Option<&'static str> {
     SMELT_PAIRS
         .iter()
         .find_map(|&(input, out)| (out == output).then_some(input))
 }
 
+pub(super) fn matches_smelt_input(output: &str, item_id: &str) -> bool {
+    if output == CHARCOAL_ITEM {
+        is_burnable_log(item_id)
+    } else {
+        smelt_input_for_output(output) == Some(item_id)
+    }
+}
+
 pub(super) fn smelt_output_for_input(input: &str) -> Option<&'static str> {
     SMELT_PAIRS
         .iter()
         .find_map(|&(inp, out)| (inp == input).then_some(out))
+        .or_else(|| is_burnable_log(input).then_some(CHARCOAL_ITEM))
 }
 
 pub(super) fn smelt_output_static(output: &str) -> Option<&'static str> {
+    if output == CHARCOAL_ITEM {
+        return Some(CHARCOAL_ITEM);
+    }
     SMELT_PAIRS
         .iter()
         .find_map(|&(_, out)| (out == output).then_some(out))
 }
 
-/// Picks one carried fuel stack: coal/charcoal first, then planks, then logs.
-pub(super) fn find_fuel_slot(player: &PlayerState) -> Option<(u8, String)> {
+/// Picks one carried fuel stack for smelting `output_id`:
+/// coal/charcoal first (never when smelting charcoal), then burnable planks,
+/// then burnable logs.
+pub(super) fn find_fuel_slot_for(player: &PlayerState, output_id: &str) -> Option<(u8, String)> {
+    let allow_coal = output_id != CHARCOAL_ITEM;
     items(player)
         .filter(|(_, id, n)| {
             *n > 0
-                && (matches!(*id, "minecraft:coal" | "minecraft:charcoal")
-                    || planks(id)
-                    || is_log(id))
+                && ((allow_coal && matches!(*id, "minecraft:coal" | "minecraft:charcoal"))
+                    || is_burnable_planks(id)
+                    || is_burnable_log(id))
         })
         .min_by_key(|(_, id, _)| {
             if matches!(*id, "minecraft:coal" | "minecraft:charcoal") {
                 0u8
-            } else if planks(id) {
+            } else if is_burnable_planks(id) {
                 1u8
             } else {
                 2u8
@@ -81,8 +106,15 @@ pub(super) fn find_fuel_slot(player: &PlayerState) -> Option<(u8, String)> {
         .map(|(slot, id, _)| (slot, id.to_owned()))
 }
 
-pub(super) fn has_fuel(player: &PlayerState) -> bool {
-    find_fuel_slot(player).is_some()
+pub(super) fn has_smelt_materials(player: &PlayerState, output_id: &str, lit: bool) -> bool {
+    if output_id == CHARCOAL_ITEM {
+        let logs = count(player, is_burnable_log);
+        let burnable_boards = count(player, is_burnable_planks);
+        logs >= 1 && (lit || burnable_boards >= 1 || logs >= 2)
+    } else {
+        let has_input = count(player, |id| matches_smelt_input(output_id, id)) >= 1;
+        has_input && (lit || find_fuel_slot_for(player, output_id).is_some())
+    }
 }
 
 impl Gear {
@@ -133,9 +165,9 @@ impl Gear {
         output_id: &str,
         now: Duration,
     ) -> bool {
-        let Some(input_id) = smelt_input_for_output(output_id) else {
+        if smelt_output_static(output_id).is_none() {
             return false;
-        };
+        }
         let Some(furnace) = self.known_own_furnace(stream, collisions, feet, now) else {
             return false;
         };
@@ -144,32 +176,35 @@ impl Gear {
         let pending = self
             .furnace_pending_output
             .is_some_and(|out| out == output_id);
-        let has_input = count(player, |id| id == input_id) > 0;
-        (pending || has_input) && (lit || has_fuel(player) || pending)
+        pending || has_smelt_materials(player, output_id, lit)
     }
 
-    /// Selects the highest-priority item ready to smelt or collect at our own furnace.
+    /// Selects the highest-priority item ready to smelt or collect at our own furnace:
+    /// pending output first, then raw iron, then charcoal when torches need it, then raw meat.
     pub(super) fn next_smelt_step(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &PlayerState,
         feet: [f32; 3],
+        need_charcoal: bool,
         now: Duration,
     ) -> Option<(&'static str, [f32; 3])> {
         let furnace = self.known_own_furnace(stream, collisions, feet, now)?;
         let lit = terrain::identifier(stream, collisions, furnace)
             == Some("minecraft:lit_furnace");
-        let fuel_ready = lit || has_fuel(player);
         let goal = cell_center(furnace);
         if let Some(pending) = self.furnace_pending_output {
             return Some((pending, goal));
         }
-        if !fuel_ready {
-            return None;
+        if has_smelt_materials(player, "minecraft:iron_ingot", lit) {
+            return Some(("minecraft:iron_ingot", goal));
         }
-        for &(input_id, output_id) in SMELT_PAIRS {
-            if count(player, |id| id == input_id) > 0 {
+        if need_charcoal && has_smelt_materials(player, CHARCOAL_ITEM, lit) {
+            return Some((CHARCOAL_ITEM, goal));
+        }
+        for &(_, output_id) in SMELT_PAIRS.iter().skip(1) {
+            if has_smelt_materials(player, output_id, lit) {
                 return Some((output_id, goal));
             }
         }
@@ -190,11 +225,11 @@ impl Gear {
         route_blocked: bool,
         now: Duration,
     ) -> Result<bool, &'static str> {
-        let Some(input_id) = smelt_input_for_output(output_id) else {
+        if smelt_output_static(output_id).is_none() {
             close(player);
             self.craft_state = CraftState::default();
             return Err("unsupported_smelt");
-        };
+        }
         let Some(furnace) = self.known_own_furnace(stream, collisions, feet, now) else {
             close(player);
             self.craft_state = CraftState::default();
@@ -328,6 +363,7 @@ impl Gear {
                 {
                     Ok(request) => {
                         tracing::info!(request, output = output_id, "Collecting furnace output");
+                        self.craft_state.smelt_wait_since = Some(now);
                         self.next_action = now + SMELT_ACTION_COOLDOWN;
                         self.note("Collecting smelted output from our furnace");
                     }
@@ -372,23 +408,35 @@ impl Gear {
         // 3. Load ingredient into slot 0 if empty.
         if player.inventory.ledger().storage_stack(0).is_none() {
             let input_slot = items(player)
-                .find(|(_, id, n)| *id == input_id && *n > 0)
-                .map(|(slot, _, n)| (slot, n));
-            let Some((slot, avail)) = input_slot else {
+                .find(|(_, id, n)| *n > 0 && matches_smelt_input(output_id, id))
+                .map(|(slot, id, n)| (slot, id.to_owned(), n));
+            let Some((slot, input_id, avail)) = input_slot else {
                 self.furnace_pending_output = None;
                 close(player);
                 self.craft_state = CraftState::default();
                 return Err("missing_smelt_input");
             };
             if now >= self.next_action {
-                let amount = avail.min(8) as u16;
+                // Smelt only 1 log for charcoal (1 charcoal -> 4 torches) so remaining
+                // logs stay available for fuel, planks, and sticks.
+                let amount = if output_id == CHARCOAL_ITEM {
+                    1u16
+                } else {
+                    avail.min(8) as u16
+                };
                 match player.inventory_commands().begin_transfer_count(
                     InventoryTarget::Player(slot),
                     InventoryTarget::Storage(0),
                     amount,
                 ) {
                     Ok(request) => {
-                        tracing::info!(request, input = input_id, amount, "Loaded furnace input");
+                        tracing::info!(
+                            request,
+                            input = %input_id,
+                            output = output_id,
+                            amount,
+                            "Loaded furnace input"
+                        );
                         self.furnace_pending_output = Some(output_id);
                         self.craft_state.smelt_wait_since = Some(now);
                         self.next_action = now + SMELT_ACTION_COOLDOWN;
@@ -398,7 +446,7 @@ impl Gear {
                         ));
                     }
                     Err(error) => {
-                        tracing::warn!(?error, input = input_id, "Cannot load furnace input");
+                        tracing::warn!(?error, input = %input_id, "Cannot load furnace input");
                         close(player);
                         self.craft_state = CraftState::default();
                         return Err("furnace_load_failed");
@@ -429,7 +477,7 @@ impl Gear {
             .fuel_loaded_at
             .is_some_and(|at| now.saturating_sub(at) < FUEL_WARMUP_WAIT);
         if player.inventory.ledger().storage_stack(1).is_none() && !lit && !fuel_warming {
-            let Some((fuel_slot, fuel_id)) = find_fuel_slot(player) else {
+            let Some((fuel_slot, fuel_id)) = find_fuel_slot_for(player, output_id) else {
                 close(player);
                 self.craft_state = CraftState::default();
                 return Err("missing_fuel");

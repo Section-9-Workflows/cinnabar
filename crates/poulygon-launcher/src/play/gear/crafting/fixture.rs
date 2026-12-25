@@ -5,7 +5,7 @@
 use super::super::drive::{STEP_RADIUS, one_step_away};
 use super::super::home::FixtureSpot;
 use super::super::{Gear, close, equip, items, terrain};
-use super::table::overlaps_player;
+use super::table::{cell_center, horizontal_dist, is_interactive_ground, overlaps_player};
 use super::{
     CraftState, MAX_TABLE_PLACE_ATTEMPTS, TABLE_AIM_TIMEOUT, TABLE_PLACE_CONFIRM_TIMEOUT,
 };
@@ -17,10 +17,22 @@ use std::time::Duration;
 
 const CHEST: &str = "minecraft:chest";
 const FURNACE: &str = "minecraft:furnace";
+const TORCH: &str = "minecraft:torch";
+/// Campaign sanctuary torch milestone requires two owned indoor torches.
+const SANCTUARY_TORCH_TARGET: usize = 2;
+const TORCH_ROOM_REACH: i32 = 10;
+const TORCH_FIXTURE_REACH: f32 = 12.5;
 /// The block still stands this long after the click, so it is not only expected.
 const SETTLED: Duration = Duration::from_secs(1);
 /// Longest walk to one spot before another one is tried.
 const WALK_LIMIT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy)]
+enum FixtureTarget {
+    AgainstWall,
+    BesideTable,
+    Torch,
+}
 
 impl Gear {
     /// Whether the player still needs a storage chest of its own at home.
@@ -52,6 +64,134 @@ impl Gear {
             })
     }
 
+    /// Number of our own sanctuary torches currently standing at home.
+    pub(super) fn own_torch_count(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> usize {
+        self.camp
+            .owned
+            .iter()
+            .filter(|(cell, kind)| {
+                kind == TORCH
+                    && terrain::identifier(stream, collisions, *cell)
+                        .is_none_or(|id| id == TORCH)
+            })
+            .count()
+    }
+
+    /// How many more sanctuary torches need to be placed at home (`0..=2`).
+    pub(super) fn home_torches_missing(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> u32 {
+        if !self.home_adopted_now() || !self.camp.bed_registered {
+            return 0;
+        }
+        SANCTUARY_TORCH_TARGET.saturating_sub(self.own_torch_count(stream, collisions)) as u32
+    }
+
+    /// Free indoor floor spot in the adopted house for one of our own torches,
+    /// using `fixture_fits` (clear of bed, doorway, doors, containers and
+    /// passages, never breaking blocks) and spacing apart from existing torches.
+    pub(super) fn home_torch_spot(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<FixtureSpot> {
+        let home = self
+            .home_center()
+            .filter(|_| self.home_adopted_now() && self.at_home(feet))?;
+        let middle = home.map(|v| v.floor() as i32);
+        let reach = TORCH_FIXTURE_REACH as i32;
+        let existing_torches: Vec<[i32; 3]> = self
+            .camp
+            .owned
+            .iter()
+            .filter(|(_, kind)| kind == TORCH)
+            .map(|(cell, _)| *cell)
+            .collect();
+        let is_house_wall = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                terrain::is_constructed(id)
+                    && !is_interactive_ground(id)
+                    && !self.own_home_wall(stream, collisions, p)
+            })
+        };
+        let inside_room = |[x, y, z]: [i32; 3]| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .filter(|&(dx, dz)| {
+                    (1..=TORCH_ROOM_REACH).any(|n| {
+                        (0..=1).any(|up| is_house_wall([x + dx * n, y + up, z + dz * n]))
+                    })
+                })
+                .count()
+                >= 3
+        };
+        let mut best: Option<((u8, u8, u8, i32), FixtureSpot)> = None;
+        for dy in -2..=2 {
+            for dx in -reach..=reach {
+                for dz in -reach..=reach {
+                    let cell = [middle[0] + dx, middle[1] + dy, middle[2] + dz];
+                    if horizontal_dist(cell_center(cell), home) > TORCH_FIXTURE_REACH
+                        || existing_torches.contains(&cell)
+                        || !self.fixture_fits(stream, collisions, cell, now)
+                        || !inside_room(cell)
+                    {
+                        continue;
+                    }
+                    let walls = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .filter(|&(wx, wz)| {
+                            is_house_wall([cell[0] + wx, cell[1], cell[2] + wz])
+                                && is_house_wall([cell[0] + wx, cell[1] + 1, cell[2] + wz])
+                        })
+                        .count();
+                    let touches_utility = (-1..=1).any(|ox| {
+                        (-1..=1).any(|oz| {
+                            (ox != 0 || oz != 0)
+                                && terrain::identifier(
+                                    stream,
+                                    collisions,
+                                    [cell[0] + ox, cell[1], cell[2] + oz],
+                                )
+                                .is_some_and(is_interactive_ground)
+                        })
+                    });
+                    let too_close_to_torch = existing_torches.iter().any(|t| {
+                        horizontal_dist(cell_center(*t), cell_center(cell)) < 3.0
+                    });
+                    let Some(stand) = terrain::stand_beside(stream, collisions, cell, feet) else {
+                        continue;
+                    };
+                    let key = (
+                        u8::from(too_close_to_torch),
+                        u8::from(walls == 0),
+                        u8::from(touches_utility),
+                        (horizontal_dist(feet, stand) * 10.) as i32
+                            + (horizontal_dist(cell_center(cell), home) * 4.) as i32,
+                    );
+                    if best.is_none_or(|(b, _)| key < b) {
+                        best = Some((
+                            key,
+                            FixtureSpot {
+                                cell,
+                                ground: [cell[0], cell[1] - 1, cell[2]],
+                                stand,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        best.map(|(_, spot)| spot)
+    }
+
     /// Places a carried `block` at home, against a wall or beside the crafting
     /// table. `Ok(true)` once the server's terrain shows it.
     #[allow(clippy::too_many_arguments)]
@@ -63,6 +203,46 @@ impl Gear {
         feet: [f32; 3],
         block: &'static str,
         beside_table: bool,
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        let mode = if beside_table {
+            FixtureTarget::BesideTable
+        } else {
+            FixtureTarget::AgainstWall
+        };
+        self.execute_place_fixture_mode(stream, collisions, player, feet, block, mode, now)
+    }
+
+    /// Places one carried `minecraft:torch` indoors at the adopted house.
+    /// `Ok(true)` once the server's terrain confirms `"minecraft:torch"`.
+    pub(super) fn execute_place_torch(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        self.execute_place_fixture_mode(
+            stream,
+            collisions,
+            player,
+            feet,
+            TORCH,
+            FixtureTarget::Torch,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_place_fixture_mode(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        block: &'static str,
+        mode: FixtureTarget,
         now: Duration,
     ) -> Result<bool, &'static str> {
         if let Some(sent_at) = self.craft_state.place_sent_at
@@ -102,11 +282,14 @@ impl Gear {
             .filter(|(cell, _, _)| self.fixture_fits(stream, collisions, *cell, now))
             .map(|(cell, ground, stand)| FixtureSpot { cell, ground, stand })
             .or_else(|| {
-                let spots = self.home_fixture_spots(stream, collisions, feet, now);
-                let spot = if beside_table {
-                    spots.beside_table
-                } else {
-                    spots.against_wall
+                let spot = match mode {
+                    FixtureTarget::AgainstWall => {
+                        self.home_fixture_spots(stream, collisions, feet, now).against_wall
+                    }
+                    FixtureTarget::BesideTable => {
+                        self.home_fixture_spots(stream, collisions, feet, now).beside_table
+                    }
+                    FixtureTarget::Torch => self.home_torch_spot(stream, collisions, feet, now),
                 };
                 tracing::info!(block, ?spot, ?feet, "Home fixture spot chosen");
                 spot
