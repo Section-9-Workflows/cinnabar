@@ -7,7 +7,7 @@
 mod place;
 use super::crafting::is_bed;
 use super::crafting::table::{
-    can_interact_block, cell_center, horizontal_dist, stand_near_table,
+    can_interact_block, cell_center, horizontal_dist, stand_near_block,
 };
 use super::menu::{ActiveDecision, MenuState};
 use super::{
@@ -27,6 +27,10 @@ const BED_OFFER_REFUSAL_LOG_CADENCE: Duration = Duration::from_secs(30);
 const HOME_BED_DIST: f32 = 12.5;
 const HOME_BED_DY: f32 = 4.0;
 const BED_SLEEP_MAX_DIST: f32 = 48.0;
+/// Blocks along each axis from both bed halves to a stand for sleeping, and
+/// to the feet at the click, which may be a little off the stand.
+const SLEEP_STAND_REACH: f32 = 2.05;
+const SLEEP_CLICK_REACH: f32 = 2.3;
 /// Bedrock's monster-refusal box around the bed is 8 blocks horizontally and 5 vertically.
 const MONSTER_REFUSAL_HORIZ: f32 = 8.5;
 const MONSTER_REFUSAL_VERT: f32 = 5.5;
@@ -54,6 +58,15 @@ pub(super) struct BedState {
     notice_seq_at_click: u64,
     /// Rate limit for withholding/refusal diagnostics so logs stay readable.
     last_refusal_log: Option<(&'static str, Duration)>,
+}
+
+/// Whether `at` is near enough to both halves for the server to allow sleep.
+/// A click from 3.2 blocks off the head half was refused as too far.
+fn beside_bed(at: [f32; 3], halves: &[[i32; 3]], reach: f32) -> bool {
+    halves.iter().all(|&cell| {
+        let center = cell_center(cell);
+        (at[0] - center[0]).abs() <= reach && (at[2] - center[2]).abs() <= reach
+    })
 }
 
 impl BedState {
@@ -680,6 +693,7 @@ impl Gear {
             .iter()
             .copied()
             .find(|&cell| can_interact_block(stream, collisions, feet, cell))
+            .filter(|_| beside_bed(feet, &halves, SLEEP_CLICK_REACH))
         {
             close(player);
             self.clear_pathfind_flags();
@@ -712,7 +726,11 @@ impl Gear {
         self.bed_state.aim_wait_since = None;
         let stand = halves
             .iter()
-            .filter_map(|&cell| stand_near_table(stream, collisions, cell, feet))
+            .filter_map(|&cell| {
+                stand_near_block(stream, collisions, cell, feet, |stand| {
+                    beside_bed(stand, &halves, SLEEP_STAND_REACH)
+                })
+            })
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand = super::drive::one_step_away(feet, stand);

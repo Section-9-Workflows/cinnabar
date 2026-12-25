@@ -146,6 +146,17 @@ pub(in crate::play::gear) fn stand_near_table(
     table: [i32; 3],
     feet: [f32; 3],
 ) -> Option<[f32; 3]> {
+    stand_near_block(stream, collisions, table, feet, |_| true)
+}
+
+/// The nearest stand that reaches `table` and that `accept` allows.
+pub(in crate::play::gear) fn stand_near_block(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    table: [i32; 3],
+    feet: [f32; 3],
+    accept: impl Fn([f32; 3]) -> bool,
+) -> Option<[f32; 3]> {
     let world = sim::PaletteWorld::for_movement(
         stream.collision_store(),
         collisions.registry(stream.network_id_mode()),
@@ -170,7 +181,7 @@ pub(in crate::play::gear) fn stand_near_table(
             if (stand[1] - table[1] as f32).abs() > 1.5 {
                 continue;
             }
-            if !can_interact_block(stream, collisions, stand, table) {
+            if !accept(stand) || !can_interact_block(stream, collisions, stand, table) {
                 continue;
             }
             let cost = horizontal_dist(stand, feet);
