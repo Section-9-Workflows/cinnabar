@@ -514,6 +514,8 @@ pub struct Gear {
     pub(super) last_tick: Option<u64>,
     pub(super) menu_state: menu::MenuState,
     pub(super) active_decision: Option<menu::ActiveDecision>,
+    /// Moving a tool from the backpack to the hotbar during a brain choice.
+    hotbar_move: hotbar::HotbarMove,
     /// When a menu choice last failed with no reachable goal, no route,
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
@@ -1918,6 +1920,13 @@ impl Gear {
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive
+            && self.active_decision.is_some()
+            && self.ready_hotbar(player, stream.local_player_runtime_id(), now, escaping)
+        {
+            self.note("Keeping primary weapon and tools ready in the hotbar");
+            return;
+        }
+        if alive
             && self
                 .active_decision
                 .as_ref()
@@ -2522,20 +2531,7 @@ impl Gear {
         // during an escape never reached the hotbar, so the survival
         // layer read the bot as unarmed and would not fight a zombie
         // standing on it.
-        let backpack_tool = [
-            items(player)
-                .filter(|(_, id, _)| sword(id))
-                .max_by_key(|(_, id, _)| tool_tier(id))
-                .map(|(slot, _, _)| slot),
-            items(player)
-                .filter(|(_, id, _)| id.ends_with("_pickaxe"))
-                .max_by_key(|(_, id, _)| tool_tier(id))
-                .map(|(slot, _, _)| slot),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|&slot| slot >= protocol::HOTBAR_SLOT_COUNT);
-        if let Some(slot) = backpack_tool {
+        if let Some(slot) = hotbar::backpack_tool(player) {
             equip(player, slot, stream.local_player_runtime_id());
             self.note("Keeping primary weapon and tools ready in the hotbar");
             return;

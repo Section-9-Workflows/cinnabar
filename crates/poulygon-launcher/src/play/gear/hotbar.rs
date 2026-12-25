@@ -6,8 +6,14 @@
 //! weapons, primary tools, and food accessible even when all nine hotbar slots
 //! are occupied.
 
-use super::{door, health, items, sword};
+use super::{Gear, door, health, items, sword};
 use player_state::PlayerState;
+use std::time::Duration;
+
+/// How long a brain choice waits for one tool to reach the hotbar.
+const MOVE_WAIT: Duration = Duration::from_secs(4);
+/// After a move that did not finish in time, wait this long before the next.
+const MOVE_RETRY: Duration = Duration::from_secs(30);
 
 pub(super) fn tool_tier(id: &str) -> u8 {
     if id.contains("netherite_") {
@@ -144,5 +150,80 @@ pub(super) fn select_tool(player: &mut PlayerState, suffix: &str) {
     if let Some(slot) = slot {
         let mode = player.facts.player_game_mode();
         player.inventory.queue_local_hotbar_selection(slot, mode);
+    }
+}
+
+/// The best sword or pickaxe, when it lies outside the hotbar.
+pub(super) fn backpack_tool(player: &PlayerState) -> Option<u8> {
+    let best = |wanted: fn(&str) -> bool| {
+        items(player)
+            .filter(|(_, id, _)| wanted(id))
+            .max_by_key(|(slot, id, _)| (tool_tier(id), *slot < protocol::HOTBAR_SLOT_COUNT))
+            .map(|(slot, _, _)| slot)
+    };
+    [best(sword), best(|id| id.ends_with("_pickaxe"))]
+        .into_iter()
+        .flatten()
+        .find(|slot| *slot >= protocol::HOTBAR_SLOT_COUNT)
+}
+
+/// Progress of a tool move that runs beside a brain choice.
+#[derive(Default)]
+pub(super) struct HotbarMove {
+    since: Option<Duration>,
+    retry_at: Option<Duration>,
+}
+
+impl Gear {
+    /// Brings the best sword and pickaxe into the hotbar while a brain choice
+    /// is active, then closes the inventory again. Returns whether the choice
+    /// waits for it this tick. In a retreat the player keeps moving meanwhile.
+    pub(super) fn ready_hotbar(
+        &mut self,
+        player: &mut PlayerState,
+        runtime_id: u64,
+        now: Duration,
+        escaping: bool,
+    ) -> bool {
+        // These use the inventory or a container window themselves.
+        let own_window = self.active_decision.as_ref().is_some_and(|active| {
+            matches!(
+                active.choice.as_str(),
+                "craft" | "smelt" | "place_bed" | "sleep_in_bed"
+            )
+        });
+        if own_window
+            || self.eating
+            || self.waiting_craft.is_some()
+            || player.inventory.ledger().window_kind().is_some()
+        {
+            self.hotbar_move.since = None;
+            return false;
+        }
+        if self.hotbar_move.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let Some(slot) = backpack_tool(player) else {
+            if self.hotbar_move.since.is_none() {
+                return false;
+            }
+            if player.inventory.ledger().pending_request_count() == 0 {
+                close(player);
+                self.hotbar_move = HotbarMove::default();
+            }
+            return !escaping;
+        };
+        let since = *self.hotbar_move.since.get_or_insert(now);
+        if now.saturating_sub(since) >= MOVE_WAIT {
+            tracing::info!(slot, "Equipment tool did not reach the hotbar in time");
+            close(player);
+            self.hotbar_move = HotbarMove {
+                since: None,
+                retry_at: Some(now + MOVE_RETRY),
+            };
+            return false;
+        }
+        equip(player, slot, runtime_id);
+        !escaping
     }
 }

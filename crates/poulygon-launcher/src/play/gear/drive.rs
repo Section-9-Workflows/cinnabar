@@ -613,6 +613,15 @@ impl Gear {
                 };
                 return;
             }
+            // Off the pillar's column the block below is out of view. Come down
+            // here; the next grounded tick walks back to the middle.
+            if self.pathfind_pillar && placing && !in_water {
+                input.movement = [0.; 2];
+                input.buttons = Default::default();
+                input.jump = Default::default();
+                crate::play::observer::steer(input, rotation, eye, aim, delta);
+                return;
+            }
             // A route dig step whose block cannot be aimed at from
             // the current cell froze the bot for minutes: the
             // observer waits for the dig, the dig waits for a clear
