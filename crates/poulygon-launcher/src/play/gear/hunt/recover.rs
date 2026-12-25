@@ -33,8 +33,9 @@ const NO_WAY_WAIT: Duration = Duration::from_secs(45);
 const NO_WAY_TRIES: u32 = 4;
 /// How long to stand at the spot, or at an item, before giving it up.
 const ARRIVED_WAIT: Duration = Duration::from_secs(3);
-/// Blocks not worth a trip by themselves.
-const FILLER: [&str; 11] = [
+/// Items not worth a trip by themselves. The trip takes the place of a hunt on
+/// the menu, so a piece of rotten flesh would hide the sheep.
+const FILLER: [&str; 16] = [
     "minecraft:dirt",
     "minecraft:gravel",
     "minecraft:sand",
@@ -46,6 +47,11 @@ const FILLER: [&str; 11] = [
     "minecraft:tuff",
     "minecraft:netherrack",
     "minecraft:stick",
+    "minecraft:rotten_flesh",
+    "minecraft:spider_eye",
+    "minecraft:bone",
+    "minecraft:flint",
+    "minecraft:wheat_seeds",
 ];
 
 /// Items a death dropped, kept across lives and client restarts.
@@ -80,8 +86,11 @@ impl LostDrops {
         })
     }
 
-    fn has_wool(&self) -> bool {
-        self.items.keys().any(|id| is_wool(id))
+    /// Whether the loss holds a bed or wool for one.
+    fn has_bed_goods(&self) -> bool {
+        self.items
+            .keys()
+            .any(|id| is_wool(id) || super::super::crafting::is_bed(id))
     }
 
     fn seconds_left(&self) -> u64 {
@@ -111,16 +120,16 @@ pub(super) struct RecoverWatch {
 }
 
 impl Gear {
-    /// Remember a death's dropped items. A later loss without wool does not
-    /// replace wool that may still lie somewhere.
+    /// Remember a death's dropped items. A later loss without a bed or wool
+    /// does not replace one that may still lie somewhere.
     pub(in super::super) fn note_lost_drops(&mut self, loss: &Value) {
         let Some(mut lost) = LostDrops::from_loss(loss) else {
             return;
         };
         if let Some(held) = &self.hunt.lost
             && held.open(lost.dimension)
-            && held.has_wool()
-            && !lost.has_wool()
+            && held.has_bed_goods()
+            && !lost.has_bed_goods()
         {
             return;
         }
