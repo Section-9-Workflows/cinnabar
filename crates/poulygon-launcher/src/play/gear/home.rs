@@ -57,7 +57,8 @@ fn side_cells(base: [i32; 3]) -> Vec<([i32; 3], u8)> {
         .collect()
 }
 
-/// Whether a body cannot pass through `cell`.
+/// Whether the middle of `cell` is filled, so nothing can stand in it. A ladder
+/// or an open trapdoor hugs one side and leaves the cell open.
 fn blocked(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -72,8 +73,8 @@ fn blocked(
     let [x, y, z] = cell.map(f64::from);
     world
         .collision_boxes(sim::Aabb::new(
-            sim::Vec3::new(x + 0.05, y + 0.05, z + 0.05),
-            sim::Vec3::new(x + 0.95, y + 0.95, z + 0.95),
+            sim::Vec3::new(x + 0.3, y + 0.05, z + 0.3),
+            sim::Vec3::new(x + 0.7, y + 0.95, z + 0.7),
         ))
         .is_ok_and(|boxes| !boxes.value.is_empty())
 }
@@ -185,6 +186,33 @@ fn next_wall(
         })
 }
 
+/// The cell over the head of a player standing in `base`.
+fn roof_cell(base: [i32; 3]) -> [i32; 3] {
+    [base[0], base[1] + 2, base[2]]
+}
+
+/// The open cell overhead, with the block and face to click to close it.
+/// Nothing when it is closed or has no block to place against.
+fn next_roof(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    base: [i32; 3],
+) -> Option<([i32; 3], [i32; 3], u8)> {
+    let cell = roof_cell(base);
+    if blocked(stream, collisions, cell)
+        || !air_id(super::terrain::identifier(stream, collisions, cell))
+    {
+        return None;
+    }
+    SIDES
+        .map(|([dx, dz], face)| ([dx, 0, dz], face))
+        .into_iter()
+        .chain(std::iter::once(([0, 1, 0], 0)))
+        .map(|(d, face)| ([cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]], face))
+        .find(|(against, _)| support(stream, collisions, *against))
+        .map(|(against, face)| (cell, against, face))
+}
+
 fn constructed_id(id: Option<&str>) -> bool {
     id.is_some_and(super::terrain::is_constructed)
 }
@@ -287,8 +315,9 @@ impl Gear {
 
     /// Walls the player in for the night with its own dirt or cobblestone. The
     /// house has more openings than the player can close, so mobs walk in; two
-    /// blocks on each side of the feet keep them off. Returns true while it
-    /// needs the tick. Breaks nothing.
+    /// blocks on each side of the feet keep them off, and one overhead stops
+    /// what comes from above. Returns true while it needs the tick. Breaks
+    /// nothing.
     pub(super) fn wall_in_for_night(
         &mut self,
         stream: &WorldStream,
@@ -312,10 +341,19 @@ impl Gear {
             NightWalls { trip, began: now, stand }
         });
         self.night_walls = Some(walls);
-        let Some(stand) = walls.stand.filter(|_| !self.walled_in) else {
+        // The sides come first; the player is safe enough without a roof.
+        let roof = self
+            .walled_in
+            .then(|| next_roof(stream, collisions, cell_of(feet)))
+            .flatten();
+        let Some(stand) = walls.stand.filter(|_| !self.walled_in || roof.is_some()) else {
             return false;
         };
-        if now.saturating_sub(walls.began) > WALLING_LIMIT {
+        let late = now.saturating_sub(walls.began) > WALLING_LIMIT;
+        if self.walled_in && (late || cell_of(feet) != stand) {
+            return false;
+        }
+        if late {
             self.give_up_night_stand(stand, trip, now, "too_slow");
             return false;
         }
@@ -347,7 +385,9 @@ impl Gear {
             self.note(NIGHT_WALL);
             return true;
         }
-        let Some((cell, support, face)) = next_wall(stream, collisions, stand) else {
+        let Some((cell, support, face)) =
+            next_wall(stream, collisions, stand).or(roof)
+        else {
             return false;
         };
         let Some(slot) = items(player)
@@ -397,7 +437,15 @@ impl Gear {
                         continue;
                     };
                     let walk: i32 = (0..3).map(|i| (cell[i] - base[i]).abs()).sum();
-                    let cost = needed as i32 * 2 + walk;
+                    // Prefer a spot under cover, or one that can get a roof.
+                    let above = if blocked(stream, collisions, roof_cell(cell)) {
+                        0
+                    } else if next_roof(stream, collisions, cell).is_some() {
+                        2
+                    } else {
+                        6
+                    };
+                    let cost = needed as i32 * 2 + walk + above;
                     if best.is_none_or(|(least, _)| cost < least) {
                         best = Some((cost, cell));
                     }
@@ -444,6 +492,7 @@ impl Gear {
         let own: Vec<_> = side_cells(base)
             .into_iter()
             .map(|(cell, _)| cell)
+            .chain(std::iter::once(roof_cell(base)))
             .filter(|cell| self.own_home_wall(stream, collisions, *cell))
             .collect();
         if own.is_empty() {
@@ -459,7 +508,7 @@ impl Gear {
         if staying {
             return;
         }
-        // Head height last in `side_cells`, first to come out.
+        // The roof and then the head height come out first.
         let Some(cell) = own.last().copied() else {
             return;
         };
