@@ -3,7 +3,9 @@
 //! Each anchor hashes deterministically into one of four terraced motifs,
 //! ordered bottom-up so lower tiers act as walkable scaffolding for higher
 //! tiers without modifying terrain.
+use super::super::super::crafting::table::overlaps_player;
 use super::super::super::terrain;
+use super::super::super::Gear;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -374,4 +376,69 @@ impl CarriedMaterials {
             Material::Torch => self.has_torch.then_some("minecraft:torch"),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MonumentTarget {
+    pub cell: [i32; 3],
+    pub ground: [i32; 3],
+    pub stand: [f32; 3],
+    pub mat: Material,
+    pub item: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in super::super::super) struct PortalSummary {
+    pub motif: &'static str,
+    pub placed: usize,
+    pub total: usize,
+    pub can_place_more: bool,
+}
+
+/// Stand beside `target` at a gap that avoids overlapping `target` even within
+/// the walker's 0.7 m arrival tolerance while keeping a clear top-face raycast
+/// onto `[target[0], target[1] - 1, target[2]]`.
+pub(super) fn monument_stand_beside(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    target: [i32; 3],
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let ground = [target[0], target[1] - 1, target[2]];
+    let mut best: Option<([f32; 3], f32)> = None;
+    for dx in -3_i32..=3 {
+        for dz in -3_i32..=3 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let cx = target[0] as f32 + dx as f32 + 0.5;
+            let cz = target[2] as f32 + dz as f32 + 0.5;
+            let Some(stand) =
+                crate::play::observer::navigation::standing(&world, cx, cz, target[1] as f32)
+            else {
+                continue;
+            };
+            if (stand[1] - target[1] as f32).abs() > 1.2 || overlaps_player(stand, target) {
+                continue;
+            }
+            let gap =
+                (stand[0] - (target[0] as f32 + 0.5)).hypot(stand[2] - (target[2] as f32 + 0.5));
+            if !(1.45..=3.2).contains(&gap) {
+                continue;
+            }
+            if !Gear::sees_top(stream, collisions, ground, stand).0 {
+                continue;
+            }
+            let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2]) + (gap - 2.0).abs();
+            if best.is_none_or(|(_, b)| cost < b) {
+                best = Some((stand, cost));
+            }
+        }
+    }
+    best.map(|(p, _)| p)
 }

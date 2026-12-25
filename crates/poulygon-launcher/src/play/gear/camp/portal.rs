@@ -5,11 +5,12 @@
 //! blocks, clear of other players' constructed blocks and home doorways.
 mod plan;
 
-pub(in super::super) use plan::MonumentAnchor;
+pub(in super::super) use plan::{MonumentAnchor, PortalSummary};
 pub use plan::MonumentPlacement;
 use plan::{
-    CarriedMaterials, Material, build_plan_for_anchor, cell_near_constructed, horizontal,
-    is_fluid, is_monument_block, is_solid_monument_block, static_monument_block_id,
+    CarriedMaterials, Material, MonumentTarget, build_plan_for_anchor, cell_near_constructed,
+    horizontal, is_fluid, is_monument_block, is_solid_monument_block, monument_stand_beside,
+    static_monument_block_id,
 };
 use super::super::crafting::table::overlaps_player;
 use super::super::menu::ActiveDecision;
@@ -28,6 +29,12 @@ const DOOR_PATH_HALF_WIDTH: f32 = 4.5;
 /// Minimum and maximum horizontal distance from home for a dedicated monument site.
 const ANCHOR_MIN_RADIUS: i32 = 12;
 const ANCHOR_MAX_RADIUS: i32 = 48;
+/// Minimum surface elevation for dedicated monument anchors (keeps them out of the spawn crater).
+const MIN_SURFACE_ANCHOR_Y: i32 = 61;
+/// Original sunlit hillside Ziggurat site where our first unrecorded birch plank landed.
+const PREFERRED_HILLSIDE_ORIGIN: [i32; 3] = [-118, 66, -12];
+const RECOVERED_PLANK_CELL: [i32; 3] = [-121, 66, -11];
+const RECOVERED_PLANK_ID: &str = "minecraft:birch_planks";
 /// Minimum immediately placeable ground-tier air cells required for a new anchor.
 const MIN_PLACEABLE_GROUND: usize = 1;
 /// Stop expanding anchor search rings early once we have a flat site with this
@@ -49,15 +56,6 @@ const MONUMENT_WALK_LIMIT: Duration = Duration::from_secs(45);
 const MONUMENT_AIM_TIMEOUT: Duration = Duration::from_secs(6);
 /// Maximum failed cell attempts within one `work_on_monument` decision.
 const MAX_MONUMENT_ATTEMPTS: u8 = 4;
-
-#[derive(Clone, Debug)]
-struct MonumentTarget {
-    cell: [i32; 3],
-    ground: [i32; 3],
-    stand: [f32; 3],
-    mat: Material,
-    item: String,
-}
 
 /// Transient per-decision state for `work_on_monument`.
 #[derive(Default)]
@@ -82,65 +80,6 @@ impl MonumentState {
         self.sent_at = None;
         self.attempts = 0;
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(in super::super) struct PortalSummary {
-    pub motif: &'static str,
-    pub placed: usize,
-    pub total: usize,
-    pub can_place_more: bool,
-}
-
-/// Stand beside `target` at a gap that avoids overlapping `target` even within
-/// the walker's 0.7 m arrival tolerance while keeping a clear top-face raycast
-/// onto `[target[0], target[1] - 1, target[2]]`.
-fn monument_stand_beside(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
-    target: [i32; 3],
-    feet: [f32; 3],
-) -> Option<[f32; 3]> {
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(stream.network_id_mode()),
-        stream.current_dimension(),
-    );
-    let ground = [target[0], target[1] - 1, target[2]];
-    let mut best: Option<([f32; 3], f32)> = None;
-    for dx in -3_i32..=3 {
-        for dz in -3_i32..=3 {
-            if dx == 0 && dz == 0 {
-                continue;
-            }
-            let cx = target[0] as f32 + dx as f32 + 0.5;
-            let cz = target[2] as f32 + dz as f32 + 0.5;
-            let Some(stand) = crate::play::observer::navigation::standing(
-                &world,
-                cx,
-                cz,
-                target[1] as f32,
-            ) else {
-                continue;
-            };
-            if (stand[1] - target[1] as f32).abs() > 1.2 || overlaps_player(stand, target) {
-                continue;
-            }
-            let gap =
-                (stand[0] - (target[0] as f32 + 0.5)).hypot(stand[2] - (target[2] as f32 + 0.5));
-            if !(1.45..=3.2).contains(&gap) {
-                continue;
-            }
-            if !Gear::sees_top(stream, collisions, ground, stand).0 {
-                continue;
-            }
-            let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2]) + (gap - 2.0).abs();
-            if best.is_none_or(|(_, b)| cost < b) {
-                best = Some((stand, cost));
-            }
-        }
-    }
-    best.map(|(p, _)| p)
 }
 
 impl Gear {
@@ -238,8 +177,35 @@ impl Gear {
         if !home_ok {
             return;
         }
-        if self.active_monument_anchor(dimension).is_some() {
-            return;
+        if let Some(anchor) = self.active_monument_anchor(dimension) {
+            // One-time move off a y < 61 crater-rim anchor while zero placements exist yet.
+            let move_off_crater = self.camp.monument_placements.is_empty()
+                && anchor.origin[1] < MIN_SURFACE_ANCHOR_Y;
+            if !move_off_crater {
+                return;
+            }
+            let chunks_loaded = self.home_center().is_some_and(|home| {
+                terrain::identifier(
+                    stream,
+                    collisions,
+                    [
+                        home[0].floor() as i32,
+                        home[1].floor() as i32,
+                        home[2].floor() as i32,
+                    ],
+                )
+                .is_some()
+            }) && terrain::identifier(stream, collisions, PREFERRED_HILLSIDE_ORIGIN)
+                .is_some();
+            if !chunks_loaded {
+                return;
+            }
+            tracing::info!(
+                old_origin = ?anchor.origin,
+                "Relocating unstarted crater-rim monument anchor to sunlit surface (y >= 61)"
+            );
+            self.camp.monument_anchor = None;
+            self.camp.monument.next_anchor_scan = Duration::ZERO;
         }
         if now < self.camp.monument.next_anchor_scan {
             return;
@@ -301,6 +267,86 @@ impl Gear {
             return;
         }
 
+        // Prefer the original sunlit hillside site [-118, 66, -12], reclaiming our
+        // previously placed birch plank at [-121, 66, -11] if still present on server.
+        if self.home_adopted_now()
+            && dimension == 0
+            && terrain::identifier(stream, collisions, PREFERRED_HILLSIDE_ORIGIN).is_some()
+        {
+            if terrain::identifier(stream, collisions, RECOVERED_PLANK_CELL)
+                == Some(RECOVERED_PLANK_ID)
+                && !self
+                    .camp
+                    .owned
+                    .iter()
+                    .any(|(q, _)| *q == RECOVERED_PLANK_CELL)
+            {
+                self.camp
+                    .owned
+                    .push((RECOVERED_PLANK_CELL, RECOVERED_PLANK_ID.to_owned()));
+                tracing::info!(
+                    position = ?RECOVERED_PLANK_CELL,
+                    block = RECOVERED_PLANK_ID,
+                    "Recorded previously placed monument birch plank in camp.owned"
+                );
+            }
+            let own = self.own_placed_cells();
+            for facing in [[0, -1], [1, 0], [-1, 0], [0, 1]] {
+                let cand = MonumentAnchor {
+                    dimension,
+                    origin: PREFERRED_HILLSIDE_ORIGIN,
+                    facing,
+                };
+                let (motif, plan) = build_plan_for_anchor(stream, collisions, cand, false);
+                let footprint_safe = plan.iter().all(|(p, _)| {
+                    terrain::identifier(stream, collisions, *p).is_some()
+                        && terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
+                            .is_some()
+                        && !self.too_close_to_adopted_house(*p)
+                        && !cell_near_constructed(
+                            stream,
+                            collisions,
+                            *p,
+                            MONUMENT_GUARD_RADIUS,
+                            &own,
+                        )
+                });
+                if !footprint_safe {
+                    continue;
+                }
+                let placeable_ground = plan
+                    .iter()
+                    .filter(|(p, mat)| {
+                        p[1] == PREFERRED_HILLSIDE_ORIGIN[1]
+                            && !matches!(mat, Material::Torch)
+                            && self.monument_cell_safe(stream, collisions, *p, &own)
+                            && terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
+                                == Some("minecraft:air")
+                            && monument_stand_beside(stream, collisions, *p, home).is_some()
+                    })
+                    .count();
+                if placeable_ground >= MIN_PLACEABLE_GROUND {
+                    self.camp.monument_anchor = Some(cand);
+                    tracing::info!(
+                        origin = ?cand.origin,
+                        facing = ?cand.facing,
+                        motif = motif.short_label(),
+                        placeable_ground,
+                        "Monument anchor restored to preferred sunlit hillside site"
+                    );
+                    self.events.push(json!({
+                        "kind": "monument_anchor_selected",
+                        "dimension": dimension,
+                        "origin": cand.origin,
+                        "facing": cand.facing,
+                        "motif": motif.short_label(),
+                        "placeable_ground": placeable_ground,
+                    }));
+                    return;
+                }
+            }
+        }
+
         let started = Instant::now();
         let mut best: Option<(f32, MonumentAnchor, &'static str, usize, f32)> = None;
         let mut checked_cols = 0usize;
@@ -328,7 +374,7 @@ impl Gear {
                         continue;
                     }
                     checked_cols += 1;
-                    let min_y = (home_cell[1] - 3).max(60);
+                    let min_y = (home_cell[1] - 2).max(MIN_SURFACE_ANCHOR_Y);
                     let max_y = home_cell[1] + 16;
                     // Scan top-down so we land on the open sunlit surface rather than a cave floor.
                     let Some(cy) = (min_y..=max_y).rfind(|&y| {
@@ -360,6 +406,16 @@ impl Gear {
                         })
                     });
                     if wet || cell_near_constructed(stream, collisions, origin, 5, &[]) {
+                        continue;
+                    }
+                    // Avoid crater rims and sheer drops right beside the anchor.
+                    let rim_drop = [(-2, 0), (2, 0), (0, -2), (0, 2)].iter().any(|&(wx, wz)| {
+                        !((cy - 3).max(MIN_SURFACE_ANCHOR_Y - 1)..=cy + 2).any(|y| {
+                            terrain::identifier(stream, collisions, [cx + wx, y, cz + wz])
+                                .is_some_and(terrain::natural_solid)
+                        })
+                    });
+                    if rim_drop {
                         continue;
                     }
                     clear_origin += 1;
