@@ -883,11 +883,6 @@ pub fn run(
                             .as_ref()
                             .and_then(|exec| exec.decision_id.clone()),
                         "sites": sites,
-                        "map_memory": game.gear.map_memory_summary(
-                            dimension,
-                            feet,
-                            super::progress::stamp(),
-                        ),
                         "chat": new_chat,
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),
@@ -919,6 +914,11 @@ pub fn run(
                         ("bed_distance", serde_json::json!(state.bed_distance)),
                         ("sleeping", serde_json::json!(game.gear.sleeping())),
                         ("worn_outfit", serde_json::json!(worn_outfit)),
+                        ("map_memory", game.gear.map_memory_summary(
+                            dimension,
+                            feet,
+                            super::progress::stamp(),
+                        )),
                     ] {
                         observation[key] = value;
                     }
