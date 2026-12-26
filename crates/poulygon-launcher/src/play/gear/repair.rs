@@ -10,7 +10,8 @@
 //! owner can see where it happened and whether it was sealed.
 
 use super::strategy::Objective;
-use super::{Gear, equip, items, terrain};
+use super::{Gear, close, equip, items, terrain};
+use crate::play::observer::pathfind::scaffold_item;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -34,6 +35,10 @@ pub(crate) struct Repair {
     /// Cached (target, support, face, stance) for the current fill, so the
     /// full stance search does not run again every tick.
     pub plan: Option<([i32; 3], [i32; 3], u8, [f32; 3])>,
+    /// Temporary pillar column used to reach a high shell hole.
+    pub pillar: Option<([i32; 3], u8, [i32; 3])>,
+    pub pillar_target: Option<[i32; 3]>,
+    pub pillar_since: Option<Duration>,
 }
 
 /// Solid blocks a fill may use, most expendable first.
@@ -53,6 +58,10 @@ const FILL_PRIORITY: &[&str] = &[
 /// Horizontal distance from a fill cell inside which a cell that takes no
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
+/// Highest level above a shell hole to which a temporary repair pillar may rise.
+const MAX_PILLAR_RISE: i32 = 5;
+/// Time allowed to build one pillar step before giving up on that stance.
+const PILLAR_PATIENCE: Duration = Duration::from_secs(8);
 
 fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
@@ -96,6 +105,9 @@ impl Gear {
             skip_reason: None,
             shell: false,
             plan: None,
+            pillar: None,
+            pillar_target: None,
+            pillar_since: None,
         });
     }
 
@@ -123,6 +135,9 @@ impl Gear {
             skip_reason: None,
             shell: true,
             plan: None,
+            pillar: None,
+            pillar_target: None,
+            pillar_since: None,
         });
     }
 
@@ -176,6 +191,9 @@ impl Gear {
             self.end_repair(&job, "no_material");
             return false;
         };
+        let scaffold_slot = items(player)
+            .find(|(_, id, n)| *n > 0 && scaffold_item(id))
+            .map(|(slot, _, _)| slot);
         let feet_cell = feet.map(|v| v.floor() as i32);
         let target = job
             .cells
@@ -310,11 +328,6 @@ impl Gear {
             self.repair = Some(job);
             return true;
         };
-        let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
-        let stand_dy = (feet[1] - stand[1]).abs();
-        // Place only from a stance that can really hit the chosen face, or
-        // from the chosen stance itself. The interaction ray is the same one
-        // drive.rs uses, so a click from here will not be silently discarded.
         let face_visible = |at: [f32; 3]| -> bool {
             let world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
@@ -334,12 +347,32 @@ impl Gear {
                     .flatten()
                     .is_some_and(|hit| hit.block_pos == support && hit.face == face)
         };
+        let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
+        let stand_dy = (feet[1] - stand[1]).abs();
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
         if !at_stance && !face_visible(feet) {
-            self.note("Stepping into position to repair the excavation");
+            if job.shell
+                && stand_dy > 1.2
+                && !self.pillar_step(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    &mut job,
+                    target,
+                    stand,
+                    scaffold_slot,
+                )
+            {
+                self.note("Stepping into position to repair the excavation");
+            }
             self.repair = Some(job);
             return true;
         }
+        job.pillar = None;
+        job.pillar_target = None;
+        job.pillar_since = None;
         self.use_block = Some((support, true));
         self.use_face = Some(face);
         self.pursue(Objective::Escape, "Repairing an accidental excavation");
@@ -349,5 +382,137 @@ impl Gear {
         ));
         self.repair = Some(job);
         true
+    }
+
+    /// Build a temporary scaffold column under an elevated repair stance.
+    /// Roof holes above the entrance have no standing surface from which to
+    /// click their support face, so the player pillars up beside the hole,
+    /// places the fill, and leaves the scaffold for later salvage.
+    fn pillar_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        job: &mut Repair,
+        target: [i32; 3],
+        stand: [f32; 3],
+        scaffold_slot: Option<u8>,
+    ) -> bool {
+        let Some(slot) = scaffold_slot else {
+            return false;
+        };
+        let column = stand.map(|v| v.floor() as i32);
+        if column[1] - target[1] > MAX_PILLAR_RISE {
+            return false;
+        }
+        if job.pillar_target != Some(target) || job.pillar.is_none() {
+            let base = Self::pillar_base(stream, collisions, column, feet);
+            let Some((place_at, against, against_face)) = base else {
+                return false;
+            };
+            job.pillar = Some((place_at, against_face, against));
+            job.pillar_target = Some(target);
+            job.pillar_since = Some(now);
+        }
+        if job
+            .pillar_since
+            .is_some_and(|since| now.saturating_sub(since) > PILLAR_PATIENCE)
+        {
+            job.pillar = None;
+            job.pillar_target = None;
+            job.pillar_since = None;
+            return false;
+        }
+        let Some((place_at, against_face, against)) = job.pillar else {
+            return false;
+        };
+        if terrain::identifier(stream, collisions, place_at)
+            .is_some_and(|id| id != "minecraft:air")
+        {
+            job.pillar = None;
+            job.pillar_since = Some(now);
+            return true;
+        }
+        let stand_pos = [
+            place_at[0] as f32 + 0.5,
+            (place_at[1] - 1) as f32,
+            place_at[2] as f32 + 0.5,
+        ];
+        self.goal = Some(stand_pos);
+        let gap = (feet[0] - stand_pos[0]).hypot(feet[2] - stand_pos[2]);
+        let dy = (feet[1] - stand_pos[1]).abs();
+        if gap > 0.5 || dy > 0.4 {
+            self.note("Walking to the shell repair pillar");
+            return true;
+        }
+        if !equip(player, slot, stream.local_player_runtime_id()) {
+            self.note("Preparing scaffold for the shell repair pillar");
+            return true;
+        }
+        close(player);
+        self.use_block = Some((against, true));
+        self.use_face = Some(against_face);
+        self.pursue(Objective::SecureShelter, "Pillaring up to patch the refuge shell");
+        self.note(&format!(
+            "Pillaring up to patch shell hole {:?}",
+            target
+        ));
+        true
+    }
+
+    /// Next air cell of the pillar column above the highest solid support
+    /// reachable from the player's current feet, with the face to click.
+    fn pillar_base(
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        column: [i32; 3],
+        feet: [f32; 3],
+    ) -> Option<([i32; 3], [i32; 3], u8)> {
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let air = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p)
+                .is_none_or(|id| id == "minecraft:air" || id.ends_with("_grass") || id == "minecraft:fern")
+        };
+        let foot_y = feet[1].floor() as i32;
+        for y in foot_y..=column[1] {
+            let cell = [column[0], y, column[2]];
+            if !air(cell) {
+                continue;
+            }
+            let below = [cell[0], cell[1] - 1, cell[2]];
+            if !air(below) {
+                return Some((cell, below, 1));
+            }
+            for (neighbour, face) in [
+                ([cell[0] + 1, cell[1], cell[2]], 4),
+                ([cell[0] - 1, cell[1], cell[2]], 5),
+                ([cell[0], cell[1], cell[2] + 1], 2),
+                ([cell[0], cell[1], cell[2] - 1], 3),
+            ] {
+                if !air(neighbour) {
+                    let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+                    let aim = super::terrain::face_center(neighbour, face);
+                    let delta = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into()) - eye;
+                    let dist = delta.length_squared().sqrt();
+                    if dist > 0.01
+                        && dist <= f64::from(super::INTERACTION_DISTANCE)
+                        && world
+                            .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|hit| hit.block_pos == neighbour && hit.face == face)
+                    {
+                        return Some((cell, neighbour, face));
+                    }
+                }
+            }
+        }
+        None
     }
 }
