@@ -610,6 +610,9 @@ pub struct Gear {
     next_action: Duration,
     waiting_craft: Option<crafting::Craft>,
     craft_state: crafting::CraftState,
+    /// Cooldown after a failed clutter-drop attempt before crafting tries to
+    /// drop another slot for inventory room.
+    craft_drop_blocked_until: Duration,
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,

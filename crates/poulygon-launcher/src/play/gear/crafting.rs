@@ -10,6 +10,7 @@ use super::menu::{ActiveDecision, MenuState};
 use super::{Gear, Objective, close, count, door, equip, items, log, planks, sword, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
+use inventory::inventory_ledger::{DropSource, InventoryTarget};
 use player_state::PlayerState;
 use serde_json::json;
 use smelt::{FURNACE_COBBLE, FURNACE_ITEM, PLACE_FURNACE_ITEM, smelt_output_static};
@@ -25,6 +26,7 @@ const TABLE_AIM_TIMEOUT: Duration = Duration::from_secs(4);
 const POSITION_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const ROUTE_BLOCKED_TIMEOUT: Duration = Duration::from_secs(20);
 const STALE_WAITING_CRAFT_TIMEOUT: Duration = Duration::from_secs(12);
+const CRAFT_DROP_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_TABLE_OPEN_ATTEMPTS: u8 = 8;
 const MAX_TABLE_PLACE_ATTEMPTS: u8 = 3;
 const HOME_TABLE_APPROACH_DIST: f32 = 14.;
@@ -95,6 +97,9 @@ pub(super) struct CraftState {
     /// When fuel was last transferred into the furnace fuel slot.
     fuel_loaded_at: Option<Duration>,
     furnace_use_attempts: u8,
+    /// True once this decision already dropped one clutter stack to make room
+    /// for a full-inventory craft output.
+    dropped_for_room: bool,
 }
 
 /// One honest, currently executable crafting menu offer.
@@ -296,8 +301,106 @@ fn matches_wanted(identifier: &str, wanted: &str) -> bool {
     }
 }
 
-fn find_craftable_recipe(player: &PlayerState, wanted: &str) -> Option<inventory::BookRecipe> {
+/// Priority tier for dropping one non-essential clutter stack when all 36
+/// inventory slots are occupied and a craft output cannot fit.
+///
+/// Tier 0 drops biome and mob litter first; tier 1 drops excess bulk terrain
+/// blocks only while more than one full stack is carried; tier 2 drops
+/// emergency-only poison food last. Crafting materials, tools, armor, normal
+/// food, wool, wood, cobblestone, ores, ingots, and fixtures are never dropped.
+fn clutter_drop_tier(player: &PlayerState, id: &str) -> Option<u8> {
+    if matches!(
+        id,
+        "minecraft:leaf_litter"
+            | "minecraft:wildflowers"
+            | "minecraft:pink_petals"
+            | "minecraft:deadbush"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:dandelion"
+            | "minecraft:poppy"
+            | "minecraft:oxeye_daisy"
+            | "minecraft:cornflower"
+            | "minecraft:lily_of_the_valley"
+            | "minecraft:azure_bluet"
+            | "minecraft:allium"
+            | "minecraft:blue_orchid"
+            | "minecraft:sunflower"
+            | "minecraft:lilac"
+            | "minecraft:rose_bush"
+            | "minecraft:peony"
+            | "minecraft:seagrass"
+            | "minecraft:kelp"
+            | "minecraft:brown_mushroom"
+            | "minecraft:red_mushroom"
+            | "minecraft:poisonous_potato"
+            | "minecraft:feather"
+            | "minecraft:egg"
+            | "minecraft:snowball"
+            | "minecraft:ink_sac"
+            | "minecraft:wheat_seeds"
+            | "minecraft:pumpkin_seeds"
+            | "minecraft:melon_seeds"
+            | "minecraft:beetroot_seeds"
+            | "minecraft:flint"
+            | "minecraft:clay_ball"
+    ) || id.ends_with("_tulip")
+        || id.ends_with("_sapling")
+    {
+        return Some(0);
+    }
+    if matches!(
+        id,
+        "minecraft:dirt"
+            | "minecraft:coarse_dirt"
+            | "minecraft:podzol"
+            | "minecraft:mud"
+            | "minecraft:gravel"
+            | "minecraft:sand"
+            | "minecraft:red_sand"
+            | "minecraft:andesite"
+            | "minecraft:diorite"
+            | "minecraft:granite"
+            | "minecraft:tuff"
+            | "minecraft:deepslate"
+            | "minecraft:cobbled_deepslate"
+            | "minecraft:netherrack"
+    ) && count(player, |other| other == id) > 64
+    {
+        return Some(1);
+    }
+    if matches!(id, "minecraft:rotten_flesh" | "minecraft:spider_eye") {
+        return Some(2);
+    }
+    None
+}
+
+/// Selects one settled, disposable inventory slot to drop when all 36 slots
+/// are full so a craft output can fit. Prefers lower-value clutter and main
+/// inventory slots (`9..36`) over hotbar slots (`0..9`).
+fn disposable_clutter_slot(player: &PlayerState) -> Option<(u8, String, u32)> {
     let ledger = player.inventory.ledger();
+    items(player)
+        .filter(|(slot, _, qty)| *qty > 0 && !ledger.slot_pending(*slot))
+        .filter_map(|(slot, id, qty)| {
+            let tier = clutter_drop_tier(player, id)?;
+            let in_hotbar = u8::from(slot < 9);
+            Some(((tier, in_hotbar, qty, slot), (slot, id.to_owned(), qty)))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, entry)| entry)
+}
+
+fn find_craftable_recipe(
+    player: &PlayerState,
+    wanted: &str,
+    allow_clutter_drop: bool,
+) -> Option<inventory::BookRecipe> {
+    let ledger = player.inventory.ledger();
+    let can_drop = allow_clutter_drop && disposable_clutter_slot(player).is_some();
     player
         .inventory
         .book_recipes(false, false, 0, usize::MAX)
@@ -305,18 +408,71 @@ fn find_craftable_recipe(player: &PlayerState, wanted: &str) -> Option<inventory
         .filter(|entry| {
             entry.craftable
                 && player.inventory.book_recipe_selectable(&entry.recipe)
+                && (ledger.can_submit_auto_craft(&entry.recipe)
+                    || (can_drop && ledger.can_auto_craft(&entry.recipe)))
                 && ledger
                     .negotiated_item_entry(entry.recipe.recipe().output().network_id)
                     .is_some_and(|item| matches_wanted(&item.identifier, wanted))
         })
         .max_by_key(|entry| {
-            if !matches!(wanted, "planks" | "minecraft:planks") {
-                return 0;
-            }
-            ledger
-                .negotiated_item_entry(entry.recipe.recipe().output().network_id)
-                .map_or(0, |item| count(player, |id| id == item.identifier.as_ref()))
+            let fits_now = ledger.can_submit_auto_craft(&entry.recipe);
+            let carried_matching = if !matches!(wanted, "planks" | "minecraft:planks") {
+                0
+            } else {
+                ledger
+                    .negotiated_item_entry(entry.recipe.recipe().output().network_id)
+                    .map_or(0, |item| count(player, |id| id == item.identifier.as_ref()))
+            };
+            (fits_now, carried_matching)
         })
+}
+
+/// True when at least one unlocked catalog recipe producing `wanted` can be
+/// submitted directly or after dropping one disposable clutter stack.
+/// Evaluates against the full crafting catalog even when the workbench window
+/// is closed so `craft_offer` never advertises a recipe that cannot fit.
+fn has_submittable_workbench_recipe(
+    player: &PlayerState,
+    wanted: &str,
+    allow_clutter_drop: bool,
+) -> bool {
+    let ledger = player.inventory.ledger();
+    let Some(catalog) = player.inventory.screen_catalog() else {
+        return false;
+    };
+    let can_drop = allow_clutter_drop && disposable_clutter_slot(player).is_some();
+    catalog.crafting_recipes().any(|recipe| {
+        ledger
+            .negotiated_item_entry(recipe.recipe().output().network_id)
+            .is_some_and(|item| matches_wanted(&item.identifier, wanted))
+            && player.inventory.book_recipe_selectable(recipe)
+            && (ledger.can_submit_auto_craft(recipe)
+                || (can_drop && ledger.can_auto_craft(recipe)))
+    })
+}
+
+/// True when `step` can be submitted against the current inventory (either
+/// directly or after dropping one disposable clutter stack if allowed).
+fn step_recipe_ready(player: &PlayerState, step: CraftStep<'_>, allow_clutter_drop: bool) -> bool {
+    match step {
+        CraftStep::PlaceCraftingTable
+        | CraftStep::PlaceChest
+        | CraftStep::PlaceFurnace
+        | CraftStep::PlaceTorch
+        | CraftStep::Smelt(_) => true,
+        _ if step.needs_workbench() => {
+            if player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench) {
+                find_craftable_recipe(player, step.item_id(), allow_clutter_drop).is_some()
+            } else {
+                has_submittable_workbench_recipe(player, step.item_id(), allow_clutter_drop)
+            }
+        }
+        CraftStep::Custom(wanted) => {
+            find_craftable_recipe(player, wanted, allow_clutter_drop).is_some()
+                || has_submittable_workbench_recipe(player, wanted, allow_clutter_drop)
+        }
+        _ => find_craftable_recipe(player, step.item_id(), allow_clutter_drop).is_some(),
+    }
 }
 
 fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
@@ -529,16 +685,32 @@ impl Gear {
                 && (feet[1] - home[1]).abs() <= HOME_TABLE_APPROACH_DY
         });
         let table_goal = placed_table.map(cell_center);
+        let allow_drop = now >= self.craft_drop_blocked_until;
 
         // 0. Everything for a bed is carried, table included: one choice does it all.
-        if need_bed && boards + logs * 4 >= 3 + u32::from(need_table) * 4 {
+        if need_bed
+            && boards + logs * 4 >= 3 + u32::from(need_table) * 4
+            && step_recipe_ready(
+                player,
+                self.next_bed_step(stream, collisions, player, feet, now),
+                allow_drop,
+            )
+        {
             return Some((CraftStep::Bed, table_goal.or(place_goal)));
         }
         // 0b. Replacement stone pickaxe when no pickaxe is carried and cobblestone
         // plus wood for any missing sticks or table are carried: one choice does
         // it all instead of getting stalled behind optional chest/door planks.
         let pick_prep_boards = u32::from(need_table) * 4 + u32::from(sticks < 2) * 2;
-        if !has_any_pick && cobble >= 3 && boards + logs * 4 >= pick_prep_boards {
+        if !has_any_pick
+            && cobble >= 3
+            && boards + logs * 4 >= pick_prep_boards
+            && step_recipe_ready(
+                player,
+                self.next_stone_pick_step(stream, collisions, player, feet, now),
+                allow_drop,
+            )
+        {
             return Some((
                 CraftStep::Tool("minecraft:stone_pickaxe"),
                 table_goal.or(place_goal),
@@ -547,7 +719,7 @@ impl Gear {
         // 1. Logs -> planks as soon as logs arrive and any chain step needs planks.
         if logs > 0
             && boards < planks_needed
-            && find_craftable_recipe(player, "minecraft:planks").is_some()
+            && find_craftable_recipe(player, "minecraft:planks", allow_drop).is_some()
         {
             return Some((CraftStep::Planks, None));
         }
@@ -555,7 +727,7 @@ impl Gear {
         if need_table
             && !bed_table_at_home
             && boards >= 4
-            && find_craftable_recipe(player, "minecraft:crafting_table").is_some()
+            && find_craftable_recipe(player, "minecraft:crafting_table", allow_drop).is_some()
         {
             return Some((CraftStep::CraftingTable, None));
         }
@@ -564,7 +736,7 @@ impl Gear {
         let planks_for_sticks = if need_bed { 5 } else { 2 };
         if need_sticks_now
             && boards >= planks_for_sticks
-            && find_craftable_recipe(player, "minecraft:stick").is_some()
+            && find_craftable_recipe(player, "minecraft:stick", allow_drop).is_some()
         {
             return Some((CraftStep::Sticks, None));
         }
@@ -574,7 +746,7 @@ impl Gear {
             && !(need_pick || need_sword || need_axe)
             && logs > 0
             && boards < CHEST_BOARDS
-            && find_craftable_recipe(player, "minecraft:planks").is_some()
+            && find_craftable_recipe(player, "minecraft:planks", allow_drop).is_some()
         {
             return Some((CraftStep::Planks, None));
         }
@@ -606,14 +778,10 @@ impl Gear {
         if need_torch_craft
             && has_coal_or_charcoal
             && sticks >= 1
-            && find_craftable_recipe(player, "minecraft:torch").is_some()
+            && find_craftable_recipe(player, "minecraft:torch", allow_drop).is_some()
         {
             return Some((CraftStep::Torch, None));
         }
-        let workbench_recipe_ready = |wanted: &str| {
-            player.inventory.ledger().window_kind() != Some(protocol::WindowKind::Workbench)
-                || find_craftable_recipe(player, wanted).is_some()
-        };
         let need_base_sword = need_stone_sword || need_wooden_sword;
         let need_base_pick = need_stone_pick || need_wooden_pick;
         let base_sword_id = if need_stone_sword {
@@ -655,7 +823,7 @@ impl Gear {
             (need_iron_sword && sticks >= 1, CraftStep::Tool("minecraft:iron_sword")),
             (need_iron_pick && sticks >= 2, CraftStep::Tool("minecraft:iron_pickaxe")),
         ] {
-            if ready && placed_table.is_some() && workbench_recipe_ready(step.item_id()) {
+            if ready && placed_table.is_some() && step_recipe_ready(player, step, allow_drop) {
                 return Some((step, table_goal));
             }
         }
@@ -677,7 +845,7 @@ impl Gear {
         if deferred_boards > 0
             && logs > 0
             && boards < deferred_boards
-            && find_craftable_recipe(player, "minecraft:planks").is_some()
+            && find_craftable_recipe(player, "minecraft:planks", allow_drop).is_some()
         {
             return Some((CraftStep::Planks, None));
         }
@@ -824,6 +992,7 @@ impl Gear {
         }
         if self.craft_state.resolved_item.is_none() {
             let requested = super::contract_v3::param_recipe_or_item(&active.params);
+            let allow_drop = now >= self.craft_drop_blocked_until;
             let requested_ready = requested.is_some_and(|item| {
                 let step = CraftStep::from_item(item);
                 match step {
@@ -850,6 +1019,22 @@ impl Gear {
                                 .home_torch_spot(stream, collisions, feet, now)
                                 .is_some()
                     }
+                    CraftStep::Bed => {
+                        let next = self.next_bed_step(stream, collisions, player, feet, now);
+                        matching_wool_count(player) >= 3
+                            && has_materials(player, next)
+                            && (!next.needs_workbench()
+                                || self
+                                    .known_crafting_table(
+                                        stream,
+                                        collisions,
+                                        feet,
+                                        self.menu_state.home,
+                                        now,
+                                    )
+                                    .is_some())
+                            && step_recipe_ready(player, next, allow_drop)
+                    }
                     CraftStep::Tool("minecraft:stone_pickaxe")
                         if count(player, |id| id.ends_with("_pickaxe")) == 0
                             && count(player, |id| id == "minecraft:cobblestone") >= 3 =>
@@ -867,7 +1052,10 @@ impl Gear {
                             && count(player, |id| id == "minecraft:crafting_table") == 0;
                         let need_sticks = count(player, |id| id == "minecraft:stick") < 2;
                         let prep = u32::from(need_table) * 4 + u32::from(need_sticks) * 2;
+                        let next =
+                            self.next_stone_pick_step(stream, collisions, player, feet, now);
                         count(player, planks) + count(player, is_log) * 4 >= prep
+                            && step_recipe_ready(player, next, allow_drop)
                     }
                     _ => {
                         has_materials(player, step)
@@ -881,6 +1069,7 @@ impl Gear {
                                         now,
                                     )
                                     .is_some())
+                            && step_recipe_ready(player, step, allow_drop)
                     }
                 }
             });
@@ -1084,9 +1273,11 @@ impl Gear {
         }
 
         let wanted = step.item_id();
+        let allow_drop =
+            !self.craft_state.dropped_for_room && now >= self.craft_drop_blocked_until;
         let needs_workbench = step.needs_workbench()
             || (matches!(step, CraftStep::Custom(_))
-                && find_craftable_recipe(player, wanted).is_none());
+                && find_craftable_recipe(player, wanted, allow_drop).is_none());
 
         if needs_workbench {
             let Some(table) =
@@ -1224,7 +1415,11 @@ impl Gear {
             }
         }
 
-        let Some(recipe) = find_craftable_recipe(player, wanted) else {
+        let Some(recipe) = find_craftable_recipe(
+            player,
+            wanted,
+            allow_drop || self.craft_state.dropped_for_room,
+        ) else {
             let missing_at = *self.craft_state.recipe_missing_since.get_or_insert(now);
             if now.saturating_sub(missing_at) >= RECIPE_MISSING_TIMEOUT {
                 close(player);
@@ -1235,6 +1430,53 @@ impl Gear {
             self.note(&format!("Waiting for an available {wanted} recipe"));
             return Ok(false);
         };
+        if !player
+            .inventory
+            .ledger()
+            .can_submit_auto_craft(&recipe.recipe)
+        {
+            if allow_drop
+                && let Some((slot, item_id, qty)) = disposable_clutter_slot(player)
+            {
+                match player
+                    .inventory
+                    .ledger_mut()
+                    .begin_drop(DropSource::Target(InventoryTarget::Player(slot)), None)
+                {
+                    Ok(request) => {
+                        self.craft_state.dropped_for_room = true;
+                        self.events.push(json!({
+                            "kind": "craft_cleared_slot",
+                            "request": request,
+                            "slot": slot,
+                            "item": item_id,
+                            "count": qty,
+                            "for_output": wanted,
+                        }));
+                        self.goal = None;
+                        self.note(&format!("Freeing inventory slot ({item_id}) to craft {wanted}"));
+                        return Ok(false);
+                    }
+                    Err(error) => {
+                        self.craft_drop_blocked_until = now + CRAFT_DROP_RETRY_COOLDOWN;
+                        self.events.push(json!({
+                            "kind": "craft_slot_clear_failed",
+                            "slot": slot,
+                            "item": item_id,
+                            "error": format!("{error:?}"),
+                            "for_output": wanted,
+                        }));
+                    }
+                }
+            } else if self.craft_state.dropped_for_room {
+                self.craft_drop_blocked_until = now + CRAFT_DROP_RETRY_COOLDOWN;
+            }
+            close(player);
+            self.next_action = now + Duration::from_secs(2);
+            self.craft_state = CraftState::default();
+            self.note(&format!("Inventory full; cannot fit {wanted}"));
+            return Err("inventory_full");
+        }
         let Some(output_id) = player
             .inventory
             .ledger()
@@ -1362,7 +1604,7 @@ impl Gear {
     }
 
     pub(super) fn craft(&mut self, player: &mut PlayerState, wanted: &str, now: Duration) {
-        let Some(recipe) = find_craftable_recipe(player, wanted) else {
+        let Some(recipe) = find_craftable_recipe(player, wanted, false) else {
             self.note(&format!("Waiting for an available {wanted} recipe"));
             return;
         };

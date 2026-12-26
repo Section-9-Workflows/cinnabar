@@ -86,6 +86,50 @@ impl PlayerInventoryLedger {
         self.auto_craft_sources(recipe, 1).is_some()
     }
 
+    /// Whether one craft of `recipe` has its ingredients and player-inventory
+    /// room for its output under the same fit rules `begin_auto_craft` enforces.
+    #[must_use]
+    pub fn can_submit_auto_craft(&self, recipe: &RecipeHandle) -> bool {
+        if self.authority.is_none()
+            || self
+                .check_surfaces([Cell::Cursor, Cell::CreatedOutput])
+                .is_err()
+        {
+            return false;
+        }
+        let output = recipe.output();
+        let Some(entry) = self.negotiated_item_entry(output.network_id) else {
+            return false;
+        };
+        let Some(capacity) = entry_capacity(entry)
+            .filter(|capacity| output.count != 0 && output.count <= *capacity)
+        else {
+            return false;
+        };
+        let one_craft = created_stack(output, u16::from(output.count), 0);
+        if !self.player_cell_fits(&one_craft, capacity) {
+            return false;
+        }
+        let Some(sources) = self.auto_craft_sources(recipe, 1) else {
+            return false;
+        };
+        if self.craft_results(recipe).is_none() {
+            return false;
+        }
+        let consumed: Vec<Cell> = sources
+            .into_iter()
+            .flatten()
+            .map(|(cell, _, _)| cell)
+            .collect();
+        let mut planner = OutputPlanner::new(consumed);
+        let plan = planner.plan(self, &one_craft, capacity, &self.player_cells(), false);
+        let placed: u16 = plan.iter().map(|(_, amount, _)| *amount).sum();
+        let remainder = one_craft.count.saturating_sub(placed);
+        remainder == 0
+            || (self.view().get(Cell::Cursor).is_none()
+                && remainder <= u16::from(protocol::MAX_STACK_REQUEST_AMOUNT))
+    }
+
     /// Shares deterministic ingredient allocation between craftability and request construction:
     /// each ingredient's sources, in ingredient order.
     pub(super) fn auto_craft_sources(
