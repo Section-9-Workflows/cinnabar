@@ -820,6 +820,44 @@ impl Progress {
             self.dirty_save = true;
             self.data["home_site"] = site.clone();
             self.event(json!({"kind":"home_site_learned","mouth":site["mouth"]}))?;
+        } else if !self.data["home_site"].is_object() {
+            // House-rule revocation clears `home_site` permanently. Re-anchor
+            // it from real observations once a bed or refuge is established
+            // again, so home routing and the map recover without restoring the
+            // given-up adopted house.
+            let bed = gear.camp.bed_cell().filter(|_| gear.camp.bed_registered);
+            let bed_near_mouth = bed.is_some_and(|cell| {
+                serde_json::from_value::<[i32; 3]>(site["mouth"].clone()).is_ok_and(|mouth| {
+                    let dx = cell[0] - mouth[0];
+                    let dy = cell[1] - mouth[1];
+                    let dz = cell[2] - mouth[2];
+                    (dx as f32).hypot(dz as f32) <= 48. && dy.abs() <= 12.
+                })
+            });
+            let anchor = if bed_near_mouth {
+                Some(site.clone())
+            } else {
+                bed.map(|cell| {
+                    json!({"position": [cell[0], cell[1], cell[2]], "source": "registered_bed"})
+                })
+                .or_else(|| {
+                    gear.living_area_pos(dimension)
+                        .map(|pos| json!({"position": pos, "source": "living_area"}))
+                })
+                .or_else(|| {
+                    let spawn = self.data["spawn_point"].as_array()?;
+                    (spawn.len() == 3).then(|| json!({"position": spawn, "source": "spawn"}))
+                })
+            };
+            if let Some(anchor) = anchor {
+                self.dirty_save = true;
+                self.event(json!({
+                    "kind": "home_site_learned",
+                    "mouth": anchor.get("mouth").or_else(|| anchor.get("position")),
+                    "source": anchor.get("source").and_then(|v| v.as_str()).unwrap_or("shelter"),
+                }))?;
+                self.data["home_site"] = anchor;
+            }
         } else if site.is_null() && self.data["home_site"].is_object() {
             let clear_far_home = self.data["home_site"]["dimension"]
                 .as_i64()

@@ -148,6 +148,7 @@ pub struct Gear {
     /// priority until the bot is inside or the deadline passes, instead of
     /// dropping out whenever the distance or light gate flickers.
     refuge_return_until: Duration,
+    rest_cooldown_until: Duration,
     pub(super) in_closed_refuge: bool,
     /// True once our current shelter has been verified habitable (adopted house
     /// or a self-built hillside dugout with intact shell and cleared room),

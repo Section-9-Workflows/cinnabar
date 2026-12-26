@@ -173,10 +173,12 @@ impl Gear {
         state: &MenuState,
         now: Duration,
     ) -> Option<BedOffer> {
+        let refusal = self.place_bed_refusal_reason(stream, collisions, player, feet, state, now);
         if self
             .active_decision
             .as_ref()
             .is_some_and(|a| a.choice == "place_bed")
+            && refusal.is_none()
         {
             let goal = self
                 .camp
@@ -188,10 +190,7 @@ impl Gear {
                 goal,
             });
         }
-        if self
-            .place_bed_refusal_reason(stream, collisions, player, feet, state, now)
-            .is_some()
-        {
+        if refusal.is_some() {
             return None;
         }
         if let Some(bed) = self.camp.bed_cell()

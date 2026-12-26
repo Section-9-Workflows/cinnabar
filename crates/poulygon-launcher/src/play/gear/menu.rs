@@ -1028,7 +1028,6 @@ pub(in crate::play) fn offer(
     now: Duration,
 ) -> Vec<Value> {
     let inv = inventory_snapshot(player);
-    let hunger_low = state.hunger.is_some_and(|h| h < 0.999);
     let health_low = state.health.is_some_and(|h| h < 0.99);
     let has_sword = inv.keys().any(|id| id.ends_with("_sword"));
     let has_pickaxe = inv.keys().any(|id| id.ends_with("_pickaxe"));
@@ -1074,13 +1073,17 @@ pub(in crate::play) fn offer(
     if health_low && heal_means {
         add("heal", "Health below full with recovery means", json!({}), None);
     }
-    if (health_low || hunger_low)
+    let needs_rest = state.health.is_some_and(|h| h < 0.7)
+        || state.hunger.is_some_and(|h| h < 0.35);
+    if needs_rest
+        && now >= gear.rest_cooldown_until
+        && !threat_close
         && (state.shelter_closed
             || gear.in_closed_refuge
             // In the open, rest helps only a player who is fed enough to heal.
-            || (health_low && !heal_means && state.hunger.is_none_or(|h| h >= 0.9)))
+            || (state.health.is_some_and(|h| h < 0.7) && !heal_means && state.hunger.is_none_or(|h| h >= 0.9)))
     {
-        add("rest", "Protected in own refuge or resting to recover", json!({}), None);
+        add("rest", "Protected in own refuge with recovery need", json!({}), None);
     }
     if let Some(offer) = gear.sleep_in_bed_offer(stream, collisions, feet, state, now) {
         add("sleep_in_bed", offer.reason, json!({}), offer.goal);
@@ -1663,11 +1666,13 @@ impl Gear {
             "rest" => {
                 if self.in_closed_refuge || state.shelter_closed {
                     self.goal = Some(feet);
+                    self.rest_cooldown_until = now + Duration::from_secs(120);
                     self.pursue(Objective::Rest, "Brain choice: rest in own refuge");
                     self.note("Resting in own refuge");
                     Ok("resting in cover")
-                } else if self.health_fraction.is_some_and(|h| h < 1.0) {
+                } else if self.health_fraction.is_some_and(|h| h < 0.7) {
                     self.goal = Some(feet);
+                    self.rest_cooldown_until = now + Duration::from_secs(120);
                     self.pursue(Objective::Rest, "Brain choice: rest to recover");
                     self.note("Resting to recover health");
                     Ok("resting to recover")
