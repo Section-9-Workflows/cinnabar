@@ -1664,6 +1664,13 @@ impl Gear {
                 }
             }
             "go_home" => {
+                if self.repair.as_ref().is_some_and(|job| job.shell)
+                    && self.repair_active(stream, collisions, player, feet, now)
+                {
+                    self.door_hands_off = true;
+                    self.pursue(Objective::SecureShelter, "Brain choice: go home");
+                    return MenuOutcome::Active;
+                }
                 if self.needs_surface_digout(feet, now) {
                     self.dig_out_to_surface(feet, now);
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);

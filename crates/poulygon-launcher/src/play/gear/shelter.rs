@@ -1119,32 +1119,34 @@ impl Gear {
                     return;
                 }
                 let (dimension, mouth) = (site.dimension, site.mouth);
-                // Only a patch that actually sent a placement counts as a
-                // try; consecutive jobs with no placement are counted apart
-                // and lead to a long wait, never to dropping the home.
-                if self.shell_repair_sent {
-                    self.shell_repairs += 1;
-                    self.shell_skip_streak = 0;
-                } else {
-                    self.shell_skip_streak = self.shell_skip_streak.saturating_add(1);
-                }
+                // Only a completed patch or an attempt that sent a placement
+                // counts as a try, and the cooldown starts only once the job
+                // finishes; otherwise a running job would abort on the next tick.
                 let no_placement = !self.shell_repair_sent;
                 self.shell_repair_sent = false;
                 self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
-                self.shell_repair_after = now
-                    + if no_placement && self.shell_skip_streak >= SHELL_REPAIR_TRIES {
-                        self.shell_skip_streak = 0;
-                        Duration::from_secs(300)
-                    } else {
-                        SHELL_REPAIR_SPACING
-                    };
                 self.events
                     .push(serde_json::json!({"kind":"shelter_repair_started",
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
                     "attempt":self.shell_attempt_seq}));
                 self.begin_shell_repair(holes, mouth, now);
-                if self.repair_active(stream, collisions, player, feet, now) {
+                let repairing = self.repair_active(stream, collisions, player, feet, now);
+                if repairing {
                     self.door_hands_off = true;
+                } else if self.repair.is_none() {
+                    if no_placement {
+                        self.shell_skip_streak = self.shell_skip_streak.saturating_add(1);
+                    } else {
+                        self.shell_repairs += 1;
+                        self.shell_skip_streak = 0;
+                    }
+                    self.shell_repair_after = now
+                        + if no_placement && self.shell_skip_streak >= SHELL_REPAIR_TRIES {
+                            self.shell_skip_streak = 0;
+                            Duration::from_secs(300)
+                        } else {
+                            SHELL_REPAIR_SPACING
+                        };
                 }
                 return;
             }
