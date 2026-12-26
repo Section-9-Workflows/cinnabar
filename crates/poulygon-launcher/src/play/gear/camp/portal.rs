@@ -665,8 +665,14 @@ impl Gear {
         if !mats.has_any() {
             return None;
         }
-        if terrain::identifier(stream, collisions, anchor.origin).is_some() {
-            let target = self.next_monument_target(stream, collisions, player, feet, now)?;
+        if self.campaign.monument_total == 0
+            || self.campaign.monument_placed >= self.campaign.monument_total
+        {
+            return None;
+        }
+        if terrain::identifier(stream, collisions, anchor.origin).is_some()
+            && let Some(target) = self.next_monument_target(stream, collisions, player, feet, now)
+        {
             if horizontal(feet, target.stand) > MONUMENT_OFFER_MAX_DISTANCE {
                 return None;
             }
@@ -679,11 +685,6 @@ impl Gear {
                     "block": target.item,
                 }),
             ));
-        }
-        if self.campaign.monument_total == 0
-            || self.campaign.monument_placed >= self.campaign.monument_total
-        {
-            return None;
         }
         let goal = anchor.center_pos();
         if horizontal(feet, goal) > MONUMENT_OFFER_MAX_DISTANCE {
@@ -859,7 +860,9 @@ impl Gear {
             return Ok(false);
         }
 
-        // If monument chunks are not loaded yet, walk toward the persisted anchor.
+        // Walk toward the persisted anchor while its chunks are unloaded or no
+        // placeable cell is ready yet; the site's local terrain is loaded on
+        // arrival, where the next tick picks a confirmed air cell.
         if terrain::identifier(stream, collisions, anchor.origin).is_none() {
             if !CarriedMaterials::from_player(player).has_any() {
                 return Err("missing_materials");
@@ -895,6 +898,40 @@ impl Gear {
 
         let own = self.own_placed_cells();
         let exempt = self.own_guard_exempt_cells(dimension);
+        if self.next_monument_target(stream, collisions, player, feet, now).is_none()
+            && horizontal(feet, anchor.center_pos()) > 6.0
+        {
+            if !CarriedMaterials::from_player(player).has_any() {
+                return Err("missing_materials");
+            }
+            let goal = anchor.center_pos();
+            close(player);
+            if !self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                goal,
+                6.0,
+                now,
+                "Pathfind: walking to the monument site",
+            ) {
+                self.goal = Some(goal);
+            }
+            if self.pathfind_placed_cut
+                || self.mine.is_some_and(|c| {
+                    terrain::identifier(stream, collisions, c)
+                        .is_some_and(terrain::is_constructed)
+                })
+            {
+                self.mine = None;
+                self.mine_exact = false;
+                self.pathfind_placed_cut = false;
+            }
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Walking to the monument site");
+            return Ok(false);
+        }
         let current_target = self.camp.monument.target.clone();
         let keep_target = current_target.as_ref().is_some_and(|t| {
             !self

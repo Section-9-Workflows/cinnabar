@@ -130,11 +130,11 @@ fn find_hilltop_crest(
     None
 }
 
-/// Maximum vertical depth of a stone foundation pier beneath a sloped `h == 0`
-/// monument column before giving up on that column.
-const MAX_PIER_DEPTH: i32 = 8;
+/// Maximum vertical depth of a stone foundation pier beneath a sloped monument
+/// cell before giving up on that column.
+const MAX_PIER_DEPTH: i32 = 18;
 /// Lowest Y allowed for a foundation pier block.
-const MIN_PIER_Y: i32 = 56;
+const MIN_PIER_Y: i32 = 46;
 
 pub(super) fn build_plan_for_anchor(
     stream: &WorldStream,
@@ -267,17 +267,21 @@ pub(super) fn build_plan_for_anchor(
         }
     }
 
-    // Foundation plinth piers: on sloped hillsides, ground-tier (`h == 0`) columns
-    // can float above natural ground. Emit pure-air stone pier cells bottom-up
-    // from natural solid ground beneath each floating `h == 0` cell so lower tiers
-    // support and unlock the rest of the monument without modifying terrain.
+    // Foundation plinth piers: on sloped hillsides, monument cells can float
+    // above natural ground. Emit pure-air stone pier cells bottom-up from natural
+    // solid ground beneath each floating column so lower tiers support and
+    // unlock the rest of the monument without modifying terrain. A non-own
+    // constructed block ends the shaft; we never place on or against it.
     if include_piers {
         let mut piers: Vec<([i32; 3], Material)> = Vec::new();
         let mut seen_columns: Vec<(i32, i32)> = Vec::new();
-        for &(p, mat) in &plan {
-            if p[1] != anchor.origin[1] || matches!(mat, Material::Torch) {
-                continue;
-            }
+        let mut base: Vec<[i32; 3]> = plan
+            .iter()
+            .filter(|(_, mat)| !matches!(mat, Material::Torch))
+            .map(|(p, _)| *p)
+            .collect();
+        base.sort_by_key(|p| (p[0], p[2], p[1]));
+        for p in base {
             let col = (p[0], p[2]);
             if seen_columns.contains(&col) {
                 continue;
@@ -317,6 +321,7 @@ pub(super) fn build_plan_for_anchor(
             }
         }
         if !piers.is_empty() {
+            piers.sort_by_key(|(p, _)| (p[1], p[0], p[2]));
             piers.extend(plan);
             plan = piers;
         }
@@ -484,18 +489,18 @@ pub(super) fn monument_stand_beside(
             }
             let cx = target[0] as f32 + dx as f32 + 0.5;
             let cz = target[2] as f32 + dz as f32 + 0.5;
-            for offset in [0.0_f32, 1.0, 2.0, -1.0] {
+            for offset in [0.0_f32, 1.0, 2.0, -1.0, -2.0, 3.0] {
                 let Some(stand) = crate::play::observer::navigation::standing_with_drop(
                     &world,
                     cx,
                     cz,
                     target_y + offset,
-                    2.5,
+                    4.0,
                 ) else {
                     continue;
                 };
                 let dy = stand[1] - target_y;
-                if !(-1.55..=2.5).contains(&dy) || overlaps_player(stand, target) {
+                if !(-2.55..=3.0).contains(&dy) || overlaps_player(stand, target) {
                     continue;
                 }
                 let stand_support = [
