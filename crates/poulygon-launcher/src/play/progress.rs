@@ -831,7 +831,7 @@ impl Progress {
                     let dx = cell[0] - mouth[0];
                     let dy = cell[1] - mouth[1];
                     let dz = cell[2] - mouth[2];
-                    (dx as f32).hypot(dz as f32) <= 48. && dy.abs() <= 12.
+                    (dx as f32).hypot(dz as f32) <= 48. && dy.abs() <= 12
                 })
             });
             let anchor = if bed_near_mouth {
