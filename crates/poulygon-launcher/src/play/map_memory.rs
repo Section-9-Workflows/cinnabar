@@ -82,10 +82,14 @@ fn ore_detail(id: &str) -> Option<&'static str> {
 }
 
 pub(super) fn block_sighting(id: &str) -> Option<(String, &'static str, String)> {
-    let (group, _) = block_group(id)?;
+    let (_, group) = block_group(id)?;
     match group {
         "ore" => {
-            let ore = ore_detail(id)?;
+            let ore = ore_detail(id).unwrap_or_else(|| {
+                id.trim_start_matches("minecraft:")
+                    .trim_end_matches("_ore")
+                    .trim_start_matches("deepslate_")
+            });
             Some((format!("{ore}_ore"), group, ore.to_owned()))
         }
         "trees" => {
