@@ -19,7 +19,7 @@ const ANIMAL_TTL_SECS: u64 = 900;
 const DROP_TTL_SECS: u64 = 3600;
 const STALE_RETAIN_SECS: u64 = 300;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Sighting {
     pub kind: String,
     pub group: String,
@@ -81,7 +81,7 @@ fn ore_detail(id: &str) -> Option<&'static str> {
     }
 }
 
-fn block_sighting(id: &str) -> Option<(String, &'static str, String)> {
+pub(super) fn block_sighting(id: &str) -> Option<(String, &'static str, String)> {
     let (group, _) = block_group(id)?;
     match group {
         "ore" => {
@@ -275,7 +275,7 @@ impl gear::Gear {
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         feet: [f32; 3],
-        state: &super::menu::MenuState,
+        state: &super::gear::menu::MenuState,
         sites: &Value,
         now: u64,
     ) {
@@ -406,18 +406,16 @@ impl gear::Gear {
             self.map_memory
                 .note("home", "home", "remembered_home", dimension, home, now, None);
         }
-        if let Some(shelter) = &self.shelter {
-            if shelter.dimension == dimension {
-                self.map_memory.note(
-                    "refuge",
-                    "refuge",
-                    "self_built_refuge",
-                    dimension,
-                    shelter.center(),
-                    now,
-                    None,
-                );
-            }
+        if let Some(center) = self.refuge_center_in(dimension) {
+            self.map_memory.note(
+                "refuge",
+                "refuge",
+                "self_built_refuge",
+                dimension,
+                center,
+                now,
+                None,
+            );
         }
         for (key, kind, group, detail) in [
             ("home_site", "home", "home", "remembered_home"),

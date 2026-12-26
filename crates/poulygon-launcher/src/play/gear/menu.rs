@@ -1569,6 +1569,13 @@ impl Gear {
         self.shelter.as_ref().map(|s| s.center())
     }
 
+    pub(in crate::play) fn refuge_center_in(&self, dimension: i32) -> Option<[f32; 3]> {
+        self.shelter
+            .as_ref()
+            .filter(|s| s.dimension == dimension)
+            .map(|s| s.center())
+    }
+
     pub(in crate::play) fn at_home(&self, feet: [f32; 3]) -> bool {
         self.shelter.as_ref().is_some_and(|s| s.contains(feet))
             || self.home_center().is_some_and(|center| {
