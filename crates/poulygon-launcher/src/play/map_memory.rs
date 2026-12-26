@@ -101,8 +101,8 @@ pub(super) fn block_sighting(id: &str) -> Option<(String, &'static str, String)>
     }
 }
 
-fn round1(value: f32) -> f32 {
-    (value * 10.).round() / 10.
+fn round1(value: f32) -> f64 {
+    (f64::from(value) * 10.).round() / 10.
 }
 
 impl MapMemory {

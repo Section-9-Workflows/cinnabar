@@ -2440,8 +2440,20 @@ impl Gear {
                 super::hunt::HuntPath::Arrived => {}
             }
         }
-        self.mark_known_target_stale(dimension, sighting.position, epoch);
-        Some(self.finish_decision("known_ore_gone", now, stream, player, feet))
+        let cell = sighting.position.map(|v| v.floor() as i32);
+        let confirmed_gone = super::terrain::identifier(stream, collisions, cell)
+            .is_some_and(|id| {
+                super::super::map_memory::block_sighting(id)
+                    .is_none_or(|(kind, group, _)| {
+                        kind != sighting.kind || group != sighting.group
+                    })
+            });
+        if confirmed_gone {
+            self.mark_known_target_stale(dimension, sighting.position, epoch);
+            Some(self.finish_decision("known_ore_gone", now, stream, player, feet))
+        } else {
+            Some(self.finish_decision("known_ore_out_of_reach", now, stream, player, feet))
+        }
     }
 
     fn reachable_target(
