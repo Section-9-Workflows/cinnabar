@@ -192,14 +192,16 @@ impl MapMemory {
             let mut order: Vec<usize> = (0..self.sightings.len()).collect();
             order.sort_by_key(|&i| {
                 let s = &self.sightings[i];
-                let priority = u8::from(!matches!(
+                let keep = matches!(
                     s.group.as_str(),
                     "ore" | "trees" | "home" | "refuge" | "death"
-                ));
-                (priority, s.at)
+                );
+                (u8::from(keep), s.at)
             });
             let drop = self.sightings.len() - MAX_SIGHTINGS;
-            for index in order.into_iter().take(drop).rev() {
+            let mut victims: Vec<usize> = order.into_iter().take(drop).collect();
+            victims.sort_unstable_by(|a, b| b.cmp(a));
+            for index in victims {
                 self.sightings.remove(index);
             }
         }
@@ -325,8 +327,9 @@ impl gear::Gear {
             {
                 continue;
             }
-            let near = horizontal(feet, sighting.position) <= SCAN_RADIUS as f32 + 1.0
-                && (sighting.position[1] - feet[1]).abs() <= SCAN_RADIUS as f32 - 1.;
+            let dy = sighting.position[1] - feet[1];
+            let near = horizontal(feet, sighting.position) <= SCAN_RADIUS as f32
+                && (-3.0..=6.0).contains(&dy);
             if !near {
                 continue;
             }
