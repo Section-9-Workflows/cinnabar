@@ -35,9 +35,15 @@ class Planner:
         if goal is None:
             result = recipe_map.goal_plan(obs)
         else:
-            stations = recipe_map.known_stations(obs, recipe_map.live_recipes(obs))
-            target = {'kind': 'state', 'target': goal} if goal in recipe_map.GOAL_STATE_NAMES else goal
-            result = recipe_map.encode_goal(target, recipe_map.counts_from(obs), stations, observation=obs)
+            state = recipe_map.GOAL_STATE_TO_TARGET.get(goal, goal)
+            if state in recipe_map.GOAL_STATE_NAMES:
+                target = dict(kind='state', target=state, name=goal)
+            else:
+                target = dict(kind='item', target=recipe_map.item_id(goal), name=goal)
+            plan = recipe_map.next_missing_step(obs, target)
+            result = recipe_map.encode_goal(
+                target, recipe_map.counts_from(obs), plan['known_stations'], observation=obs,
+                plan_step=plan['step'], chain_length=plan['chain_length'])
         if result['vocab_sha256'] != self.sha256:
             raise ValueError('planner vocabulary differs from export vocabulary')
         index, step, depth = (result[k] for k in ('goal_id', 'next_step_id', 'goal_chain_len'))
