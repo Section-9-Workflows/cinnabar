@@ -332,6 +332,7 @@ impl Progress {
     pub fn map_sites(&self) -> serde_json::Value {
         let position_of = |v: &serde_json::Value| {
             v.get("position")
+                .or_else(|| v.get("mouth"))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null)
         };
