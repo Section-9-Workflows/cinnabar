@@ -370,6 +370,7 @@ impl Observer {
             && !close_combat
             && response.as_ref().is_some_and(|r| r.engage.is_some())
         {
+            self.survival.clear_engage();
             response = None;
             self.combat_target = None;
         }

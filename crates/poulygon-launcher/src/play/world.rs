@@ -726,11 +726,14 @@ pub fn run(
                         game.environment.after_dawn(dimension),
                         game.environment.seconds_until_dusk(dimension),
                         time_of_day,
-                        game.observer.in_melee || game.observer.engaging,
+                        game.observer.in_melee,
                         game.gear.in_closed_refuge,
                     );
                     observe_state_ms = observe_state_started.elapsed().as_secs_f64() * 1000.;
-                    state.home = game.gear.home_center();
+                    state.home = game
+                        .gear
+                        .home_center()
+                        .or_else(|| game.gear.living_area_pos(dimension));
                     state.home_distance = state.home.map(|h| horizontal(feet, h));
                     state.bed = game.gear.camp.bed_cell();
                     state.bed_distance = state.bed.map(|b| {
@@ -1089,7 +1092,12 @@ pub fn run(
                     || game.gear.active_decision.as_ref().is_some_and(|active| {
                         matches!(
                             active.choice.as_str(),
-                            "gather_wood" | "go_home" | "flee" | "explore"
+                            "gather_wood"
+                                | "go_home"
+                                | "follow_route"
+                                | "build_shelter"
+                                | "flee"
+                                | "explore"
                                 | "hunt_animals"
                                 | "forage_food"
                         )

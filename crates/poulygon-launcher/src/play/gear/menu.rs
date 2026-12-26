@@ -920,8 +920,9 @@ pub(in crate::play) fn timeout_for(
     let walk = |d: f32| (d / 4.0).ceil() as u64;
     let seconds = match choice {
         "gather_wood" => 300,
-        // After dark the trip goes on as a wait indoors.
-        "go_home" if state.night => 300,
+        // After dark the trip goes on as a wait indoors; far trips still need
+        // enough travel budget to reach the living area before waiting.
+        "go_home" if state.night => (walk(state.home_distance.unwrap_or(24.)) + 150).max(300),
         "go_home" => walk(state.home_distance.unwrap_or(24.)) + 150,
         "follow_route" => walk(distance_to(goal)) + 150,
         "explore" => walk(18.) + 120,
@@ -1142,6 +1143,13 @@ pub(in crate::play) fn offer(
                 state.home,
             );
         }
+    } else if let Some(home) = state.home.filter(|_| home_dist.is_some_and(|d| d > 16.)) {
+        add(
+            "go_home",
+            "Return to our respawn home area",
+            json!({}),
+            Some(home),
+        );
     }
     let local_tree_goal = state.nearest.get("trees").copied();
     let far_tree_goal = if local_tree_goal.is_none() {
@@ -1265,11 +1273,9 @@ pub(in crate::play) fn offer(
     } else if !has_finished_refuge
         && !shelter_needs_door_only
         && !gear.walled_in
-        && (natural_near || gear.shelter.is_some() || gear.living_area_anchor(dimension).is_some())
+        && (natural_near || gear.shelter.is_some() || gear.living_area_pos(dimension).is_some())
     {
-        let living_goal = gear
-            .living_area_anchor(dimension)
-            .map(|a| [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5]);
+        let living_goal = gear.living_area_pos(dimension);
         let shelter_goal = gear
             .shelter
             .as_ref()
@@ -1350,10 +1356,13 @@ pub(in crate::play) fn offer(
         );
     }
     if let Some(site) = state.home.filter(|_| {
-        gear.home_ready_for_return()
-            && home_dist.is_some_and(|d| d > 4.)
-            && !dark
+        !dark
             && !gear.at_home(feet)
+            && if gear.home_ready_for_return() {
+                home_dist.is_some_and(|d| d > 4.)
+            } else {
+                home_dist.is_some_and(|d| d > 16.)
+            }
     }) {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
     }
@@ -2107,7 +2116,8 @@ impl Gear {
                     }
                 },
                 "follow_route" => {
-                    let target = match active.params.get("site").and_then(|v| v.as_str()) {
+                    let site = active.params.get("site").and_then(|v| v.as_str());
+                    let target = match site {
                         Some("home") => state.home,
                         Some("spawn") => sites.get("spawn").and_then(|v| {
                             let a = v.as_array()?;
@@ -2119,7 +2129,12 @@ impl Gear {
                         }),
                         _ => None,
                     };
-                    target.is_some_and(|goal| horizontal(feet, goal) <= 2.)
+                    let reach = if site == Some("home") && self.shelter.is_none() {
+                        16.
+                    } else {
+                        2.
+                    };
+                    target.is_some_and(|goal| horizontal(feet, goal) <= reach)
                 }
                 "explore" => moved >= 18.,
                 "flee" => {

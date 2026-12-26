@@ -554,6 +554,12 @@ impl Gear {
             .map(|a| a.origin)
     }
 
+    /// World position of `living_area_anchor` (respawn bed or started monument).
+    pub(in crate::play) fn living_area_pos(&self, dimension: i32) -> Option<[f32; 3]> {
+        self.living_area_anchor(dimension)
+            .map(|a| [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5])
+    }
+
     /// True when a non-adopted refuge with no excavated Room 0 sits far from
     /// our registered bed or monument, so it should stay in `shelters` history
     /// only while home re-anchors near the living area.
@@ -957,12 +963,9 @@ impl Gear {
         }
         if self.shelter.is_none() {
             let dim = stream.current_dimension();
-            if let Some(anchor) = self.living_area_anchor(dim) {
-                let anchor_pos = [
-                    anchor[0] as f32 + 0.5,
-                    anchor[1] as f32,
-                    anchor[2] as f32 + 0.5,
-                ];
+            if let Some(anchor) = self.living_area_anchor(dim)
+                && let Some(anchor_pos) = self.living_area_pos(dim)
+            {
                 if (feet[0] - anchor_pos[0]).hypot(feet[2] - anchor_pos[2])
                     > LIVING_AREA_APPROACH_DIST
                 {

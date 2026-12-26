@@ -346,9 +346,13 @@ impl Runner {
                 reason: "no_skill".into(),
             };
         };
+        let timeout = match &skill {
+            Skill::GoHome { .. } | Skill::GoTo { .. } => Duration::from_secs(540),
+            _ => Duration::from_secs(180),
+        };
         if self
             .started_at
-            .is_some_and(|at| now.saturating_sub(at) > Duration::from_secs(180))
+            .is_some_and(|at| now.saturating_sub(at) > timeout)
         {
             return SkillOutcome::Failed {
                 reason: "pathfind_timeout".into(),

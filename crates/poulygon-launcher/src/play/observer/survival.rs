@@ -344,6 +344,11 @@ fn retreat(
 }
 
 impl Survival {
+    pub fn clear_engage(&mut self) {
+        self.engaging = false;
+        self.engage_target = None;
+    }
+
     fn reset_goal_progress(&mut self, now: Duration) {
         self.best_goal_distance = f32::INFINITY;
         self.best_goal_at = now;
@@ -701,6 +706,7 @@ impl Survival {
             && (actor.position[1] - feet[1]).abs() <= 1.5
             && distance <= if engage_latched { 5. } else { 4. };
         let can_engage = (armed || unarmed_shove || nowhere_to_go || witch_close)
+            && !(walking_trip && !is_retaliation && distance >= SHOOTER_KEEP_WALKING)
             && (!outnumbered || is_player_attacker)
             && (!remembered_only || nowhere_to_go || witch_close)
             && !creeper

@@ -320,23 +320,39 @@ impl Gear {
             }
             "go_home" => {
                 if !self.home_adopted_now() {
-                    let Some(site) = self.shelter.as_ref() else {
-                        return MenuOutcome::None;
-                    };
-                    let landing = site.landing();
-                    let near_landing = site.loaded(stream, collisions)
-                        && (feet[0] - landing[0]).hypot(feet[2] - landing[2]) <= 6.
-                        && (feet[1] - landing[1]).abs() <= 3.;
-                    if site.contains(feet) || near_landing {
-                        self.clear_pathfind_flags();
+                    if let Some(site) = self.shelter.as_ref() {
+                        let landing = site.landing();
+                        let near_landing = site.loaded(stream, collisions)
+                            && (feet[0] - landing[0]).hypot(feet[2] - landing[2]) <= 6.
+                            && (feet[1] - landing[1]).abs() <= 3.;
+                        if site.contains(feet) || near_landing {
+                            self.clear_pathfind_flags();
+                            return MenuOutcome::None;
+                        }
+                        self.pathfind.start_go_home(landing, now);
+                        (
+                            "Pathfind: going home",
+                            super::Objective::SecureShelter,
+                            "Brain choice: go home",
+                        )
+                    } else if let Some(anchor) = self.living_area_pos(stream.current_dimension()) {
+                        if horizontal(feet, anchor) <= 16. {
+                            self.clear_pathfind_flags();
+                            let mut done = active;
+                            done.succeeded = true;
+                            let record = self.decision_record(&done, "succeeded", None, player);
+                            self.active_decision = None;
+                            return MenuOutcome::Finished(record);
+                        }
+                        self.pathfind.start_go_home(anchor, now);
+                        (
+                            "Pathfind: returning to home area",
+                            super::Objective::SecureShelter,
+                            "Brain choice: go home",
+                        )
+                    } else {
                         return MenuOutcome::None;
                     }
-                    self.pathfind.start_go_home(landing, now);
-                    (
-                        "Pathfind: going home",
-                        super::Objective::SecureShelter,
-                        "Brain choice: go home",
-                    )
                 } else {
                     let Some(home) = indoors
                         .or_else(|| self.home_entrance())
@@ -356,9 +372,21 @@ impl Gear {
             "follow_route"
                 if active.params.get("site").and_then(|v| v.as_str()) == Some("home") =>
             {
-                let Some(home) = self.home_entrance().or_else(|| self.home_center()) else {
+                let Some(home) = self
+                    .home_entrance()
+                    .or_else(|| self.home_center())
+                    .or_else(|| self.living_area_pos(stream.current_dimension()))
+                else {
                     return MenuOutcome::None;
                 };
+                if self.shelter.is_none() && horizontal(feet, home) <= 16. {
+                    self.clear_pathfind_flags();
+                    let mut done = active;
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.active_decision = None;
+                    return MenuOutcome::Finished(record);
+                }
                 self.pathfind.start_go_home(home, now);
                 (
                     "Pathfind: following the route home",
@@ -453,7 +481,10 @@ impl Gear {
                 self.pathfind_placed_cut = false;
                 self.pathfind_pillar = false;
                 self.pathfind_close = false;
-                if active.choice == "go_home" && !self.home_adopted_now() {
+                if active.choice == "go_home"
+                    && !self.home_adopted_now()
+                    && self.shelter.is_some()
+                {
                     return MenuOutcome::Active;
                 }
                 let mut done = active;
