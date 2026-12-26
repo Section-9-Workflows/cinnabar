@@ -101,6 +101,87 @@ impl Gear {
         false
     }
 
+    /// Executes one tick of Room 0 sanctuary excavation inside our self-built
+    /// hillside refuge for a brain `build_shelter` choice.
+    ///
+    /// Returns `Ok(true)` once all planned Room 0 cavity cells are clear and
+    /// `self.camp.rooms` advances to 1, `Ok(false)` while entering or digging,
+    /// or `Err(reason)` if the refuge, pickaxe, or planned cavity is blocked.
+    pub(super) fn execute_excavate_room0(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        if self.home_adopted_now() || !self.refuge_ready(stream, collisions) {
+            return Err("no_refuge");
+        }
+        if super::count(player, |id| id.ends_with("_pickaxe")) == 0 {
+            return Err("no_pickaxe");
+        }
+        if self.camp.rooms >= 1 && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty()) {
+            return Ok(true);
+        }
+        if self.shelter.as_ref().is_some_and(|s| s.cavity.is_empty())
+            && !self.plan_room(stream, collisions, 0, now)
+        {
+            return Err("room_blocked");
+        }
+        let inside = self.shelter.as_ref().is_some_and(|site| {
+            site.contains(feet) || {
+                let cell = feet.map(|v| v.floor() as i32);
+                let (d, h, a) = site.local_coords(cell);
+                d >= 1 && (0..=2).contains(&h) && a.abs() <= 2
+            }
+        });
+        if !inside {
+            self.build_shelter(stream, collisions, player, feet, now);
+            self.pursue(
+                Objective::BuildHome,
+                "Brain choice: enter refuge for Room 0",
+            );
+            return Ok(false);
+        }
+        let unfamiliar_in_cavity = self.shelter.as_ref().is_some_and(|site| {
+            site.cavity.iter().any(|p| {
+                !self.camp.owned.iter().any(|(q, _)| q == p)
+                    && !terrain::identifier(stream, collisions, *p).is_some_and(|id| {
+                        id == "minecraft:air" || terrain::natural_solid(id) || super::door(id)
+                    })
+            })
+        });
+        if unfamiliar_in_cavity {
+            let reason = "Planned room contains unknown terrain or an unfamiliar block";
+            self.jobs.block(reason);
+            self.camp.blocked = Some(reason.into());
+            self.note("Room excavation paused; preserving unfamiliar blocks");
+            return Err("room_blocked");
+        }
+        if self.excavate_room(stream, collisions, player) {
+            self.pursue(
+                Objective::BuildHome,
+                "Brain choice: excavate sanctuary Room 0",
+            );
+            return Ok(false);
+        }
+        let cells = self.shelter.as_ref().map_or(0, |s| s.cavity.len());
+        self.camp.rooms = self.camp.rooms.max(1);
+        self.events.push(serde_json::json!({
+            "kind": "room_excavated",
+            "room": 0,
+            "cells": cells,
+        }));
+        self.refresh_campaign_now(stream, collisions, player, feet, now);
+        self.pursue(
+            Objective::BuildHome,
+            "Brain choice: sanctuary Room 0 complete",
+        );
+        self.note("Sanctuary Room 0 excavated");
+        Ok(true)
+    }
+
     pub(super) fn camp_work(
         &mut self,
         stream: &WorldStream,

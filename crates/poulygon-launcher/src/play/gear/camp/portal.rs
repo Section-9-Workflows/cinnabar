@@ -41,7 +41,7 @@ const MIN_PLACEABLE_GROUND: usize = 1;
 /// many immediately placeable ground-tier air cells.
 const PREFERRED_PLACEABLE_GROUND: usize = 4;
 /// Maximum horizontal distance from the monument at which `work_on_monument` is offered.
-const MONUMENT_OFFER_MAX_DISTANCE: f32 = 160.0;
+const MONUMENT_OFFER_MAX_DISTANCE: f32 = 320.0;
 /// Wall-clock cap per natural-ground anchor search to keep frame times bounded.
 const ANCHOR_SCAN_BUDGET: Duration = Duration::from_millis(35);
 /// Throttle between anchor searches when no anchor has been chosen yet.
@@ -69,6 +69,7 @@ pub(in super::super) struct MonumentState {
     armed_next_action: Option<Duration>,
     aim_wait_since: Option<Duration>,
     position_wait_since: Option<Duration>,
+    walk_limit: Duration,
     sent_at: Option<Duration>,
     attempts: u8,
     next_anchor_scan: Duration,
@@ -81,6 +82,7 @@ impl MonumentState {
         self.armed_next_action = None;
         self.aim_wait_since = None;
         self.position_wait_since = None;
+        self.walk_limit = Duration::ZERO;
         self.sent_at = None;
         self.attempts = 0;
     }
@@ -190,8 +192,9 @@ impl Gear {
         now: Duration,
     ) {
         let dimension = stream.current_dimension();
-        let home_ok =
-            self.refuge_ready(stream, collisions) || self.adopted_home_verified(stream, collisions);
+        let home_ok = self.home_ready_for_return()
+            || self.refuge_ready(stream, collisions)
+            || self.adopted_home_verified(stream, collisions);
         if !home_ok {
             return;
         }
@@ -651,8 +654,9 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<([f32; 3], &'static str, Value)> {
-        let home_ok =
-            self.refuge_ready(stream, collisions) || self.adopted_home_verified(stream, collisions);
+        let home_ok = self.home_ready_for_return()
+            || self.refuge_ready(stream, collisions)
+            || self.adopted_home_verified(stream, collisions);
         if !home_ok {
             return None;
         }
@@ -906,6 +910,15 @@ impl Gear {
             self.camp.monument.position_wait_since = None;
             self.camp.monument.aim_wait_since = None;
             self.camp.monument.armed_next_action = None;
+            self.camp.monument.walk_limit = self
+                .camp
+                .monument
+                .target
+                .as_ref()
+                .map_or(MONUMENT_WALK_LIMIT, |t| {
+                    let secs = (horizontal(feet, t.stand) / 2.0).ceil() as u64 + 45;
+                    Duration::from_secs(secs.clamp(MONUMENT_WALK_LIMIT.as_secs(), 120))
+                });
         }
         let Some(target) = self.camp.monument.target.clone() else {
             return if CarriedMaterials::from_player(player).has_any() {
@@ -921,7 +934,8 @@ impl Gear {
             self.camp.monument.armed_next_action = None;
             self.camp.monument.aim_wait_since = None;
             let since = *self.camp.monument.position_wait_since.get_or_insert(now);
-            if now.saturating_sub(since) >= MONUMENT_WALK_LIMIT {
+            let walk_limit = self.camp.monument.walk_limit.max(MONUMENT_WALK_LIMIT);
+            if now.saturating_sub(since) >= walk_limit {
                 return self.skip_monument_target(
                     player,
                     target.cell,

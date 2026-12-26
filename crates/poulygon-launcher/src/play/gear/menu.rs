@@ -928,7 +928,18 @@ pub(in crate::play) fn timeout_for(
         "hide" => if has_pickaxe { 90 } else { 150 },
         "build_shelter" => 180,
         "place_bed" | "sleep_in_bed" => 120,
-        "work_on_monument" => 120,
+        "work_on_monument" => {
+            let target = goal.or_else(|| {
+                params.get("anchor").and_then(|v| v.as_array()).and_then(|a| {
+                    Some([
+                        a.first()?.as_f64()? as f32 + 0.5,
+                        a.get(1)?.as_f64()? as f32,
+                        a.get(2)?.as_f64()? as f32 + 0.5,
+                    ])
+                })
+            });
+            walk(distance_to(target)) + 120
+        }
         "mine" => walk(distance_to(
             state
                 .nearest
@@ -1226,8 +1237,15 @@ pub(in crate::play) fn offer(
     if let Some(offer) = gear.craft_offer(stream, collisions, player, feet, state, now) {
         add("craft", offer.reason, json!({"item": offer.item}), offer.goal);
     }
-    let has_finished_refuge = gear.refuge_ready(stream, collisions)
+    let has_finished_refuge = gear.home_ready_for_return()
+        || gear.refuge_ready(stream, collisions)
         || gear.adopted_home_verified(stream, collisions);
+    let needs_room0 = !gear.home_adopted_now()
+        && gear.refuge_ready(stream, collisions)
+        && gear.camp.rooms == 0
+        && gear.camp.blocked.is_none()
+        && super::count(player, |id| id.ends_with("_pickaxe")) > 0
+        && home_dist.is_none_or(|d| d <= 64.);
     let shelter_needs_door_only = gear.shelter.as_ref().is_some_and(|site| {
         !gear.home_adopted_now()
             && site.dimension == dimension
@@ -1237,7 +1255,14 @@ pub(in crate::play) fn offer(
             && !site.has_door(stream, collisions)
             && super::count(player, super::door) == 0
     });
-    if !has_finished_refuge
+    if needs_room0 && !gear.walled_in {
+        add(
+            "build_shelter",
+            "Excavate sanctuary Room 0 inside our hillside refuge",
+            json!({"room": 0}),
+            gear.shelter.as_ref().map(|site| site.center()),
+        );
+    } else if !has_finished_refuge
         && !shelter_needs_door_only
         && !gear.walled_in
         && (natural_near || gear.shelter.is_some())
@@ -1899,7 +1924,16 @@ impl Gear {
                 Err(reason) => Err(reason),
             },
             "build_shelter" => {
-                if self.build_shelter(stream, collisions, player, feet, now) {
+                if !self.home_adopted_now()
+                    && self.refuge_ready(stream, collisions)
+                    && self.camp.rooms == 0
+                {
+                    match self.execute_excavate_room0(stream, collisions, player, feet, now) {
+                        Ok(true) => Ok("room0_excavated"),
+                        Ok(false) => Ok("excavating_room0"),
+                        Err(reason) => Err(reason),
+                    }
+                } else if self.build_shelter(stream, collisions, player, feet, now) {
                     self.pursue(Objective::BuildHome, "Brain choice: build shelter");
                     let excavated_without_door = !self.home_adopted_now()
                         && self.shelter.as_ref().is_some_and(|site| {
@@ -2093,7 +2127,11 @@ impl Gear {
                 }
                 "rest" => self.in_closed_refuge || state.shelter_closed || health_up,
                 "fight" => state.threats.is_empty(),
-                "build_shelter" => self.in_closed_refuge || reason == "shelter_excavated",
+                "build_shelter" => match reason {
+                    "excavating_room0" => false,
+                    "room0_excavated" | "shelter_excavated" => true,
+                    _ => self.in_closed_refuge,
+                },
                 "place_bed" => reason == "place_bed_succeeded",
                 "work_on_monument" => reason == "monument_succeeded" || monument_gained,
                 _ => false,
