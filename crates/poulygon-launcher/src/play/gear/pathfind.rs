@@ -19,6 +19,11 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl Gear {
+    pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
+        self.pathfind.refuge_shell = shell.clone();
+        self.reflex.refuge_shell = shell;
+    }
+
     pub(super) fn apply_pathfind_drive(
         &mut self,
         stream: &WorldStream,
@@ -310,6 +315,13 @@ impl Gear {
         }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
+                if let Some(step) = self.doorstep_exit(feet) {
+                    self.clear_pathfind_flags();
+                    self.goal = Some(step);
+                    self.pursue(super::Objective::EquipWeapon, "Brain choice: gather wood");
+                    self.note("Exiting sanctuary doorway");
+                    return MenuOutcome::Active;
+                }
                 self.pathfind
                     .start_collect_logs(1, player, now, active.decision_id.clone());
                 (
@@ -397,7 +409,16 @@ impl Gear {
             "flee" => {
                 match self.flee_refuge(stream, collisions, feet) {
                     Some(home) => self.pathfind.start_go_home(home, now),
-                    None => self.pathfind.start_flee(now),
+                    None => {
+                        if let Some(step) = self.doorstep_exit(feet) {
+                            self.clear_pathfind_flags();
+                            self.goal = Some(step);
+                            self.pursue(super::Objective::Escape, "Brain choice: fleeing");
+                            self.note("Exiting sanctuary doorway");
+                            return MenuOutcome::Active;
+                        }
+                        self.pathfind.start_flee(now);
+                    }
                 }
                 (
                     "Pathfind: fleeing",
@@ -406,6 +427,13 @@ impl Gear {
                 )
             }
             "explore" => {
+                if let Some(step) = self.doorstep_exit(feet) {
+                    self.clear_pathfind_flags();
+                    self.goal = Some(step);
+                    self.pursue(super::Objective::EquipWeapon, "Brain choice: explore");
+                    self.note("Exiting sanctuary doorway");
+                    return MenuOutcome::Active;
+                }
                 self.pathfind.start_explore(now);
                 (
                     "Pathfind: exploring",

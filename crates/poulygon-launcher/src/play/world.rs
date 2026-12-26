@@ -614,6 +614,8 @@ pub fn run(
                         .set_teacher_provenance(game.gear.teacher_provenance());
                 }
                 let gear_started = Instant::now();
+                let shell = game.gear.refuge_shell(game.stream.current_dimension());
+                game.gear.sync_pathfind_refuge_shell(shell);
                 game.gear.fighting_armed = game.movement.fighting_armed;
                 game.gear.update(
                     &game.stream,
@@ -1082,8 +1084,9 @@ pub fn run(
                         started.elapsed(),
                     );
                 }
-                game.observer
-                    .protect_refuge(game.gear.refuge_shell(game.stream.current_dimension()));
+                let shell = game.gear.refuge_shell(game.stream.current_dimension());
+                game.gear.sync_pathfind_refuge_shell(shell.clone());
+                game.observer.protect_refuge(shell);
                 game.observer.ledge_step = game.gear.ledge_step();
                 game.observer.ledge_exit_marked = game.gear.ledge_exit_while_escaping();
                 game.observer.ledge_walk_marked = game.gear.ledge_walk_while_escaping();

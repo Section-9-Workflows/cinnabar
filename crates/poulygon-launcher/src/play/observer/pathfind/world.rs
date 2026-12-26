@@ -20,6 +20,7 @@ pub(in crate::play) struct LiveWorld<'a> {
     collisions: &'a PhysicsCollisionRegistries,
     terrain: TerrainCache<'a>,
     hostiles: Vec<[f32; 3]>,
+    refuge_shell: Vec<Cell>,
     /// Answers for this view. The borrowed stream cannot change while it lives,
     /// and a search asks for the same column from each of its neighbours.
     stands: RefCell<HashMap<[u32; 4], Option<[f32; 3]>>>,
@@ -38,6 +39,14 @@ const CAVE_TOP: i32 = 60;
 
 impl<'a> LiveWorld<'a> {
     pub fn open(stream: &'a WorldStream, collisions: &'a PhysicsCollisionRegistries) -> Self {
+        Self::open_with_shell(stream, collisions, Vec::new())
+    }
+
+    pub fn open_with_shell(
+        stream: &'a WorldStream,
+        collisions: &'a PhysicsCollisionRegistries,
+        refuge_shell: Vec<Cell>,
+    ) -> Self {
         let hostiles = stream
             .authority()
             .remote_actors()
@@ -46,13 +55,14 @@ impl<'a> LiveWorld<'a> {
             })
             .map(|actor| actor.position)
             .collect();
-        Self::over(Blocks::of(stream), collisions, hostiles)
+        Self::over(Blocks::of(stream), collisions, hostiles, refuge_shell)
     }
 
     fn over(
         blocks: Blocks<'a>,
         collisions: &'a PhysicsCollisionRegistries,
         hostiles: Vec<[f32; 3]>,
+        refuge_shell: Vec<Cell>,
     ) -> Self {
         let world = PaletteWorld::for_movement(
             blocks.store,
@@ -64,6 +74,7 @@ impl<'a> LiveWorld<'a> {
             collisions,
             terrain: TerrainCache::new(world),
             hostiles,
+            refuge_shell,
             stands: RefCell::default(),
             swims: RefCell::default(),
         }
@@ -87,6 +98,7 @@ impl<'a> LiveWorld<'a> {
             dimension: self.blocks.dimension,
             collisions: self.collisions.clone(),
             hostiles: self.hostiles.clone(),
+            refuge_shell: self.refuge_shell.clone(),
         }
     }
 
@@ -305,6 +317,12 @@ impl<'a> LiveWorld<'a> {
     pub fn guarded(&self, cell: Cell) -> bool {
         gear::terrain::first_constructed_in(self.blocks, self.collisions, cell, &[]).is_some()
     }
+
+    /// True when `cell` belongs to our own hillside sanctuary shell and must
+    /// not be mined or broken by route planning.
+    pub fn is_refuge_shell(&self, cell: Cell) -> bool {
+        self.refuge_shell.binary_search(&cell).is_ok()
+    }
 }
 
 /// Terrain and hostiles as they were when a search began.
@@ -314,6 +332,7 @@ pub(super) struct RetainedWorld {
     dimension: i32,
     collisions: PhysicsCollisionRegistries,
     hostiles: Vec<[f32; 3]>,
+    refuge_shell: Vec<Cell>,
 }
 
 impl RetainedWorld {
@@ -326,6 +345,7 @@ impl RetainedWorld {
             },
             &self.collisions,
             self.hostiles.clone(),
+            self.refuge_shell.clone(),
         )
     }
 }

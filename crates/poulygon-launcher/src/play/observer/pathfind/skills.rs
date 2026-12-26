@@ -98,8 +98,10 @@ pub(in crate::play) struct Runner {
     last_step_dist: Option<f32>,
     mine_hold_cell: Option<Cell>,
     mine_hold_at: Option<Duration>,
-    /// The cell being dug, when that began, and the last tick that dug it.
+    /// Cell currently being dug, when that began, and the last tick that dug it.
     dig_wait: Option<(Cell, Duration, Duration)>,
+    /// Sorted cells of our own hillside refuge shell that route digging must leave intact.
+    pub refuge_shell: Vec<Cell>,
     collect_decision: Option<String>,
     explore: ExploreState,
     pub natural_cut: bool,
@@ -131,6 +133,7 @@ impl Runner {
         let yielded = self.yielded;
         // Routes are kept by goal, so a change of skill does not spoil them.
         let deep = std::mem::take(&mut self.deep);
+        let refuge_shell = std::mem::take(&mut self.refuge_shell);
         // A target that moves restarts the skill, but not a dig that is stuck.
         let dig_wait = self.dig_wait;
         *self = Self::default();
@@ -139,6 +142,7 @@ impl Runner {
         self.health_fraction = health_fraction;
         self.yielded = yielded;
         self.deep = deep;
+        self.refuge_shell = refuge_shell;
     }
 
     /// Stops the stall clocks while another owner moves the player. A step it
@@ -358,7 +362,7 @@ impl Runner {
                 reason: "pathfind_timeout".into(),
             };
         }
-        let world = LiveWorld::open(stream, collisions);
+        let world = LiveWorld::open_with_shell(stream, collisions, self.refuge_shell.clone());
         if self
             .column_log_at
             .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30))
@@ -2779,7 +2783,7 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
                 let wz = base[2] + z;
                 for y in (base[1] - 3)..=(base[1] + 16) {
                     let cell = [wx, y, wz];
-                    if world.guarded(cell) || world.constructed(cell) {
+                    if world.guarded(cell) || world.constructed(cell) || world.is_refuge_shell(cell) {
                         continue;
                     }
                     if !world.identifier(cell).is_some_and(natural_scaffold_block) {

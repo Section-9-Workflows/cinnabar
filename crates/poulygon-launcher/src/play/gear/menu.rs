@@ -1143,10 +1143,25 @@ pub(in crate::play) fn offer(
                 state.home,
             );
         }
-    } else if let Some(home) = state.home.filter(|_| home_dist.is_some_and(|d| d > 16.)) {
+    } else if let Some(home) = state.home.filter(|_| {
+        if gear.shelter.is_some() {
+            home_dist.is_some_and(|d| d > 3.)
+                || gear.shelter.as_ref().is_some_and(|s| {
+                    s.dimension == dimension
+                        && s.loaded(stream, collisions)
+                        && !s.intact_shell(stream, collisions)
+                })
+        } else {
+            home_dist.is_some_and(|d| d > 16.)
+        }
+    }) {
         add(
             "go_home",
-            "Return to our respawn home area",
+            if gear.shelter.is_some() {
+                "Return to our hillside refuge"
+            } else {
+                "Return to our respawn home area"
+            },
             json!({}),
             Some(home),
         );

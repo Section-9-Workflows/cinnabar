@@ -495,6 +495,12 @@ impl Gear {
         now: Duration,
         note: &'static str,
     ) -> bool {
+        if let Some(step) = self.doorstep_first(feet, goal) {
+            self.clear_pathfind_flags();
+            self.goal = Some(step);
+            self.note("Exiting sanctuary doorway");
+            return true;
+        }
         self.pathfind.start_go_to(goal, radius, now);
         let mut drive = crate::play::observer::pathfind::SkillDrive {
             now,

@@ -617,6 +617,22 @@ impl Gear {
             .unwrap_or_default()
     }
 
+    /// Doorstep outside our refuge when the player stands inside it, regardless
+    /// of where an outbound trip is headed.
+    pub(super) fn doorstep_exit(&self, feet: [f32; 3]) -> Option<[f32; 3]> {
+        let site = self.shelter.as_ref()?;
+        let cell = feet.map(|v| v.floor() as i32);
+        if !site.interior().any(|q| q == cell) {
+            return None;
+        }
+        let step = site.cell(-1, 0, 0);
+        Some([
+            step[0] as f32 + 0.5 - 0.4 * site.inward[0] as f32,
+            step[1] as f32,
+            step[2] as f32 + 0.5 - 0.4 * site.inward[1] as f32,
+        ])
+    }
+
     /// Where to walk first from inside the refuge toward a goal outside it:
     /// the doorstep. Aiming at the goal itself missed the door unless the
     /// door happened to lie on the straight line.
@@ -922,9 +938,10 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         now: Duration,
     ) -> bool {
-        self.shelter.as_ref().is_some_and(|site| {
-            !site.intact_shell(stream, collisions) && now < self.shell_repair_after
-        })
+        self.repair.is_none()
+            && self.shelter.as_ref().is_some_and(|site| {
+                !site.intact_shell(stream, collisions) && now < self.shell_repair_after
+            })
     }
 
     pub(super) fn build_shelter(
@@ -1025,6 +1042,15 @@ impl Gear {
                 }
             }
         }
+        // Run an active shell-repair job inside neural build_shelter/go_home
+        // ticks too, since legacy autonomy below Gear::update's neural return
+        // never executes while a brain choice owns the tick.
+        if self.repair.as_ref().is_some_and(|job| job.shell) {
+            if self.repair_active(stream, collisions, player, feet, now) {
+                self.door_hands_off = true;
+                return;
+            }
+        }
         let Some(site) = &mut self.shelter else {
             super::close(player);
             select_tool(player, "_sword");
@@ -1072,11 +1098,23 @@ impl Gear {
                     > SHELL_REPAIR_REACH
                     || (feet[1] - approach[1] as f32).abs() > 2.5
                 {
-                    self.goal = Some([
+                    let approach_pos = [
                         approach[0] as f32 + 0.5,
                         approach[1] as f32,
                         approach[2] as f32 + 0.5,
-                    ]);
+                    ];
+                    if !self.bed_walk_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        approach_pos,
+                        SHELL_REPAIR_REACH - 1.0,
+                        now,
+                        "Pathfind: returning home to patch the refuge shell",
+                    ) {
+                        self.goal = Some(approach_pos);
+                    }
                     self.note("Returning home to patch the refuge shell");
                     return;
                 }
@@ -1105,6 +1143,9 @@ impl Gear {
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
                     "attempt":self.shell_attempt_seq}));
                 self.begin_shell_repair(holes, mouth, now);
+                if self.repair_active(stream, collisions, player, feet, now) {
+                    self.door_hands_off = true;
+                }
                 return;
             }
             // A roof hole is not a lost home while the door still stands:

@@ -381,6 +381,7 @@ fn try_dig(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
                 Some("minecraft:air") | None => {}
                 Some(id) if natural_breakable(id) => {
                     if ctx.world.constructed(cell)
+                        || ctx.world.is_refuge_shell(cell)
                         || guarded_leaf(ctx.world, cell)
                         || guarded_log(ctx.world, cell)
                     {
@@ -904,6 +905,7 @@ fn try_break_placed(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32
     for cy in [fy, fy + 1] {
         let cell = [nx, cy, nz];
         if (ctx.world.constructed(cell) || guarded_leaf(ctx.world, cell))
+            && !ctx.world.is_refuge_shell(cell)
             && !never_broken(ctx.world.identifier(cell))
         {
             breaks.push(cell);
@@ -970,6 +972,7 @@ fn landing_after_break(
                 continue;
             }
             if (world.constructed(body) || guarded_leaf(world, body))
+                && !world.is_refuge_shell(body)
                 && !never_broken(world.identifier(body))
             {
                 breaks.push(body);

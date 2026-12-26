@@ -900,6 +900,12 @@ impl Gear {
             self.cut_bush_ahead(stream, collisions, feet, goal);
             return HuntPath::Arrived;
         }
+        if let Some(step) = self.doorstep_first(feet, goal) {
+            self.reset_hunt_pathfind();
+            self.goal = Some(step);
+            self.note("Exiting sanctuary doorway");
+            return HuntPath::Active;
+        }
         let retarget = self.hunt.exploring
             || self.hunt.pathfind_goal.is_none_or(|held| {
                 horizontal(held, goal) > RETARGET_DISTANCE || (held[1] - goal[1]).abs() > 2.
