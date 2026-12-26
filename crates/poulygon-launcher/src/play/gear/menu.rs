@@ -2157,7 +2157,7 @@ impl Gear {
                     }
                 });
                 if let Some(goal) = goal {
-                    if active.params["known"] == true {
+                    if active.params.get("known").and_then(Value::as_bool) == Some(true) {
                         super::close(player);
                         match self.go_to_with_pathfind(
                             stream,
@@ -2268,7 +2268,7 @@ impl Gear {
                         }),
                         _ => None,
                     };
-                    let reach = if active.params["known"] == true {
+                    let reach = if active.params.get("known").and_then(Value::as_bool) == Some(true) {
                         4.
                     } else if site == Some("home") && self.shelter.is_none() {
                         16.
@@ -2388,8 +2388,8 @@ impl Gear {
             Some("copper") | Some("minecraft:copper_ore") => Some("copper"),
             _ => None,
         };
-        let goal = super::super::map_memory::parse_position(&active.params["goal"]);
-        let travelling = active.params["known"] == true || goal.is_some();
+        let goal = active.params.get("goal").and_then(super::super::map_memory::parse_position);
+        let travelling = active.params.get("known").and_then(Value::as_bool) == Some(true) || goal.is_some();
         if !travelling || !local_iron.is_empty() {
             return None;
         }
