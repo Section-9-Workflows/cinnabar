@@ -353,7 +353,7 @@ impl Gear {
         if !at_stance && !face_visible(feet) {
             if job.shell
                 && stand_dy > 1.2
-                && !self.pillar_step(
+                && self.pillar_step(
                     stream,
                     collisions,
                     player,
@@ -365,8 +365,11 @@ impl Gear {
                     scaffold_slot,
                 )
             {
-                self.note("Stepping into position to repair the excavation");
+                job.target_since = now;
+                self.repair = Some(job);
+                return true;
             }
+            self.note("Stepping into position to repair the excavation");
             self.repair = Some(job);
             return true;
         }
@@ -408,7 +411,7 @@ impl Gear {
             return false;
         }
         if job.pillar_target != Some(target) || job.pillar.is_none() {
-            let base = Self::pillar_base(stream, collisions, column, feet);
+            let base = Self::pillar_base(stream, collisions, column, feet, target, &job.cells);
             let Some((place_at, against, against_face)) = base else {
                 return false;
             };
@@ -425,6 +428,7 @@ impl Gear {
             job.pillar_since = None;
             return false;
         }
+        job.target_since = now;
         let Some((place_at, against_face, against)) = job.pillar else {
             return false;
         };
@@ -469,6 +473,8 @@ impl Gear {
         collisions: &PhysicsCollisionRegistries,
         column: [i32; 3],
         feet: [f32; 3],
+        target: [i32; 3],
+        holes: &[[i32; 3]],
     ) -> Option<([i32; 3], [i32; 3], u8)> {
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
@@ -482,7 +488,7 @@ impl Gear {
         let foot_y = feet[1].floor() as i32;
         for y in foot_y..=column[1] {
             let cell = [column[0], y, column[2]];
-            if !air(cell) {
+            if cell == target || holes.contains(&cell) || !air(cell) {
                 continue;
             }
             let below = [cell[0], cell[1] - 1, cell[2]];
