@@ -59,6 +59,7 @@ def export(model, example, folder, vocab):
 def replay(model, folder, baseline, examples):
     """Check service logits with independent GRU carry on consecutive real observations."""
     from inference_service import InferenceEngine
+    from manders_brain import neural_shadow
 
     engines = [InferenceEngine(str(p / 'neural_brain.onnx'), 2) for p in (baseline, folder)]
     latency, wall = [[], []], [[], []]
@@ -69,7 +70,8 @@ def replay(model, folder, baseline, examples):
     transitions = Counter()
     max_error = 0.
     for obs, goal in examples:
-        request = dict(session=obs['session'], observation=obs, **dict(zip(INPUTS[-3:], goal)))
+        observation = dict(obs, **dict(zip(INPUTS[-3:], goal)))
+        request = neural_shadow._request(observation, obs.get('answered_decision_id'), obs['session'])
         results = []
         for i, engine in enumerate(engines):
             start = perf_counter()
