@@ -563,6 +563,8 @@ pub struct Gear {
     /// Pathfind set a walk goal this tick. Drive the last 0.85 m, because
     /// the observer stops once a work goal is within 0.7 m.
     pub pathfind_close: bool,
+    /// Durable server-observed landmarks, shared with observations and menu goals.
+    pub(super) map_memory: super::map_memory::MapMemory,
     wood_site: Option<(i32, [f32; 3])>,
     /// Reachable wild tree stands seen during play: (dimension, stand, seen_at).
     pub(super) remembered_trees: Vec<(i32, [f32; 3], Duration)>,

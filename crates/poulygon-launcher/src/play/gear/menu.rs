@@ -38,6 +38,7 @@ pub(in crate::play) struct MenuState {
     pub stone_cells: Vec<[i32; 3]>,
     pub berry_cells: Vec<[i32; 3]>,
     pub drop_cells: Vec<[i32; 3]>,
+    pub block_sightings: Vec<(String, String, String, [i32; 3])>,
     pub time_of_day: Option<f32>,
     pub night: bool,
     pub storm: bool,
@@ -656,6 +657,7 @@ pub(in crate::play) fn observe_state(
     let mut stone_cells = Vec::new();
     let mut berry_cells = Vec::new();
     let mut drop_cells = Vec::new();
+    let mut block_sightings = Vec::new();
     let center = feet.map(|v| v.floor() as i32);
     let scan_started = Instant::now();
     let mut guard_ms = 0.0;
@@ -668,6 +670,16 @@ pub(in crate::play) fn observe_state(
                     continue;
                 };
                 let cat = resource_category(id);
+                if cat == Some("water")
+                    && dx.rem_euclid(4) == 0
+                    && dz.rem_euclid(4) == 0
+                    && dy.rem_euclid(3) == 0
+                    && !terrain::constructed_near(stream, collisions, cell, 3)
+                    && let Some((kind, group, detail)) =
+                        super::super::map_memory::block_sighting(id)
+                {
+                    block_sightings.push((kind, group.to_owned(), detail, cell));
+                }
                 if let Some(cat) = cat {
                     if cat == "berries"
                         && (super::health::wild_food_block(stream, collisions, cell).is_none()
@@ -685,6 +697,12 @@ pub(in crate::play) fn observe_state(
                             guard_checks += 1;
                             if !blocked {
                                 tree_cells.push(cell);
+                                if let Some((kind, group, detail)) =
+                                    super::super::map_memory::block_sighting(id)
+                                {
+                                    block_sightings
+                                        .push((kind, group.to_owned(), detail, cell));
+                                }
                             }
                         }
                         "ore" => {
@@ -695,6 +713,12 @@ pub(in crate::play) fn observe_state(
                             guard_checks += 1;
                             if !blocked {
                                 ore_cells.push(cell);
+                                if let Some((kind, group, detail)) =
+                                    super::super::map_memory::block_sighting(id)
+                                {
+                                    block_sightings
+                                        .push((kind, group.to_owned(), detail, cell));
+                                }
                                 if matches!(
                                     id,
                                     "minecraft:iron_ore" | "minecraft:deepslate_iron_ore"
@@ -816,8 +840,9 @@ pub(in crate::play) fn observe_state(
         ore_cells,
         stone_cells,
         berry_cells,
-        drop_cells,
-        time_of_day,
+            drop_cells,
+            block_sightings,
+            time_of_day,
         night,
         storm,
         dusk_near,
@@ -919,7 +944,7 @@ pub(in crate::play) fn timeout_for(
     });
     let walk = |d: f32| (d / 4.0).ceil() as u64;
     let seconds = match choice {
-        "gather_wood" => 300,
+        "gather_wood" => (walk(distance_to(goal)) + 240).clamp(300, 540),
         // After dark the trip goes on as a wait indoors; far trips still need
         // enough travel budget to reach the living area before waiting.
         "go_home" if state.night => (walk(state.home_distance.unwrap_or(24.)) + 150).max(300),
@@ -942,14 +967,16 @@ pub(in crate::play) fn timeout_for(
             walk(distance_to(target)) + 120
         }
         "mine" => walk(distance_to(
-            state
-                .nearest
-                .get("iron_ore")
-                .or_else(|| state.nearest.get("ore"))
-                .or_else(|| state.nearest.get("stone"))
-                .copied(),
+            goal.or(
+                state
+                    .nearest
+                    .get("iron_ore")
+                    .or_else(|| state.nearest.get("ore"))
+                    .or_else(|| state.nearest.get("stone"))
+                    .copied(),
+            ),
         ))
-            + if has_pickaxe { 60 } else { 90 },
+            + if has_pickaxe { 90 } else { 120 },
         // The sheep can be 150 blocks away, and a bed takes three of them. At
         // 300 seconds a trip ended among the sheep with two wool.
         "hunt_animals"
@@ -1167,12 +1194,20 @@ pub(in crate::play) fn offer(
         );
     }
     let local_tree_goal = state.nearest.get("trees").copied();
+    let remembered_tree_goal = if local_tree_goal.is_none() {
+        gear.remembered_tree(dimension, feet, super::super::progress::stamp())
+            .filter(|(_, dist)| *dist > SCAN_RADIUS as f32)
+            .map(|(sighting, _)| sighting.position)
+    } else {
+        None
+    };
     let far_tree_goal = if local_tree_goal.is_none() {
         gear.best_far_wood_site(dimension, feet, 0., now)
     } else {
         None
     };
-    let tree_goal = local_tree_goal.or(far_tree_goal);
+    let tree_goal = local_tree_goal.or(remembered_tree_goal).or(far_tree_goal);
+    let known_tree = tree_goal.is_some() && local_tree_goal.is_none();
     let has_local_wild_tree = !state.tree_cells.is_empty() || local_tree_goal.is_some();
     // Wool for a bed without the wood to finish it. Three planks make the bed;
     // four more make a table when none is close enough to use.
@@ -1202,7 +1237,7 @@ pub(in crate::play) fn offer(
             } else {
                 "Wood trip after reaching the surface"
             },
-            json!({}),
+            json!({"known": known_tree}),
             tree_goal,
         );
     }
@@ -1223,12 +1258,23 @@ pub(in crate::play) fn offer(
                 pickaxe_can_mine_ore(id, has_pickaxe, has_stone_plus_pick, has_iron_plus_pick)
             })
         });
+        let remembered_iron = has_stone_plus_pick
+            .then(|| gear.remembered_ore(dimension, feet, super::super::progress::stamp(), Some("iron")))
+            .flatten()
+            .filter(|(_, dist)| *dist > SCAN_RADIUS as f32);
         if has_stone_plus_pick && state.nearest.contains_key("iron_ore") {
             add(
                 "mine",
                 "Iron ore within scan range",
                 json!({"ore": "minecraft:iron_ore"}),
                 state.nearest.get("iron_ore").copied(),
+            );
+        } else if let Some((sighting, _)) = remembered_iron {
+            add(
+                "mine",
+                "Remembered iron ore beyond scan range",
+                json!({"ore": "minecraft:iron_ore", "known": true}),
+                Some(sighting.position),
             );
         } else if has_mineable_ore && state.nearest.contains_key("ore") {
             add(
@@ -1380,6 +1426,28 @@ pub(in crate::play) fn offer(
             }
     }) {
         add("follow_route", "Known home site not reached", json!({"site": "home"}), Some(site));
+    } else if safe_to_travel {
+        let epoch = super::super::progress::stamp();
+        for (site, group, label) in [
+            ("refuge", "refuge", "Remembered refuge"),
+            ("water", "water", "Remembered water"),
+            ("crafting_station", "station", "Remembered crafting station"),
+            ("death", "death", "Remembered death spot"),
+        ] {
+            if let Some((sighting, dist)) = gear
+                .map_memory
+                .nearest(dimension, feet, epoch, group, None)
+                .filter(|(_, dist)| *dist > 16.)
+            {
+                add(
+                    "follow_route",
+                    label,
+                    json!({"site": site, "known": true}),
+                    Some(sighting.position),
+                );
+                break;
+            }
+        }
     }
     if let Some((goal, reason, params)) = gear.monument_offer(stream, collisions, player, feet, now)
     {
@@ -1833,6 +1901,17 @@ impl Gear {
                         self.mine_drop_cell = None;
                     }
                 }
+                if let Some(outcome) = self.known_ore_travel(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    &active,
+                    &state.iron_ore_cells,
+                ) {
+                    return outcome;
+                }
                 let mineable_ores: Vec<[i32; 3]> = state
                     .ore_cells
                     .iter()
@@ -2055,16 +2134,47 @@ impl Gear {
                         ])
                     })
                 };
+                let epoch = super::super::progress::stamp();
                 let goal = super::contract_v3::param_position(&active.params).or_else(|| {
                     match site {
                         Some("home") => state.home,
                         Some("spawn") => site_vec("spawn"),
                         Some("exit") => site_vec("exit"),
+                        Some(name) => super::super::map_memory::landmark_group(name)
+                            .and_then(|group| {
+                                self.map_memory
+                                    .nearest(dimension, feet, epoch, group, None)
+                            })
+                            .map(|(sighting, _)| sighting.position),
                         _ => None,
                     }
                 });
                 if let Some(goal) = goal {
-                    super::close(player);
+                    if active.params["known"] == true {
+                        super::close(player);
+                        match self.go_to_with_pathfind(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            goal,
+                            4.,
+                            "Pathfind: walking to remembered landmark",
+                        ) {
+                            super::hunt::HuntPath::Failed(reason) => {
+                                self.mark_known_target_stale(dimension, goal, epoch);
+                                return self.finish_decision(reason, now, stream, player, feet);
+                            }
+                            super::hunt::HuntPath::Active => {
+                                self.pursue(Objective::Escape, "Brain choice: walk to known landmark");
+                                self.note("Walking to remembered landmark");
+                                self.record_brain_execution("follow_route", now, self.last_tick);
+                                return MenuOutcome::Active;
+                            }
+                            super::hunt::HuntPath::Arrived => {}
+                        }
+                    }
                     self.goal = Some(goal);
                     self.pursue(Objective::Escape, "Brain choice: follow route");
                     self.note("Following route");
@@ -2151,7 +2261,9 @@ impl Gear {
                         }),
                         _ => None,
                     };
-                    let reach = if site == Some("home") && self.shelter.is_none() {
+                    let reach = if active.params["known"] == true {
+                        4.
+                    } else if site == Some("home") && self.shelter.is_none() {
                         16.
                     } else {
                         2.
@@ -2244,6 +2356,85 @@ impl Gear {
             }
             handled
         }
+    }
+
+    /// Walk to a remembered ore before mining it. Returns `None` once the ore
+    /// is inside the local terrain scan, so the normal mining executor takes
+    /// over; otherwise returns an active walk or a named failure.
+    fn known_ore_travel(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        active: &ActiveDecision,
+        local_iron: &[[i32; 3]],
+    ) -> Option<MenuOutcome> {
+        let dimension = stream.current_dimension();
+        let want = active.params.get("ore").and_then(|v| v.as_str());
+        let ore = match want {
+            Some("iron") | Some("minecraft:iron_ore") | Some("minecraft:deepslate_iron_ore") => {
+                Some("iron")
+            }
+            Some("coal") | Some("minecraft:coal_ore") => Some("coal"),
+            Some("copper") | Some("minecraft:copper_ore") => Some("copper"),
+            _ => None,
+        };
+        let goal = super::super::map_memory::parse_position(&active.params["goal"]);
+        let travelling = active.params["known"] == true || goal.is_some();
+        if !travelling || !local_iron.is_empty() {
+            return None;
+        }
+        let epoch = super::super::progress::stamp();
+        let want_kind = ore.map(|o| format!("{o}_ore"));
+        let sighting = goal
+            .and_then(|goal| {
+                self.map_memory
+                    .sightings
+                    .iter()
+                    .find(|s| {
+                        s.dimension == dimension
+                            && s.group == "ore"
+                            && s.stale_at.is_none()
+                            && horizontal(s.position, goal) <= 3.
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                self.map_memory
+                    .nearest(dimension, feet, epoch, "ore", want_kind.as_deref())
+                    .filter(|(_, dist)| *dist > SCAN_RADIUS as f32 - 1.)
+                    .map(|(s, _)| s.clone())
+            })?;
+        if horizontal(feet, sighting.position) > SCAN_RADIUS as f32 - 2. {
+            super::close(player);
+            self.goal = Some(sighting.position);
+            match self.go_to_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                sighting.position,
+                3.5,
+                "Pathfind: walking to remembered ore",
+            ) {
+                super::hunt::HuntPath::Failed(reason) => {
+                    self.mark_known_target_stale(dimension, sighting.position, epoch);
+                    return Some(self.finish_decision(reason, now, stream, player, feet));
+                }
+                super::hunt::HuntPath::Active => {
+                    self.pursue(Objective::ImproveTools, "Brain choice: walk to remembered ore");
+                    self.note("Walking to remembered ore");
+                    self.record_brain_execution("mine", now, self.last_tick);
+                    return Some(MenuOutcome::Active);
+                }
+                super::hunt::HuntPath::Arrived => {}
+            }
+        }
+        self.mark_known_target_stale(dimension, sighting.position, epoch);
+        Some(self.finish_decision("known_ore_gone", now, stream, player, feet))
     }
 
     fn reachable_target(

@@ -8,6 +8,7 @@ mod home_claim;
 mod input;
 mod keyframe;
 mod life;
+pub(super) mod map_memory;
 mod manders;
 mod mobs;
 mod movement;

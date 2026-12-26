@@ -281,6 +281,7 @@ impl Progress {
             gear.restore_site(best_shelter);
         }
         gear.restore_table(&self.data["crafting_table"]);
+        gear.map_memory = super::map_memory::MapMemory::restore(&self.data["map_memory"]);
         gear.remember_loss(&self.data["last_loss"]);
         gear.restore_hunt_memory(&self.data["hunt_memory"]);
         if self.data["safe_exit"].is_object() {
@@ -559,6 +560,12 @@ impl Progress {
                 let deaths = danger["deaths"].as_u64().unwrap_or(0) + 1;
                 *danger =
                     json!({"dimension":dimension,"position":p,"deaths":deaths,"time":stamp()});
+                super::map_memory::note_death(
+                    gear,
+                    dimension,
+                    p.map(|v| v as f32 + 0.5),
+                    stamp(),
+                );
                 gear.remember_loss(&json!({"dimension":dimension,"position":feet,
                     "time":stamp(),"items":self.data["inventory"]}));
                 self.event(json!({"kind":"death","dimension":dimension,"position":feet,
@@ -915,6 +922,7 @@ impl Progress {
             self.credit("unproductive_attempts", 1.);
             self.next_reconsider = now + Duration::from_secs(180);
         }
+        self.data["map_memory"] = gear.map_memory.snapshot();
         self.data["last_loss"] = gear.loss_snapshot().clone();
         self.data["hunt_memory"] = gear.hunt_memory();
         self.data["safe_exit"] = gear.safe_exit_snapshot();

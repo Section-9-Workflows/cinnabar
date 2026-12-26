@@ -310,6 +310,13 @@ impl Gear {
                 tracing::info!("Collect2 chain resumed after an interruption");
             }
             self.collect2.decision = active.decision_id.clone();
+            if active.params["known"] == true
+                && let Some(goal) = super::super::map_memory::parse_position(&active.params["goal"])
+            {
+                self.collect2.explore_goal = Some(goal);
+                self.collect2.explore_is_wood_site = true;
+                self.collect2.far_scan_at = Some(now);
+            }
             self.collect2.started_at = Some(now);
             self.collect2.before_logs = log_count(player);
             self.collect2.last_progress_at = Some(now);

@@ -69,6 +69,8 @@ impl Gear {
         self.exhausted_wood_sites.retain(|(_, _, until)| *until > now);
         self.remembered_trees
             .retain(|(dim, p, _)| !(*dim == dimension && horizontal(*p, pos) <= 14.));
+        let epoch = super::super::progress::stamp();
+        self.map_memory.mark_stale(dimension, pos, epoch);
         if let Some(entry) = self
             .exhausted_wood_sites
             .iter_mut()
@@ -122,6 +124,14 @@ impl Gear {
         for &(dim, pos, _) in &self.remembered_trees {
             if dim == dimension {
                 consider(pos);
+            }
+        }
+        for sighting in &self.map_memory.sightings {
+            if sighting.dimension == dimension
+                && sighting.group == "trees"
+                && sighting.stale_at.is_none()
+            {
+                consider(sighting.position);
             }
         }
         if let Some((dim, pos)) = self.wood_site {

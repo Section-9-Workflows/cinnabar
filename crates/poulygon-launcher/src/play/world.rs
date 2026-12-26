@@ -742,6 +742,15 @@ pub fn run(
                         horizontal(feet, [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5])
                     });
                     game.gear.set_menu_state(state.clone());
+                    let sites = game.progress.map_sites();
+                    game.gear.observe_map_memory(
+                        &game.stream,
+                        &resources.collisions,
+                        feet,
+                        &state,
+                        &sites,
+                        super::progress::stamp(),
+                    );
                     if let Some(&tree_stand) = state.nearest.get("trees") {
                         game.gear
                             .note_tree_sighting(dimension, tree_stand, started.elapsed());
@@ -756,7 +765,6 @@ pub fn run(
                         started.elapsed(),
                     );
                     game.gear.route_blocked_hint = game.observer.route_blocked();
-                    let sites = game.progress.map_sites();
                     game.gear.recorded_exit = sites["exit"].as_array().and_then(|a| {
                         Some([
                             a.first()?.as_f64()? as f32,
@@ -874,7 +882,12 @@ pub fn run(
                             .executed_brain
                             .as_ref()
                             .and_then(|exec| exec.decision_id.clone()),
-                        "sites": game.progress.map_sites(),
+                        "sites": sites,
+                        "map_memory": game.gear.map_memory_summary(
+                            dimension,
+                            feet,
+                            super::progress::stamp(),
+                        ),
                         "chat": new_chat,
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),
