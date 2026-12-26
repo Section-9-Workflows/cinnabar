@@ -18,6 +18,16 @@ const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(60);
 /// Horizontal distance from the shelter approach within which a shell
 /// repair attempt may start.
 const SHELL_REPAIR_REACH: f32 = 6.0;
+/// Maximum horizontal distance from the respawn/monument living area before
+/// an unexpanded (`camp.rooms == 0`) self-built refuge is released to
+/// re-anchor closer to where the player already lives.
+const MAX_UNEXPANDED_REFUGE_ANCHOR_DIST: f32 = 80.0;
+/// Distance from `living_area_anchor` within which `build_shelter` searches
+/// for a new hillside refuge instead of walking closer first.
+const LIVING_AREA_APPROACH_DIST: f32 = 36.0;
+/// Horizontal search radius around `living_area_anchor` when picking a new
+/// hillside refuge near our respawn bed and monument.
+const LIVING_AREA_SEARCH_RADIUS: i32 = 36;
 /// Status while walking straight in through the open door.
 pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
@@ -353,7 +363,19 @@ impl Shelter {
         now: Duration,
         rejected: &[([i32; 3], Duration)],
     ) -> Option<Self> {
-        let base = feet.map(|v| v.floor() as i32);
+        Self::find_near(stream, collisions, feet, None, 20, now, rejected)
+    }
+
+    fn find_near(
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        center: [f32; 3],
+        monument: Option<[f32; 3]>,
+        radius: i32,
+        now: Duration,
+        rejected: &[([i32; 3], Duration)],
+    ) -> Option<Self> {
+        let base = center.map(|v| v.floor() as i32);
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),
@@ -364,126 +386,143 @@ impl Shelter {
         let mut best_score = f32::INFINITY;
         let mut shells = 0;
         let mut approaches = 0;
-        'search: for x in -20..=20 {
-            for z in -20..=20 {
-                if clock.elapsed() >= Duration::from_millis(if best.is_some() { 4 } else { 8 }) {
-                    break 'search;
-                }
-                for y in -4..=4 {
-                    let mouth = [base[0] + x, base[1] + y, base[2] + z];
-                    if rejected.iter().any(|(p, until)| {
-                        *until > now && (p[0] - mouth[0]).abs() <= 3 && (p[2] - mouth[2]).abs() <= 3
-                    }) {
+        let y_range = if radius > 20 { -6..=8 } else { -4..=4 };
+        'search: for r in 1..=radius {
+            for x in -r..=r {
+                for z in -r..=r {
+                    if x.abs().max(z.abs()) != r {
                         continue;
                     }
-                    let score = (x * x + z * z + 9 * y * y) as f32;
-                    if score >= best_score
-                        || !terrain::identifier(stream, collisions, mouth)
-                            .is_some_and(terrain::natural_solid)
-                    {
-                        continue;
+                    let budget = if radius > 20 {
+                        Duration::from_millis(if best.is_some() { 8 } else { 16 })
+                    } else {
+                        Duration::from_millis(if best.is_some() { 4 } else { 8 })
+                    };
+                    if clock.elapsed() >= budget {
+                        break 'search;
                     }
-                    let near_actor = stream.authority().remote_actors().any(|a| {
-                        let distance = (a.position[0] - mouth[0] as f32)
-                            .hypot(a.position[2] - mouth[2] as f32);
-                        distance < 12.
-                            && (a.position[1] - mouth[1] as f32).abs() < 6.
-                            && (super::super::observer::hostile(a)
-                                || matches!(a.kind, protocol::ActorKind::Player { .. }))
-                    });
-                    if near_actor {
-                        continue;
-                    }
-                    for inward in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
-                        let site = Self {
-                            dimension: stream.current_dimension(),
-                            mouth,
-                            inward,
-                            cavity: Vec::new(),
-                            rooms_planned: 0,
-                            exit: None,
-                            last_block: None,
-                            worked_at: now,
-                            fruitless: Duration::ZERO,
-                            nearest: f32::INFINITY,
-                        };
-                        // Keep shelters on sunlit surface hillsides instead of underground caves/ravines.
-                        if mouth[1] < 58 {
+                    for y in y_range.clone() {
+                        let mouth = [base[0] + x, base[1] + y, base[2] + z];
+                        if rejected.iter().any(|(p, until)| {
+                            *until > now
+                                && (p[0] - mouth[0]).abs() <= 3
+                                && (p[2] - mouth[2]).abs() <= 3
+                        }) {
                             continue;
                         }
-                        let approach_cell = site.cell(-1, 1, 0);
-                        let approach_sky = stream
-                            .solved_light_at([
-                                approach_cell[0] as f32 + 0.5,
-                                approach_cell[1] as f32 + 0.5,
-                                approach_cell[2] as f32 + 0.5,
-                            ])
-                            .map_or(0, |(_, s)| s);
-                        if approach_sky < 10 {
-                            continue;
-                        }
-                        // Reject buried interior rock in 2 lookups before scanning all 36 shell blocks.
-                        if terrain::identifier(stream, collisions, site.cell(-1, 0, 0))
-                            != Some("minecraft:air")
-                            || terrain::identifier(stream, collisions, site.cell(-1, 1, 0))
-                                != Some("minecraft:air")
+                        let monument_penalty = monument.map_or(0.0, |m| {
+                            (mouth[0] as f32 - m[0]).hypot(mouth[2] as f32 - m[2]) * 4.0
+                        });
+                        let score = (x * x + z * z + 9 * y * y) as f32 + monument_penalty;
+                        if score - 150.0 >= best_score
+                            || !terrain::identifier(stream, collisions, mouth)
+                                .is_some_and(terrain::natural_solid)
                         {
                             continue;
                         }
-                        if !site.intact_shell(stream, collisions) {
-                            continue;
-                        }
-                        shells += 1;
-                        let mut excavation = 0;
-                        let tunnel = (0..ROOM_DEPTH).all(|d| {
-                            (0..2).all(|h| {
-                                terrain::identifier(stream, collisions, site.cell(d, h, 0))
-                                    .is_some_and(|id| {
-                                        excavation += if id == "minecraft:air" {
-                                            0
-                                        } else if soil(id) {
-                                            1
-                                        } else {
-                                            8
-                                        };
-                                        id == "minecraft:air" || terrain::natural_solid(id)
-                                    })
-                            })
+                        let near_actor = stream.authority().remote_actors().any(|a| {
+                            let distance = (a.position[0] - mouth[0] as f32)
+                                .hypot(a.position[2] - mouth[2] as f32);
+                            distance < 12.
+                                && (a.position[1] - mouth[1] as f32).abs() < 6.
+                                && (super::super::observer::hostile(a)
+                                    || matches!(a.kind, protocol::ActorKind::Player { .. }))
                         });
-                        let outer = site.cell(-2, 0, 0).map(|v| v as f32);
-                        let inner = site.cell(-1, 0, 0).map(|v| v as f32);
-                        let outer = [outer[0] + 0.5, outer[1], outer[2] + 0.5];
-                        let inner = [inner[0] + 0.5, inner[1], inner[2] + 0.5];
-                        let approach = navigation::standing(&world, outer[0], outer[2], outer[1])
-                            .is_some_and(|p| (p[1] - outer[1]).abs() < 0.1)
-                            && navigation::passage(&world, outer, inner) == Some(false);
-                        if !tunnel || !approach {
+                        if near_actor {
                             continue;
                         }
-                        approaches += 1;
-                        // Avoid excavation beside player-built structures, while allowing natural biomes.
-                        let natural = (-3..=4).all(|d| {
-                            (-3..=3).all(|a| {
-                                (-1..=4).all(|h| {
-                                    terrain::identifier(stream, collisions, site.cell(d, h, a))
-                                        .is_some_and(|id| !terrain::is_constructed(id))
+                        for inward in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                            let site = Self {
+                                dimension: stream.current_dimension(),
+                                mouth,
+                                inward,
+                                cavity: Vec::new(),
+                                rooms_planned: 0,
+                                exit: None,
+                                last_block: None,
+                                worked_at: now,
+                                fruitless: Duration::ZERO,
+                                nearest: f32::INFINITY,
+                            };
+                            // Keep shelters on sunlit surface hillsides instead of underground caves/ravines.
+                            if mouth[1] < 58 {
+                                continue;
+                            }
+                            let approach_cell = site.cell(-1, 1, 0);
+                            let approach_sky = stream
+                                .solved_light_at([
+                                    approach_cell[0] as f32 + 0.5,
+                                    approach_cell[1] as f32 + 0.5,
+                                    approach_cell[2] as f32 + 0.5,
+                                ])
+                                .map_or(0, |(_, s)| s);
+                            if approach_sky < 10 {
+                                continue;
+                            }
+                            // Reject buried interior rock in 2 lookups before scanning all 36 shell blocks.
+                            if terrain::identifier(stream, collisions, site.cell(-1, 0, 0))
+                                != Some("minecraft:air")
+                                || terrain::identifier(stream, collisions, site.cell(-1, 1, 0))
+                                    != Some("minecraft:air")
+                            {
+                                continue;
+                            }
+                            if !site.intact_shell(stream, collisions) {
+                                continue;
+                            }
+                            shells += 1;
+                            let mut excavation = 0;
+                            let tunnel = (0..ROOM_DEPTH).all(|d| {
+                                (0..2).all(|h| {
+                                    terrain::identifier(stream, collisions, site.cell(d, h, 0))
+                                        .is_some_and(|id| {
+                                            excavation += if id == "minecraft:air" {
+                                                0
+                                            } else if soil(id) {
+                                                1
+                                            } else {
+                                                8
+                                            };
+                                            id == "minecraft:air" || terrain::natural_solid(id)
+                                        })
                                 })
-                            })
-                        });
-                        // Strongly prefer hillsides that can expand into a real sanctuary chamber
-                        // and sit near surface level rather than deep underground pits.
-                        let expandable_bonus = if site.has_expansion_room(stream, collisions) {
-                            -120.0
-                        } else {
-                            0.0
-                        };
-                        let surface_bonus = if mouth[1] >= 60 { -30.0 } else { 0.0 };
-                        let score =
-                            score + excavation as f32 * 4. + expandable_bonus + surface_bonus;
-                        if natural && score < best_score {
-                            best_score = score;
-                            best = Some(site);
-                            break;
+                            });
+                            let outer = site.cell(-2, 0, 0).map(|v| v as f32);
+                            let inner = site.cell(-1, 0, 0).map(|v| v as f32);
+                            let outer = [outer[0] + 0.5, outer[1], outer[2] + 0.5];
+                            let inner = [inner[0] + 0.5, inner[1], inner[2] + 0.5];
+                            let approach =
+                                navigation::standing(&world, outer[0], outer[2], outer[1])
+                                    .is_some_and(|p| (p[1] - outer[1]).abs() < 0.1)
+                                    && navigation::passage(&world, outer, inner) == Some(false);
+                            if !tunnel || !approach {
+                                continue;
+                            }
+                            approaches += 1;
+                            // Avoid excavation beside player-built structures, while allowing natural biomes.
+                            let natural = (-3..=4).all(|d| {
+                                (-3..=3).all(|a| {
+                                    (-1..=4).all(|h| {
+                                        terrain::identifier(stream, collisions, site.cell(d, h, a))
+                                            .is_some_and(|id| !terrain::is_constructed(id))
+                                    })
+                                })
+                            });
+                            // Strongly prefer hillsides that can expand into a real sanctuary chamber
+                            // and sit near surface level rather than deep underground pits.
+                            let expandable_bonus = if site.has_expansion_room(stream, collisions) {
+                                -120.0
+                            } else {
+                                0.0
+                            };
+                            let surface_bonus = if mouth[1] >= 60 { -30.0 } else { 0.0 };
+                            let score =
+                                score + excavation as f32 * 4. + expandable_bonus + surface_bonus;
+                            if natural && score < best_score {
+                                best_score = score;
+                                best = Some(site);
+                                break;
+                            }
                         }
                     }
                 }
@@ -500,6 +539,69 @@ impl Shelter {
 }
 
 impl Gear {
+    /// Where the player already lives: prefers our registered Overworld respawn
+    /// bed, falling back to our started natural-ground monument anchor.
+    pub(in crate::play) fn living_area_anchor(&self, dimension: i32) -> Option<[i32; 3]> {
+        if dimension == 0
+            && self.camp.bed_registered
+            && let Some(bed) = self.camp.bed_cell()
+        {
+            return Some(bed);
+        }
+        self.camp
+            .monument_anchor
+            .filter(|a| a.dimension == dimension && !self.camp.monument_placements.is_empty())
+            .map(|a| a.origin)
+    }
+
+    /// True when a non-adopted refuge with no excavated Room 0 sits far from
+    /// our registered bed or monument, so it should stay in `shelters` history
+    /// only while home re-anchors near the living area.
+    pub(in crate::play) fn is_far_unexpanded_refuge(
+        &self,
+        dimension: i32,
+        mouth: [i32; 3],
+        adopted: bool,
+    ) -> bool {
+        if adopted || self.camp.rooms > 0 {
+            return false;
+        }
+        let Some(anchor) = self.living_area_anchor(dimension) else {
+            return false;
+        };
+        let dist = ((mouth[0] - anchor[0]) as f32).hypot((mouth[2] - anchor[2]) as f32);
+        dist > MAX_UNEXPANDED_REFUGE_ANCHOR_DIST
+    }
+
+    /// Releases an unexpanded (`camp.rooms == 0`) self-built refuge stranded far
+    /// from our respawn bed / monument so `build_shelter` re-anchors near the
+    /// living area while keeping the old refuge in `shelters` history only.
+    pub(super) fn relocate_distant_unexpanded_refuge(&mut self, now: Duration) {
+        let Some(site) = self.shelter.as_ref() else {
+            return;
+        };
+        if !self.is_far_unexpanded_refuge(site.dimension, site.mouth, self.home_adopted) {
+            return;
+        }
+        let mouth = site.mouth;
+        let dimension = site.dimension;
+        let anchor = self.living_area_anchor(dimension);
+        self.events.push(serde_json::json!({
+            "kind": "shelter_reanchored",
+            "dimension": dimension,
+            "previous_mouth": mouth,
+            "anchor": anchor,
+            "reason": "Unexpanded self-built refuge sits far from respawn bed and monument; re-anchoring near living area",
+        }));
+        self.rejected.push((mouth, now + Duration::from_secs(3600)));
+        self.shelter = None;
+        self.shelter_habitable = false;
+        self.shelter_search = now;
+        self.camp.rooms = 0;
+        self.camp.blocked = None;
+        self.camp.blocked_at = None;
+    }
+
     /// Cells of the remembered refuge that route digging must leave alone.
     pub fn refuge_shell(&self, dimension: i32) -> Vec<[i32; 3]> {
         self.shelter
@@ -853,11 +955,71 @@ impl Gear {
             }
             return;
         }
-        if self.shelter.is_none() && now >= self.shelter_search {
-            self.shelter_search = now + Duration::from_secs(5);
-            self.shelter = Shelter::find(stream, collisions, feet, now, &self.rejected);
-            if let Some(site) = &self.shelter {
-                tracing::info!(mouth=?site.mouth, inward=?site.inward, "Selected dry hillside shelter with level approach and solid shell");
+        if self.shelter.is_none() {
+            let dim = stream.current_dimension();
+            if let Some(anchor) = self.living_area_anchor(dim) {
+                let anchor_pos = [
+                    anchor[0] as f32 + 0.5,
+                    anchor[1] as f32,
+                    anchor[2] as f32 + 0.5,
+                ];
+                if (feet[0] - anchor_pos[0]).hypot(feet[2] - anchor_pos[2])
+                    > LIVING_AREA_APPROACH_DIST
+                {
+                    super::close(player);
+                    if !self.bed_walk_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        anchor_pos,
+                        16.0,
+                        now,
+                        "Pathfind: heading to respawn area for hillside shelter",
+                    ) {
+                        self.goal = Some(anchor_pos);
+                    }
+                    self.note("Heading near respawn bed to choose a hillside shelter");
+                    return;
+                }
+                if now >= self.shelter_search {
+                    self.shelter_search = now + Duration::from_secs(5);
+                    let monument_pos = self
+                        .camp
+                        .monument_anchor
+                        .filter(|a| a.dimension == dim)
+                        .map(|a| {
+                            [
+                                a.origin[0] as f32 + 0.5,
+                                a.origin[1] as f32,
+                                a.origin[2] as f32 + 0.5,
+                            ]
+                        });
+                    self.shelter = Shelter::find_near(
+                        stream,
+                        collisions,
+                        anchor_pos,
+                        monument_pos,
+                        LIVING_AREA_SEARCH_RADIUS,
+                        now,
+                        &self.rejected,
+                    )
+                    .or_else(|| Shelter::find(stream, collisions, feet, now, &self.rejected));
+                    if let Some(site) = &self.shelter {
+                        tracing::info!(
+                            mouth = ?site.mouth,
+                            inward = ?site.inward,
+                            anchor = ?anchor,
+                            "Selected dry hillside shelter near respawn and monument"
+                        );
+                    }
+                }
+            } else if now >= self.shelter_search {
+                self.shelter_search = now + Duration::from_secs(5);
+                self.shelter = Shelter::find(stream, collisions, feet, now, &self.rejected);
+                if let Some(site) = &self.shelter {
+                    tracing::info!(mouth=?site.mouth, inward=?site.inward, "Selected dry hillside shelter with level approach and solid shell");
+                }
             }
         }
         let Some(site) = &mut self.shelter else {

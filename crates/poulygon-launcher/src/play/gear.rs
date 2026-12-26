@@ -1879,6 +1879,7 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        self.relocate_distant_unexpanded_refuge(now);
         self.in_closed_refuge = self
             .shelter
             .as_ref()

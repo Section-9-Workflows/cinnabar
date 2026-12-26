@@ -926,7 +926,7 @@ pub(in crate::play) fn timeout_for(
         "follow_route" => walk(distance_to(goal)) + 150,
         "explore" => walk(18.) + 120,
         "hide" => if has_pickaxe { 90 } else { 150 },
-        "build_shelter" => 180,
+        "build_shelter" => walk(distance_to(goal)) + 180,
         "place_bed" | "sleep_in_bed" => 120,
         "work_on_monument" => {
             let target = goal.or_else(|| {
@@ -1265,19 +1265,28 @@ pub(in crate::play) fn offer(
     } else if !has_finished_refuge
         && !shelter_needs_door_only
         && !gear.walled_in
-        && (natural_near || gear.shelter.is_some())
+        && (natural_near || gear.shelter.is_some() || gear.living_area_anchor(dimension).is_some())
     {
-        let shelter_goal = gear.shelter.as_ref().map(|site| {
-            if site.room_clear(stream, collisions) && super::count(player, super::door) > 0 {
-                site.center()
-            } else {
-                site.landing()
-            }
-        });
+        let living_goal = gear
+            .living_area_anchor(dimension)
+            .map(|a| [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5]);
+        let shelter_goal = gear
+            .shelter
+            .as_ref()
+            .map(|site| {
+                if site.room_clear(stream, collisions) && super::count(player, super::door) > 0 {
+                    site.center()
+                } else {
+                    site.landing()
+                }
+            })
+            .or(living_goal);
         add(
             "build_shelter",
             if gear.shelter.is_some() {
                 "Finish digging or closing our hillside refuge"
+            } else if living_goal.is_some() {
+                "Build a hillside refuge near our respawn bed and monument"
             } else {
                 "Natural ground and no finished refuge"
             },

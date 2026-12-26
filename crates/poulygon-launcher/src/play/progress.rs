@@ -188,8 +188,20 @@ impl Progress {
         // by preferring a valid adopted shelter with a real interior cavity.
         // When `home_not_ours` is set, never restore any adopted site, while
         // still restoring self-built shelters and non-home world knowledge.
+        let far_unexpanded = |s: &serde_json::Value| -> bool {
+            let Some(dim) = s["dimension"]
+                .as_i64()
+                .and_then(|d| i32::try_from(d).ok())
+            else {
+                return false;
+            };
+            let Ok(mouth) = serde_json::from_value::<[i32; 3]>(s["mouth"].clone()) else {
+                return false;
+            };
+            gear.is_far_unexpanded_refuge(dim, mouth, s["adopted"] == true)
+        };
         let usable_home = |s: &serde_json::Value| {
-            if home_not_ours && s["adopted"] == true {
+            if (home_not_ours && s["adopted"] == true) || far_unexpanded(s) {
                 return false;
             }
             s["complete"] == true
@@ -242,6 +254,7 @@ impl Progress {
             // the developed one nearest the learned work area.
             .filter(|s| {
                 (!home_not_ours || s["adopted"] != true)
+                    && !far_unexpanded(s)
                     && s["door_present"] == true
                     && s["mouth"][1].as_i64().is_some_and(|y| y >= 60)
                     && s["known_cells"].as_u64().unwrap_or(0)
@@ -800,6 +813,25 @@ impl Progress {
             self.dirty_save = true;
             self.data["home_site"] = site.clone();
             self.event(json!({"kind":"home_site_learned","mouth":site["mouth"]}))?;
+        } else if site.is_null() && self.data["home_site"].is_object() {
+            let clear_far_home = self.data["home_site"]["dimension"]
+                .as_i64()
+                .and_then(|d| i32::try_from(d).ok())
+                .zip(
+                    serde_json::from_value::<[i32; 3]>(self.data["home_site"]["mouth"].clone())
+                        .ok(),
+                )
+                .is_some_and(|(dim, mouth)| {
+                    gear.is_far_unexpanded_refuge(
+                        dim,
+                        mouth,
+                        self.data["home_site"]["adopted"] == true,
+                    )
+                });
+            if clear_far_home {
+                self.dirty_save = true;
+                self.data["home_site"] = Value::Null;
+            }
         }
         // An hour of danger memory: a good long life must not erase
         // the spawn-crater nest, or the next respawn walks back into
