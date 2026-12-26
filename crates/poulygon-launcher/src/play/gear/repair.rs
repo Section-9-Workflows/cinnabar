@@ -53,8 +53,6 @@ const FILL_PRIORITY: &[&str] = &[
 /// Horizontal distance from a fill cell inside which a cell that takes no
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
-/// How far above a shell hole to look for a solid hilltop roof neighbour.
-const MAX_ROOF_RISE: i32 = 4;
 
 fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
@@ -362,10 +360,10 @@ impl Gear {
         true
     }
 
-    /// Find a top-down fill from the hill surface into a sky-open roof hole.
-    /// The roof holes above a hillside refuge have solid dirt beside and
-    /// beneath them; a player standing on the hilltop can click the top face
-    /// of a solid neighbour and place down into the hole in one action.
+    /// Find a placement that lands in `hole` itself from a solid neighbour.
+    /// Each candidate is a solid adjacent block plus the face of that block
+    /// whose normal points into `hole`, so the placed block occupies `hole`
+    /// and nothing else. Stands on the hill surface when the hole is sky-open.
     fn roof_fill_plan(
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -378,53 +376,65 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        let mut best: Option<([i32; 3], u8, [i32; 3], [f32; 3], f32)> = None;
-        for rise in 0..=MAX_ROOF_RISE {
-            let y = hole[1] + rise;
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let support = [hole[0] + dx, y, hole[2] + dz];
-                if !full_solid(support) {
+        // (offset from hole to support, face on support that looks into hole)
+        // Face ids: 0 down, 1 up, 2 north(-z), 3 south(+z), 4 west(-x), 5 east(+x).
+        let supports = [
+            ([0, -1, 0], 1_u8),
+            ([1, 0, 0], 4),
+            ([-1, 0, 0], 5),
+            ([0, 0, 1], 2),
+            ([0, 0, -1], 3),
+            ([0, 1, 0], 0),
+        ];
+        let mut best: Option<([i32; 3], u8, [f32; 3], f32)> = None;
+        for (offset, face) in supports {
+            let support = [
+                hole[0] + offset[0],
+                hole[1] + offset[1],
+                hole[2] + offset[2],
+            ];
+            if !full_solid(support) {
+                continue;
+            }
+            let aim = terrain::face_center(support, face);
+            let ground_y = if offset[1] == -1 { hole[1] - 1 } else { hole[1] };
+            for (sx, sz) in [(0_i32, 0_i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let cx = hole[0] as f32 + 0.5 + sx as f32;
+                let cz = hole[2] as f32 + 0.5 + sz as f32;
+                let Some(stand) =
+                    super::super::observer::navigation::standing(&world, cx, cz, (ground_y + 2) as f32)
+                else {
+                    continue;
+                };
+                let stand_cell = stand.map(|v| v.floor() as i32);
+                if stand_cell == hole
+                    || stand_cell == [hole[0], hole[1] + 1, hole[2]]
+                    || stand[1] < hole[1] as f32 - 0.5
+                {
                     continue;
                 }
-                let aim = terrain::face_center(support, 1);
-                // Standing on top of the solid neighbour, or on the ground
-                // beside it, looking down at its top face.
-                for (sx, sz) in [(0_i32, 0_i32), (dx, dz), (-dx, -dz), (dz, dx), (-dz, -dx)] {
-                    let cx = support[0] as f32 + 0.5 + sx as f32;
-                    let cz = support[2] as f32 + 0.5 + sz as f32;
-                    let Some(stand) =
-                        super::super::observer::navigation::standing(&world, cx, cz, (y + 2) as f32)
-                    else {
-                        continue;
-                    };
-                    let stand_cell = stand.map(|v| v.floor() as i32);
-                    if stand_cell == hole || stand[1] <= hole[1] as f32 {
-                        continue;
-                    }
-                    let eye = sim::Vec3::new(stand[0].into(), f64::from(stand[1]) + 1.62, stand[2].into());
-                    let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
-                    let delta = target - eye;
-                    let dist = delta.length_squared().sqrt();
-                    if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
-                        continue;
-                    }
-                    let visible = world
-                        .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|hit| hit.block_pos == support && hit.face == 1);
-                    if !visible {
-                        continue;
-                    }
-                    let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
-                        + (stand[1] - feet[1]).abs() * 1.5
-                        + rise as f32 * 0.25;
-                    if best.as_ref().is_none_or(|(_, _, _, _, b)| cost < *b) {
-                        best = Some((support, 1_u8, stand.map(|v| v as i32), stand, cost));
-                    }
+                let eye = sim::Vec3::new(stand[0].into(), f64::from(stand[1]) + 1.62, stand[2].into());
+                let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = target - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                    continue;
+                }
+                let visible = world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == support && hit.face == face);
+                if !visible {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + (stand[1] - feet[1]).abs() * 1.5;
+                if best.as_ref().is_none_or(|(_, _, _, b)| cost < *b) {
+                    best = Some((support, face, stand, cost));
                 }
             }
         }
-        best.map(|(support, _, _, stand, _)| (hole, support, 1_u8, stand))
+        best.map(|(support, face, stand, _)| (hole, support, face, stand))
     }
 }

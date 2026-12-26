@@ -466,9 +466,22 @@ impl Gear {
                 })
                 .map(|(slot, id, _)| (slot, id.to_owned()))
         };
-        pick(safe_food)
-            .or_else(|| starving.then(|| pick(emergency_food)).flatten())
-            .or_else(|| {
+        pick(safe_food).or_else(|| {
+            // Never consume the last emergency ration when it can be cooked
+            // into safe food at our own furnace: eating raw meat drops the
+            // campaign food point and repeats the KIT flap.
+            let cookable = starving
+                && super::count(player, |id| reserve_food(id)) == 0
+                && self
+                    .next_smelt_step(stream, collisions, player, feet, false, now)
+                    .is_some_and(|(out, _)| {
+                        super::items(player).any(|(_, id, n)| {
+                            n > 0 && super::crafting::smelt::matches_smelt_input(out, id)
+                        })
+                    });
+            (!cookable).then(|| pick(emergency_food)).flatten()
+        })
+        .or_else(|| {
                 let scaled = cur.saturating_mul(20) / max;
                 let quiet = self
                     .hurt_at

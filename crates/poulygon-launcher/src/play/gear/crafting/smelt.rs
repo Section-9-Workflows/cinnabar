@@ -58,7 +58,7 @@ pub(super) fn smelt_input_for_output(output: &str) -> Option<&'static str> {
         .find_map(|&(input, out)| (out == output).then_some(input))
 }
 
-pub(super) fn matches_smelt_input(output: &str, item_id: &str) -> bool {
+pub(in super::super) fn matches_smelt_input(output: &str, item_id: &str) -> bool {
     if output == CHARCOAL_ITEM {
         is_burnable_log(item_id)
     } else {
@@ -181,7 +181,7 @@ impl Gear {
 
     /// Selects the highest-priority item ready to smelt or collect at our own furnace:
     /// pending output first, then raw iron, then charcoal when torches need it, then raw meat.
-    pub(super) fn next_smelt_step(
+    pub(in super::super) fn next_smelt_step(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

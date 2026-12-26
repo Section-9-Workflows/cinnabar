@@ -794,6 +794,18 @@ impl Gear {
         } else {
             pick_id
         };
+        // Cook raw meat before eating the last emergency ration so the
+        // campaign food point does not flap when heal runs at low health.
+        if super::count(player, super::health::safe_food) == 0
+            && super::count(player, |id| {
+                smelt::SMELT_PAIRS.iter().skip(1).any(|&(inp, _)| inp == id)
+            }) > 0
+            && let Some((output_id, furnace_goal)) =
+                self.next_smelt_step(stream, collisions, player, feet, need_charcoal_smelt, now)
+            && super::health::safe_food(output_id)
+        {
+            return Some((CraftStep::Smelt(output_id), Some(furnace_goal)));
+        }
         // 5-13. Bed, essential/stone tools, door, chest, shield/armor, furnace, then iron tool upgrades.
         for (ready, step) in [
             (need_bed && boards >= 3, CraftStep::Bed),
