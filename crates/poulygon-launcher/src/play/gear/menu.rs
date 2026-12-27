@@ -1522,7 +1522,7 @@ pub(in crate::play) fn offer(
                     | "mine"
                     | "work_on_monument"
             )
-            && goal.is_none_or(|goal| !gear.within_day_home_radius(goal))
+            && goal.is_some_and(|goal| !gear.within_day_home_radius(goal))
         {
             continue;
         }
