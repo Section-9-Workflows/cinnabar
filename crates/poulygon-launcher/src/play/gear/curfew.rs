@@ -122,7 +122,7 @@ impl Gear {
             }
             // By day, work stays within reach of our own home. Without a
             // registered home or after dark the radius bound does not apply.
-            if !self.dark
+            if !(state.night || state.storm)
                 && (is_trip(choice) || choice == "follow_route")
                 && (self.outside_day_home_radius(feet, explicit_goal)
                     || explicit_goal.is_some_and(|goal| !self.within_day_home_radius(goal)))

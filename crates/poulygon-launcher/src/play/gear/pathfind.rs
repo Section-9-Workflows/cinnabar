@@ -322,7 +322,7 @@ impl Gear {
             }
             return MenuOutcome::Active;
         }
-        if !self.dark
+        if self.daylight()
             && matches!(active.choice.as_str(), "explore" | "follow_route")
             && self.outside_day_home_radius(feet, self.goal)
         {
@@ -572,7 +572,7 @@ impl Gear {
                     {
                         return MenuOutcome::Active;
                     }
-                    if active.choice == "place_bed" || self.dark {
+                    if active.choice == "place_bed" {
                         return MenuOutcome::Active;
                     }
                 }

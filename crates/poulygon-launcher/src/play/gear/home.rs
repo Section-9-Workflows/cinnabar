@@ -233,6 +233,12 @@ impl Gear {
             .map(|center| (goal[0] - center[0]).hypot(goal[2] - center[2]))
     }
 
+    /// Whether the world is daylight, including the last two minutes before
+    /// dusk where `dark` is set to keep the player from starting new trips.
+    pub(super) fn daylight(&self) -> bool {
+        !self.dark || self.dusk_near
+    }
+
     /// Whether `goal` stays inside the daylight work radius around home.
     /// Without a registered home no bound applies.
     pub(super) fn within_day_home_radius(&self, goal: [f32; 3]) -> bool {
