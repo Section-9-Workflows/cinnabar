@@ -1063,20 +1063,20 @@ impl Gear {
         if !table {
             return;
         }
-        let mut by_kind: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut boards: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut logs: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
         for (_, id, n) in items(player) {
-            if planks(id) || super::crafting::is_log(id) {
-                *by_kind.entry(id.to_owned()).or_default() += n;
+            if planks(id) {
+                *boards.entry(id.to_owned()).or_default() += n;
+            } else if super::crafting::is_log(id) {
+                *logs.entry(id.to_owned()).or_default() += n;
             }
         }
         let board_total = count(player, planks);
-        let choice = if board_total >= 6 {
+        let choice = if boards.values().any(|n| *n >= 6) {
             "minecraft:door"
-        } else if by_kind
-            .iter()
-            .any(|(id, n)| super::crafting::is_log(id) && *n >= 2)
-        {
-            "minecraft:planks"
+        } else if let Some((id, _)) = logs.iter().find(|(_, n)| **n >= 2) {
+            id.as_str()
         } else {
             return;
         };
@@ -1104,14 +1104,20 @@ impl Gear {
             succeeded: false,
             failure_reason: None,
         });
-        self.home_bed_diagnostic(
-            "home_door_mission",
-            serde_json::Value::Null,
-            serde_json::json!({"choice": choice, "boards": board_total}),
-            "door_materials_ready",
-            Some(feet),
-            now,
-        );
+        if self
+            .last_door_mission_at
+            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(60))
+        {
+            self.last_door_mission_at = Some(now);
+            self.home_bed_diagnostic(
+                "home_door_mission",
+                serde_json::Value::Null,
+                serde_json::json!({"choice": choice, "boards": board_total}),
+                "door_materials_ready",
+                Some(feet),
+                now,
+            );
+        }
     }
 
     pub(in crate::play::gear) fn restore_home_at_day(
