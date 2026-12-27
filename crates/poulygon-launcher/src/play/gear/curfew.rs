@@ -83,6 +83,10 @@ impl Gear {
             || state.hunger.is_some_and(|h| h < 0.35);
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
+            // The clock allows trips before the overnight mobs have cleared.
+            if self.after_dawn && self.in_closed_refuge && offer["params"]["kind"] == "bed_wool" {
+                return false;
+            }
             if starving
                 && !self.dark
                 && matches!(choice, "hunt_animals" | "forage_food" | "collect_drops")
