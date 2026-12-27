@@ -329,7 +329,7 @@ impl Gear {
             self.clear_pathfind_flags();
             return self.finish_decision("outside_day_radius", now, stream, player, feet);
         }
-        if matches!(active.choice.as_str(), "explore" | "follow_route")
+        if matches!(active.choice.as_str(), "explore" | "follow_route" | "flee")
             && now.saturating_sub(active.started_at) >= Duration::from_secs(60)
         {
             self.clear_pathfind_flags();
@@ -461,7 +461,11 @@ impl Gear {
                 )
             }
             "flee" => {
-                match self.flee_refuge(stream, collisions, feet) {
+                let outside_home = self.daylight() && self.outside_day_home_radius(feet, None);
+                let homeward = outside_home
+                    .then(|| self.home_entrance().or_else(|| self.home_center()))
+                    .flatten();
+                match self.flee_refuge(stream, collisions, feet).or(homeward) {
                     Some(home) => self.pathfind.start_go_home(home, now),
                     None => {
                         if let Some(step) = self.doorstep_exit(feet) {
