@@ -864,7 +864,6 @@ pub fn run(
                             "shelter_closed": game.gear.in_closed_refuge,
                             "campaign": serde_json::to_value(&game.gear.campaign)
                                 .unwrap_or(serde_json::Value::Null),
-                            "teacher_proposals": game.gear.survival_proposals(&candidates),
                             "candidates": candidates,
                             "active_choice": game.gear.active_decision.as_ref().map(|active| {
                                 let mut seen = active.observation(
@@ -1002,6 +1001,8 @@ pub fn run(
                         let (v3_goal, v3_task, continue_semantics) =
                             game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
                         observation["item_counts"] = observation["inventory"].clone();
+                        observation["teacher_proposals"] =
+                            serde_json::json!(game.gear.survival_proposals(&candidates));
                         observation["skill_options"] = serde_json::json!(
                             super::gear::contract_v3::skill_options(&candidates, &recipe_prereqs, &game.player)
                         );
@@ -1745,6 +1746,9 @@ impl Game {
             %choice, %status, reason = reason.unwrap_or("none"),
             items = %confirmed, "Skill outcome recorded"
         );
+        if matches!(choice, "fight" | "flee" | "unstuck" | "torch_placing" | "self_preservation") {
+            eprintln!("Survival outcome choice={choice} status={status} reason={}", reason.unwrap_or("none"));
+        }
         self.last_skill_outcome = Some(summary);
     }
 

@@ -324,6 +324,7 @@ impl Gear {
         let elapsed = now.saturating_sub(active.started_at);
         if self.survival.action != Some(active.started_at) {
             self.survival.action = Some(active.started_at);
+            eprintln!("Survival picked choice={choice}");
             self.survival.step = None;
             tracing::info!(
                 skill = match choice {
@@ -567,6 +568,7 @@ impl Gear {
         };
         if reason != s.reflex {
             tracing::info!(?reason, previous=?s.reflex, choice, ?feet, "MANDERS_CLIENT_REFLEXES");
+            eprintln!("Survival reflex reason={reason:?} previous={:?} choice={choice}", s.reflex);
             s.reflex = reason;
         }
         let backing = (choice == "fight")
