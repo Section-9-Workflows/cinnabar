@@ -719,7 +719,7 @@ impl Gear {
                 let bed = authority.local_sleeping_bed().map(|(cell, _)| cell);
                 let expected = self.sleep.pending_bed.or_else(|| self.camp.bed_cell());
                 if let Some(cell) = expected.or(bed) {
-                    let old = json!({"bed": self.camp.bed_cell, "registered": self.camp.bed_registered});
+                    let old = serde_json::json!({"bed": self.camp.bed_cell, "registered": self.camp.bed_registered});
                     if self.camp.bed_cell.is_none() {
                         self.camp.bed_cell = Some(cell);
                     }
@@ -727,7 +727,7 @@ impl Gear {
                     self.home_bed_diagnostic(
                         "bed_registered",
                         old,
-                        json!({"bed": cell, "registered": true}),
+                        serde_json::json!({"bed": cell, "registered": true}),
                         "sleep_flag_confirmed",
                         Some(feet),
                         now,

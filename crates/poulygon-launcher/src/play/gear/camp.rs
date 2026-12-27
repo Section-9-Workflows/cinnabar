@@ -8,7 +8,7 @@ mod stores;
 mod supplies;
 pub use portal::MonumentPlacement;
 use super::{Gear, Objective, close, equip, items, select_tool, terrain};
-use serde_json::{Value, json};
+use serde_json::json;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
