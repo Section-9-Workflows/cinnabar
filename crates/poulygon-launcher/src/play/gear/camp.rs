@@ -8,6 +8,7 @@ mod stores;
 mod supplies;
 pub use portal::MonumentPlacement;
 use super::{Gear, Objective, close, equip, items, select_tool, terrain};
+use serde_json::{Value, json};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -1100,8 +1101,17 @@ impl Gear {
                 && (q[1] - p[1]).abs() <= 1
                 && (q[2] - p[2]).abs() <= 1
         }) {
+            let old = json!({"bed": self.camp.bed_cell, "registered": self.camp.bed_registered});
             self.camp.bed_cell = Some(p);
             self.camp.bed_registered = true;
+            self.home_bed_diagnostic(
+                "bed_registered",
+                old,
+                json!({"bed": p, "registered": true}),
+                "camp_spawn_confirmed",
+                Some(feet),
+                now,
+            );
             return false;
         }
         self.goal = Some(p.map(|v| v as f32 + 0.5));

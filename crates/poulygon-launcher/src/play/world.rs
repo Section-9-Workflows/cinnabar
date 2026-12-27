@@ -407,17 +407,26 @@ pub fn run(
                 claims.clear();
             }
             for claim in &claims {
+                let feet = game.movement.feet().unwrap_or(game.position);
                 let record = game.gear.home_revoked(
                     claim,
                     &game.stream,
                     &resources.collisions,
-                    game.movement.feet().unwrap_or(game.position),
+                    feet,
                     started.elapsed(),
                 );
-                game.progress.mark_home_not_ours(&record);
+                let revoked = record["kind"] == "home_revoked";
+                if revoked {
+                    game.progress.mark_home_not_ours(
+                        &record,
+                        &mut game.gear,
+                        feet,
+                        started.elapsed(),
+                    );
+                }
                 game.manders.outcome_message(serde_json::json!({
                     "kind": "outcome",
-                    "detail": {"label": "home_revoked", "data": record},
+                    "detail": {"label": record["kind"].as_str().unwrap_or("home_revoked"), "data": record},
                 }));
             }
             if claims.is_empty() && !game.progress.home_not_ours() {
@@ -883,6 +892,7 @@ pub fn run(
                             .as_ref()
                             .and_then(|exec| exec.decision_id.clone()),
                         "sites": sites,
+                        "home_bed_diagnostics": game.gear.home_bed_diagnostics.clone(),
                         "chat": new_chat,
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),

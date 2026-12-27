@@ -795,6 +795,45 @@ impl Gear {
         if self.home_revoked {
             return json!({"kind": "home_revoked", "already": true});
         }
+        if !self.home_adopted {
+            self.pursue(
+                super::strategy::Objective::Escape,
+                "Hostile at our own home; retreat and return",
+            );
+            let record = json!({
+                "kind": "home_revoked_ignored_own_build",
+                "sender": claim.sender,
+                "source": match claim.source {
+                    HomeClaimSource::Chat => "chat",
+                    HomeClaimSource::Attack => "attack",
+                },
+                "text": claim.text,
+                "claim_id": claim.claim_id,
+                "position": feet,
+                "session_seconds": now.as_secs_f64(),
+            });
+            self.home_bed_diagnostic(
+                "home_revoked_ignored_own_build",
+                json!(self.shelter.as_ref().map(|s| s.center())),
+                json!(self.shelter.as_ref().map(|s| s.center())),
+                "own_build_keep_home",
+                Some(feet),
+                now,
+            );
+            self.events.push(record.clone());
+            return record;
+        }
+        self.home_bed_diagnostic(
+            "home_revoked",
+            json!(self.shelter.as_ref().map(|s| s.center())),
+            Value::Null,
+            match claim.source {
+                HomeClaimSource::Chat => "adopted_home_chat_claim",
+                HomeClaimSource::Attack => "adopted_home_attack",
+            },
+            Some(feet),
+            now,
+        );
         self.home_revoked = true;
         self.home_adopted = false;
         self.shelter = None;

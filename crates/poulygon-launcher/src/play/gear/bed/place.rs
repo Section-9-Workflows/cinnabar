@@ -14,7 +14,7 @@ use super::{
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const BED_PLACE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
@@ -104,7 +104,10 @@ impl Gear {
         foot: [i32; 3],
         companion: Option<[i32; 3]>,
         dimension: i32,
+        feet: [f32; 3],
+        now: Duration,
     ) {
+        let old = self.camp.bed_cell.map(|cell| json!(cell)).unwrap_or(Value::Null);
         self.camp.bed_cell = Some(foot);
         self.last_placed_block = Some((foot, "minecraft:bed"));
         for cell in std::iter::once(foot).chain(companion) {
@@ -123,6 +126,14 @@ impl Gear {
             "head": companion,
             "dimension": dimension,
         }));
+        self.home_bed_diagnostic(
+            "bed_placed",
+            old,
+            json!({"bed": foot, "head": companion, "dimension": dimension}),
+            "server_confirmed_placement",
+            Some(feet),
+            now,
+        );
     }
 
     pub(super) fn place_bed_refusal_reason(
@@ -251,7 +262,7 @@ impl Gear {
                 return Ok(true);
             }
             if let Some(bed) = self.camp.bed_cell() {
-                self.clear_missing_bed(bed, feet);
+                self.clear_missing_bed(bed, feet, now);
             } else {
                 self.camp.bed_registered = false;
             }
@@ -259,7 +270,7 @@ impl Gear {
 
         if let Some(bed) = self.camp.bed_cell() {
             if is_bed_block(stream, collisions, bed) == Some(false) {
-                self.clear_missing_bed(bed, feet);
+                self.clear_missing_bed(bed, feet, now);
             } else {
                 return self.register_placed_bed(
                     stream,
@@ -283,7 +294,7 @@ impl Gear {
                         .map(|[dx, dz]| [foot[0] + dx, foot[1], foot[2] + dz]),
                 )
                 .find(|&c| is_bed_block(stream, collisions, c) == Some(true));
-            self.record_placed_bed(foot, companion, stream.current_dimension());
+            self.record_placed_bed(foot, companion, stream.current_dimension(), feet, now);
             self.bed_state.place_target = None;
             self.bed_state.place_sent_at = None;
             self.bed_state.aim_wait_since = None;
@@ -521,6 +532,7 @@ impl Gear {
     ) -> Result<bool, &'static str> {
         let halves = self.owned_bed_halves(stream, collisions, bed);
         if let Some(spawn) = spawn_matches_bed(stream, &halves) {
+            let old = json!({"bed": self.camp.bed_cell, "registered": self.camp.bed_registered});
             self.camp.bed_cell = Some(bed);
             self.camp.bed_registered = true;
             self.bed_state.register_sent_at = None;
@@ -533,6 +545,14 @@ impl Gear {
                 "position": feet,
             }));
             self.note("Respawn point confirmed at our house bed");
+            self.home_bed_diagnostic(
+                "bed_registered",
+                old,
+                json!({"bed": bed, "registered": true, "spawn": spawn}),
+                "server_spawn_confirmed",
+                Some(feet),
+                now,
+            );
             return Ok(true);
         }
 

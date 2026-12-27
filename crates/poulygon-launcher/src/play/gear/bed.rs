@@ -17,7 +17,7 @@ use super::{
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const BED_AIM_TIMEOUT: Duration = Duration::from_secs(4);
@@ -330,7 +330,8 @@ impl Gear {
         halves
     }
 
-    fn clear_missing_bed(&mut self, bed: [i32; 3], feet: [f32; 3]) {
+    fn clear_missing_bed(&mut self, bed: [i32; 3], feet: [f32; 3], now: Duration) {
+        let old = json!({"bed": bed, "registered": self.camp.bed_registered});
         self.camp.bed_registered = false;
         self.camp.bed_cell = None;
         self.camp.owned.retain(|(cell, kind)| {
@@ -344,6 +345,14 @@ impl Gear {
             "bed": bed,
             "position": feet,
         }));
+        self.home_bed_diagnostic(
+            "bed_lost",
+            old,
+            Value::Null,
+            "bed_missing",
+            Some(feet),
+            now,
+        );
     }
 
     fn log_bed_refusal_throttled(
@@ -595,7 +604,7 @@ impl Gear {
             return Err("bed_unavailable");
         };
         if is_bed_block(stream, collisions, bed) == Some(false) {
-            self.clear_missing_bed(bed, feet);
+            self.clear_missing_bed(bed, feet, now);
             self.events.push(json!({
                 "kind": "sleep_refused",
                 "reason": "bed_missing",

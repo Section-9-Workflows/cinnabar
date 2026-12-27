@@ -237,12 +237,26 @@ impl Progress {
                     (rooms, cavity, clear)
                 })
         };
-        if self.data["home_site"].is_object() && usable_home(&self.data["home_site"]) {
-            gear.restore_site(&self.data["home_site"]);
-        } else if let Some(adopted) = best_adopted() {
-            gear.restore_site(adopted);
-        } else if self.data["site"].is_object() && usable_home(&self.data["site"]) {
-            gear.restore_site(&self.data["site"]);
+        let restored: Option<(&'static str, &Value)> =
+            if self.data["home_site"].is_object() && usable_home(&self.data["home_site"]) {
+                Some(("restore_home_site", &self.data["home_site"]))
+            } else if let Some(adopted) = best_adopted() {
+                Some(("restore_best_adopted", adopted))
+            } else if self.data["site"].is_object() && usable_home(&self.data["site"]) {
+                Some(("restore_last_site", &self.data["site"]))
+            } else {
+                None
+            };
+        if let Some((path, value)) = restored {
+            gear.restore_site(value);
+            gear.home_bed_diagnostic(
+                path,
+                Value::Null,
+                value.clone(),
+                path,
+                None,
+                Duration::ZERO,
+            );
         } else if let Some(best_shelter) = self.data["shelters"]
             .as_object()
             .into_iter()
@@ -279,6 +293,14 @@ impl Progress {
             })
         {
             gear.restore_site(best_shelter);
+            gear.home_bed_diagnostic(
+                "restore_developed_shelter",
+                Value::Null,
+                best_shelter.clone(),
+                "restore_developed_shelter",
+                None,
+                Duration::ZERO,
+            );
         }
         gear.restore_table(&self.data["crafting_table"]);
         gear.map_memory = super::map_memory::MapMemory::restore(&self.data["map_memory"]);
@@ -313,16 +335,31 @@ impl Progress {
 
     /// Persist that the adopted home was given up, so later sessions do not
     /// restore it from the learned home site.
-    pub fn mark_home_not_ours(&mut self, claim: &serde_json::Value) {
+    pub fn mark_home_not_ours(
+        &mut self,
+        claim: &serde_json::Value,
+        gear: &mut gear::Gear,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
         if self.home_not_ours() {
             return;
         }
+        let old_home = self.data["home_site"].clone();
         self.data["home_not_ours"] = json!(true);
         self.data["home_site"] = serde_json::Value::Null;
         self.dirty_save = true;
         let mut event = claim.clone();
         event["kind"] = json!("home_revoked");
         let _ = self.event(event);
+        gear.home_bed_diagnostic(
+            "home_revoked",
+            old_home,
+            Value::Null,
+            claim["source"].as_str().unwrap_or("house_rule"),
+            Some(feet),
+            now,
+        );
     }
 
     /// Compact world knowledge for the Manders dashboard map:
@@ -818,9 +855,27 @@ impl Progress {
                 || own_doored_shelter)
             && self.data["home_site"] != site
         {
+            let reason = if site["complete"] == true {
+                "site_complete"
+            } else if gear.in_closed_refuge {
+                "closed_refuge"
+            } else if adopted_with_cavity {
+                "adopted_cavity"
+            } else {
+                "own_doored_shelter"
+            };
+            let old = self.data["home_site"].clone();
             self.dirty_save = true;
             self.data["home_site"] = site.clone();
             self.event(json!({"kind":"home_site_learned","mouth":site["mouth"]}))?;
+            gear.home_bed_diagnostic(
+                "home_site_learned",
+                old,
+                site.clone(),
+                reason,
+                Some(feet),
+                now,
+            );
         } else if !self.data["home_site"].is_object() {
             // House-rule revocation clears `home_site` permanently. Re-anchor
             // it from real observations once a bed or refuge is established
@@ -851,12 +906,24 @@ impl Progress {
                 })
             };
             if let Some(anchor) = anchor {
+                let reason = anchor
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("shelter_mouth");
                 self.dirty_save = true;
                 self.event(json!({
                     "kind": "home_site_learned",
                     "mouth": anchor.get("mouth").or_else(|| anchor.get("position")),
-                    "source": anchor.get("source").and_then(|v| v.as_str()).unwrap_or("shelter"),
+                    "source": reason,
                 }))?;
+                gear.home_bed_diagnostic(
+                    "home_reanchored",
+                    self.data["home_site"].clone(),
+                    anchor.clone(),
+                    reason,
+                    Some(feet),
+                    now,
+                );
                 self.data["home_site"] = anchor;
             }
         } else if site.is_null() && self.data["home_site"].is_object() {
@@ -875,8 +942,17 @@ impl Progress {
                     )
                 });
             if clear_far_home {
+                let old = self.data["home_site"].clone();
                 self.dirty_save = true;
                 self.data["home_site"] = Value::Null;
+                gear.home_bed_diagnostic(
+                    "home_cleared_far_unexpanded",
+                    old,
+                    Value::Null,
+                    "far_unexpanded_refuge",
+                    Some(feet),
+                    now,
+                );
             }
         }
         // An hour of danger memory: a good long life must not erase

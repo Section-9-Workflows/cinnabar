@@ -618,6 +618,7 @@ pub struct Gear {
     craft_drop_blocked_until: Duration,
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
+    pub(in crate::play) home_bed_diagnostics: Vec<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,
     /// Contract v3 safety-rule intervention frames emitted by structure/home guards.
     pub(super) menu_interventions: Vec<serde_json::Value>,
@@ -718,10 +719,19 @@ impl Gear {
                 let bed = authority.local_sleeping_bed().map(|(cell, _)| cell);
                 let expected = self.sleep.pending_bed.or_else(|| self.camp.bed_cell());
                 if let Some(cell) = expected.or(bed) {
+                    let old = json!({"bed": self.camp.bed_cell, "registered": self.camp.bed_registered});
                     if self.camp.bed_cell.is_none() {
                         self.camp.bed_cell = Some(cell);
                     }
                     self.camp.bed_registered = true;
+                    self.home_bed_diagnostic(
+                        "bed_registered",
+                        old,
+                        json!({"bed": cell, "registered": true}),
+                        "sleep_flag_confirmed",
+                        Some(feet),
+                        now,
+                    );
                 }
                 self.sleep.confirmed = true;
                 self.sleep.started_at = Some(now);
@@ -1327,6 +1337,48 @@ impl Gear {
         if self.status != message {
             self.status = message.into();
             tracing::info!(status = message, "Equipment routine");
+        }
+    }
+    /// Emit one structured, low-volume diagnostic line for a home or bed state
+    /// change. The same record reaches the client log, the event stream and the
+    /// observation tail so the next occurrence is findable in minutes.
+    pub(in crate::play) fn home_bed_diagnostic(
+        &mut self,
+        path: &str,
+        old: serde_json::Value,
+        new: serde_json::Value,
+        reason: &str,
+        feet: Option<[f32; 3]>,
+        now: Duration,
+    ) {
+        let record = serde_json::json!({
+            "kind": "home_bed_diagnostic",
+            "path": path,
+            "old": old,
+            "new": new,
+            "reason": reason,
+            "position": feet,
+            "objective": self.objective.id(),
+            "last_decision": self.brain_choice.as_ref().map(|(_, _, _, id)| id.clone()),
+            "t": now.as_secs_f64(),
+            "time": super::progress::stamp(),
+        });
+        tracing::info!(
+            path,
+            reason,
+            old = %old,
+            new = %new,
+            position = ?feet,
+            objective = self.objective.id(),
+            last_decision = ?record["last_decision"],
+            t = now.as_secs_f64(),
+            "Home/bed state change"
+        );
+        self.events.push(record.clone());
+        self.home_bed_diagnostics.push(record);
+        if self.home_bed_diagnostics.len() > 12 {
+            let excess = self.home_bed_diagnostics.len() - 12;
+            self.home_bed_diagnostics.drain(..excess);
         }
     }
     /// Record the action actually executed for the latest brain decision.
