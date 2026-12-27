@@ -2103,7 +2103,6 @@ impl Gear {
                         active.choice.as_str(),
                         "explore"
                             | "follow_route"
-                            | "flee"
                             | "build_shelter"
                             | "gather_wood"
                             | "hunt_animals"
