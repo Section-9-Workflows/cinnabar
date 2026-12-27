@@ -1005,6 +1005,83 @@ impl Gear {
             })
     }
 
+    pub(in crate::play::gear) fn restore_home_at_day(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if !self.enabled
+            || self.dark
+            || self.repair.is_some()
+            || now < self.shell_repair_after
+            || self.active_decision.as_ref().is_some_and(|active| {
+                matches!(active.choice.as_str(), "sleep_in_bed" | "rest" | "flee" | "fight")
+            })
+        {
+            return;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return;
+        };
+        if self.home_adopted_now()
+            || site.dimension != stream.current_dimension()
+            || !site.loaded(stream, collisions)
+            || !site.contains(feet)
+        {
+            return;
+        }
+        let holes = site.shell_holes(stream, collisions);
+        let has_door = site.has_door(stream, collisions);
+        let room_clear = site.room_clear(stream, collisions);
+        if !holes.is_empty() {
+            let mouth = site.mouth;
+            self.home_bed_diagnostic(
+                "home_shell_repair",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "mouth": mouth,
+                    "missing_count": holes.len(),
+                    "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                }),
+                "daylight_home_restore",
+                Some(feet),
+                now,
+            );
+            self.begin_shell_repair(holes, mouth, now);
+            if self.repair_active(stream, collisions, player, feet, now) {
+                self.door_hands_off = true;
+                self.note("Restoring the home shell by day");
+            } else if self.repair.is_none() {
+                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+            }
+            return;
+        }
+        if !has_door && room_clear {
+            let Some(slot) = items(player).find(|(_, id, _)| door(id)).map(|(s, _, _)| s)
+            else {
+                return;
+            };
+            let target = site.cell(0, -1, 0);
+            let mouth = site.mouth;
+            if equip(player, slot, stream.local_player_runtime_id()) {
+                super::close(player);
+                self.use_block = Some((target, true));
+                self.home_bed_diagnostic(
+                    "home_door_replaced",
+                    serde_json::Value::Null,
+                    serde_json::json!({"mouth": mouth}),
+                    "daylight_home_restore",
+                    Some(feet),
+                    now,
+                );
+                self.note("Replacing our home door by day");
+            }
+        }
+    }
+
     pub(super) fn build_shelter(
         &mut self,
         stream: &WorldStream,

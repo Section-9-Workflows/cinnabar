@@ -1986,6 +1986,9 @@ impl Gear {
         // The same rule as for local work below. With dusk left out here, the
         // menu offered a night stay at dusk that ended as soon as it began.
         self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
+        if alive {
+            self.restore_home_at_day(stream, collisions, player, feet, now);
+        }
         self.refresh_own_table(stream, collisions, feet, now);
         // Passive execution state upkeep (no choice override): keep stillness,
         // escape patience timestamps, flooded-shaft cleanup, and stock logs
