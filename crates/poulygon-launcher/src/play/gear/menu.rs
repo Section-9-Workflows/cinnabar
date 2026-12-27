@@ -1526,6 +1526,24 @@ pub(in crate::play) fn offer(
         {
             continue;
         }
+        if dark
+            && matches!(
+                id,
+                "build_shelter"
+                    | "gather_wood"
+                    | "hunt_animals"
+                    | "forage_food"
+                    | "collect_drops"
+                    | "explore"
+                    | "follow_route"
+                    | "mine"
+                    | "work_on_monument"
+            )
+            && (gear.outside_day_home_radius(feet, None)
+                || goal.is_none_or(|goal| !gear.within_day_home_radius(goal)))
+        {
+            continue;
+        }
         kept.push(offer);
     }
     out = kept;
