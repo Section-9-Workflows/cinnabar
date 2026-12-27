@@ -712,6 +712,32 @@ impl Gear {
         best.map(|(s, _)| s)
     }
 
+    fn monument_target_safe(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        t: &MonumentTarget,
+        own: &[[i32; 3]],
+        exempt: &[[i32; 3]],
+    ) -> bool {
+        if terrain::identifier(stream, collisions, t.cell) != Some("minecraft:air")
+            || (self.home_adopted_now() && self.too_close_to_adopted_house(t.cell))
+            || cell_near_constructed(stream, collisions, t.cell, MONUMENT_GUARD_RADIUS, exempt)
+        {
+            return false;
+        }
+        let Some(sid) = terrain::identifier(stream, collisions, t.support) else {
+            return false;
+        };
+        let own_support =
+            own.contains(&t.support) && (is_solid_monument_block(sid) || terrain::natural_solid(sid));
+        if !(terrain::natural_solid(sid) || own_support) {
+            return false;
+        }
+        t.face == 1
+            || !cell_near_constructed(stream, collisions, t.support, MONUMENT_GUARD_RADIUS, exempt)
+    }
+
     fn next_monument_target(
         &self,
         stream: &WorldStream,
@@ -1215,7 +1241,7 @@ impl Gear {
                 .rejected
                 .iter()
                 .any(|(c, until)| *c == t.cell && *until > now)
-                && self.monument_cell_safe(stream, collisions, t.cell, &own, &exempt)
+                && self.monument_target_safe(stream, collisions, t, &own, &exempt)
                 && super::super::count(player, |id| id == t.item) > 0
         });
         if !keep_target {
@@ -1300,7 +1326,7 @@ impl Gear {
         }
 
         // Re-verify cell safety right before equipping and clicking.
-        if !self.monument_cell_safe(stream, collisions, target.cell, &own, &exempt) {
+        if !self.monument_target_safe(stream, collisions, &target, &own, &exempt) {
             return self.skip_monument_target(player, target.cell, now, "structure_guard");
         }
         self.clear_pathfind_flags();
