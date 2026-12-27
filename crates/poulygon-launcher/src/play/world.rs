@@ -1663,6 +1663,28 @@ impl Game {
         if choice == "continue" {
             return;
         }
+        if let Some(active) = self.gear.active_decision.as_ref()
+            && active.choice == "gather_wood"
+            && now.saturating_sub(active.started_at) < Duration::from_secs(90)
+            && !matches!(
+                choice,
+                "flee"
+                    | "fight"
+                    | "hide"
+                    | "heal"
+                    | "eat"
+                    | "rest"
+                    | "sleep_in_bed"
+                    | "self_preservation"
+                    | "unstuck"
+                    | "place_bed"
+                    | "dig_out"
+            )
+            && !(choice == "go_home"
+                && (self.gear.menu_state.night || self.gear.menu_state.storm))
+        {
+            return;
+        }
         if self
             .gear
             .active_decision
