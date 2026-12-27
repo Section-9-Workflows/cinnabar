@@ -802,6 +802,12 @@ pub fn run(
                     } else {
                         Vec::new()
                     };
+                    if !candidates.is_empty() {
+                        game.gear.offer_survival(
+                            &game.stream, &resources.collisions, &game.player, feet,
+                            &state, started.elapsed(), &mut candidates,
+                        );
+                    }
                     super::gear::contract_v3::type_skill_targets(&mut candidates);
                     offer_ms = offer_started.elapsed().as_secs_f64() * 1000.;
                     if can_send_obs {
@@ -1248,6 +1254,15 @@ pub fn run(
                     &game.player,
                 );
                 drive_ms = drive_started.elapsed().as_secs_f64() * 1000.;
+            }
+            if game.observer.enabled && game.playing && alive && !game.ui.chat_focused()
+                && let Some(input) = &mut game.input
+                && let Some(feet) = game.movement.feet()
+            {
+                game.gear.survival_input(
+                    &game.stream, &resources.collisions, &game.player, feet, game.rotation,
+                    game.movement.on_ground(), game.movement.attack_after, started.elapsed(), input,
+                );
             }
             if game.playing && !game.ui.chat_focused() {
                 let mode = game.player.facts.player_game_mode();

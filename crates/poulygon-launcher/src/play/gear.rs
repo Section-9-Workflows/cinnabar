@@ -21,6 +21,7 @@ pub(super) mod picker_capture;
 mod prey;
 mod repair;
 use hotbar::{close, equip, select_tool, tool_tier};
+mod survival;
 mod salvage;
 mod starter;
 pub(super) mod strategy;
@@ -86,6 +87,7 @@ pub struct BrainExecution {
 
 #[derive(Default)]
 pub struct Gear {
+    survival: survival::Survival,
     pub objective: Objective,
     pub campaign: campaign::CampaignPlan,
     /// Saved campaign counters seeded at startup, held until the world scan catches up.
@@ -2058,6 +2060,11 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if !alive {
+            self.survival = Default::default();
+        } else if self.run_survival(stream, collisions, player, feet, now, route_blocked) {
+            return;
+        }
         if alive
             && self.ready_outfit(stream, player, stream.local_player_runtime_id(), now, escaping)
         {

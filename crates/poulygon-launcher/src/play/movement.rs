@@ -33,7 +33,7 @@ pub struct Movement {
     eat_tick: Option<u64>,
     swings: gameplay::melee::SwingTracker,
     mining: gameplay::survival_mining::SurvivalMiningRuntime,
-    attack_after: Duration,
+    pub(super) attack_after: Duration,
     /// Next time a held-back automatic swing may be logged.
     attack_block_logged: Duration,
     pub(super) attack_sounds: Vec<gameplay::melee::AttackSound>,
@@ -321,8 +321,9 @@ impl Movement {
             .then_some(gear.hunt_target)
             .flatten();
         let weapon = Self::weapon_slot(stream, player);
-        let assist = (self.retaliation.enabled && playing && input.is_some() && !gear.sleeping())
-            .then(|| self.nearby_threat(stream, &world, player, elapsed))
+        let defending = automatic && gear.active_decision.as_ref().is_some_and(|a| a.choice == "fight");
+        let assist = ((self.retaliation.enabled || defending) && playing && input.is_some() && !gear.sleeping())
+            .then(|| self.nearby_threat(stream, &world, player, elapsed, defending))
             .flatten()
             .filter(|(id, _)| {
                 if Some(*id) == self.hunt_target || !(automatic && fleeing) || weapon.is_some() {

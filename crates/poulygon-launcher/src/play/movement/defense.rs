@@ -27,15 +27,13 @@ impl super::Movement {
                     2
                 } else if name.starts_with("minecraft:stone_") {
                     3
-                } else if name.starts_with("minecraft:golden_") {
-                    4
                 } else {
-                    5
+                    4
                 };
                 let rank = if name.ends_with("_sword") {
                     material
                 } else if name.ends_with("_axe") {
-                    10 + material
+                    1 + material
                 } else {
                     return None;
                 };
@@ -328,6 +326,9 @@ impl super::Movement {
             Crosshair::Actor(hit) => authority.actor(hit.runtime_id),
             _ => None,
         };
+        if manual.is_none() && actor.is_some_and(|a| a.creeper_ignited()) {
+            return Err("creeper_fuse");
+        }
         if actor.is_some_and(|a| {
             (a.is_owned_or_tamed() || matches!(a.kind, protocol::ActorKind::Player { .. }))
                 && !self.retaliation.permits(a, now)
@@ -367,6 +368,7 @@ impl super::Movement {
         world: &sim::PaletteWorld<'_>,
         player: &player_state::PlayerState,
         now: Duration,
+        defending: bool,
     ) -> Option<(u64, [f32; 2])> {
         let (_, origin, _) = self
             .physics
@@ -380,6 +382,10 @@ impl super::Movement {
         let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
         authority
             .remote_actors()
+            .filter(|actor| !actor.creeper_ignited() && !matches!(
+                &actor.kind, protocol::ActorKind::Entity { identifier }
+                    if identifier.as_ref() == "minecraft:creeper"
+            ))
             .filter(|actor| {
                 super::super::observer::hostile(actor)
                     || self.retaliation.permits(actor, now)
@@ -424,6 +430,7 @@ impl super::Movement {
                 ))
             })
             .min_by(|a, b| {
+                if defending { return a.0.total_cmp(&b.0); }
                 let priority = |id| {
                     authority
                         .actor(id)
