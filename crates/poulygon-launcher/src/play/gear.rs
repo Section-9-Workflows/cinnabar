@@ -2057,7 +2057,7 @@ impl Gear {
             && self
                 .active_decision
                 .as_ref()
-                .is_some_and(|active| self.trip_must_end(stream, collisions, &active.choice, feet))
+                .is_some_and(|active| self.trip_must_end(stream, collisions, active, feet))
         {
             self.clear_pathfind_flags();
             if let menu::MenuOutcome::Finished(record) =

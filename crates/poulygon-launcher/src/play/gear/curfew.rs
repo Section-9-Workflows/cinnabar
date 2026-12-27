@@ -28,6 +28,14 @@ fn position(value: &Value) -> Option<[f32; 3]> {
 }
 
 impl Gear {
+    /// A workbench outside the room requires a trip even on home grounds.
+    /// Inventory crafting has no destination and can run behind a closed door.
+    fn outside_workbench(&self, choice: &str, goal: Option<[f32; 3]>) -> bool {
+        choice == "craft" && goal.is_some_and(|target| {
+            self.shelter.as_ref().is_some_and(|site| !site.contains(target))
+        })
+    }
+
     /// Whether a running trip has to end so that the player is home by dusk.
     /// Never without a registered bed or habitable shelter, nor when the menu
     /// may lack the way home.
@@ -35,9 +43,13 @@ impl Gear {
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
-        choice: &str,
+        active: &super::menu::ActiveDecision,
         feet: [f32; 3],
     ) -> bool {
+        let choice = active.choice.as_str();
+        if self.outside_workbench(choice, active.params.get("goal").and_then(position)) {
+            return self.home_ready_for_return() && (self.dark || !self.home_by_dark(feet, feet));
+        }
         is_trip(choice)
             && self.home_ready_for_return()
             && !self.home_by_dark(feet, feet)
@@ -79,6 +91,9 @@ impl Gear {
             }
             let explicit_goal = position(&offer["goal"]);
             let goal = explicit_goal.unwrap_or(feet);
+            if self.outside_workbench(choice, explicit_goal) {
+                return !self.dark && self.home_by_dark_with_margin(feet, goal, 24.);
+            }
             // Newly offered trips require a margin over the running-trip
             // cutoff so rough terrain or a step away from home does not trip
             // `too_late_in_day` right after the brain picks the choice.
