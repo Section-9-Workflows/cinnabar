@@ -1025,8 +1025,6 @@ impl Gear {
     ) {
         if !self.enabled
             || self.dark
-            || self.repair.is_some()
-            || now < self.shell_repair_after
             || self.active_decision.as_ref().is_some_and(|active| {
                 matches!(active.choice.as_str(), "sleep_in_bed" | "rest" | "flee" | "fight")
             })
@@ -1036,18 +1034,65 @@ impl Gear {
         let Some(site) = self.shelter.as_ref() else {
             return;
         };
+        let approach = site.cell(-2, 0, 0);
+        let approach = [
+            approach[0] as f32 + 0.5,
+            approach[1] as f32,
+            approach[2] as f32 + 0.5,
+        ];
+        let at_approach = (feet[0] - approach[0]).hypot(feet[2] - approach[2])
+            <= SHELL_REPAIR_REACH
+            && (feet[1] - approach[1]).abs() <= 2.5;
         if self.home_adopted_now()
             || site.dimension != stream.current_dimension()
             || !site.loaded(stream, collisions)
-            || !site.contains(feet)
+            || (!site.contains(feet) && !at_approach)
         {
             return;
         }
         let holes = site.shell_holes(stream, collisions);
         let has_door = site.has_door(stream, collisions);
         let room_clear = site.room_clear(stream, collisions);
-        if !holes.is_empty() {
-            let mouth = site.mouth;
+        let mouth = site.mouth;
+        let door_cell = site.cell(0, -1, 0);
+        drop(site);
+        if !holes.is_empty()
+            && self
+                .last_restore_skip_at
+                .is_none_or(|at| now.saturating_sub(at) >= SHELL_REPAIR_SPACING)
+        {
+            let reason = if super::repair::fill_material(player).is_none() {
+                "no_fill_material"
+            } else if self.repair.is_some() {
+                "repair_in_progress"
+            } else if now < self.shell_repair_after {
+                "repair_cooldown"
+            } else {
+                "ready"
+            };
+            if reason != "ready" {
+                self.last_restore_skip_at = Some(now);
+                self.home_bed_diagnostic(
+                    "home_restore_skip",
+                    serde_json::Value::Null,
+                    serde_json::json!({
+                        "reason": reason,
+                        "missing_count": holes.len(),
+                        "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                        "cool_down_remaining": self.shell_repair_after.saturating_sub(now).as_secs_f64(),
+                        "shell_repairs": self.shell_repairs,
+                    }),
+                    reason,
+                    Some(feet),
+                    now,
+                );
+            }
+        }
+        if !holes.is_empty()
+            && self.repair.is_none()
+            && now >= self.shell_repair_after
+            && super::repair::fill_material(player).is_some()
+        {
             self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
             if self.shell_diag_attempt != self.shell_attempt_seq {
                 self.shell_diag_attempt = self.shell_attempt_seq;
@@ -1078,11 +1123,9 @@ impl Gear {
             else {
                 return;
             };
-            let target = site.cell(0, -1, 0);
-            let mouth = site.mouth;
             if equip(player, slot, stream.local_player_runtime_id()) {
                 super::close(player);
-                self.use_block = Some((target, true));
+                self.use_block = Some((door_cell, true));
                 self.home_bed_diagnostic(
                     "home_door_replaced",
                     serde_json::Value::Null,
