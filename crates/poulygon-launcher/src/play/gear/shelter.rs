@@ -938,6 +938,59 @@ impl Gear {
             "complete":known==required && clear==required && shell && has_door && open==Some(false)})
     }
 
+    /// Patch a holed home shell if the player is at its approach with fill
+    /// material and the retry spacing has elapsed. Returns true while a repair
+    /// job owns the tick.
+    pub(super) fn shell_repair_due(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.repair.as_ref().is_some_and(|job| job.shell) {
+            return self.repair_active(stream, collisions, player, feet, now);
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if site.intact_shell(stream, collisions)
+            || now < self.shell_repair_after
+            || self.shell_repairs >= SHELL_REPAIR_TRIES
+            || super::repair::fill_material(player).is_none()
+        {
+            return false;
+        }
+        let holes = site.shell_holes(stream, collisions);
+        if holes.is_empty() {
+            return false;
+        }
+        let approach = site.cell(-2, 0, 0);
+        if (feet[0] - (approach[0] as f32 + 0.5)).hypot(feet[2] - (approach[2] as f32 + 0.5))
+            > SHELL_REPAIR_REACH
+            || (feet[1] - approach[1] as f32).abs() > 2.5
+        {
+            return false;
+        }
+        let (dimension, mouth) = (site.dimension, site.mouth);
+        self.events.push(serde_json::json!({
+            "kind": "shelter_repair_started",
+            "dimension": dimension,
+            "mouth": mouth,
+            "cells": &holes,
+            "attempt": self.shell_attempt_seq.wrapping_add(1),
+        }));
+        self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+        self.begin_shell_repair(holes, mouth, now);
+        let active = self.repair_active(stream, collisions, player, feet, now);
+        if !active && self.repair.is_none() {
+            self.shell_repairs = self.shell_repairs.saturating_add(1);
+            self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+        }
+        active
+    }
+
     /// A remembered home with a hole whose next patch is not due yet: the
     /// shelter branch must not claim the tick, so other work continues.
     pub(super) fn home_patch_not_due(

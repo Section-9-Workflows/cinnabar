@@ -322,6 +322,27 @@ impl Gear {
             }
             return MenuOutcome::Active;
         }
+        if !self.dark
+            && matches!(active.choice.as_str(), "explore" | "follow_route")
+            && self.outside_day_home_radius(feet, self.goal)
+        {
+            self.clear_pathfind_flags();
+            return self.finish_decision("outside_day_radius", now, stream, player, feet);
+        }
+        if matches!(active.choice.as_str(), "explore" | "follow_route")
+            && now.saturating_sub(active.started_at) >= Duration::from_secs(60)
+        {
+            self.clear_pathfind_flags();
+            return self.finish_decision("route_timeout", now, stream, player, feet);
+        }
+        if active.choice == "go_home"
+            && self.route_blocked_hint
+            && now.saturating_sub(active.started_at) >= Duration::from_secs(12)
+            && !self.in_closed_refuge
+        {
+            self.clear_pathfind_flags();
+            return self.finish_decision("no_route", now, stream, player, feet);
+        }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
                 if let Some(step) = self.doorstep_exit(feet) {
@@ -546,7 +567,14 @@ impl Gear {
                     && !self.home_adopted_now()
                     && self.shelter.is_some()
                 {
-                    return MenuOutcome::Active;
+                    if active.choice == "go_home"
+                        && self.shell_repair_due(stream, collisions, player, feet, now)
+                    {
+                        return MenuOutcome::Active;
+                    }
+                    if active.choice == "place_bed" || self.dark {
+                        return MenuOutcome::Active;
+                    }
                 }
                 let mut done = active;
                 done.succeeded = true;

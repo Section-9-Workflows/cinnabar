@@ -2078,6 +2078,44 @@ impl Gear {
             return;
         }
         if alive
+            && !self.dark
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| {
+                    matches!(
+                        active.choice.as_str(),
+                        "explore"
+                            | "follow_route"
+                            | "gather_wood"
+                            | "hunt_animals"
+                            | "forage_food"
+                            | "collect_drops"
+                            | "mine"
+                            | "work_on_monument"
+                    )
+                })
+            && self.outside_day_home_radius(
+                feet,
+                self.active_decision.as_ref().and_then(|active| {
+                    let a = active.params.get("goal")?.as_array()?;
+                    Some([
+                        a.first()?.as_f64()? as f32,
+                        a.get(1)?.as_f64()? as f32,
+                        a.get(2)?.as_f64()? as f32,
+                    ])
+                }),
+            )
+        {
+            self.clear_pathfind_flags();
+            if let menu::MenuOutcome::Finished(record) =
+                self.finish_decision("outside_day_radius", now, stream, player, feet)
+            {
+                self.menu_outcomes.push(record);
+            }
+            return;
+        }
+        if alive
             && self
                 .active_decision
                 .as_ref()

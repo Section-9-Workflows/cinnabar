@@ -19,6 +19,8 @@ pub(super) use fixture_spots::FixtureSpot;
 const HOME_RADIUS: i32 = 8;
 /// Constructed cells nearby that make this a player-made structure.
 const HOME_STRUCTURE_CELLS: usize = 12;
+/// Daylight travel radius around our own home, in horizontal blocks.
+pub(super) const DAY_HOME_RADIUS: f32 = 40.;
 /// How long a revoked area is kept out of the trip's candidate set.
 const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 
@@ -225,6 +227,29 @@ fn air_id(id: Option<&str>) -> bool {
 }
 
 impl Gear {
+    /// Horizontal distance from the registered home anchor to `goal`.
+    pub(super) fn distance_from_home(&self, goal: [f32; 3]) -> Option<f32> {
+        self.home_center()
+            .map(|center| (goal[0] - center[0]).hypot(goal[2] - center[2]))
+    }
+
+    /// Whether `goal` stays inside the daylight work radius around home.
+    /// Without a registered home no bound applies.
+    pub(super) fn within_day_home_radius(&self, goal: [f32; 3]) -> bool {
+        self.distance_from_home(goal)
+            .is_none_or(|dist| dist <= DAY_HOME_RADIUS)
+    }
+
+    /// Whether a daylight position or goal has crossed the home radius.
+    pub(super) fn outside_day_home_radius(&self, feet: [f32; 3], goal: Option<[f32; 3]>) -> bool {
+        self.home_center().is_some_and(|center| {
+            (feet[0] - center[0]).hypot(feet[2] - center[2]) > DAY_HOME_RADIUS
+                || goal.is_some_and(|goal| {
+                    (goal[0] - center[0]).hypot(goal[2] - center[2]) > DAY_HOME_RADIUS
+                })
+        })
+    }
+
     /// Whether the built structure was adopted as home this session.
     pub(in crate::play) fn home_adopted_now(&self) -> bool {
         self.home_adopted && !self.home_revoked

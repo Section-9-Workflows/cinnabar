@@ -1109,11 +1109,24 @@ pub(in crate::play) fn offer(
             let dx = feet[0] - threat[0];
             let dz = feet[2] - threat[2];
             let len = dx.hypot(dz).max(0.01);
-            [
+            let mut goal = [
                 feet[0] + dx / len * 12.,
                 feet[1],
                 feet[2] + dz / len * 12.,
-            ]
+            ];
+            if !dark
+                && gear.home_center().is_some_and(|home| {
+                    (goal[0] - home[0]).hypot(goal[2] - home[2]) > super::home::DAY_HOME_RADIUS
+                })
+            {
+                if let Some(home) = gear.home_center() {
+                    let len = (goal[0] - home[0]).hypot(goal[2] - home[2]).max(0.01);
+                    let scale = super::home::DAY_HOME_RADIUS / len;
+                    goal[0] = home[0] + (goal[0] - home[0]) * scale;
+                    goal[2] = home[2] + (goal[2] - home[2]) * scale;
+                }
+            }
+            goal
         });
         let refuge = gear.flee_refuge(stream, collisions, feet);
         let reason = if refuge.is_some() {
@@ -1454,6 +1467,7 @@ pub(in crate::play) fn offer(
                 .map_memory
                 .nearest(dimension, feet, epoch, group, None)
                 .filter(|(_, dist)| *dist > 16.)
+                .filter(|(sighting, _)| gear.within_day_home_radius(sighting.position))
             {
                 add(
                     "follow_route",
@@ -1782,9 +1796,7 @@ impl Gear {
                 }
             }
             "go_home" => {
-                if self.repair.as_ref().is_some_and(|job| job.shell)
-                    && self.repair_active(stream, collisions, player, feet, now)
-                {
+                if self.shell_repair_due(stream, collisions, player, feet, now) {
                     self.door_hands_off = true;
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
                     return MenuOutcome::Active;
@@ -2146,6 +2158,7 @@ impl Gear {
                     }
                 } else if let Some(pos) = super::contract_v3::param_position(&active.params)
                     .or_else(|| state.nearest.get("dropped_items").copied())
+                    .filter(|pos| dark || self.within_day_home_radius(*pos))
                 {
                     super::close(player);
                     self.goal = Some(pos);
@@ -2160,6 +2173,7 @@ impl Gear {
                 if let Some(goal) = super::contract_v3::param_position(&active.params)
                     .or_else(|| super::contract_v3::param_direction_goal(&active.params, feet, 14.))
                     .or_else(|| self.exploration_goal(feet, stream, collisions, &own_cells))
+                    .filter(|goal| dark || self.within_day_home_radius(*goal))
                 {
                     super::close(player);
                     self.goal = Some(goal);
@@ -2208,6 +2222,14 @@ impl Gear {
                     }
                 });
                 if let Some(goal) = goal {
+                    if !dark && !self.within_day_home_radius(goal) {
+                        return self.finish_decision("outside_day_radius", now, stream, player, feet);
+                    }
+                    if !dark
+                        && now.saturating_sub(active.started_at) >= Duration::from_secs(45)
+                    {
+                        return self.finish_decision("route_timeout", now, stream, player, feet);
+                    }
                     if active.params.get("known").and_then(Value::as_bool) == Some(true) {
                         super::close(player);
                         match self.go_to_with_pathfind(
