@@ -25,7 +25,8 @@ use search::{
 type Cell = [i32; 3];
 
 const SCAN_RADIUS: i32 = 48;
-const SKILL_TIMEOUT: Duration = Duration::from_secs(240);
+const SKILL_TIMEOUT: Duration = Duration::from_secs(120);
+const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
 
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ pub(super) struct Collector {
     explore_goal: Option<[f32; 3]>,
     explore_is_wood_site: bool,
     far_scan_at: Option<Duration>,
+    explore_leg_at: Option<Duration>,
     explore_failed: Vec<(Cell, Duration)>,
     /// Ground already scanned for trunks without a result, with the time
     /// it may be searched again. Kept when a run ends.
@@ -85,6 +87,12 @@ impl Collector {
             explored: std::mem::take(&mut self.explored),
             ..Self::default()
         };
+    }
+
+    fn set_explore_goal(&mut self, goal: [f32; 3], now: Duration) {
+        self.explore_goal = Some(goal);
+        self.explore_leg_at = Some(now);
+        self.far_scan_at = Some(now);
     }
 }
 
@@ -260,6 +268,10 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 
+fn cell_center(c: Cell) -> [f32; 3] {
+    [c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5]
+}
+
 fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
     let eye = [feet[0], feet[1] + 1.62, feet[2]];
     let aim = [cell[0] as f32 + 0.5, cell[1] as f32 + 0.5, cell[2] as f32 + 0.5];
@@ -316,9 +328,8 @@ impl Gear {
                     .get("goal")
                     .and_then(super::super::map_memory::parse_position)
             {
-                self.collect2.explore_goal = Some(goal);
+                self.collect2.set_explore_goal(goal, now);
                 self.collect2.explore_is_wood_site = true;
-                self.collect2.far_scan_at = Some(now);
             }
             self.collect2.started_at = Some(now);
             self.collect2.before_logs = log_count(player);
@@ -447,6 +458,7 @@ impl Gear {
             return self.chain_tick(&view, &active, stream, collisions, player, feet, now, &own);
         }
         if self.collect2.started_at.is_some_and(|at| now.saturating_sub(at) > SKILL_TIMEOUT) {
+            tracing::info!(?feet, "Collect2 trip ended with no reachable log");
             self.collect2.reset();
             return self.finish_decision("collect2_timeout", now, stream, player, feet);
         }
@@ -633,6 +645,27 @@ impl Gear {
                     if let Some(goal) = self.collect2.explore_goal {
                         if self
                             .collect2
+                            .explore_leg_at
+                            .is_some_and(|at| now.saturating_sub(at) > EXPLORE_LEG_TIMEOUT)
+                        {
+                            tracing::info!(
+                                ?goal,
+                                wood_site = self.collect2.explore_is_wood_site,
+                                "Collect2 explore leg timed out without a grounded trunk"
+                            );
+                            self.collect2
+                                .explore_failed
+                                .push((cell_of(goal), now + Duration::from_secs(600)));
+                            if self.collect2.explore_is_wood_site {
+                                self.mark_wood_site_exhausted(dimension, goal, now);
+                            }
+                            self.collect2.explore_goal = None;
+                            self.collect2.explore_leg_at = None;
+                            self.collect2.explore_is_wood_site = false;
+                            return MenuOutcome::Active;
+                        }
+                        if self
+                            .collect2
                             .far_scan_at
                             .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(5))
                         {
@@ -647,6 +680,7 @@ impl Gear {
                                 self.collect2.scan_cache = found;
                                 self.collect2.scan_at = Some(now);
                                 self.collect2.explore_goal = None;
+                                self.collect2.explore_leg_at = None;
                                 self.collect2.explore_is_wood_site = false;
                                 return MenuOutcome::Active;
                             }
@@ -656,7 +690,9 @@ impl Gear {
                         } else {
                             2.
                         };
-                        let arrived = if horizontal(feet, goal) <= arrive_radius {
+                        let arrived = if horizontal(feet, goal) <= arrive_radius
+                            && (feet[1] - goal[1]).abs() <= 2.5
+                        {
                             true
                         } else {
                             match self.engine_travel(
@@ -675,11 +711,12 @@ impl Gear {
                                     // stand again next tick; rotate.
                                     self.collect2
                                         .explore_failed
-                                        .push((cell_of(goal), now + Duration::from_secs(120)));
+                                        .push((cell_of(goal), now + Duration::from_secs(600)));
                                     if self.collect2.explore_is_wood_site {
                                         self.mark_wood_site_exhausted(dimension, goal, now);
                                     }
                                     self.collect2.explore_goal = None;
+                                    self.collect2.explore_leg_at = None;
                                     self.collect2.explore_is_wood_site = false;
                                     false
                                 }
@@ -689,6 +726,7 @@ impl Gear {
                             let found =
                                 grounded_logs(&view, self, feet, &self.collect2.tried, now);
                             self.collect2.explore_goal = None;
+                            self.collect2.explore_leg_at = None;
                             let was_wood_site = self.collect2.explore_is_wood_site;
                             self.collect2.explore_is_wood_site = false;
                             if !found.is_empty() {
@@ -700,7 +738,11 @@ impl Gear {
                                 self.collect2.scan_at = Some(now);
                                 return MenuOutcome::Active;
                             }
+                            self.collect2
+                                .explore_failed
+                                .push((cell_of(goal), now + Duration::from_secs(600)));
                             if was_wood_site {
+                                tracing::info!(?goal, "Collect2 wood site had no grounded trunk");
                                 self.mark_wood_site_exhausted(dimension, goal, now);
                             }
                             self.collect2.scan_at = Some(now);
@@ -722,13 +764,14 @@ impl Gear {
                                     .collect2
                                     .explore_failed
                                     .iter()
-                                    .any(|(c, until)| *c == cell_of(*site) && *until > now)
+                                    .any(|(c, until)| {
+                                        *until > now && horizontal(cell_center(*c), *site) <= 14.
+                                    })
                             })
                         {
                             tracing::info!(?site, "Collect2 travelling to remembered wood site");
-                            self.collect2.explore_goal = Some(site);
+                            self.collect2.set_explore_goal(site, now);
                             self.collect2.explore_is_wood_site = true;
-                            self.collect2.far_scan_at = Some(now);
                             self.goal = Some(site);
                             self.note("Collect2: walking to a remembered wood site");
                             return MenuOutcome::Active;
@@ -741,9 +784,8 @@ impl Gear {
                             now,
                         ) {
                             Some(goal) => {
-                                self.collect2.explore_goal = Some(goal);
+                                self.collect2.set_explore_goal(goal, now);
                                 self.collect2.explore_is_wood_site = false;
-                                self.collect2.far_scan_at = Some(now);
                                 self.goal = Some(goal);
                                 self.note("Collect2: exploring for a grounded trunk");
                                 return MenuOutcome::Active;
