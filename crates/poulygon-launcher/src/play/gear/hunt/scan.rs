@@ -485,6 +485,7 @@ fn fresh_ground_goal(
     gear: &Gear,
     feet: [f32; 3],
     now: Duration,
+    local: bool,
 ) -> Option<[f32; 3]> {
     let time = crate::play::progress::stamp();
     let searched: Vec<[f32; 3]> = gear
@@ -513,7 +514,7 @@ fn fresh_ground_goal(
                 .fold(96., f32::min);
             (clear, place)
         })
-        .filter(|(clear, _)| *clear >= 10.)
+        .filter(|(clear, place)| *clear >= 10. && (!local || gear.within_day_home_radius(*place)))
         .collect();
     places.sort_by(|a, b| b.0.total_cmp(&a.0));
     let base_y = feet[1].floor() as i32;
@@ -553,7 +554,7 @@ pub(super) fn outward_search_goal(
     if let Some(goal) = open_grass_goal(stream, collisions, gear, feet, now) {
         return Some(goal);
     }
-    if let Some(goal) = fresh_ground_goal(stream, collisions, gear, feet, now) {
+    if let Some(goal) = fresh_ground_goal(stream, collisions, gear, feet, now, false) {
         return Some(goal);
     }
     let safe_exit = gear
@@ -596,12 +597,24 @@ pub(super) fn wool_travel_goal(
     feet: [f32; 3],
     now: Duration,
 ) -> Option<[f32; 3]> {
-    if let Some(ground) = gear.hunt.sheep_ground(now)
+    if let Some(ground) = gear.hunt.sheep_ground(gear, now)
         && horizontal(feet, ground) > 8.
     {
         return Some(ground);
     }
-    outward_search_goal(stream, collisions, gear, feet, now)
+    let base = feet.map(|v| v.floor() as i32);
+    if let Some((at, cell, found)) = gear.hunt.wool_scan.get()
+        && now.saturating_sub(at) < Duration::from_secs(3)
+        && (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() <= 12
+        && found.is_none_or(|goal| gear.within_day_home_radius(goal))
+    {
+        return found;
+    }
+    let found = open_grass_goal(stream, collisions, gear, feet, now)
+        .filter(|goal| gear.within_day_home_radius(*goal))
+        .or_else(|| fresh_ground_goal(stream, collisions, gear, feet, now, true));
+    gear.hunt.wool_scan.set(Some((now, base, found)));
+    found
 }
 
 /// Select the best wild animal currently loaded and eligible for hunting.
@@ -640,7 +653,9 @@ pub(super) fn pick_live_animal<'a>(
             continue;
         }
         let kind = actor_kind_str(actor);
-        if want_wool && (kind != "minecraft:sheep" || !sheep_matches_held_wool(player, actor)) {
+        if want_wool && (kind != "minecraft:sheep"
+            || !gear.within_day_home_radius(actor.position)
+            || !sheep_matches_held_wool(player, actor)) {
             continue;
         }
         let sheep_rank = if want_wool {

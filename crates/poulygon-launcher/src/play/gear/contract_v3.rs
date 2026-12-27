@@ -244,6 +244,14 @@ pub(in crate::play) fn skill_terminal_frame(
     let (held_item, selected_hotbar_slot, window_kind) = hand_and_window(player);
     let ack = craft_ack_json(craft_ack);
     if status == "succeeded" {
+        let params = &record["params"];
+        let expected = params["recipe"]["output"].as_str().or_else(|| params["item"].as_str());
+        if matches!(skill, "mine" | "equip" | "craft" | "hunt_animals" | "place_bed") {
+            eprintln!(
+                "Skill gain at={at} decision={decision_id} skill={skill} item={expected:?} ore={} inventory={} equipment={}",
+                params["ore"], record["delta"]["inventory"], record["delta"]["equipment"],
+            );
+        }
         let best_gain = record["delta"]["inventory"]
             .as_object()
             .and_then(|m| {
@@ -252,7 +260,25 @@ pub(in crate::play) fn skill_terminal_frame(
                         let d = v.as_i64()?;
                         (d > 0).then_some((k.clone(), d))
                     })
-                    .max_by_key(|(_, d)| *d)
+                    .max_by_key(|(id, d)| {
+                        let requested = match skill {
+                            "mine" => match params["ore"].as_str() {
+                                Some("minecraft:iron_ore") => id == "minecraft:raw_iron",
+                                Some("minecraft:stone") => id == "minecraft:cobblestone",
+                                _ => false,
+                            },
+                            "craft" => match expected {
+                                Some("minecraft:bed") => super::crafting::is_bed(id),
+                                Some("minecraft:planks") => planks(id),
+                                _ => expected == Some(id.as_str()),
+                            },
+                            "hunt_animals" if params["kind"] == "bed_wool" => {
+                                id.ends_with("_wool") || id == "minecraft:wool"
+                            }
+                            _ => false,
+                        };
+                        (requested, *d)
+                    })
             });
         let (item, count) = match best_gain {
             Some((id, n)) => (json!(id), json!(n)),
@@ -281,6 +307,7 @@ pub(in crate::play) fn skill_terminal_frame(
         let reason = record["reason"].as_str().unwrap_or("failed");
         let mut frame = json!({
             "kind": "skill_blocked",
+            "params": record["params"],
             "decision_id": decision_id,
             "skill": skill,
             "reason": reason,

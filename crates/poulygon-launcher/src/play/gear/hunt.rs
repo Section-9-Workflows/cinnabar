@@ -160,6 +160,7 @@ pub(super) struct HuntState {
     searched: Vec<([f32; 3], u64)>,
     /// Last open-grass scan: when, the feet cell and the ground it found.
     grass_scan: std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
+    wool_scan: std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
     /// Temporary backoff when routing to seen sheep ground fails so wool
     /// travel walks open-grass sweep waypoints instead of thrashing.
     sheep_backoff_until: Option<Duration>,
@@ -298,7 +299,7 @@ impl HuntState {
     }
 
     /// The newest place a sheep was seen that is worth another look.
-    fn sheep_ground(&self, now: Duration) -> Option<[f32; 3]> {
+    fn sheep_ground(&self, gear: &Gear, now: Duration) -> Option<[f32; 3]> {
         if self.sheep_backoff_until.is_some_and(|until| now < until) {
             return None;
         }
@@ -306,7 +307,8 @@ impl HuntState {
         self.sheep_seen
             .iter()
             .rev()
-            .find(|seen| time.saturating_sub(seen.checked) >= SHEEP_RECHECK_SECONDS)
+            .find(|seen| gear.within_day_home_radius(seen.pos)
+                && time.saturating_sub(seen.checked) >= SHEEP_RECHECK_SECONDS)
             .map(|seen| seen.pos)
     }
 
@@ -521,8 +523,8 @@ pub(super) fn offer_food_choices(
         DROP_COLLECT_RADIUS,
         &gear.rejected,
         now,
-        is_hunt_drop,
-    );
+        if want_wool { is_wool } else { is_hunt_drop },
+    ).filter(|goal| !want_wool || gear.within_day_home_radius(*goal));
     // Below the natural regeneration threshold, commit to a whole food trip
     // even with no animal in view. Keep wool-hunt travel separate from
     // forage_food so full-hunger foraging does not advertise a wool waypoint
@@ -540,19 +542,21 @@ pub(super) fn offer_food_choices(
             .is_some_and(|goal| !gear.home_by_dark(feet, goal));
     let search_goal = search_goal.filter(|_| starving);
 
-    if let Some((goal, reason, params)) =
-        gear.recover_drops_offer(stream.current_dimension(), feet, now)
-    {
-        add("hunt_animals", reason, params.clone(), Some(goal));
-        // Offer the same return trip on `collect_drops`, which the brain scores
-        // as an item-recovery choice rather than an animal hunt. This is an
-        // offering fix only: the brain still chooses.
-        let mut recover_params = params;
-        recover_params["kind"] = json!("recover_drops");
-        recover_params["position"] = json!(goal);
-        add("collect_drops", reason, recover_params, Some(goal));
-        return true;
-    } else if let Some(animal) = live_hunt {
+    // A remembered loss can outlive the trip permission. Keep the wool
+    // offer independent so rejecting recovery still leaves a local hunt.
+    let recovery = gear.recover_drops_offer(stream.current_dimension(), feet, now);
+    let recovery_offered = recovery.is_some();
+    if let Some((goal, reason, mut params)) = recovery {
+        if !want_wool {
+            add("hunt_animals", reason, params.clone(), Some(goal));
+        }
+        params["position"] = json!(goal);
+        add("collect_drops", reason, params, Some(goal));
+        if !want_wool {
+            return true;
+        }
+    }
+    if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {
             "Wild sheep within range"
@@ -560,7 +564,11 @@ pub(super) fn offer_food_choices(
             "Wild food animal within range"
         };
         let params = if want_wool && kind == "minecraft:sheep" {
-            bed_wool_params(player, feet, "sheep_in_sight", Some(animal.position))
+            let mut params = bed_wool_params(player, feet, "sheep_in_sight", Some(animal.position));
+            params["entity"] = json!({
+                "runtime_id": animal.runtime_id, "kind": kind, "position": animal.position,
+            });
+            params
         } else {
             json!({})
         };
@@ -569,7 +577,11 @@ pub(super) fn offer_food_choices(
         add(
             "hunt_animals",
             "Wool or meat drops within range",
-            json!({}),
+            if want_wool {
+                bed_wool_params(player, feet, "wool_drop", Some(drop_pos))
+            } else {
+                json!({})
+            },
             Some(drop_pos),
         );
     } else if want_wool {
@@ -586,13 +598,6 @@ pub(super) fn offer_food_choices(
             };
             let params = bed_wool_params(player, feet, source, Some(goal));
             add("hunt_animals", reason, params, Some(goal));
-        } else {
-            add(
-                "hunt_animals",
-                "Explore open grass for wild sheep for bed wool",
-                bed_wool_params(player, feet, "search", None),
-                None,
-            );
         }
     } else if too_late {
         // No search trip this late.
@@ -689,7 +694,7 @@ pub(super) fn offer_food_choices(
             None,
         );
     }
-    false
+    recovery_offered
 }
 
 fn gained_matching(
@@ -762,6 +767,7 @@ impl Gear {
         self.hunt.note_searched(ground);
         self.hunt.berries_gone(ground);
         self.hunt.grass_scan.set(None);
+        self.hunt.wool_scan.set(None);
     }
 
     pub(in crate::play::gear) fn food_animal_avoided(&self, id: u64, now: Duration) -> bool {
@@ -1214,7 +1220,7 @@ impl Gear {
         route_blocked: bool,
         hunt_mode: bool,
     ) -> FoodChoiceStep {
-        if hunt_mode
+        if hunt_mode && active.params.get("kind").and_then(Value::as_str) == Some("recover_drops")
             && let Some(step) = self.recover_drops(stream, collisions, player, feet, now)
         {
             return step;
@@ -1990,12 +1996,12 @@ impl Gear {
         }
 
         if want_wool {
-            if let Some(ground) = self.hunt.sheep_ground(now)
+            if let Some(ground) = self.hunt.sheep_ground(self, now)
                 && horizontal(feet, ground) <= 12.
             {
                 self.hunt.sheep_ground_empty(ground);
             }
-            let ground = self.hunt.sheep_ground(now);
+            let ground = self.hunt.sheep_ground(self, now);
             let goal = if ground.is_some() {
                 self.hunt.sweep_goal = None;
                 ground
@@ -2009,7 +2015,7 @@ impl Gear {
                 }
                 let held = self.hunt.sweep_goal.filter(|g| {
                     let cell = g.map(|v| v.floor() as i32);
-                    !self
+                    self.within_day_home_radius(*g) && !self
                         .rejected
                         .iter()
                         .any(|(pt, until)| *until > now && *pt == cell)
@@ -2083,6 +2089,9 @@ impl Gear {
                         return FoodChoiceStep::Active;
                     }
                 }
+            }
+            if active.params.get("kind").and_then(Value::as_str) == Some("bed_wool") {
+                return FoodChoiceStep::Failed("no_local_sheep_or_unsearched_ground");
             }
         }
 
