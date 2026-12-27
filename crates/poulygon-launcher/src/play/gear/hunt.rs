@@ -543,7 +543,14 @@ pub(super) fn offer_food_choices(
     if let Some((goal, reason, params)) =
         gear.recover_drops_offer(stream.current_dimension(), feet, now)
     {
-        add("hunt_animals", reason, params, Some(goal));
+        add("hunt_animals", reason, params.clone(), Some(goal));
+        // Offer the same return trip on `collect_drops`, which the brain scores
+        // as an item-recovery choice rather than an animal hunt. This is an
+        // offering fix only: the brain still chooses.
+        let mut recover_params = params;
+        recover_params["kind"] = json!("recover_drops");
+        recover_params["position"] = json!(goal);
+        add("collect_drops", reason, recover_params, Some(goal));
     } else if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {

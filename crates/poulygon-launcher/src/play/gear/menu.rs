@@ -997,7 +997,10 @@ pub(in crate::play) fn timeout_for(
             });
             (walk(distance_to(target)) + 180).clamp(120, 300)
         }
-        "collect_drops" => walk(distance_to(state.nearest.get("dropped_items").copied())) + 60,
+        "collect_drops" => {
+            (walk(distance_to(goal.or_else(|| state.nearest.get("dropped_items").copied()))) + 60)
+                .clamp(90, 300)
+        }
         "flee" | "fight" => 90,
         "dig_out" => 300,
         // A bed or replacement stone pickaxe may need planks, sticks, a table and a place for it first.
@@ -1371,7 +1374,8 @@ pub(in crate::play) fn offer(
     if let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now) {
         add("place_bed", offer.reason, json!({}), offer.goal);
     }
-    if state.nearest.contains_key("dropped_items")
+    if !out.iter().any(|offer| offer["id"] == "collect_drops")
+        && state.nearest.contains_key("dropped_items")
         && state.resources.get("dropped_items").copied().unwrap_or(0) > 0
     {
         add(
@@ -2103,7 +2107,15 @@ impl Gear {
                 Err(reason) => Err(reason),
             },
             "collect_drops" => {
-                if let Some(pos) = super::contract_v3::param_position(&active.params)
+                if active.params.get("kind").and_then(|v| v.as_str()) == Some("recover_drops") {
+                    match self.recover_drops(stream, collisions, player, feet, now) {
+                        Some(super::hunt::FoodChoiceStep::Succeeded) => {
+                            Ok("recover_drops_succeeded")
+                        }
+                        Some(super::hunt::FoodChoiceStep::Failed(reason)) => Err(reason),
+                        _ => Ok("recover_drops_in_progress"),
+                    }
+                } else if let Some(pos) = super::contract_v3::param_position(&active.params)
                     .or_else(|| state.nearest.get("dropped_items").copied())
                 {
                     super::close(player);
@@ -2242,7 +2254,13 @@ impl Gear {
         let completing: Result<bool, String> = match result {
             Ok(reason) => Ok(match choice {
                 "heal" => health_up || hunger_up,
-                "collect_drops" => item_gained,
+                "collect_drops" => {
+                    if active.params.get("kind").and_then(|v| v.as_str()) == Some("recover_drops") {
+                        reason == "recover_drops_succeeded"
+                    } else {
+                        item_gained
+                    }
+                }
                 "gather_wood" => logs_gained,
                 "dig_out" => self.surface_reached(now),
                 "mine" => mined_gained,
