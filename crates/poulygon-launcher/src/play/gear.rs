@@ -1363,6 +1363,7 @@ impl Gear {
             "t": now.as_secs_f64(),
             "time": super::progress::stamp(),
         });
+        use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
             "Home/bed state change path={path} reason={reason} old={old} new={new} position={:?} objective={} last_decision={:?} t={:.3} time={}",
