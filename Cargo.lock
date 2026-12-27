@@ -7219,6 +7219,7 @@ dependencies = [
  "poulygon",
  "poulygon-render",
  "protocol",
+ "protocol-ids",
  "render-api",
  "render-model",
  "semantic-input",

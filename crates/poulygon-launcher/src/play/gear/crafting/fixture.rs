@@ -6,9 +6,7 @@ use super::super::drive::{STEP_RADIUS, one_step_away};
 use super::super::home::FixtureSpot;
 use super::super::{Gear, close, equip, items, terrain};
 use super::table::{cell_center, horizontal_dist, is_interactive_ground, overlaps_player};
-use super::{
-    CraftState, MAX_TABLE_PLACE_ATTEMPTS, TABLE_AIM_TIMEOUT, TABLE_PLACE_CONFIRM_TIMEOUT,
-};
+use super::{CraftState, MAX_TABLE_PLACE_ATTEMPTS, TABLE_AIM_TIMEOUT, TABLE_PLACE_CONFIRM_TIMEOUT};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -75,8 +73,7 @@ impl Gear {
             .iter()
             .filter(|(cell, kind)| {
                 kind == TORCH
-                    && terrain::identifier(stream, collisions, *cell)
-                        .is_none_or(|id| id == TORCH)
+                    && terrain::identifier(stream, collisions, *cell).is_none_or(|id| id == TORCH)
             })
             .count()
     }
@@ -126,9 +123,8 @@ impl Gear {
             [(1, 0), (-1, 0), (0, 1), (0, -1)]
                 .into_iter()
                 .filter(|&(dx, dz)| {
-                    (1..=TORCH_ROOM_REACH).any(|n| {
-                        (0..=1).any(|up| is_house_wall([x + dx * n, y + up, z + dz * n]))
-                    })
+                    (1..=TORCH_ROOM_REACH)
+                        .any(|n| (0..=1).any(|up| is_house_wall([x + dx * n, y + up, z + dz * n])))
                 })
                 .count()
                 >= 3
@@ -141,8 +137,11 @@ impl Gear {
                     if horizontal_dist(cell_center(cell), home) > TORCH_FIXTURE_REACH
                         || existing_torches.contains(&cell)
                         || !self.fixture_fits(stream, collisions, cell, now)
-                        || (self.active_decision.as_ref().is_some_and(|a| a.choice=="torch_placing")
-                            && !matches!(stream.solved_light_at(cell_center(cell)),Some((0,_))))
+                        || (self
+                            .active_decision
+                            .as_ref()
+                            .is_some_and(|a| a.choice == "torch_placing")
+                            && !matches!(stream.solved_light_at(cell_center(cell)), Some((0, _))))
                         || !inside_room(cell)
                     {
                         continue;
@@ -165,9 +164,9 @@ impl Gear {
                                 .is_some_and(is_interactive_ground)
                         })
                     });
-                    let too_close_to_torch = existing_torches.iter().any(|t| {
-                        horizontal_dist(cell_center(*t), cell_center(cell)) < 3.0
-                    });
+                    let too_close_to_torch = existing_torches
+                        .iter()
+                        .any(|t| horizontal_dist(cell_center(*t), cell_center(cell)) < 3.0);
                     let Some(stand) = terrain::stand_beside(stream, collisions, cell, feet) else {
                         continue;
                     };
@@ -278,28 +277,44 @@ impl Gear {
             self.craft_state = CraftState::default();
             return Err("missing_fixture");
         };
-        let lighting = matches!(mode, FixtureTarget::Torch) && self.active_decision.as_ref()
-            .is_some_and(|a| a.choice == "torch_placing");
+        let lighting = matches!(mode, FixtureTarget::Torch)
+            && self
+                .active_decision
+                .as_ref()
+                .is_some_and(|a| a.choice == "torch_placing");
         let target = self
             .craft_state
             .place_target
             .filter(|(cell, _, _)| !lighting && self.fixture_fits(stream, collisions, *cell, now))
-            .map(|(cell, ground, stand)| FixtureSpot { cell, ground, stand })
+            .map(|(cell, ground, stand)| FixtureSpot {
+                cell,
+                ground,
+                stand,
+            })
             .or_else(|| {
                 let spot = match mode {
                     FixtureTarget::AgainstWall => {
-                        self.home_fixture_spots(stream, collisions, feet, now).against_wall
+                        self.home_fixture_spots(stream, collisions, feet, now)
+                            .against_wall
                     }
                     FixtureTarget::BesideTable => {
-                        self.home_fixture_spots(stream, collisions, feet, now).beside_table
+                        self.home_fixture_spots(stream, collisions, feet, now)
+                            .beside_table
                     }
-                    FixtureTarget::Torch if lighting => self.dark_torch_spot(stream, collisions, feet, now),
+                    FixtureTarget::Torch if lighting => {
+                        self.dark_torch_spot(stream, collisions, feet, now)
+                    }
                     FixtureTarget::Torch => self.home_torch_spot(stream, collisions, feet, now),
                 };
                 tracing::info!(block, ?spot, ?feet, "Home fixture spot chosen");
                 spot
             });
-        let Some(FixtureSpot { cell, ground, stand }) = target else {
+        let Some(FixtureSpot {
+            cell,
+            ground,
+            stand,
+        }) = target
+        else {
             close(player);
             self.craft_state = CraftState::default();
             return Err("no_fixture_spot");
@@ -408,32 +423,50 @@ impl Gear {
 impl Gear {
     /// Find an unlit indoor fixture or a natural yard cell clear of other structures.
     pub(in crate::play::gear) fn dark_torch_spot(
-        &self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries,
-        feet: [f32; 3], now: Duration,
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
     ) -> Option<FixtureSpot> {
-        let home = self.home_center().filter(|_| self.home_adopted_now() && self.at_home(feet))?;
-        let dark = |cell| matches!(stream.solved_light_at(cell_center(cell)),Some((0,_)));
-        if let Some(spot) = self.home_torch_spot(stream,collisions,feet,now)
-            && dark(spot.cell) {
+        let home = self
+            .home_center()
+            .filter(|_| self.home_adopted_now() && self.at_home(feet))?;
+        let dark = |cell| matches!(stream.solved_light_at(cell_center(cell)), Some((0, _)));
+        if let Some(spot) = self.home_torch_spot(stream, collisions, feet, now)
+            && dark(spot.cell)
+        {
             return Some(spot);
         }
-        let [x,y,z] = home.map(|v| v.floor() as i32);
+        let [x, y, z] = home.map(|v| v.floor() as i32);
         for r in 1_i32..=TORCH_FIXTURE_REACH as i32 {
             for dx in -r..=r {
                 for dz in -r..=r {
-                    if dx.abs().max(dz.abs()) != r { continue; }
-                    for dy in [0,-1,1,-2,2] {
-                        let cell = [x+dx,y+dy,z+dz];
-                        let ground = [x+dx,y+dy-1,z+dz];
-                        if horizontal_dist(cell_center(cell),home) > TORCH_FIXTURE_REACH
+                    if dx.abs().max(dz.abs()) != r {
+                        continue;
+                    }
+                    for dy in [0, -1, 1, -2, 2] {
+                        let cell = [x + dx, y + dy, z + dz];
+                        let ground = [x + dx, y + dy - 1, z + dz];
+                        if horizontal_dist(cell_center(cell), home) > TORCH_FIXTURE_REACH
                             || !dark(cell)
-                            || self.rejected.iter().any(|(p,t)| *p==cell && *t>now)
-                            || terrain::identifier(stream,collisions,cell) != Some("minecraft:air")
-                            || terrain::identifier(stream,collisions,[x+dx,y+dy+1,z+dz]) != Some("minecraft:air")
-                            || !terrain::identifier(stream,collisions,ground).is_some_and(terrain::natural_solid)
-                            || terrain::constructed_near(stream,collisions,cell,2) { continue; }
-                        if let Some(stand) = terrain::stand_beside(stream,collisions,cell,feet) {
-                            return Some(FixtureSpot { cell, ground, stand });
+                            || self.rejected.iter().any(|(p, t)| *p == cell && *t > now)
+                            || terrain::identifier(stream, collisions, cell)
+                                != Some("minecraft:air")
+                            || terrain::identifier(stream, collisions, [x + dx, y + dy + 1, z + dz])
+                                != Some("minecraft:air")
+                            || !terrain::identifier(stream, collisions, ground)
+                                .is_some_and(terrain::natural_solid)
+                            || terrain::constructed_near(stream, collisions, cell, 2)
+                        {
+                            continue;
+                        }
+                        if let Some(stand) = terrain::stand_beside(stream, collisions, cell, feet) {
+                            return Some(FixtureSpot {
+                                cell,
+                                ground,
+                                stand,
+                            });
                         }
                     }
                 }
@@ -444,19 +477,29 @@ impl Gear {
 
     /// Craft missing sticks and torches before waiting for the placed block.
     pub(in crate::play::gear) fn light_home(
-        &mut self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries,
-        player: &mut PlayerState, feet: [f32;3], active: &super::ActiveDecision,
-        blocked: bool, now: Duration,
-    ) -> Result<bool,&'static str> {
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        active: &super::ActiveDecision,
+        blocked: bool,
+        now: Duration,
+    ) -> Result<bool, &'static str> {
         use super::{CraftStep, count};
-        if self.craft_state.decision_id != active.decision_id || self.craft_state.phase_started.is_none() {
+        if self.craft_state.decision_id != active.decision_id
+            || self.craft_state.phase_started.is_none()
+        {
             self.craft_state = CraftState {
-                decision_id: active.decision_id.clone(), phase_started: Some(now), ..Default::default()
+                decision_id: active.decision_id.clone(),
+                phase_started: Some(now),
+                ..Default::default()
             };
         }
         if self.craft_state.place_sent_at.is_some()
-            || (count(player,|id| id==TORCH)>0 && self.waiting_craft.is_none()) {
-            return self.execute_place_torch(stream,collisions,player,feet,now);
+            || (count(player, |id| id == TORCH) > 0 && self.waiting_craft.is_none())
+        {
+            return self.execute_place_torch(stream, collisions, player, feet, now);
         }
         let step = if let Some(w) = &self.waiting_craft {
             match w.output.as_str() {
@@ -464,11 +507,17 @@ impl Gear {
                 TORCH => CraftStep::Torch,
                 _ => return Err("other_craft_pending"),
             }
-        } else if count(player,|id| matches!(id,"minecraft:coal"|"minecraft:charcoal"))==0 {
+        } else if count(player, |id| {
+            matches!(id, "minecraft:coal" | "minecraft:charcoal")
+        }) == 0
+        {
             return Err("no_coal_or_charcoal");
-        } else if count(player,|id| id=="minecraft:stick")==0 {
+        } else if count(player, |id| id == "minecraft:stick") == 0 {
             CraftStep::Sticks
-        } else { CraftStep::Torch };
-        self.execute_recipe_craft(stream,collisions,player,feet,step,blocked,now).map(|_| false)
+        } else {
+            CraftStep::Torch
+        };
+        self.execute_recipe_craft(stream, collisions, player, feet, step, blocked, now)
+            .map(|_| false)
     }
 }

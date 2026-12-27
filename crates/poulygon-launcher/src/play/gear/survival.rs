@@ -11,6 +11,7 @@ const CLEAR: f32 = 7.;
 
 #[derive(Default)]
 pub(super) struct Survival {
+    action: Option<Duration>,
     anchor: Option<([f32; 3], Duration)>,
     stuck: bool,
     edge: Option<[f32; 3]>,
@@ -19,7 +20,7 @@ pub(super) struct Survival {
     last_jump: Duration,
     light_scan: Duration,
     dark_floor: bool,
-    doorway: Option<([i32;3], Duration)>,
+    doorway: Option<([i32; 3], Duration)>,
 }
 
 /// Horizontal distance for movement progress.
@@ -27,21 +28,39 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 
+/// Read the server ignition bit before selecting or striking a creeper.
+pub(in crate::play) fn ignited(actor: &client_world::ActorSnapshot) -> bool {
+    use protocol_ids::{ActorDataKey, ActorFlag};
+    matches!(&actor.kind, protocol::ActorKind::Entity{identifier} if identifier.as_ref()=="minecraft:creeper")
+        && matches!(actor.metadata.get(&ActorDataKey::Flags.wire_value()),
+            Some(protocol::ActorMetadataValue::Flags(flags) | protocol::ActorMetadataValue::FlagsExtended(flags))
+            if flags & (1_u64 << ActorFlag::Ignited.wire_value()) != 0)
+}
+
 /// Read the live actor list between brain observations.
 fn creeper(stream: &WorldStream, feet: [f32; 3], lit_only: bool) -> Option<[f32; 3]> {
-    stream.authority().remote_actors()
-        .filter(|a| matches!(&a.kind, protocol::ActorKind::Entity { identifier }
-            if identifier.as_ref() == "minecraft:creeper"))
-        .filter(|a| !lit_only || a.creeper_ignited())
+    stream
+        .authority()
+        .remote_actors()
+        .filter(|a| {
+            matches!(&a.kind, protocol::ActorKind::Entity { identifier }
+            if identifier.as_ref() == "minecraft:creeper")
+        })
+        .filter(|a| !lit_only || ignited(a))
         .map(|a| a.position)
         .filter(|p| distance(*p, feet).hypot(p[1] - feet[1]) < CLEAR)
-        .min_by(|a,b| distance(*a,feet).total_cmp(&distance(*b,feet)))
+        .min_by(|a, b| distance(*a, feet).total_cmp(&distance(*b, feet)))
 }
 
 /// Detect contact with hazardous blocks, including water at eye height.
 fn hazard(stream: &WorldStream, blocks: &Blocks, feet: [f32; 3]) -> Option<&'static str> {
-    let at = |dy: f32| terrain::identifier(stream, blocks,
-        [feet[0], feet[1]+dy, feet[2]].map(|v| v.floor() as i32));
+    let at = |dy: f32| {
+        terrain::identifier(
+            stream,
+            blocks,
+            [feet[0], feet[1] + dy, feet[2]].map(|v| v.floor() as i32),
+        )
+    };
     let head = at(1.62);
     for id in [at(0.05), head].into_iter().flatten() {
         match id {
@@ -56,201 +75,404 @@ fn hazard(stream: &WorldStream, blocks: &Blocks, feet: [f32; 3]) -> Option<&'sta
     if head.is_some_and(terrain::natural_solid) {
         return Some("suffocating");
     }
-    stream.authority().actor(stream.local_player_runtime_id())
-        .is_some_and(|a| a.is_on_fire()).then_some("fire")
+    stream
+        .authority()
+        .actor(stream.local_player_runtime_id())
+        .is_some_and(|a| a.is_on_fire())
+        .then_some("fire")
 }
 
 /// Choose a loaded, dry landing without cutting any terrain.
-fn step(stream: &WorldStream, blocks: &Blocks, feet: [f32; 3], away: Option<[f32; 3]>,
-        burning: bool) -> Option<[f32; 3]> {
-    let [x,y,z] = feet.map(|v| v.floor() as i32);
+fn step(
+    stream: &WorldStream,
+    blocks: &Blocks,
+    feet: [f32; 3],
+    away: Option<[f32; 3]>,
+    burning: bool,
+) -> Option<[f32; 3]> {
+    let [x, y, z] = feet.map(|v| v.floor() as i32);
     let id = |cell| terrain::identifier(stream, blocks, cell);
     let mut best = None;
-    for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
-        for dy in [0,1,-1] {
-            let p = [x+dx,y+dy,z+dz];
-            let water = burning && matches!(id(p), Some("minecraft:water" | "minecraft:flowing_water"));
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for dy in [0, 1, -1] {
+            let p = [x + dx, y + dy, z + dz];
+            let water =
+                burning && matches!(id(p), Some("minecraft:water" | "minecraft:flowing_water"));
             if (!water && id(p) != Some("minecraft:air"))
-                || id([p[0],p[1]+1,p[2]]) != Some("minecraft:air")
-                || !id([p[0],p[1]-1,p[2]]).is_some_and(terrain::shelter_shell_solid)
-                || (dy == 1 && id([x,y+2,z]) != Some("minecraft:air")) {
+                || id([p[0], p[1] + 1, p[2]]) != Some("minecraft:air")
+                || !id([p[0], p[1] - 1, p[2]]).is_some_and(terrain::shelter_shell_solid)
+                || (dy == 1 && id([x, y + 2, z]) != Some("minecraft:air"))
+            {
                 continue;
             }
-            let goal = [p[0] as f32+0.5,p[1] as f32,p[2] as f32+0.5];
-            let gain = away.map_or(0., |a| distance(goal,a)-distance(feet,a));
-            if away.is_some() && gain <= 0. { continue; }
+            let goal = [p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5];
+            let gain = away.map_or(0., |a| distance(goal, a) - distance(feet, a));
+            if away.is_some() && gain <= 0. {
+                continue;
+            }
             let score = gain - dy.abs() as f32 * 0.2 + if water { 10. } else { 0. };
-            if best.is_none_or(|(s,_)| score > s) { best = Some((score,goal)); }
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, goal));
+            }
         }
     }
-    best.map(|(_,p)| p)
+    best.map(|(_, p)| p)
 }
 
 impl Gear {
+    /// Return the current override separately from the brain's offers.
+    pub(in crate::play) fn reflex_reason(&self) -> Option<&'static str> {
+        self.survival.reflex
+    }
+
+    /// Keep the proposed action distinct from the one that actually ran.
+    pub(in crate::play) fn survival_proposals(&self, menu: &[Value]) -> Vec<Value> {
+        let mut proposals: Vec<_> = menu
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v["id"].as_str(),
+                    Some("fight" | "flee" | "self_preservation" | "unstuck" | "torch_placing")
+                )
+            })
+            .map(|v| {
+                json!({"source":"survival_mode","id":v["id"],"params":v["params"],
+                "reason":v["reason"],"offered":true})
+            })
+            .collect();
+        if let Some(reason) = self.reflex_reason() {
+            let id = if reason == "creeper_fuse" {
+                "flee"
+            } else {
+                "self_preservation"
+            };
+            proposals.push(
+                json!({"source":"survival_reflex","id":id,"params":{"hazard":reason},
+                "reason":reason,"offered":menu.iter().any(|v| v["id"]==id)}),
+            );
+        }
+        proposals
+    }
+
     /// Extend the live menu without changing the brain's fight and flee IDs.
-    pub(in crate::play) fn offer_survival(&mut self, stream: &WorldStream, blocks: &Blocks,
-        player: &PlayerState, feet: [f32;3], state: &menu::MenuState, now: Duration,
-        out: &mut Vec<Value>) {
+    pub(in crate::play) fn offer_survival(
+        &mut self,
+        stream: &WorldStream,
+        blocks: &Blocks,
+        player: &PlayerState,
+        feet: [f32; 3],
+        state: &menu::MenuState,
+        now: Duration,
+        out: &mut Vec<Value>,
+    ) {
         let active = self.active_decision.as_ref().map(|a| a.choice.as_str());
-        let mut add = |id: &str, reason: &str, goal: Option<[f32;3]>| {
+        let mut add = |id: &str, reason: &str, goal: Option<[f32; 3]>| {
             if !out.iter().any(|v| v["id"] == id) {
                 out.push(json!({"id":id,"reason":reason,"params":{},"goal":goal,
                     "active_choice":active == Some(id)}));
             }
         };
-        if let Some(reason) = hazard(stream,blocks,feet).or(self.survival.edge.map(|_| "drop_over_three")) {
-            add("self_preservation",reason,None);
+        if let Some(reason) =
+            hazard(stream, blocks, feet).or(self.survival.edge.map(|_| "drop_over_three"))
+        {
+            add("self_preservation", reason, None);
         }
-        if self.survival.stuck { add("unstuck","No walking progress for five seconds",None); }
+        if self.survival.stuck {
+            add("unstuck", "No walking progress for five seconds", None);
+        }
         if !self.in_closed_refuge && !self.walled_in {
             if let Some(t) = state.threats.first() {
                 let d = t["distance"].as_f64().unwrap_or(f64::MAX);
                 if d < 16. && state.health.is_some_and(|h| h <= 0.4) {
-                    add("flee","Weak near a hostile",self.flee_refuge(stream,blocks,feet));
+                    add(
+                        "flee",
+                        "Weak near a hostile",
+                        self.flee_refuge(stream, blocks, feet),
+                    );
                 }
-                if creeper(stream,feet,false).is_some()
-                    || (d < 16. && t["kind"] == "minecraft:skeleton"
-                        && count(player,|id| id.ends_with("_sword") || id.ends_with("_axe")) > 0) {
-                    add("fight","Back off a creeper or close on an archer",None);
+                if creeper(stream, feet, false).is_some()
+                    || (d < 16.
+                        && t["kind"] == "minecraft:skeleton"
+                        && count(player, |id| id.ends_with("_sword") || id.ends_with("_axe")) > 0)
+                {
+                    add("fight", "Back off a creeper or close on an archer", None);
                 }
             }
         }
-        if self.home_adopted_now() && self.at_home(feet)
-            && count(player,|id| matches!(id,"minecraft:torch"|"minecraft:coal"|"minecraft:charcoal")) > 0 {
+        if self.home_adopted_now()
+            && self.at_home(feet)
+            && count(player, |id| {
+                matches!(
+                    id,
+                    "minecraft:torch" | "minecraft:coal" | "minecraft:charcoal"
+                )
+            }) > 0
+        {
             if now >= self.survival.light_scan {
                 self.survival.light_scan = now + Duration::from_secs(3);
-                self.survival.dark_floor = self.dark_torch_spot(stream,blocks,feet,now).is_some();
+                self.survival.dark_floor =
+                    self.dark_torch_spot(stream, blocks, feet, now).is_some();
             }
-            if self.survival.dark_floor { add("torch_placing","Unlit home floor or yard",None); }
+            if self.survival.dark_floor {
+                add("torch_placing", "Unlit home floor or yard", None);
+            }
         }
     }
 
     /// Seal the only opening of a natural one-by-two alcove from inside.
-    fn close_pocket(&mut self, stream: &WorldStream, blocks: &Blocks, player: &mut PlayerState,
-        feet: [f32;3], started: Duration, now: Duration) -> Option<Result<bool,&'static str>> {
-        let [x,y,z] = feet.map(|v| v.floor() as i32);
-        let id = |cell| terrain::identifier(stream,blocks,cell);
+    fn close_pocket(
+        &mut self,
+        stream: &WorldStream,
+        blocks: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        started: Duration,
+        now: Duration,
+    ) -> Option<Result<bool, &'static str>> {
+        let [x, y, z] = feet.map(|v| v.floor() as i32);
+        let id = |cell| terrain::identifier(stream, blocks, cell);
         let solid = |cell| id(cell).is_some_and(terrain::natural_solid);
-        if !solid([x,y-1,z]) || !solid([x,y+2,z]) { return None; }
+        if !solid([x, y - 1, z]) || !solid([x, y + 2, z]) {
+            return None;
+        }
         let mut opening = None;
-        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
-            let lower = [x+dx,y,z+dz];
-            let upper = [x+dx,y+1,z+dz];
-            if solid(lower) && solid(upper) { continue; }
-            if opening.is_some() { return None; }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let lower = [x + dx, y, z + dz];
+            let upper = [x + dx, y + 1, z + dz];
+            if solid(lower) && solid(upper) {
+                continue;
+            }
+            if opening.is_some() {
+                return None;
+            }
             opening = Some(lower);
         }
-        if let Some((door,at)) = self.survival.doorway && at == started
-            && distance(feet,door.map(|v| v as f32+0.5)) < 1.6
+        if let Some((door, at)) = self.survival.doorway
+            && at == started
+            && distance(feet, door.map(|v| v as f32 + 0.5)) < 1.6
             && id(door).is_some_and(super::escape::is_own_plug_block)
-            && id([door[0],door[1]+1,door[2]]).is_some_and(super::escape::is_own_plug_block)
-            && Self::sides_closed(stream,blocks,[x,y,z]) {
+            && id([door[0], door[1] + 1, door[2]]).is_some_and(super::escape::is_own_plug_block)
+            && Self::sides_closed(stream, blocks, [x, y, z])
+        {
             return Some(Ok(true));
         }
         let door = opening?;
-        let top = [door[0],door[1]+1,door[2]];
-        if !solid([door[0],door[1]-1,door[2]]) || id(top)!=Some("minecraft:air") { return None; }
-        if self.survival.doorway != Some((door,started)) {
-            if id(door)!=Some("minecraft:air") || count(player,super::escape::is_own_plug_block)<2 {
+        let top = [door[0], door[1] + 1, door[2]];
+        if !solid([door[0], door[1] - 1, door[2]]) || id(top) != Some("minecraft:air") {
+            return None;
+        }
+        if self.survival.doorway != Some((door, started)) {
+            if id(door) != Some("minecraft:air")
+                || count(player, super::escape::is_own_plug_block) < 2
+            {
                 return None;
             }
-            self.survival.doorway = Some((door,started));
+            self.survival.doorway = Some((door, started));
         }
-        let cell = if id(door)==Some("minecraft:air") { door }
-            else if id(door).is_some_and(super::escape::is_own_plug_block) { top }
-            else { return Some(Err("pocket_obstructed")); };
-        let slot = super::items(player).find(|(_,name,_)| *name=="minecraft:dirt"
-            || matches!(*name,"minecraft:granite"|"minecraft:andesite"|"minecraft:diorite"))
-            .map(|(slot,_,_)|slot);
-        let Some(slot) = slot else { return Some(Err("no_natural_plugs")); };
+        let cell = if id(door) == Some("minecraft:air") {
+            door
+        } else if id(door).is_some_and(super::escape::is_own_plug_block) {
+            top
+        } else {
+            return Some(Err("pocket_obstructed"));
+        };
+        let slot = super::items(player)
+            .find(|(_, name, _)| {
+                *name == "minecraft:dirt"
+                    || matches!(
+                        *name,
+                        "minecraft:granite" | "minecraft:andesite" | "minecraft:diorite"
+                    )
+            })
+            .map(|(slot, _, _)| slot);
+        let Some(slot) = slot else {
+            return Some(Err("no_natural_plugs"));
+        };
         self.goal = None;
-        self.pursue(Objective::Escape,super::escape::SEALING);
+        self.pursue(Objective::Escape, super::escape::SEALING);
         self.note(super::escape::SEALING);
-        if super::equip(player,slot,stream.local_player_runtime_id()) {
+        if super::equip(player, slot, stream.local_player_runtime_id()) {
             super::close(player);
-            self.use_block = Some(([cell[0],cell[1]-1,cell[2]],true));
+            self.use_block = Some(([cell[0], cell[1] - 1, cell[2]], true));
             self.use_face = Some(1);
-            self.add_pending_plug(stream,blocks,cell,now);
+            self.add_pending_plug(stream, blocks, cell, now);
         }
         Some(Ok(false))
     }
 
     /// Finish only on an observed change or a named execution failure.
-    pub(super) fn run_survival(&mut self, stream: &WorldStream, blocks: &Blocks,
-        player: &mut PlayerState, feet: [f32;3], now: Duration, blocked: bool) -> bool {
-        let Some(active) = self.active_decision.as_ref() else { return false };
-        if !matches!(active.choice.as_str(),"flee"|"fight"|"self_preservation"|"unstuck"|"torch_placing") {
+    pub(super) fn run_survival(
+        &mut self,
+        stream: &WorldStream,
+        blocks: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        blocked: bool,
+    ) -> bool {
+        let Some(active) = self.active_decision.as_ref() else {
+            return false;
+        };
+        if !matches!(
+            active.choice.as_str(),
+            "flee" | "fight" | "self_preservation" | "unstuck" | "torch_placing"
+        ) {
             return false;
         }
         let active = active.clone();
         let choice = active.choice.as_str();
         let elapsed = now.saturating_sub(active.started_at);
-        let pocket = choice == "flee" && self.dark && !self.in_closed_refuge
-            && self.flee_refuge(stream,blocks,feet).is_none()
-            && (self.hide.is_some() || (self.health_fraction.is_some_and(|h| h <= 0.4)
-                && creeper(stream,feet,false).is_none() && !terrain::constructed_near(stream,blocks,
-                    feet.map(|v| v.floor() as i32),4)));
-        if !pocket && !matches!(choice,"fight"|"self_preservation"|"unstuck"|"torch_placing") {
+        if self.survival.action != Some(active.started_at) {
+            self.survival.action = Some(active.started_at);
+            self.survival.step = None;
+            tracing::info!(
+                skill = match choice {
+                    "fight" => "self_defense",
+                    "flee" => "cowardice",
+                    other => other,
+                },
+                choice,
+                ?feet,
+                "Brain selected survival skill"
+            );
+        }
+        let pocket = choice == "flee"
+            && self.dark
+            && !self.in_closed_refuge
+            && self.flee_refuge(stream, blocks, feet).is_none()
+            && (self.hide.is_some()
+                || (self.health_fraction.is_some_and(|h| h <= 0.4)
+                    && creeper(stream, feet, false).is_none()
+                    && !terrain::constructed_near(
+                        stream,
+                        blocks,
+                        feet.map(|v| v.floor() as i32),
+                        4,
+                    )));
+        if !pocket
+            && !matches!(
+                choice,
+                "fight" | "self_preservation" | "unstuck" | "torch_placing"
+            )
+        {
             return false;
         }
         self.clear_pathfind_flags();
-        let limit = match choice { "torch_placing"|"flee" => 60, "fight" => 20, _ => 8 };
-        let result = if elapsed >= active.timeout.min(Duration::from_secs(limit)) {
-            Err("survival_timeout")
-        } else { match choice {
-            "flee" => {
-                if self.hide_sealed { Ok(true) }
-                else if let Some(result) = self.close_pocket(stream,blocks,player,feet,active.started_at,now) {
-                    result
+        let limit = match choice {
+            "torch_placing" | "flee" => 60,
+            "fight" => 20,
+            _ => 8,
+        };
+        let result =
+            if elapsed >= active.timeout.min(Duration::from_secs(limit)) {
+                Err("survival_timeout")
+            } else {
+                match choice {
+                    "flee" => {
+                        if self.hide_sealed {
+                            Ok(true)
+                        } else if let Some(result) =
+                            self.close_pocket(stream, blocks, player, feet, active.started_at, now)
+                        {
+                            result
+                        } else if self.dig_in(stream, blocks, player, feet, now, true, true, true) {
+                            Ok(false)
+                        } else {
+                            Err(self.dig_refusal.unwrap_or("no_safe_pocket"))
+                        }
+                    }
+                    "torch_placing" => {
+                        self.light_home(stream, blocks, player, feet, &active, blocked, now)
+                    }
+                    "fight" => if let Some(p) = creeper(stream, feet, false) {
+                        self.goal = step(stream, blocks, feet, Some(p), false);
+                        self.pursue(Objective::Escape, "Back away from the creeper");
+                        self.goal.map(|_| false).ok_or("no_safe_backstep")
+                    } else if let Some(actor) = stream
+                        .authority()
+                        .remote_actors()
+                        .filter(|a| crate::play::observer::hostile(a))
+                        .filter(|a| {
+                            distance(feet, a.position).hypot(feet[1] - a.position[1])
+                                <= if matches!(&a.kind,protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref()=="minecraft:skeleton")
+                                {
+                                    16.
+                                } else {
+                                    4.5
+                                }
+                        })
+                        .min_by(|a, b| {
+                            distance(feet, a.position).total_cmp(&distance(feet, b.position))
+                        })
+                    {
+                        let weapon = super::items(player)
+                            .filter(|(_, id, _)| id.ends_with("_sword") || id.ends_with("_axe"))
+                            .max_by_key(|(_, id, _)| {
+                                super::tool_tier(id).max(2) + u8::from(id.ends_with("_sword"))
+                            })
+                            .map(|(slot, _, _)| slot);
+                        if let Some(slot) = weapon {
+                            super::equip(player, slot, stream.local_player_runtime_id());
+                        }
+                        self.goal = Some(actor.position);
+                        self.pursue(Objective::Defend, "Close on the nearest hostile");
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    },
+                    _ => {
+                        let danger = hazard(stream, blocks, feet);
+                        if (choice == "unstuck" && distance(active.started_feet, feet) >= 0.85)
+                            || (choice == "self_preservation"
+                                && danger.is_none()
+                                && self.survival.edge.is_none_or(|p| distance(feet, p) >= 1.45))
+                        {
+                            self.survival.edge = None;
+                            self.survival.stuck = false;
+                            Ok(true)
+                        } else {
+                            let goal = self
+                                .survival
+                                .step
+                                .filter(|p| distance(*p, feet) > 0.25)
+                                .or_else(|| {
+                                    step(
+                                        stream,
+                                        blocks,
+                                        feet,
+                                        self.survival.edge,
+                                        danger == Some("fire"),
+                                    )
+                                });
+                            self.survival.step = goal;
+                            self.goal = goal;
+                            self.pursue(Objective::Escape, "Move to clear ground");
+                            if goal.is_none() && !matches!(danger, Some("submerged" | "lava")) {
+                                Err("no_clear_step")
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
                 }
-                else if self.dig_in(stream,blocks,player,feet,now,true,true,true) { Ok(false) }
-                else { Err(self.dig_refusal.unwrap_or("no_safe_pocket")) }
-            }
-            "torch_placing" => self.light_home(stream,blocks,player,feet,&active,blocked,now),
-            "fight" => {
-                if let Some(p) = creeper(stream,feet,false) {
-                    self.goal = step(stream,blocks,feet,Some(p),false);
-                    self.pursue(Objective::Escape,"Back away from the creeper");
-                    self.goal.map(|_| false).ok_or("no_safe_backstep")
-                } else if let Some(actor) = stream.authority().remote_actors()
-                    .filter(|a| crate::play::observer::hostile(a))
-                    .filter(|a| distance(feet,a.position).hypot(feet[1]-a.position[1]) <=
-                        if matches!(&a.kind,protocol::ActorKind::Entity { identifier }
-                            if identifier.as_ref()=="minecraft:skeleton") {16.} else {4.5})
-                    .min_by(|a,b| distance(feet,a.position).total_cmp(&distance(feet,b.position))) {
-                    super::close(player);
-                    self.goal = Some(actor.position);
-                    self.pursue(Objective::Defend,"Close on the nearest hostile");
-                    Ok(false)
-                } else { Ok(true) }
-            }
-            _ => {
-                let danger = hazard(stream,blocks,feet);
-                if (choice == "unstuck" && distance(active.started_feet,feet) >= 0.85)
-                    || (choice == "self_preservation" && danger.is_none()
-                        && self.survival.edge.is_none_or(|p| distance(feet,p) >= 1.45)) {
-                    self.survival.edge = None;
-                    self.survival.stuck = false;
-                    Ok(true)
-                } else {
-                    let goal = self.survival.step.filter(|p| distance(*p,feet) > 0.25)
-                        .or_else(|| step(stream,blocks,feet,self.survival.edge,danger == Some("fire")));
-                    self.survival.step = goal;
-                    self.goal = goal;
-                    self.pursue(Objective::Escape,"Move to clear ground");
-                    if goal.is_none() && !matches!(danger,Some("submerged"|"lava")) {
-                        Err("no_clear_step")
-                    } else { Ok(false) }
-                }
-            }
-        }};
+            };
         if result != Ok(false) {
             let mut done = active;
             done.succeeded = result.is_ok();
             done.failure_reason = result.err().map(str::to_owned);
             tracing::info!(skill=%done.choice, ?result, ?feet, ?elapsed, "Survival outcome");
-            let status = if done.succeeded {"succeeded"} else {"failed"};
-            self.menu_outcomes.push(self.decision_record(&done,status,done.failure_reason.clone(),player));
+            let status = if done.succeeded {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            self.menu_outcomes.push(self.decision_record(
+                &done,
+                status,
+                done.failure_reason.clone(),
+                player,
+            ));
             self.active_decision = None;
             self.survival.step = None;
             self.goal = None;
@@ -259,83 +481,154 @@ impl Gear {
     }
 
     /// Track attempted walking and apply only the selected action or an enabled reflex.
-    pub(in crate::play) fn survival_input(&mut self, stream: &WorldStream, blocks: &Blocks,
-        player: &PlayerState, feet: [f32;3], rotation: [f32;2], grounded: bool,
-        attack_after: Duration, now: Duration, input: &mut crate::play::input::Input) {
-        let choice = self.active_decision.as_ref().map_or("",|a| a.choice.as_str());
+    pub(in crate::play) fn survival_input(
+        &mut self,
+        stream: &WorldStream,
+        blocks: &Blocks,
+        player: &PlayerState,
+        feet: [f32; 3],
+        rotation: [f32; 2],
+        grounded: bool,
+        attack_after: Duration,
+        now: Duration,
+        input: &mut crate::play::input::Input,
+    ) {
+        let choice = self
+            .active_decision
+            .as_ref()
+            .map_or("", |a| a.choice.as_str());
         let s = &mut self.survival;
-        let [side,forward] = input.movement;
+        let [side, forward] = input.movement;
         let moving = side.hypot(forward) > 0.2;
+        if s.anchor
+            .is_some_and(|(origin, _)| distance(origin, feet) > 0.6)
+        {
+            s.stuck = false;
+        }
         if !moving || input.attack.held || input.interact {
             s.anchor = None;
         } else {
-            let (origin,at) = *s.anchor.get_or_insert((feet,now));
-            if distance(origin,feet) > 0.6 || (origin[1]-feet[1]).abs() > 1.5 {
-                s.anchor = Some((feet,now));
+            let (origin, at) = *s.anchor.get_or_insert((feet, now));
+            if distance(origin, feet) > 0.6 || (origin[1] - feet[1]).abs() > 1.5 {
+                s.anchor = Some((feet, now));
                 s.stuck = false;
             } else if now.saturating_sub(at) >= STALL {
                 s.stuck = true;
             }
         }
-        if choice != "self_preservation" && choice != "unstuck" { s.step = None; }
+        if choice != "self_preservation" && choice != "unstuck" {
+            s.step = None;
+        }
         if choice != "self_preservation" && grounded {
-            let (sin,cos) = rotation[1].to_radians().sin_cos();
-            let next = [feet[0] - (side*cos+forward*sin),feet[1],feet[2]+forward*cos-side*sin];
-            let [x,y,z] = next.map(|v| v.floor() as i32);
-            s.edge = (moving && (1..=4).all(|d|
-                terrain::identifier(stream,blocks,[x,y-d,z]) == Some("minecraft:air")))
-                .then_some(next);
+            let (sin, cos) = rotation[1].to_radians().sin_cos();
+            let next = [
+                feet[0] - (side * cos + forward * sin),
+                feet[1],
+                feet[2] + forward * cos - side * sin,
+            ];
+            let [x, y, z] = next.map(|v| v.floor() as i32);
+            s.edge = (moving
+                && (1..=4).all(|d| {
+                    terrain::identifier(stream, blocks, [x, y - d, z]) == Some("minecraft:air")
+                }))
+            .then_some(next);
         }
         let enabled = *{
             static REFLEXES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            REFLEXES.get_or_init(|| std::env::var_os("MANDERS_CLIENT_REFLEXES").is_some_and(|v| v=="1"))
+            REFLEXES.get_or_init(|| {
+                std::env::var_os("MANDERS_CLIENT_REFLEXES").is_some_and(|v| v == "1")
+            })
         };
-        let danger = hazard(stream,blocks,feet);
-        let fuse = if enabled { creeper(stream,feet,true) } else { None };
-        let reason = if !enabled { None }
-            else if choice != "self_preservation" && matches!(danger,Some("lava"|"fire"|"submerged")) { danger }
-            else if fuse.is_some() && choice != "fight" && choice != "flee" { Some("creeper_fuse") }
-            else { None };
+        let danger = hazard(stream, blocks, feet);
+        let fuse = if enabled {
+            creeper(stream, feet, true)
+        } else {
+            None
+        };
+        let reason = if !enabled {
+            None
+        } else if choice != "self_preservation"
+            && matches!(danger, Some("lava" | "fire" | "submerged"))
+        {
+            danger
+        } else if fuse.is_some_and(|p| {
+            let (sin, cos) = rotation[1].to_radians().sin_cos();
+            let next = [
+                feet[0] - side * cos - forward * sin,
+                feet[1],
+                feet[2] + forward * cos - side * sin,
+            ];
+            distance(next, p) <= distance(feet, p)
+        }) && choice != "fight"
+        {
+            Some("creeper_fuse")
+        } else {
+            None
+        };
         if reason != s.reflex {
             tracing::info!(?reason, previous=?s.reflex, choice, ?feet, "MANDERS_CLIENT_REFLEXES");
             s.reflex = reason;
         }
-        let backing = (choice == "fight").then(|| creeper(stream,feet,false)).flatten();
-        if reason.is_some() || backing.is_some() || matches!(choice,"unstuck"|"self_preservation") {
+        let backing = (choice == "fight")
+            .then(|| creeper(stream, feet, false))
+            .flatten();
+        if reason.is_some()
+            || backing.is_some()
+            || matches!(choice, "unstuck" | "self_preservation")
+        {
             let goal = if reason.is_some() || backing.is_some() {
-                step(stream,blocks,feet,backing.or(fuse),danger==Some("fire"))
-            } else { s.step };
+                step(
+                    stream,
+                    blocks,
+                    feet,
+                    backing.or(fuse),
+                    danger == Some("fire"),
+                )
+            } else {
+                s.step
+            };
+            input.look = [0.; 2];
             input.attack = Default::default();
             input.interact = false;
             input.buttons = Default::default();
-            input.movement = [0.;2];
+            input.movement = [0.; 2];
             input.sneak = Default::default();
             input.jump = Default::default();
-            if let Some([x,y,z]) = goal {
-                let heading = (feet[0]-x).atan2(z-feet[2]) - rotation[1].to_radians();
-                let (sin,cos) = heading.sin_cos();
-                input.movement = [sin,cos];
+            if let Some([x, y, z]) = goal {
+                let heading = (feet[0] - x).atan2(z - feet[2]) - rotation[1].to_radians();
+                let (sin, cos) = heading.sin_cos();
+                input.movement = [sin, cos];
                 input.buttons.forward = cos > 0.1;
                 input.buttons.backward = cos < -0.1;
                 input.buttons.left = sin < -0.1;
                 input.buttons.right = sin > 0.1;
-                input.jump.held = y > feet[1]+0.3 || (choice=="unstuck" && grounded);
+                input.jump.held = y > feet[1] + 0.3 || (choice == "unstuck" && grounded);
                 input.sprint.held = cos > 0.8;
             }
-            input.jump.held |= matches!(danger,Some("submerged"|"lava"));
+            input.jump.held |= matches!(danger, Some("submerged" | "lava"));
             input.jump.pressed = input.jump.held && grounded;
         } else if choice == "fight" {
-            let shield = outfit::worn_outfit_map(player).get("offhand").is_some_and(|id| id=="minecraft:shield");
+            let shield = outfit::worn_outfit_map(player)
+                .get("offhand")
+                .is_some_and(|id| id == "minecraft:shield");
             let cooldown = attack_after.saturating_sub(now);
             input.sneak.held = shield && cooldown > Duration::from_millis(60);
-            let [x,y,z] = feet.map(|v| v.floor() as i32);
-            if grounded && !shield && danger.is_none() && s.edge.is_none()
-                && self.goal.is_some_and(|g| distance(g,feet)<2.6)
+            let [x, y, z] = feet.map(|v| v.floor() as i32);
+            if grounded
+                && !shield
+                && danger.is_none()
+                && s.edge.is_none()
+                && self.goal.is_some_and(|g| distance(g, feet) < 2.6)
                 && cooldown > Duration::from_millis(320)
                 && now.saturating_sub(s.last_jump) > Duration::from_millis(800)
-                && terrain::identifier(stream,blocks,[x,y+3,z]) == Some("minecraft:air")
-                && [(1,0),(-1,0),(0,1),(0,-1)].into_iter().all(|(dx,dz)|
-                    terrain::identifier(stream,blocks,[x+dx,y-1,z+dz]).is_some_and(terrain::shelter_shell_solid)) {
+                && terrain::identifier(stream, blocks, [x, y + 3, z]) == Some("minecraft:air")
+                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .all(|(dx, dz)| {
+                        terrain::identifier(stream, blocks, [x + dx, y - 1, z + dz])
+                            .is_some_and(terrain::shelter_shell_solid)
+                    })
+            {
                 input.sprint = Default::default();
                 input.jump.pressed = true;
                 input.jump.held = true;

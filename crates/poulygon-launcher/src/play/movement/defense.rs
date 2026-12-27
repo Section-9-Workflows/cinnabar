@@ -226,10 +226,16 @@ impl super::Movement {
                 },
                 // Keep collision and rendering authoritative until the server publishes the break.
                 predict_break: |position| {
-                    let block = crate::play::gear::terrain::identifier(stream, collisions, position)
-                        .unwrap_or("unknown");
+                    let block =
+                        crate::play::gear::terrain::identifier(stream, collisions, position)
+                            .unwrap_or("unknown");
                     let placed = crate::play::gear::terrain::is_constructed(block);
-                    tracing::info!(?position, block, placed, "Block break sent; awaiting server terrain")
+                    tracing::info!(
+                        ?position,
+                        block,
+                        placed,
+                        "Block break sent; awaiting server terrain"
+                    )
                 },
             },
         );
@@ -284,13 +290,16 @@ impl super::Movement {
         target: Option<u64>,
         manual: Option<semantic_input::ActionPhase>,
         now: Duration,
-    ) -> Result<(
-        Crosshair,
-        [f32; 3],
-        [f32; 3],
-        gameplay::mining::FrozenMiningSelection,
-        Option<protocol::ItemAttackTiming>,
-    ), &'static str> {
+    ) -> Result<
+        (
+            Crosshair,
+            [f32; 3],
+            [f32; 3],
+            gameplay::mining::FrozenMiningSelection,
+            Option<protocol::ItemAttackTiming>,
+        ),
+        &'static str,
+    > {
         if manual.is_none() && (target.is_none() || now < self.attack_after) {
             return Err("no_target_or_cooldown");
         }
@@ -306,7 +315,10 @@ impl super::Movement {
             .aim_poses_after(None, self.ticker.completed_tick())
             .next()
             .ok_or("no_aim_pose")?;
-        let caps = player.facts.game_mode_capabilities().ok_or("no_game_mode")?;
+        let caps = player
+            .facts
+            .game_mode_capabilities()
+            .ok_or("no_game_mode")?;
         let reach = gameplay::mining::survival_reach(protocol::PlayerInputMode::Mouse);
         let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
         let block = world
@@ -326,7 +338,7 @@ impl super::Movement {
             Crosshair::Actor(hit) => authority.actor(hit.runtime_id),
             _ => None,
         };
-        if manual.is_none() && actor.is_some_and(|a| a.creeper_ignited()) {
+        if manual.is_none() && actor.is_some_and(crate::play::gear::survival::ignited) {
             return Err("creeper_fuse");
         }
         if actor.is_some_and(|a| {
@@ -382,10 +394,13 @@ impl super::Movement {
         let vector = |p: [f32; 3]| sim::Vec3::new(p[0].into(), p[1].into(), p[2].into());
         authority
             .remote_actors()
-            .filter(|actor| !actor.creeper_ignited() && !matches!(
-                &actor.kind, protocol::ActorKind::Entity { identifier }
-                    if identifier.as_ref() == "minecraft:creeper"
-            ))
+            .filter(|actor| {
+                !crate::play::gear::survival::ignited(actor)
+                    && !matches!(
+                        &actor.kind, protocol::ActorKind::Entity { identifier }
+                            if identifier.as_ref() == "minecraft:creeper"
+                    )
+            })
             .filter(|actor| {
                 super::super::observer::hostile(actor)
                     || self.retaliation.permits(actor, now)
@@ -430,7 +445,9 @@ impl super::Movement {
                 ))
             })
             .min_by(|a, b| {
-                if defending { return a.0.total_cmp(&b.0); }
+                if defending {
+                    return a.0.total_cmp(&b.0);
+                }
                 let priority = |id| {
                     authority
                         .actor(id)

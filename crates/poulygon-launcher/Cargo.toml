@@ -32,6 +32,7 @@ semantic-input = { path = "../input" }
 pack-runtime = { path = "../pack-runtime" }
 player-state = { path = "../player-state" }
 protocol = { path = "../protocol" }
+protocol-ids = { path = "../protocol-ids" }
 render-api = { path = "../render-api" }
 render-model = { path = "../render-model" }
 simulation-clock = { path = "../simulation-clock" }

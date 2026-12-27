@@ -21,7 +21,7 @@ pub(super) mod picker_capture;
 mod prey;
 mod repair;
 use hotbar::{close, equip, select_tool, tool_tier};
-mod survival;
+pub(super) mod survival;
 mod salvage;
 mod starter;
 pub(super) mod strategy;

@@ -30,11 +30,6 @@ impl CreeperSwell {
 }
 
 impl ActorSnapshot {
-    /// Whether the server has lit this creeper's fuse.
-    pub fn creeper_ignited(&self) -> bool {
-        self.is_creeper() && self.flag(ActorFlag::Ignited.wire_value())
-    }
-
     pub(crate) fn is_creeper(&self) -> bool {
         self.entity_fact.native_class == NativeEntityClass::Creeper
     }
@@ -43,7 +38,7 @@ impl ActorSnapshot {
         if !self.is_creeper() || self.status.dead {
             return;
         }
-        let ignited = self.creeper_ignited();
+        let ignited = self.flag(ActorFlag::Ignited.wire_value());
         let swell = &mut self.status.creeper_swell;
         swell.previous = swell.current;
         swell.direction = if ignited { 1 } else { -1 };

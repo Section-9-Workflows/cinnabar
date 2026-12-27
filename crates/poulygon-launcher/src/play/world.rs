@@ -210,6 +210,7 @@ pub fn run(
                         player_log: Default::default(),
                         chat: super::home_claim::ChatCapture::default(),
                         last_attack_damage: None,
+                        reflex_receipt: None,
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
@@ -863,6 +864,7 @@ pub fn run(
                             "shelter_closed": game.gear.in_closed_refuge,
                             "campaign": serde_json::to_value(&game.gear.campaign)
                                 .unwrap_or(serde_json::Value::Null),
+                            "teacher_proposals": game.gear.survival_proposals(&candidates),
                             "candidates": candidates,
                             "active_choice": game.gear.active_decision.as_ref().map(|active| {
                                 let mut seen = active.observation(
@@ -1264,6 +1266,7 @@ pub fn run(
                     game.movement.on_ground(), game.movement.attack_after, started.elapsed(), input,
                 );
             }
+            game.receipt_for_reflex(started.elapsed(), alive);
             if game.playing && !game.ui.chat_focused() {
                 let mode = game.player.facts.player_game_mode();
                 let current = game
@@ -1529,6 +1532,7 @@ struct Game {
     player_log: super::player_log::PlayerLog,
     chat: super::home_claim::ChatCapture,
     last_attack_damage: Option<u64>,
+    reflex_receipt: Option<(super::gear::menu::ActiveDecision, serde_json::Value)>,
     props: super::props::Props,
     hand_palette: super::held::HandPalette,
     position: [f32; 3],
@@ -1573,6 +1577,58 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl Game {
+    /// Attribute emergency input to the reflex under the interrupted decision ID.
+    fn receipt_for_reflex(&mut self, now: Duration, alive: bool) {
+        use super::gear::{contract_v3, menu};
+        use serde_json::json;
+        let reason = self.gear.reflex_reason().filter(|_| alive && self.observer.enabled && self.playing);
+        if let Some((mut previous, proposal)) = self.reflex_receipt.take() {
+            if reason.is_some() && previous.params["hazard"] == json!(reason)
+                && self.gear.active_decision.is_none() {
+                self.reflex_receipt = Some((previous, proposal));
+                return;
+            }
+            previous.succeeded = reason.is_none() && alive && self.playing && self.observer.enabled;
+            let status = if previous.succeeded { "succeeded" } else { "failed" };
+            let blocker = (!previous.succeeded).then(|| if alive {"interrupted".to_owned()} else {"death".to_owned()});
+            let mut outcome = self.gear.decision_record(&previous, status, blocker, &self.player);
+            outcome["model_proposal"] = proposal;
+            outcome["execution_source"] = json!("survival_reflex");
+            outcome["executed_params"] = json!(previous.params);
+            let mut frame = contract_v3::skill_terminal_frame(&outcome,&self.player,None,None,None);
+            frame["execution_source"] = json!("survival_reflex");
+            self.manders.telemetry_frame(frame);
+            self.manders.outcome_message(outcome);
+        }
+        let Some(reason) = reason else { return };
+        let original = self.gear.active_decision.take();
+        let proposal = original.as_ref().map(|a| json!({"choice":a.choice,"params":a.params,
+            "decision_id":a.decision_id,"answered_observation_seq":a.answered_observation_seq}));
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.,|d| d.as_secs_f64());
+        let active = menu::ActiveDecision {
+            choice: if reason=="creeper_fuse" {"flee"} else {"self_preservation"}.to_owned(),
+            params: [("hazard".to_owned(),json!(reason))].into_iter().collect(),
+            decision_id: original.as_ref().and_then(|a| a.decision_id.clone())
+                .or_else(|| Some(format!("reflex-{}",now.as_nanos()))),
+            answered_observation_seq: original.as_ref().and_then(|a| a.answered_observation_seq),
+            started_epoch: epoch, started_at: now, timeout: Duration::MAX,
+            started_feet: self.movement.feet().unwrap_or(self.position),
+            before_health: self.gear.health_fraction,
+            before_hunger: self.gear.menu_state.hunger,
+            before_inventory: menu::inventory_snapshot(&self.player),
+            before_monument_placed: self.gear.campaign.monument_placed,
+            pinned_target: None, started_emitted: true, succeeded: false, failure_reason: None,
+        };
+        let mut frame = contract_v3::skill_started_frame(&active, &self.player);
+        frame["execution_source"] = json!("survival_reflex");
+        frame["executed_skill"] = json!(active.choice);
+        frame["executed_params"] = json!(active.params);
+        frame["model_proposal"] = json!(proposal);
+        self.manders.telemetry_frame(frame);
+        self.reflex_receipt = Some((active,json!(proposal)));
+    }
+
     /// Begin a menu decision. A `continue` keeps the running choice, and
     /// re-picking the active choice never restarts it. An explicit different
     /// pick supersedes the previous choice with a `failed:superseded` record,
