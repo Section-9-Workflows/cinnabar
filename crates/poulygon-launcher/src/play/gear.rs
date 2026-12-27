@@ -555,9 +555,9 @@ pub struct Gear {
     night_walls: Option<home::NightWalls>,
     /// Every side is closed, at home, at least partly with the player's own blocks.
     pub(super) walled_in: bool,
-    /// The brain's go_home choice is waiting inside the house for daylight.
+    /// The player is waiting inside the house for daylight.
     pub(super) staying_home: bool,
-    /// Start of that go_home choice, and since when it has waited indoors.
+    /// Start of the choice and the time the indoor wait began.
     indoors_since: Option<(Duration, Duration)>,
     /// Pathfind asked to break a placed block as the last way out.
     pub pathfind_placed_cut: bool,

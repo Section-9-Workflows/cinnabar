@@ -228,7 +228,7 @@ impl Gear {
             .is_some_and(|home| home_reached(feet, home))
     }
 
-    /// Seconds the running go_home choice has waited indoors for daylight. The
+    /// Seconds the player has waited indoors for daylight. The
     /// wait gains no items and no ground, so this is its only progress.
     pub(in crate::play) fn seconds_indoors(&self, now: Duration) -> Option<u64> {
         let (_, since) = self.indoors_since.filter(|_| self.staying_home)?;
@@ -268,25 +268,20 @@ impl Gear {
             self.note("Daylight; releasing the night shelter hold");
             return MenuOutcome::None;
         }
-        // A trip home after dark ends inside, not at the doorway.
-        if self.dark
-            && active.choice == "go_home"
-            && self.in_closed_refuge
-            && now.saturating_sub(active.started_at) < NIGHT_STAY
-        {
+        // Arrival is a completed trip. Waiting for dawn is a separate rest
+        // offer so the next choice cannot supersede a trip that already ended.
+        if active.choice == "go_home" && self.in_closed_refuge && !self.home_adopted_now() {
             self.clear_pathfind_flags();
             self.goal = None;
-            self.staying_home = true;
-            if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
-                self.indoors_since = Some((active.started_at, now));
-            }
-            self.holding_now = true;
-            self.pursue(
-                super::Objective::SecureShelter,
-                "Brain choice: stay in our shelter until daylight",
-            );
-            self.note("Sheltered behind a closed door until daylight");
-            return MenuOutcome::Active;
+            self.indoors_since = None;
+            self.staying_home = self.dark;
+            self.holding_now = self.dark;
+            self.note("Sheltered behind a closed door");
+            let mut done = active;
+            done.succeeded = true;
+            let record = self.decision_record(&done, "succeeded", None, player);
+            self.active_decision = None;
+            return MenuOutcome::Finished(record);
         }
         let walling = self.walling(active.started_at);
         let indoors = (self.dark && active.choice == "go_home")

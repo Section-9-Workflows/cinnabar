@@ -1013,6 +1013,7 @@ pub(in crate::play) fn timeout_for(
             walk(distance_to(goal)) + 120
         }
         "craft" => walk(distance_to(goal)) + 60,
+        "rest" if state.shelter_closed => 540,
         "eat" | "heal" | "rest" => 60,
         _ => 90,
     };
@@ -1079,7 +1080,9 @@ pub(in crate::play) fn offer(
     }
     let needs_rest = state.health.is_some_and(|h| h < 0.7)
         || state.hunger.is_some_and(|h| h < 0.35);
-    if needs_rest
+    if gear.dark && gear.in_closed_refuge && !gear.home_adopted_now() {
+        add("rest", "Stay behind the closed door until daylight", json!({}), None);
+    } else if needs_rest
         && now >= gear.rest_cooldown_until
         && !threat_close
         && (state.shelter_closed
@@ -1126,7 +1129,7 @@ pub(in crate::play) fn offer(
         }
     }
     // Behind its own walls the player can neither hit nor be hit.
-    if threat_reach && !gear.walled_in && (has_sword || has_axe) {
+    if threat_reach && !gear.walled_in && !gear.in_closed_refuge && (has_sword || has_axe) {
         add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
     }
     let at_home_doorstep = gear.shelter.as_ref().is_some_and(|site| {
@@ -1173,7 +1176,7 @@ pub(in crate::play) fn offer(
                 json!({}),
                 state.home,
             );
-        } else if waits_inside {
+        } else if waits_inside && (gear.home_adopted_now() || gear.walled_in) {
             add(
                 "go_home",
                 "Stay inside our house until daylight",
@@ -1687,7 +1690,18 @@ impl Gear {
                 }
             }
             "rest" => {
-                if self.in_closed_refuge || state.shelter_closed {
+                if self.dark && self.in_closed_refuge && !self.home_adopted_now() {
+                    self.goal = None;
+                    self.staying_home = true;
+                    self.holding_now = true;
+                    if self.indoors_since.is_none_or(|(trip, _)| trip != active.started_at) {
+                        self.indoors_since = Some((active.started_at, now));
+                    }
+                    self.pursue(Objective::Rest, "Brain choice: rest in own refuge");
+                    self.note("Sheltered behind a closed door until daylight");
+                    return MenuOutcome::Active;
+                } else if self.in_closed_refuge || state.shelter_closed {
+                    self.indoors_since = None;
                     self.goal = Some(feet);
                     self.rest_cooldown_until = now + Duration::from_secs(120);
                     self.pursue(Objective::Rest, "Brain choice: rest in own refuge");
@@ -2287,8 +2301,8 @@ impl Gear {
                         state.home.is_some_and(|home| horizontal(feet, home) <= 2.)
                             || entrance.is_some_and(|door| horizontal(feet, door) <= 2.)
                     } else if self.dark {
-                        (self.in_closed_refuge || self.walled_in)
-                            && now.saturating_sub(active.started_at) >= Duration::from_secs(60)
+                        self.in_closed_refuge || (self.walled_in
+                            && now.saturating_sub(active.started_at) >= Duration::from_secs(60))
                     } else {
                         self.in_closed_refuge
                             || self.shelter.as_ref().is_some_and(|site| {
