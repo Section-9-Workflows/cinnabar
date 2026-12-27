@@ -162,8 +162,12 @@ impl Gear {
         if count(player, is_bed) == 0 {
             return Some("missing_bed");
         }
+        let room_ready = self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| site.room_clear(stream, collisions) && !site.cavity.is_empty());
         if !self.home_adopted_now() {
-            if !self.home_ready_for_return() {
+            if !self.home_ready_for_return() && !room_ready {
                 return Some("no_refuge");
             }
             if self.room_needs_digging(stream, collisions)
@@ -266,7 +270,11 @@ impl Gear {
             return Err("wrong_dimension");
         }
 
-        if !self.home_adopted_now() && !self.in_closed_refuge {
+        let room_ready = self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| site.room_clear(stream, collisions) && !site.cavity.is_empty());
+        if !self.home_adopted_now() && !self.in_closed_refuge && !room_ready {
             if !self.build_shelter(stream, collisions, player, feet, now) {
                 return Err("no_refuge");
             }
