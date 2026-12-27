@@ -1555,6 +1555,25 @@ pub(in crate::play) fn offer(
         {
             continue;
         }
+        if gear.respawn_cave_until.is_some()
+            && !gear.camp.bed_registered
+            && matches!(
+                id,
+                "hunt_animals"
+                    | "forage_food"
+                    | "collect_drops"
+                    | "fight"
+                    | "mine"
+                    | "gather_wood"
+                    | "explore"
+                    | "follow_route"
+                    | "build_shelter"
+                    | "work_on_monument"
+                    | "craft"
+            )
+        {
+            continue;
+        }
         if dark
             && matches!(
                 id,

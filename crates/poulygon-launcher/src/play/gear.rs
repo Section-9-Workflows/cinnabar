@@ -540,6 +540,9 @@ pub struct Gear {
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
     pub(super) last_unreachable_failure_at: Option<Duration>,
+    /// After a respawn without a bed at home, keep the first trip on the
+    /// fastest route out of the mob cave and back to our own shelter.
+    pub(super) respawn_cave_until: Option<Duration>,
     /// Last logged reason for skipping our own death-drop return trip.
     pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
@@ -2299,8 +2302,12 @@ impl Gear {
             self.pursue(Objective::Respawn, "Waiting for server-confirmed recovery");
             self.tree = None;
             self.waiting_craft = None;
+            self.respawn_cave_until = Some(now + Duration::from_secs(180));
             self.note("Waiting for respawn before gathering");
             return;
+        }
+        if self.respawn_cave_until.is_some_and(|until| now >= until || self.at_home(feet)) {
+            self.respawn_cave_until = None;
         }
         self.dark = prefer_refuge;
         // Give up a committed return walk before any safety branch can take the

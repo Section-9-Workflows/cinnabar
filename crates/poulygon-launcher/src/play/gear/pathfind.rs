@@ -377,7 +377,8 @@ impl Gear {
                             landing
                         };
                         let inside = site.contains(feet);
-                        let at_step = loaded && crate::play::observer::pathfind::doorstep_reached(feet, goal);
+                        let at_step = loaded
+                            && crate::play::observer::pathfind::home_reached(feet, goal);
                         let in_entry = horizontal(feet, landing) <= 1.4
                             && horizontal(feet, site.center()) < horizontal(landing, site.center())
                             && (feet[1] - landing[1]).abs() < 0.4;
@@ -405,7 +406,7 @@ impl Gear {
                             }
                             return MenuOutcome::None;
                         }
-                        self.pathfind.route_home(goal, true, now);
+                        self.pathfind.route_home(goal, false, now);
                         (
                             "Pathfind: going home",
                             super::Objective::SecureShelter,
@@ -472,7 +473,10 @@ impl Gear {
             }
             "flee" => {
                 let outside_home = self.outside_day_home_radius(feet, None);
-                let homeward = outside_home
+                let respawn_escape = self.respawn_cave_until.is_some()
+                    && !self.camp.bed_registered
+                    && !self.at_home(feet);
+                let homeward = (outside_home || respawn_escape)
                     .then(|| self.home_entrance().or_else(|| self.home_center()))
                     .flatten();
                 match self.flee_refuge(stream, collisions, feet).or(homeward) {
