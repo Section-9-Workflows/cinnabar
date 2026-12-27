@@ -61,4 +61,16 @@ impl Shelter {
         holes.dedup();
         holes
     }
+
+    pub(in crate::play::gear) fn shell_status(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> (bool, Vec<[i32; 3]>) {
+        if self.cavity.is_empty() {
+            return (self.intact_shell(stream, collisions), Vec::new());
+        }
+        let holes = self.shell_holes(stream, collisions);
+        (holes.is_empty() && self.intact_shell(stream, collisions), holes)
+    }
 }

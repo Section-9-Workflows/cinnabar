@@ -1190,6 +1190,14 @@ impl Gear {
                     .push(serde_json::json!({"kind":"shelter_repair_started",
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
                     "attempt":self.shell_attempt_seq}));
+                self.home_bed_diagnostic(
+                    "home_shell_repair",
+                    serde_json::Value::Null,
+                    serde_json::json!({"mouth": mouth, "missing_count": holes.len(), "missing_cells": holes.iter().take(12).collect::<Vec<_>>()}),
+                    "shell_holes_detected",
+                    Some(feet),
+                    now,
+                );
                 self.begin_shell_repair(holes, mouth, now);
                 let repairing = self.repair_active(stream, collisions, player, feet, now);
                 if repairing {
@@ -1374,6 +1382,15 @@ impl Gear {
         };
         if equip(player, slot, stream.local_player_runtime_id()) {
             self.use_block = Some((site.cell(0, -1, 0), true));
+            let mouth = site.mouth;
+            self.home_bed_diagnostic(
+                "home_door_replaced",
+                serde_json::Value::Null,
+                serde_json::json!({"mouth": mouth}),
+                "door_placement_sent",
+                Some(feet),
+                now,
+            );
             self.note("Placing shelter door from inside");
         } else {
             self.note("Moving shelter door into the hotbar");

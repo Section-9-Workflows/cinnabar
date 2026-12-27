@@ -92,6 +92,8 @@ pub struct CampaignPlan {
     #[serde(skip)]
     home_refuge_verified: Option<(bool, Duration, u64)>,
     #[serde(skip)]
+    home_refuge_detail: serde_json::Value,
+    #[serde(skip)]
     pub home_terms: serde_json::Value,
 }
 
@@ -192,23 +194,47 @@ impl Gear {
                 })
         });
         if loaded {
+            let (intact_shell, holes) = self
+                .shelter
+                .as_ref()
+                .map(|site| site.shell_status(stream, collisions))
+                .unwrap_or((false, Vec::new()));
+            let room_clear = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.room_clear(stream, collisions));
+            let has_door = self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.has_door(stream, collisions));
             let ok = self.refuge_ready(stream, collisions)
                 || self.adopted_home_verified(stream, collisions);
+            let detail = serde_json::json!({
+                "intact_shell": {
+                    "ok": intact_shell,
+                    "missing_count": holes.len(),
+                    "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                },
+                "room_clear": {"ok": room_clear},
+                "has_door": {"ok": has_door},
+            });
             if self
                 .campaign
                 .home_refuge_verified
                 .is_none_or(|(prev, _, _)| prev != ok)
+                || self.campaign.home_refuge_detail != detail
             {
                 self.home_bed_diagnostic(
                     "home_refuge_verified",
                     serde_json::Value::Null,
-                    serde_json::json!({"ok": ok, "at": now.as_secs_f64()}),
+                    serde_json::json!({"ok": ok, "at": now.as_secs_f64(), "detail": detail}),
                     "home_cells_loaded",
                     None,
                     now,
                 );
             }
             self.campaign.home_refuge_verified = Some((ok, now, crate::play::progress::stamp()));
+            self.campaign.home_refuge_detail = detail;
             (ok, true)
         } else {
             (
@@ -232,14 +258,29 @@ impl Gear {
         let now = crate::play::progress::stamp();
         let reason_refuge = if !home_loaded {
             if self.campaign.home_refuge_verified.is_some() {
-                "home not loaded, last verified"
+                "home not loaded, last verified".to_owned()
             } else {
-                "home not verified yet"
+                "home not verified yet".to_owned()
             }
         } else if home_refuge_ok {
-            "refuge verified"
+            "refuge verified".to_owned()
         } else {
-            "refuge shell unverified"
+            let detail = &self.campaign.home_refuge_detail;
+            let hole = detail["intact_shell"]["missing_cells"][0].as_array();
+            if let Some(pos) = hole {
+                format!(
+                    "wall hole at [{}, {}, {}]",
+                    pos[0].as_i64().unwrap_or(0),
+                    pos[1].as_i64().unwrap_or(0),
+                    pos[2].as_i64().unwrap_or(0)
+                )
+            } else if detail["has_door"]["ok"] == serde_json::json!(false) {
+                "door missing".to_owned()
+            } else if detail["room_clear"]["ok"] == serde_json::json!(false) {
+                "room not clear".to_owned()
+            } else {
+                "refuge shell unverified".to_owned()
+            }
         };
         let bed_lost = self
             .latest_bed_event
@@ -248,26 +289,26 @@ impl Gear {
         let reasons = [
             reason_refuge,
             if room0_ready {
-                "room 0 ready"
+                "room 0 ready".to_owned()
             } else {
-                "room 0 missing"
+                "room 0 missing".to_owned()
             },
             if has_table {
-                "owned crafting table"
+                "owned crafting table".to_owned()
             } else {
-                "no owned table"
+                "no owned table".to_owned()
             },
             if bed_bound {
-                "bed registered"
+                "bed registered".to_owned()
             } else if bed_lost {
-                "bed missing since bed_lost"
+                "bed missing since bed_lost".to_owned()
             } else {
-                "bed not registered"
+                "bed not registered".to_owned()
             },
             if has_chest {
-                "owned chest"
+                "owned chest".to_owned()
             } else {
-                "no owned chest"
+                "no owned chest".to_owned()
             },
         ];
         let values = [
@@ -303,6 +344,14 @@ impl Gear {
                     "reason": reason,
                 }),
             );
+        }
+        if let Some(refuge) = terms.get_mut("home_refuge_ok")
+            && let Some(obj) = refuge.as_object_mut()
+            && let Some(detail) = self.campaign.home_refuge_detail.as_object()
+        {
+            for (key, value) in detail {
+                obj.insert(key.clone(), value.clone());
+            }
         }
         self.campaign.home_terms = serde_json::Value::Object(terms);
     }
@@ -712,6 +761,7 @@ impl Gear {
             cached_owned_len: owned_len,
             cached_mouth: anchor_origin,
             home_refuge_verified: self.campaign.home_refuge_verified,
+            home_refuge_detail: self.campaign.home_refuge_detail.clone(),
             home_terms: self.campaign.home_terms.clone(),
         };
     }
