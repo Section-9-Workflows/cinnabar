@@ -102,6 +102,19 @@ impl Gear {
         false
     }
 
+    /// Room counts can outlive a change of home. Check the actual plan
+    /// before relying on a finished room as a place to put furniture.
+    pub(super) fn room_needs_digging(&self, stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries) -> bool {
+        self.shelter.as_ref().is_some_and(|site| {
+            site.dimension == stream.current_dimension() && !self.home_adopted_now()
+                && (site.cavity.is_empty() || site.cavity.iter().any(|p| {
+                    !self.camp.owned.iter().any(|(q, _)| q == p)
+                        && terrain::identifier(stream, collisions, *p).is_some_and(terrain::natural_solid)
+                }))
+        })
+    }
+
     /// Executes one tick of Room 0 sanctuary excavation inside our self-built
     /// hillside refuge for a brain `build_shelter` choice.
     ///
@@ -122,7 +135,7 @@ impl Gear {
         if super::count(player, |id| id.ends_with("_pickaxe")) == 0 {
             return Err("no_pickaxe");
         }
-        if self.camp.rooms >= 1 && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty()) {
+        if self.camp.rooms >= 1 && !self.room_needs_digging(stream, collisions) {
             return Ok(true);
         }
         if self.shelter.as_ref().is_some_and(|s| s.cavity.is_empty())

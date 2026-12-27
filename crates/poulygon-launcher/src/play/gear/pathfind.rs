@@ -339,7 +339,9 @@ impl Gear {
                     "Brain choice: gather wood",
                 )
             }
-            "go_home" => {
+            "place_bed" if self.home_adopted_now() || self.shelter.is_none()
+                || self.in_closed_refuge => return MenuOutcome::None,
+            "go_home" | "place_bed" => {
                 if !self.home_adopted_now() {
                     if let Some(site) = self.shelter.as_ref() {
                         let landing = site.landing();
@@ -541,7 +543,7 @@ impl Gear {
                 self.pathfind_placed_cut = false;
                 self.pathfind_pillar = false;
                 self.pathfind_close = false;
-                if active.choice == "go_home"
+                if matches!(active.choice.as_str(), "go_home" | "place_bed")
                     && !self.home_adopted_now()
                     && self.shelter.is_some()
                 {

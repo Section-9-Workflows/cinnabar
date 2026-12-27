@@ -953,7 +953,8 @@ pub(in crate::play) fn timeout_for(
         "explore" => walk(18.) + 120,
         "hide" => if has_pickaxe { 90 } else { 150 },
         "build_shelter" => walk(distance_to(goal)) + 180,
-        "place_bed" | "sleep_in_bed" => 120,
+        "place_bed" => walk(state.home_distance.unwrap_or(24.)) + 180,
+        "sleep_in_bed" => 120,
         "work_on_monument" => {
             let target = goal.or_else(|| {
                 params.get("anchor").and_then(|v| v.as_array()).and_then(|a| {
@@ -1326,7 +1327,7 @@ pub(in crate::play) fn offer(
         || gear.adopted_home_verified(stream, collisions);
     let needs_room0 = !gear.home_adopted_now()
         && gear.refuge_ready(stream, collisions)
-        && gear.camp.rooms == 0
+        && (gear.camp.rooms == 0 || (!gear.dark && gear.room_needs_digging(stream, collisions)))
         && gear.camp.blocked.is_none()
         && super::count(player, |id| id.ends_with("_pickaxe")) > 0
         && home_dist.is_none_or(|d| d <= 64.);
@@ -2095,7 +2096,7 @@ impl Gear {
             "build_shelter" => {
                 if !self.home_adopted_now()
                     && self.refuge_ready(stream, collisions)
-                    && self.camp.rooms == 0
+                    && (self.camp.rooms == 0 || self.room_needs_digging(stream, collisions))
                 {
                     match self.execute_excavate_room0(stream, collisions, player, feet, now) {
                         Ok(true) => Ok("room0_excavated"),

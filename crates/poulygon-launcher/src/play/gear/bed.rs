@@ -1,7 +1,7 @@
-//! Bed placement inside the adopted house, respawn registration, and nightly sleep.
+//! Bed placement inside our home, respawn registration, and nightly sleep.
 //!
-//! Placement picks a clear two-block floor footprint inside the adopted house
-//! without breaking blocks, blocking openings, or clicking chests/barrels.
+//! Placement picks a clear two-block floor footprint inside our home
+//! after any planned excavation, keeping openings and containers clear.
 //! Respawn registration confirms only from authoritative `SetSpawnPosition`,
 //! and sleeping confirms only from the local actor's sleeping flag.
 mod place;
@@ -330,6 +330,30 @@ impl Gear {
         halves
     }
 
+    /// A remembered bed used to suppress the wool hunt even after its blocks
+    /// disappeared. Only a loaded Overworld cell can disprove the placement.
+    pub(super) fn refresh_bed(&mut self, stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries, feet: [f32; 3], now: Duration) {
+        if stream.current_dimension() == 0 && !self.sleep.confirmed
+            && let Some(bed) = self.camp.bed_cell()
+            && is_bed_block(stream, collisions, bed) == Some(false)
+        {
+            self.clear_missing_bed(bed, feet, now);
+        }
+    }
+
+    /// Keep both halves and the walking stance inside our hillside room.
+    fn home_bed_cell(&self, cell: [i32; 3]) -> bool {
+        self.home_adopted_now() || self.shelter.as_ref().is_some_and(|site| {
+            cell[1] == site.mouth[1] && site.cavity.contains(&cell)
+        })
+    }
+
+    /// Sleep never owns a trip through the entrance.
+    fn bed_accessible_inside(&self, bed: [i32; 3]) -> bool {
+        self.home_adopted_now() || (self.in_closed_refuge && self.home_bed_cell(bed))
+    }
+
     fn clear_missing_bed(&mut self, bed: [i32; 3], feet: [f32; 3], now: Duration) {
         let old = json!({"bed": bed, "registered": self.camp.bed_registered});
         self.camp.bed_registered = false;
@@ -427,6 +451,9 @@ impl Gear {
         let Some(bed) = self.camp.bed_cell() else {
             return Some("bed_unavailable");
         };
+        if !self.bed_accessible_inside(bed) {
+            return Some("bed_outside_closed_refuge");
+        }
         if state.bed_distance.is_none_or(|d| d >= BED_SLEEP_MAX_DIST) {
             return Some("bed_too_far");
         }
@@ -504,6 +531,15 @@ impl Gear {
         now: Duration,
         note: &'static str,
     ) -> bool {
+        if self.in_closed_refuge && self.active_decision.as_ref().is_some_and(|a| {
+            matches!(a.choice.as_str(), "sleep_in_bed" | "place_bed")
+        }) {
+            self.clear_pathfind_flags();
+            self.goal = Some(goal);
+            self.door_hands_off = true;
+            self.note(note);
+            return true;
+        }
         if let Some(step) = self.doorstep_first(feet, goal) {
             self.clear_pathfind_flags();
             self.goal = Some(step);
@@ -541,7 +577,7 @@ impl Gear {
 
     /// Executes one tick of a brain `"sleep_in_bed"` decision: walks to our
     /// registered bed, clicks it when no hostile is near, logs and falls back to
-    /// the adopted house on refusal, and completes cleanly after waking at dawn.
+    /// our home on refusal, and completes cleanly after waking at dawn.
     pub(super) fn execute_sleep_in_bed(
         &mut self,
         stream: &WorldStream,
@@ -603,6 +639,10 @@ impl Gear {
             }));
             return Err("bed_unavailable");
         };
+        if !self.bed_accessible_inside(bed) {
+            return Err("bed_outside_closed_refuge");
+        }
+        self.door_hands_off = true;
         if is_bed_block(stream, collisions, bed) == Some(false) {
             self.clear_missing_bed(bed, feet, now);
             self.events.push(json!({
@@ -631,7 +671,7 @@ impl Gear {
                 "position": feet,
             }));
             self.goal = home_fallback;
-            self.note("Hostile too close to bed; falling back to the adopted house");
+            self.note("Hostile too close to bed; falling back to our home");
             return Err("monsters_nearby");
         }
 
@@ -682,7 +722,7 @@ impl Gear {
                     }
                 }
                 self.goal = home_fallback;
-                self.note("Server refused sleep; falling back to the adopted house");
+                self.note("Server refused sleep; falling back to our home");
                 return Err(reason);
             }
             if now.saturating_sub(requested) >= SLEEP_CONFIRM_WINDOW {
@@ -708,7 +748,7 @@ impl Gear {
                     self.sleep.retry_at = Some(now + SLEEP_RETRY_CADENCE);
                 }
                 self.goal = home_fallback;
-                self.note("Bed click unconfirmed; falling back to the adopted house");
+                self.note("Bed click unconfirmed; falling back to our home");
                 return Err("no_sleep_flag");
             }
             self.goal = None;
@@ -716,7 +756,7 @@ impl Gear {
             return Ok(false);
         }
 
-        if self.clearing_own_walls(stream, collisions, player, feet) {
+        if self.home_adopted_now() && self.clearing_own_walls(stream, collisions, player, feet) {
             return Ok(false);
         }
         if let Some(target) = halves
@@ -758,7 +798,8 @@ impl Gear {
             .iter()
             .filter_map(|&cell| {
                 stand_near_block(stream, collisions, cell, feet, |stand| {
-                    beside_bed(stand, &halves, SLEEP_STAND_REACH)
+                    self.home_bed_cell(stand.map(|v| v.floor() as i32))
+                        && beside_bed(stand, &halves, SLEEP_STAND_REACH)
                 })
             })
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))

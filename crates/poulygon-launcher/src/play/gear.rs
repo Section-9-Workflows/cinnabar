@@ -1953,6 +1953,9 @@ impl Gear {
         {
             site.established = true;
         }
+        if alive {
+            self.refresh_bed(stream, collisions, feet, now);
+        }
         self.relocate_distant_unexpanded_refuge(now);
         self.in_closed_refuge = self
             .shelter
@@ -2086,7 +2089,7 @@ impl Gear {
             && self.active_decision.as_ref().is_some_and(|active| {
                 matches!(
                     active.choice.as_str(),
-                    "gather_wood" | "go_home" | "follow_route" | "flee" | "explore"
+                    "gather_wood" | "go_home" | "place_bed" | "follow_route" | "flee" | "explore"
                 )
             })
         {

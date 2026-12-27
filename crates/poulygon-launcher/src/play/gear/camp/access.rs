@@ -9,7 +9,9 @@ impl Gear {
         eye: [f32; 3],
         now: std::time::Duration,
     ) {
-        if !self.enabled || self.eating {
+        if !self.enabled || self.eating || self.active_decision.as_ref().is_some_and(|active| {
+            active.choice == "sleep_in_bed" || (active.choice == "place_bed" && self.in_closed_refuge)
+        }) {
             return;
         }
         // A gather_wood trip owns the work goal; the doorstep substitution

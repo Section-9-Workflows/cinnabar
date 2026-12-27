@@ -1,8 +1,8 @@
-//! Two-block bed placement inside the adopted house and respawn registration.
+//! Two-block bed placement inside our home and respawn registration.
 use super::super::crafting::is_bed;
 use super::super::crafting::table::{
     can_interact_block, cell_center, horizontal_dist, is_interactive_ground, overlaps_player,
-    replaceable_for_table, stand_near_table,
+    replaceable_for_table, stand_near_block,
 };
 use super::super::drive::{STEP_RADIUS, one_step_away};
 use super::super::menu::{ActiveDecision, MenuState};
@@ -162,6 +162,17 @@ impl Gear {
         if count(player, is_bed) == 0 {
             return Some("missing_bed");
         }
+        if !self.home_adopted_now() {
+            if !self.home_ready_for_return() {
+                return Some("no_refuge");
+            }
+            if self.room_needs_digging(stream, collisions)
+                && count(player, |id| id.ends_with("_pickaxe")) > 0
+                && self.camp.blocked.is_none()
+            {
+                return None;
+            }
+        }
         if self.at_home(feet)
             && horizontal_dist(feet, home) <= HOME_BED_DIST
             && (feet[1] - home[1]).abs() <= HOME_BED_DY
@@ -197,7 +208,7 @@ impl Gear {
                 .map(cell_center)
                 .or_else(|| self.craft_home_anchor(state.home));
             return Some(BedOffer {
-                reason: "Place and register our bed inside the adopted house",
+                reason: "Place and register our bed inside our home",
                 goal,
             });
         }
@@ -224,13 +235,13 @@ impl Gear {
             Some(home)
         };
         Some(BedOffer {
-            reason: "Place carried bed inside the adopted house and set respawn",
+            reason: "Place carried bed inside our home and set respawn",
             goal,
         })
     }
 
-    /// Places our carried bed on a clear two-block floor spot inside the adopted
-    /// house and clicks it until the server confirms the respawn point change.
+    /// Places our carried bed on a clear two-block floor spot inside our
+    /// home and clicks it until the server confirms the respawn point change.
     pub(in crate::play::gear) fn execute_place_bed(
         &mut self,
         stream: &WorldStream,
@@ -255,6 +266,14 @@ impl Gear {
             return Err("wrong_dimension");
         }
 
+        if !self.home_adopted_now() && !self.in_closed_refuge {
+            if !self.build_shelter(stream, collisions, player, feet, now) {
+                return Err("no_refuge");
+            }
+            self.securing_refuge = true;
+            return Ok(false);
+        }
+        self.door_hands_off = true;
         if self.camp.bed_registered {
             if let Some(bed) = self.camp.bed_cell()
                 && is_bed_block(stream, collisions, bed) != Some(false)
@@ -301,7 +320,7 @@ impl Gear {
             self.bed_state.position_wait_since = None;
             self.bed_state.route_blocked_since = None;
             close(player);
-            self.note("Bed placed inside the adopted house; registering respawn point");
+            self.note("Bed placed inside our home; registering respawn point");
             return Ok(false);
         }
 
@@ -377,7 +396,7 @@ impl Gear {
                 target_home,
                 3.0,
                 now,
-                "Pathfind: returning to adopted house to place bed",
+                "Pathfind: returning home to place bed",
             );
             let stall_since = *self.bed_state.position_wait_since.get_or_insert(now);
             if !walked && now.saturating_sub(stall_since) >= BED_APPROACH_STALL_TIMEOUT {
@@ -393,7 +412,7 @@ impl Gear {
             if !walked {
                 self.goal = Some(target_home);
             }
-            self.note("Returning to the adopted house to place our bed");
+            self.note("Returning to our home to place our bed");
             return Ok(false);
         }
 
@@ -406,6 +425,10 @@ impl Gear {
             .or_else(|| self.find_bed_placement(stream, collisions, feet, home, now));
         let Some((foot, head, ground, stand)) = target else {
             close(player);
+            if self.room_needs_digging(stream, collisions) && self.camp.blocked.is_none() {
+                self.execute_excavate_room0(stream, collisions, player, feet, now)?;
+                return Ok(false);
+            }
             self.events.push(json!({
                 "kind": "bed_place_failed",
                 "reason": "no_bed_placement_spot",
@@ -515,7 +538,7 @@ impl Gear {
             self.use_block = Some((ground, true));
             self.use_face = Some(1);
             self.placing_bed = true;
-            self.note("Placing our bed inside the adopted house");
+            self.note("Placing our bed inside our home");
         }
         Ok(false)
     }
@@ -630,7 +653,9 @@ impl Gear {
         self.bed_state.aim_wait_since = None;
         let stand = halves
             .iter()
-            .filter_map(|&cell| stand_near_table(stream, collisions, cell, feet))
+            .filter_map(|&cell| stand_near_block(stream, collisions, cell, feet, |stand| {
+                self.home_bed_cell(stand.map(|v| v.floor() as i32))
+            }))
             .min_by(|a, b| horizontal_dist(feet, *a).total_cmp(&horizontal_dist(feet, *b)))
             .unwrap_or_else(|| cell_center(bed));
         let close_to_stand = one_step_away(feet, stand);
@@ -711,7 +736,7 @@ impl Gear {
         let shelter_mouth = self.shelter.as_ref().map(|s| s.mouth);
         let entrance = self.home_entrance.map(|p| p.map(|v| v.floor() as i32));
         for (cell, ground) in [(foot, foot_ground), (head, head_ground)] {
-            if shelter_mouth == Some(cell) || entrance == Some(cell) {
+            if !self.home_bed_cell(cell) || shelter_mouth == Some(cell) || entrance == Some(cell) {
                 return false;
             }
             if !replaceable_for_table(stream, collisions, &world, cell)
@@ -759,7 +784,7 @@ impl Gear {
     }
 
     /// Finds a valid two-block interior bed placement `(foot, head, foot_ground, stand)`
-    /// inside the adopted house, blocking no opening and clicking no container.
+    /// inside our home, blocking no opening and clicking no container.
     fn find_bed_placement(
         &self,
         stream: &WorldStream,
@@ -780,7 +805,7 @@ impl Gear {
             for dx in -12_i32..=12 {
                 for dz in -12_i32..=12 {
                     let foot = [center[0] + dx, center[1] + dy, center[2] + dz];
-                    if horizontal_dist(cell_center(foot), home) > HOME_BED_DIST {
+                    if !self.home_bed_cell(foot) || horizontal_dist(cell_center(foot), home) > HOME_BED_DIST {
                         continue;
                     }
                     let foot_ground = [foot[0], foot[1] - 1, foot[2]];
@@ -802,6 +827,9 @@ impl Gear {
                         let Some(stand) = [1_i32, 2].into_iter().find_map(|back| {
                             let stand_cell =
                                 [foot[0] - dir_x * back, foot[1], foot[2] - dir_z * back];
+                            if !self.home_bed_cell(stand_cell) {
+                                return None;
+                            }
                             let stand = super::super::super::observer::navigation::standing(
                                 &world,
                                 stand_cell[0] as f32 + 0.5,
