@@ -254,6 +254,20 @@ impl Gear {
         let Some(active) = self.active_decision.clone() else {
             return MenuOutcome::None;
         };
+        // A night shelter hold must not outlast the dark. Once daylight is
+        // back, release the held `go_home` decision so the brain can pick food
+        // or healing instead of continuing to wait inside the house.
+        if !self.dark
+            && active.choice == "go_home"
+            && self.indoors_since.is_some()
+        {
+            self.indoors_since = None;
+            self.staying_home = false;
+            self.holding_now = false;
+            self.goal = None;
+            self.note("Daylight; releasing the night shelter hold");
+            return MenuOutcome::None;
+        }
         // A trip home after dark ends inside, not at the doorway.
         if self.dark
             && active.choice == "go_home"

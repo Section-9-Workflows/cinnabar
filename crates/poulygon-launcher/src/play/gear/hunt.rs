@@ -494,6 +494,11 @@ pub(super) fn offer_food_choices(
     let want_wool = needs_bed_wool(player, gear.camp.bed_registered);
     let starving = state.hunger.is_some_and(|h| h < 0.9);
     let want_food = starving || carried_food < 4;
+    // Below the regeneration threshold, a food trip stays offered by day even
+    // when dusk is close: waiting at home with no food cannot heal the player.
+    let critical_food_by_day = !gear.dark
+        && (state.health.is_some_and(|h| h < 0.3)
+            || state.hunger.is_some_and(|h| h < 0.35));
 
     let live_hunt = pick_live_animal(
         stream,
@@ -529,9 +534,10 @@ pub(super) fn offer_food_choices(
         .then(|| outward_search_goal(stream, collisions, gear, feet, now))
         .flatten();
     // The trip itself ends on the same check.
-    let too_late = sighting
-        .or(search_goal)
-        .is_some_and(|goal| !gear.home_by_dark(feet, goal));
+    let too_late = !critical_food_by_day
+        && sighting
+            .or(search_goal)
+            .is_some_and(|goal| !gear.home_by_dark(feet, goal));
     let search_goal = search_goal.filter(|_| starving);
 
     if let Some((goal, reason, params)) =
@@ -643,7 +649,7 @@ pub(super) fn offer_food_choices(
     } else if let Some(pos) = gear
         .hunt
         .berry_ground(feet)
-        .filter(|patch| want_food && gear.home_by_dark(feet, *patch))
+        .filter(|patch| want_food && (critical_food_by_day || gear.home_by_dark(feet, *patch)))
     {
         add(
             "forage_food",

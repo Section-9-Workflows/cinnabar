@@ -1144,8 +1144,12 @@ pub(in crate::play) fn offer(
         );
     }
     let curfew_now = gear.home_ready_for_return() && !gear.home_by_dark(feet, feet);
+    // The "stay inside until daylight" wait belongs to night or storm only.
+    // In daylight at dusk the curfew still trims trips, but offering a home
+    // wait from inside our own house produced thousands of instant `go_home`
+    // successes while hunger and health could not recover.
     let waits_inside =
-        (gear.dark || curfew_now) && gear.flee_refuge(stream, collisions, feet).is_some();
+        gear.dark && gear.flee_refuge(stream, collisions, feet).is_some();
     // By day a trip home from the house's own grounds changes nothing, and it
     // took over hunts that had only just stepped outside.
     let already_home = if gear.dark || curfew_now {
@@ -1456,7 +1460,7 @@ pub(in crate::play) fn offer(
     {
         add("work_on_monument", reason, params, Some(goal));
     }
-    gear.drop_late_trips(&mut out, feet);
+    gear.drop_late_trips(&mut out, feet, state);
     out
 }
 

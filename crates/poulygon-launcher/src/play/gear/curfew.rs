@@ -51,7 +51,12 @@ impl Gear {
     /// Takes trips off the menu that leave no time to be home by dusk. The menu
     /// stays as it is when it offers neither the way home nor the bed, unless
     /// the player is already on home grounds.
-    pub(super) fn drop_late_trips(&self, menu: &mut Vec<Value>, feet: [f32; 3]) {
+    pub(super) fn drop_late_trips(
+        &self,
+        menu: &mut Vec<Value>,
+        feet: [f32; 3],
+        state: &super::menu::MenuState,
+    ) {
         let way_home = menu
             .iter()
             .any(|offer| matches!(offer["id"].as_str(), Some("go_home" | "sleep_in_bed")))
@@ -59,8 +64,19 @@ impl Gear {
         if !way_home {
             return;
         }
+        // A player with no food and almost no health cannot wait out the
+        // curfew at home: without regeneration the hold is fatal. Keep food
+        // trips offered so the brain can choose to get food; never force it.
+        let starving = state.health.is_some_and(|h| h < 0.3)
+            || state.hunger.is_some_and(|h| h < 0.35);
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
+            if starving
+                && !self.dark
+                && matches!(choice, "hunt_animals" | "forage_food" | "collect_drops")
+            {
+                return true;
+            }
             let explicit_goal = position(&offer["goal"]);
             let goal = explicit_goal.unwrap_or(feet);
             // Newly offered trips require a margin over the running-trip
