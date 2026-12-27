@@ -551,7 +551,7 @@ pub(super) fn offer_food_choices(
         recover_params["kind"] = json!("recover_drops");
         recover_params["position"] = json!(goal);
         add("collect_drops", reason, recover_params, Some(goal));
-        true
+        return true;
     } else if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {
