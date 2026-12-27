@@ -394,6 +394,26 @@ impl Gear {
             self.flee_progress = None;
             self.flee_shaft = false;
         }
+        let unarmed = super::count(player, super::sword) == 0
+            && super::count(player, |id| id.ends_with("_pickaxe")) == 0;
+        if self.dark
+            && !self.camp.bed_registered
+            && unarmed
+            && self.outside_day_home_radius(feet, None)
+            && matches!(
+                active.choice.as_str(),
+                "go_home"
+                    | "flee"
+                    | "explore"
+                    | "follow_route"
+                    | "build_shelter"
+                    | "gather_wood"
+            )
+            && self.dig_in(stream, collisions, player, feet, now, true, true, true)
+        {
+            self.pursue(super::Objective::Escape, "Sealing a night hide until daylight");
+            return MenuOutcome::Active;
+        }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
                 if let Some(step) = self.doorstep_exit(feet) {
