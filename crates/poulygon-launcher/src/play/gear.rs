@@ -386,6 +386,7 @@ pub struct Gear {
     /// attempt number for the journal when a hole keeps being skipped.
     shell_skip_streak: u8,
     shell_attempt_seq: u32,
+    shell_diag_attempt: u32,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
     home_last_holed: bool,

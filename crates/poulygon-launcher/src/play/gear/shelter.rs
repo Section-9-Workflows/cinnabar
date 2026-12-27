@@ -1048,18 +1048,22 @@ impl Gear {
         let room_clear = site.room_clear(stream, collisions);
         if !holes.is_empty() {
             let mouth = site.mouth;
-            self.home_bed_diagnostic(
-                "home_shell_repair",
-                serde_json::Value::Null,
-                serde_json::json!({
-                    "mouth": mouth,
-                    "missing_count": holes.len(),
-                    "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
-                }),
-                "daylight_home_restore",
-                Some(feet),
-                now,
-            );
+            self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+            if self.shell_diag_attempt != self.shell_attempt_seq {
+                self.shell_diag_attempt = self.shell_attempt_seq;
+                self.home_bed_diagnostic(
+                    "home_shell_repair",
+                    serde_json::Value::Null,
+                    serde_json::json!({
+                        "mouth": mouth,
+                        "missing_count": holes.len(),
+                        "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                    }),
+                    "daylight_home_restore",
+                    Some(feet),
+                    now,
+                );
+            }
             self.begin_shell_repair(holes, mouth, now);
             if self.repair_active(stream, collisions, player, feet, now) {
                 self.door_hands_off = true;
@@ -1277,14 +1281,17 @@ impl Gear {
                     .push(serde_json::json!({"kind":"shelter_repair_started",
                     "dimension":dimension,"mouth":mouth,"cells":&holes,
                     "attempt":self.shell_attempt_seq}));
-                self.home_bed_diagnostic(
-                    "home_shell_repair",
-                    serde_json::Value::Null,
-                    serde_json::json!({"mouth": mouth, "missing_count": holes.len(), "missing_cells": holes.iter().take(12).collect::<Vec<_>>()}),
-                    "shell_holes_detected",
-                    Some(feet),
-                    now,
-                );
+                if self.shell_diag_attempt != self.shell_attempt_seq {
+                    self.shell_diag_attempt = self.shell_attempt_seq;
+                    self.home_bed_diagnostic(
+                        "home_shell_repair",
+                        serde_json::Value::Null,
+                        serde_json::json!({"mouth": mouth, "missing_count": holes.len(), "missing_cells": holes.iter().take(12).collect::<Vec<_>>()}),
+                        "shell_holes_detected",
+                        Some(feet),
+                        now,
+                    );
+                }
                 self.begin_shell_repair(holes, mouth, now);
                 let repairing = self.repair_active(stream, collisions, player, feet, now);
                 if repairing {
