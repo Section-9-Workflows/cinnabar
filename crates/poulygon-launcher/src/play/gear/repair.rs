@@ -126,7 +126,7 @@ impl Gear {
         });
     }
 
-    fn end_repair(&mut self, job: &Repair, reason: &str) {
+    pub(super) fn end_repair(&mut self, job: &Repair, reason: &str) {
         let reason = if reason == "sealed" && job.skipped > 0 {
             "skipped"
         } else {

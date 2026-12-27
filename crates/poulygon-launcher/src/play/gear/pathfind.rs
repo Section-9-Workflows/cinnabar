@@ -377,6 +377,7 @@ impl Gear {
                         } else {
                             landing
                         };
+                        let inside = site.contains(feet);
                         let at_step = loaded && crate::play::observer::pathfind::doorstep_reached(feet, goal);
                         let in_entry = horizontal(feet, landing) <= 1.4
                             && horizontal(feet, site.center()) < horizontal(landing, site.center())
@@ -393,6 +394,16 @@ impl Gear {
                                 self.begin_shell_repair(vec![floor], mouth, now);
                             }
                             self.clear_pathfind_flags();
+                            if (at_step || in_entry || inside)
+                                && !self.shell_repair_due(stream, collisions, player, feet, now)
+                            {
+                                self.goal = None;
+                                let mut done = active;
+                                done.succeeded = true;
+                                let record = self.decision_record(&done, "succeeded", None, player);
+                                self.active_decision = None;
+                                return MenuOutcome::Finished(record);
+                            }
                             return MenuOutcome::None;
                         }
                         self.pathfind.route_home(goal, true, now);

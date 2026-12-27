@@ -950,6 +950,16 @@ impl Gear {
         now: Duration,
     ) -> bool {
         if self.repair.as_ref().is_some_and(|job| job.shell) {
+            if self.repair.as_ref().is_some_and(|job| {
+                now.saturating_sub(job.started) > Duration::from_secs(20)
+            }) {
+                if let Some(job) = self.repair.take() {
+                    self.end_repair(&job, "timeout");
+                }
+                self.shell_repairs = self.shell_repairs.saturating_add(1);
+                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+                return false;
+            }
             return self.repair_active(stream, collisions, player, feet, now);
         }
         let Some(site) = self.shelter.as_ref() else {

@@ -1801,6 +1801,17 @@ impl Gear {
                     self.pursue(Objective::SecureShelter, "Brain choice: go home");
                     return MenuOutcome::Active;
                 }
+                let arrived = state.home.is_some_and(|home| horizontal(feet, home) <= 6.)
+                    || self.home_entrance().is_some_and(|door| horizontal(feet, door) <= 2.)
+                    || self.shelter.as_ref().is_some_and(|site| site.contains(feet));
+                if arrived {
+                    self.clear_pathfind_flags();
+                    let mut done = active;
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.active_decision = None;
+                    return MenuOutcome::Finished(record);
+                }
                 if self.needs_surface_digout(feet, now) {
                     self.dig_out_to_surface(feet, now);
                     self.cut_tunnel_out(stream, collisions, player, feet, now, false);
