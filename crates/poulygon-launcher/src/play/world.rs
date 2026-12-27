@@ -1015,12 +1015,26 @@ pub fn run(
                                     && candidates.iter().any(|c| c["id"] == candidate) =>
                             {
                                 let mut params = game.manders.decision_params();
+                                let offered = candidates
+                                    .iter()
+                                    .find(|c| c["id"] == candidate);
+                                // The brain's drive params omit `kind` for
+                                // `collect_drops` and `hunt_animals`; carry the
+                                // chosen death-drop recovery offer's params so
+                                // the trip runs as recovery, not a generic walk.
+                                if matches!(candidate.as_str(), "collect_drops" | "hunt_animals")
+                                    && offered
+                                        .and_then(|c| c["params"]["kind"].as_str())
+                                        == Some("recover_drops")
+                                    && let Some(offered) =
+                                        offered.and_then(|c| c.get("params")).and_then(|p| p.as_object())
+                                {
+                                    for (key, value) in offered {
+                                        params.entry(key.clone()).or_insert_with(|| value.clone());
+                                    }
+                                }
                                 if !params.contains_key("goal") {
-                                    if let Some(goal) = candidates
-                                        .iter()
-                                        .find(|c| c["id"] == candidate)
-                                        .and_then(|c| c.get("goal"))
-                                    {
+                                    if let Some(goal) = offered.and_then(|c| c.get("goal")) {
                                         params.insert("goal".to_owned(), goal.clone());
                                     }
                                 }
