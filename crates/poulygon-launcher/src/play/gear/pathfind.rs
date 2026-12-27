@@ -348,14 +348,37 @@ impl Gear {
                 if !self.home_adopted_now() {
                     if let Some(site) = self.shelter.as_ref() {
                         let landing = site.landing();
-                        let near_landing = site.loaded(stream, collisions)
-                            && (feet[0] - landing[0]).hypot(feet[2] - landing[2]) <= 6.
-                            && (feet[1] - landing[1]).abs() <= 3.;
-                        if site.contains(feet) || near_landing {
+                        let loaded = site.loaded(stream, collisions);
+                        let floor = site.cell(-1, -1, 0);
+                        let gap = loaded && site.established
+                            && super::terrain::identifier(stream, collisions, floor) == Some("minecraft:air");
+                        // Stand one cell back to replace the missing floor. The
+                        // player cannot place a block through its own feet.
+                        let goal = if gap {
+                            let [x, y, z] = site.cell(-2, 0, 0);
+                            [x as f32 + 0.5, y as f32, z as f32 + 0.5]
+                        } else {
+                            landing
+                        };
+                        let at_step = loaded && crate::play::observer::pathfind::doorstep_reached(feet, goal);
+                        let in_entry = horizontal(feet, landing) <= 1.4
+                            && horizontal(feet, site.center()) < horizontal(landing, site.center())
+                            && (feet[1] - landing[1]).abs() < 0.4;
+                        if site.contains(feet) || in_entry || at_step
+                            || self.repair.as_ref().is_some_and(|job| job.shell)
+                        {
+                            if gap && at_step && self.repair.is_none() {
+                                let mouth = site.mouth;
+                                if super::repair::fill_material(player).is_none() {
+                                    self.clear_pathfind_flags();
+                                    return self.finish_decision("no_material", now, stream, player, feet);
+                                }
+                                self.begin_shell_repair(vec![floor], mouth, now);
+                            }
                             self.clear_pathfind_flags();
                             return MenuOutcome::None;
                         }
-                        self.pathfind.start_go_home(landing, now);
+                        self.pathfind.route_home(goal, true, now);
                         (
                             "Pathfind: going home",
                             super::Objective::SecureShelter,

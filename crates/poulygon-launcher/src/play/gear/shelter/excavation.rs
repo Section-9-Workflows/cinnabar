@@ -68,7 +68,7 @@ impl Gear {
             return;
         };
         // An unfinished excavation keeps its own count of fruitless work.
-        if !site.room_clear(stream, collisions) && site.fruitless <= SITE_PATIENCE {
+        if site.established || (!site.room_clear(stream, collisions) && site.fruitless <= SITE_PATIENCE) {
             return;
         }
         if site.loaded(stream, collisions) && !site.has_door(stream, collisions) {

@@ -33,6 +33,8 @@ pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
 pub(super) struct Shelter {
     pub dimension: i32,
+    /// A confirmed home stays ours even if the entrance is destroyed.
+    pub(super) established: bool,
     pub(super) mouth: [i32; 3],
     pub(super) cavity: Vec<[i32; 3]>,
     pub(super) rooms_planned: usize,
@@ -116,7 +118,7 @@ impl Shelter {
     }
 
     /// Cells a travel route must not cut: the interior and the blocks around
-    /// it. The doorstep outside the mouth stays free.
+    /// it. Keep the floor under the approach too.
     pub(super) fn shell_cells(&self) -> Vec<[i32; 3]> {
         let mut cells: Vec<_> = self
             .interior()
@@ -127,6 +129,7 @@ impl Shelter {
                 })
             })
             .filter(|p| self.local_coords(*p).0 >= 0)
+            .chain([self.cell(-1, -1, 0), self.cell(-2, -1, 0)])
             .collect();
         cells.sort_unstable();
         cells.dedup();
@@ -436,6 +439,7 @@ impl Shelter {
                                 dimension: stream.current_dimension(),
                                 mouth,
                                 inward,
+                                established: false,
                                 cavity: Vec::new(),
                                 rooms_planned: 0,
                                 exit: None,
@@ -586,7 +590,7 @@ impl Gear {
         let Some(site) = self.shelter.as_ref() else {
             return;
         };
-        if !self.is_far_unexpanded_refuge(site.dimension, site.mouth, self.home_adopted) {
+        if site.established || !self.is_far_unexpanded_refuge(site.dimension, site.mouth, self.home_adopted) {
             return;
         }
         let mouth = site.mouth;
@@ -700,7 +704,7 @@ impl Gear {
             return;
         };
         let center = site.center();
-        if center[1] < 58.0 {
+        if !site.established && center[1] < 58.0 {
             let mouth = site.mouth;
             let dimension = site.dimension;
             self.events.push(serde_json::json!({
@@ -884,6 +888,9 @@ impl Gear {
                     .as_u64()
                     .is_some_and(|req| req > 0 && value["clear_cells"].as_u64() == Some(req)));
         self.shelter = Some(Shelter {
+            established: value["established"] == true
+                || value["door_present"] == true
+                || value["complete"] == true,
             cavity: serde_json::from_value(value["cavity"].clone()).unwrap_or_default(),
             exit: serde_json::from_value(value["exit"].clone()).unwrap_or_default(),
             rooms_planned: value["rooms_planned"].as_u64().unwrap_or(0).min(3) as usize,
@@ -923,6 +930,7 @@ impl Gear {
         };
         serde_json::json!({"key":super::super::progress::location(site.dimension,site.mouth),
             "dimension":site.dimension,"mouth":site.mouth,"inward":site.inward,
+            "established":site.established || has_door,
             "cavity":site.cavity,"rooms_planned":site.rooms_planned,"exit":site.exit,
             "cells":cells,"clear_cells":clear,"required_cells":required,"known_cells":known,
             "shell_verified":shell,"door_present":has_door,"door_open":open,
@@ -1152,7 +1160,7 @@ impl Gear {
             }
             // A roof hole is not a lost home while the door still stands:
             // keep the site and retry after the usual spacing instead.
-            if door {
+            if door || site.established {
                 let spent = self.shell_repairs >= SHELL_REPAIR_TRIES;
                 self.shell_repairs = 0;
                 self.shell_skip_streak = 0;
@@ -1201,7 +1209,7 @@ impl Gear {
                 return;
             }
             if site.excavation_tick(target, feet, now) > SITE_PATIENCE {
-                if !site.has_door(stream, collisions) && site.cavity.is_empty() {
+                if !site.established && !site.has_door(stream, collisions) && site.cavity.is_empty() {
                     tracing::info!(mouth = ?site.mouth, "Unfinished shelter mouth unreachable; selecting another hillside");
                     self.rejected
                         .push((site.mouth, now + Duration::from_secs(300)));

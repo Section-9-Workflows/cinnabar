@@ -1166,7 +1166,7 @@ pub(in crate::play) fn offer(
         gear.at_home(feet)
     };
     if gear.home_ready_for_return() {
-        if home_dist.is_some_and(|d| d > 3.) && (waits_inside || !already_home) {
+        if !already_home && (curfew_now || gear.dark || home_dist.is_some_and(|d| d > 3.)) {
             add(
                 "go_home",
                 "Remembered refuge away from current position",
@@ -1465,7 +1465,20 @@ pub(in crate::play) fn offer(
     {
         add("work_on_monument", reason, params, Some(goal));
     }
+    // A route to the same home competes with entering the door at dusk.
+    if gear.dark || curfew_now {
+        out.retain(|offer| offer["id"] != "follow_route");
+    }
     gear.drop_late_trips(&mut out, feet, state);
+    let blocked = gear.home_blocked.is_some_and(|(at, until, missing_fill)| {
+        now < until && horizontal(at, feet) < 2. && (at[1] - feet[1]).abs() < 1.
+            && (!missing_fill || super::repair::fill_material(player).is_none())
+    });
+    if active_id == Some("go_home") || (blocked && !gear.in_closed_refuge) {
+        // The running trip already has a continue offer.
+        out.retain(|offer| offer["id"] != "go_home"
+            && !(offer["id"] == "follow_route" && offer["params"]["site"] == "home"));
+    }
     out
 }
 
@@ -2612,13 +2625,18 @@ impl Gear {
         now: Duration,
         _stream: &WorldStream,
         player: &PlayerState,
-        _feet: [f32; 3],
+        feet: [f32; 3],
     ) -> MenuOutcome {
         let Some(mut active) = self.active_decision.take() else {
             return MenuOutcome::None;
         };
         active.succeeded = false;
         active.failure_reason = Some(reason.to_owned());
+        if active.choice == "go_home"
+            && matches!(reason, "no_route" | "no_progress" | "no_material" | "pathfind_timeout")
+        {
+            self.home_blocked = Some((feet, now + Duration::from_secs(30), reason == "no_material"));
+        }
         self.note_unreachable_failure(reason, now);
         MenuOutcome::Finished(self.decision_record(&active, "failed", Some(reason.to_owned()), player))
     }

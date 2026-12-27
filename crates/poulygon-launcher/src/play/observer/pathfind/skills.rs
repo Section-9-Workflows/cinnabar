@@ -16,7 +16,7 @@ pub(in crate::play) enum Skill {
     GoTo { goal: [f32; 3], radius: f32 },
     Collect { kind: CollectKind, count: u32 },
     FleeToSafety,
-    GoHome { home: [f32; 3] },
+    GoHome { home: [f32; 3], doorstep: bool },
     Explore,
 }
 
@@ -299,11 +299,16 @@ impl Runner {
     }
 
     pub fn start_go_home(&mut self, home: [f32; 3], now: Duration) {
-        if matches!(self.skill, Some(Skill::GoHome { home: h }) if h == home) {
+        self.route_home(home, false, now);
+    }
+
+    /// Hand off to the door controls only on the entrance floor.
+    pub fn route_home(&mut self, home: [f32; 3], doorstep: bool, now: Duration) {
+        if matches!(self.skill, Some(Skill::GoHome { home: h, doorstep: d }) if h == home && d == doorstep) {
             return;
         }
         self.reset();
-        self.skill = Some(Skill::GoHome { home });
+        self.skill = Some(Skill::GoHome { home, doorstep });
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
     }
@@ -402,8 +407,15 @@ impl Runner {
                     }, gear, player)
                 }
             }
-            Skill::GoHome { home } => {
-                if home_reached(feet, home) {
+            Skill::GoHome { home, doorstep } => {
+                let reached = move |p| {
+                    if doorstep {
+                        doorstep_reached(p, home)
+                    } else {
+                        home_reached(p, home)
+                    }
+                };
+                if reached(feet) {
                     SkillOutcome::Succeeded {
                         detail: format!("home {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
                     }
@@ -412,7 +424,7 @@ impl Runner {
                         &world,
                         feet,
                         home,
-                        move |p| home_reached(p, home),
+                        reached,
                         gear,
                         player,
                     )
@@ -2811,6 +2823,11 @@ fn nearest_natural_scaffold(world: &LiveWorld<'_>, feet: [f32; 3]) -> Option<Cel
 fn skipped_trunk(skip: &[Cell], cell: Cell) -> bool {
     skip.iter()
         .any(|held| held[0] == cell[0] && held[2] == cell[2])
+}
+
+/// A horizontal match from the pit below the door still needs a climb.
+pub(in crate::play) fn doorstep_reached(feet: [f32; 3], goal: [f32; 3]) -> bool {
+    horizontal(feet, goal) <= 0.65 && (feet[1] - goal[1]).abs() < 0.4
 }
 
 /// Where a trip home ends: close to `home` on the same floor.

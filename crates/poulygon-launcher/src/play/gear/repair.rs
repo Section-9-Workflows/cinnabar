@@ -54,7 +54,7 @@ const FILL_PRIORITY: &[&str] = &[
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
 
-fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
+pub(super) fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
         .filter(|(_, _, count)| *count > 0)
         .map(|(slot, id, _)| (slot, id))

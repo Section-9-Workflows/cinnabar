@@ -45,7 +45,7 @@ impl Gear {
                 || self.dark
                     && (self.flee_refuge(stream, collisions, feet).is_some()
                         || !self.home_trip_done(feet)))
-            && !(choice == "collect_drops" && self.at_home(feet))
+            && !(choice == "collect_drops" && !self.dark && self.at_home(feet))
     }
 
     /// Takes trips off the menu that leave no time to be home by dusk. The menu
@@ -88,7 +88,7 @@ impl Gear {
             };
             !is_trip(choice)
                 || self.home_by_dark_with_margin(feet, goal, extra_blocks)
-                || (choice == "collect_drops" && self.at_home(goal))
+                || (choice == "collect_drops" && !self.dark && self.at_home(feet) && self.at_home(goal))
         });
     }
 }

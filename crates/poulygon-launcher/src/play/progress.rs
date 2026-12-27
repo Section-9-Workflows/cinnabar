@@ -189,6 +189,9 @@ impl Progress {
         // When `home_not_ours` is set, never restore any adopted site, while
         // still restoring self-built shelters and non-home world knowledge.
         let far_unexpanded = |s: &serde_json::Value| -> bool {
+            if s["established"] == true || s["door_present"] == true || s["complete"] == true {
+                return false;
+            }
             let Some(dim) = s["dimension"]
                 .as_i64()
                 .and_then(|d| i32::try_from(d).ok())
@@ -205,6 +208,7 @@ impl Progress {
                 return false;
             }
             s["complete"] == true
+                || (s["adopted"] != true && s["established"] == true)
                 || (s["adopted"] != true
                     && s["door_present"] == true
                     && s["shell_verified"] == true
@@ -479,11 +483,12 @@ impl Progress {
         observer: &mut Observer,
         feet: [f32; 3],
         alive: bool,
+        death_reason: &str,
         health: Option<f32>,
         now: Duration,
     ) {
         let result = self.sample(
-            stream, collisions, player, gear, observer, feet, alive, health, now,
+            stream, collisions, player, gear, observer, feet, alive, death_reason, health, now,
         );
         if let Err(error) = result {
             let text = error.to_string();
@@ -507,6 +512,7 @@ impl Progress {
         observer: &mut Observer,
         feet: [f32; 3],
         alive: bool,
+        death_reason: &str,
         health: Option<f32>,
         now: Duration,
     ) -> Result<()> {
@@ -606,7 +612,13 @@ impl Progress {
                 );
                 gear.remember_loss(&json!({"dimension":dimension,"position":feet,
                     "time":stamp(),"items":self.data["inventory"]}));
+                let reason = if death_reason.is_empty() { "unknown" } else { death_reason };
+                let damage = gear.last_damage.as_ref().map(|(source, at)| {
+                    json!({"kind":source, "age_seconds":now.saturating_sub(*at).as_secs_f64()})
+                });
+                eprintln!("Local player died position={feet:?} cause={reason:?} last_damage={damage:?}");
                 self.event(json!({"kind":"death","dimension":dimension,"position":feet,
+                    "cause":reason,"last_damage":damage,
                     "inventory_before":self.data["inventory"]}))?;
             } else {
                 self.event(json!({"kind":"alive","dimension":dimension,"position":feet}))?;
@@ -927,7 +939,11 @@ impl Progress {
                 self.data["home_site"] = anchor;
             }
         } else if site.is_null() && self.data["home_site"].is_object() {
-            let clear_far_home = self.data["home_site"]["dimension"]
+            let home = &self.data["home_site"];
+            let clear_far_home = home["established"] != true
+                && home["door_present"] != true
+                && home["complete"] != true
+                && home["dimension"]
                 .as_i64()
                 .and_then(|d| i32::try_from(d).ok())
                 .zip(

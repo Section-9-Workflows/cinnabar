@@ -479,6 +479,7 @@ pub fn run(
                 &mut game.observer,
                 game.movement.feet().unwrap_or(game.position),
                 game.ui.local_player_alive().unwrap_or(!game.life.dead()),
+                game.ui.death_reason(),
                 game.ui
                     .hud()
                     .health()

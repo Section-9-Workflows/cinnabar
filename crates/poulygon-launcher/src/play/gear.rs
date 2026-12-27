@@ -143,6 +143,8 @@ pub struct Gear {
     pub status: String,
     shelter: Option<shelter::Shelter>,
     shelter_search: Duration,
+    /// Avoid retrying the same blocked approach until the player moves or the world changes.
+    home_blocked: Option<([f32; 3], Duration, bool)>,
     securing_refuge: bool,
     /// Latched refuge-return commitment: once the trip home starts it keeps
     /// priority until the bot is inside or the deadline passes, instead of
@@ -1944,6 +1946,13 @@ impl Gear {
         self.eating = false;
         self.hunt_target = None;
         self.goal = None;
+        if let Some(site) = self.shelter.as_mut()
+            && !site.established
+            && site.dimension == stream.current_dimension()
+            && site.has_door(stream, collisions)
+        {
+            site.established = true;
+        }
         self.relocate_distant_unexpanded_refuge(now);
         self.in_closed_refuge = self
             .shelter
