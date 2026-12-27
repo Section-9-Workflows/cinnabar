@@ -1013,7 +1013,8 @@ pub(in crate::play) fn timeout_for(
             walk(distance_to(goal)) + 120
         }
         "craft" => walk(distance_to(goal)) + 60,
-        "rest" if state.shelter_closed => 540,
+        // The indoor hold includes dusk and the first few minutes after dawn.
+        "rest" if state.shelter_closed => return crate::play::environment::WORLD_DAY,
         "eat" | "heal" | "rest" => 60,
         _ => 90,
     };

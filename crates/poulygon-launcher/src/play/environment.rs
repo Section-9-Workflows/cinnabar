@@ -9,6 +9,9 @@ use poulygon::{
 use render_model::{celestial, weather};
 use std::time::Duration;
 
+/// Duration of one full day at the normal tick rate.
+pub(super) const WORLD_DAY: Duration = Duration::from_secs(1200);
+
 /// Share of the day gone when night begins for survival decisions.
 const NIGHTFALL: f64 = 0.515;
 /// Share of the day gone when it ends.
@@ -53,7 +56,7 @@ impl Environment {
         if (dusk..DAYBREAK).contains(&phase) {
             return None;
         }
-        Some(((dusk - phase).rem_euclid(1.) * 1200.) as f32)
+        Some(((dusk - phase).rem_euclid(1.) * WORLD_DAY.as_secs_f64()) as f32)
     }
 
     /// The first three minutes of daylight, when the night's mobs are still
