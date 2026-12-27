@@ -338,7 +338,7 @@ impl Gear {
             && let Some(bed) = self.camp.bed_cell()
             && is_bed_block(stream, collisions, bed) == Some(false)
         {
-            self.clear_missing_bed(bed, feet, now);
+            self.clear_missing_bed(stream, collisions, bed, feet, now);
         }
     }
 
@@ -354,7 +354,14 @@ impl Gear {
         self.home_adopted_now() || (self.in_closed_refuge && self.home_bed_cell(bed))
     }
 
-    fn clear_missing_bed(&mut self, bed: [i32; 3], feet: [f32; 3], now: Duration) {
+    fn clear_missing_bed(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        bed: [i32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
         let old = json!({"bed": bed, "registered": self.camp.bed_registered});
         self.camp.bed_registered = false;
         self.camp.bed_cell = None;
@@ -364,15 +371,33 @@ impl Gear {
                 && cell[1] == bed[1]
                 && (cell[2] - bed[2]).abs() <= 1)
         });
+        let observed = terrain::identifier(stream, collisions, bed);
+        let threat = self.menu_state.threats.first().and_then(|t| {
+            Some((
+                t["kind"].as_str().unwrap_or("unknown"),
+                t["distance"].as_f64().unwrap_or(0.),
+            ))
+        });
+        let last_damage = self.last_damage.as_ref().map(|(kind, at)| {
+            json!({"kind": kind, "age": now.saturating_sub(*at).as_secs_f64()})
+        });
         self.events.push(json!({
             "kind": "bed_missing",
             "bed": bed,
             "position": feet,
+            "observed_block": observed,
+            "nearest_threat": threat,
+            "last_damage": last_damage,
         }));
         self.home_bed_diagnostic(
             "bed_lost",
             old,
-            Value::Null,
+            json!({
+                "bed": bed,
+                "observed_block": observed,
+                "nearest_threat": threat,
+                "last_damage": last_damage,
+            }),
             "bed_missing",
             Some(feet),
             now,
@@ -644,7 +669,7 @@ impl Gear {
         }
         self.door_hands_off = true;
         if is_bed_block(stream, collisions, bed) == Some(false) {
-            self.clear_missing_bed(bed, feet, now);
+            self.clear_missing_bed(stream, collisions, bed, feet, now);
             self.events.push(json!({
                 "kind": "sleep_refused",
                 "reason": "bed_missing",

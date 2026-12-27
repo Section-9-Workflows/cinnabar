@@ -5,7 +5,7 @@
 //! (combat, eating, evasion, cave escape, night shelter) pause the active chapter with an
 //! explicit reason without discarding which long-term goal will resume next.
 
-use super::{Gear, Objective, count, door, health, outfit, sword};
+use super::{Gear, Objective, count, door, health, outfit, sword, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -89,6 +89,8 @@ pub struct CampaignPlan {
     cached_owned_len: usize,
     #[serde(skip)]
     cached_mouth: Option<[i32; 3]>,
+    #[serde(skip)]
+    home_refuge_verified: Option<(bool, Duration)>,
 }
 
 impl CampaignPlan {
@@ -174,6 +176,42 @@ fn compact_pause(status: &str, fallback: &str) -> String {
 }
 
 impl Gear {
+    fn home_refuge_state(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        now: Duration,
+    ) -> bool {
+        let loaded = self.shelter.as_ref().is_some_and(|site| {
+            site.dimension == stream.current_dimension()
+                && terrain::identifier(stream, collisions, site.mouth).is_some()
+                && (0..super::shelter::ROOM_DEPTH).all(|depth| {
+                    terrain::identifier(stream, collisions, site.cell(depth, 0, 0)).is_some()
+                })
+        });
+        if loaded {
+            let ok = self.refuge_ready(stream, collisions)
+                || self.adopted_home_verified(stream, collisions);
+            if self
+                .campaign
+                .home_refuge_verified
+                .is_none_or(|(prev, _)| prev != ok)
+            {
+                self.home_bed_diagnostic(
+                    "home_refuge_verified",
+                    serde_json::Value::Null,
+                    serde_json::json!({"ok": ok, "at": now.as_secs_f64()}),
+                    "home_cells_loaded",
+                    None,
+                    now,
+                );
+            }
+            self.campaign.home_refuge_verified = Some((ok, now));
+            ok
+        } else {
+            self.campaign.home_refuge_verified.is_some_and(|(ok, _)| ok)
+        }
+    }
     /// Seeds the campaign counters from the saved state at startup.
     ///
     /// After a restart the world, inventory and monument scan take a
@@ -264,9 +302,8 @@ impl Gear {
         };
         let has_sword = count(player, sword) > 0;
         let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
-        let refuge_ready = self.refuge_ready(stream, collisions);
+        let home_refuge_ok = self.home_refuge_state(stream, collisions, now);
         let adopted_home = self.adopted_home_verified(stream, collisions);
-        let home_refuge_ok = refuge_ready || adopted_home;
         let shelter_has_door = self
             .shelter
             .as_ref()
@@ -572,6 +609,7 @@ impl Gear {
             cached_portal,
             cached_owned_len: owned_len,
             cached_mouth: anchor_origin,
+            home_refuge_verified: self.campaign.home_refuge_verified,
         };
     }
 

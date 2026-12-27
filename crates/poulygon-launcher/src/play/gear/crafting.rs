@@ -1355,15 +1355,28 @@ impl Gear {
             }
             if after > craft.before && !player.inventory.ledger().resync_required() {
                 let output = craft.output.clone();
+                let before = craft.before;
+                let increase = after - before;
+                let bed_crafted = is_bed(&output);
                 self.events.push(json!({
                     "kind": "craft_output_observed",
                     "request": craft.request,
                     "output": output,
-                    "increase": after - craft.before,
+                    "increase": increase,
                     "accepted": craft.accepted,
                 }));
                 self.waiting_craft = None;
                 close(player);
+                if bed_crafted {
+                    self.home_bed_diagnostic(
+                        "bed_replacement_crafted",
+                        serde_json::Value::Null,
+                        json!({"item": output, "increase": increase}),
+                        "craft_output_observed",
+                        Some(feet),
+                        now,
+                    );
+                }
                 if should_equip_crafted(&output) {
                     self.craft_state.equip_output = Some((output, now));
                     self.goal = None;

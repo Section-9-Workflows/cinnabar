@@ -281,7 +281,7 @@ impl Gear {
                 return Ok(true);
             }
             if let Some(bed) = self.camp.bed_cell() {
-                self.clear_missing_bed(bed, feet, now);
+                self.clear_missing_bed(stream, collisions, bed, feet, now);
             } else {
                 self.camp.bed_registered = false;
             }
@@ -289,7 +289,7 @@ impl Gear {
 
         if let Some(bed) = self.camp.bed_cell() {
             if is_bed_block(stream, collisions, bed) == Some(false) {
-                self.clear_missing_bed(bed, feet, now);
+                self.clear_missing_bed(stream, collisions, bed, feet, now);
             } else {
                 return self.register_placed_bed(
                     stream,

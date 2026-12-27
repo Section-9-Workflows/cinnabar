@@ -10,7 +10,7 @@ mod excavation;
 mod shell;
 use excavation::SITE_PATIENCE;
 
-const ROOM_DEPTH: i32 = 2;
+pub(super) const ROOM_DEPTH: i32 = 2;
 /// Patch attempts on a holed refuge shell before giving the refuge up.
 const SHELL_REPAIR_TRIES: u8 = 3;
 /// Least time between two patch attempts on the same shell.
