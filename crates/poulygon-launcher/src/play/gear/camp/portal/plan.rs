@@ -327,6 +327,8 @@ pub(super) fn build_plan_for_anchor(
         }
     }
 
+    plan.sort_by_key(|(p, _)| p[1]);
+
     (motif, plan)
 }
 
@@ -555,6 +557,7 @@ pub(super) fn log_site_diagnostics(
     let mut near_constructed = 0usize;
     let mut first_blocker: Option<(String, [i32; 3])> = None;
     let mut first_safe: Option<[i32; 3]> = None;
+    let mut unsupported_samples: Vec<([i32; 3], String, bool)> = Vec::new();
     let mut non_air = 0usize;
     for (p, mat) in plan {
         let owned = own.contains(&p);
@@ -576,6 +579,13 @@ pub(super) fn log_site_diagnostics(
                     || (own.contains(&ground) && gid.is_some_and(is_solid_monument_block));
                 if !supported {
                     no_support += 1;
+                    if unsupported_samples.len() < 8 {
+                        unsupported_samples.push((
+                            p,
+                            gid.unwrap_or("unloaded").to_owned(),
+                            monument_stand_beside(stream, collisions, p, center).is_some(),
+                        ));
+                    }
                 } else if cell_near_constructed(stream, collisions, p, 3, exempt)
                     || cell_near_constructed(stream, collisions, ground, 3, exempt)
                 {
@@ -599,8 +609,9 @@ pub(super) fn log_site_diagnostics(
         }
     }
     eprintln!(
-        "Monument: site anchor={:?} motif={} placed={} air={} torch_air={} safe={} stand_ok={} no_support={} near_house={} near_constructed={} non_air={} exempt={} first_safe={:?} first_blocker={:?}",
+        "Monument: site anchor={:?} facing={:?} motif={} placed={} air={} torch_air={} safe={} stand_ok={} no_support={} near_house={} near_constructed={} non_air={} exempt={} first_safe={:?} first_blocker={:?} unsupported={:?}",
         anchor.origin,
+        anchor.facing,
         motif.short_label(),
         placed,
         air,
@@ -613,7 +624,8 @@ pub(super) fn log_site_diagnostics(
         non_air,
         exempt.len(),
         first_safe,
-        first_blocker
+        first_blocker,
+        unsupported_samples
     );
     tracing::info!(
         origin = ?anchor.origin,
