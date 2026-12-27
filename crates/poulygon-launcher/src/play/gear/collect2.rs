@@ -281,6 +281,47 @@ fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
 
 
 impl Gear {
+    /// Nearest grounded wild log actually present in the loaded chunks and
+    /// inside the daytime material radius, for an honest `gather_wood` goal.
+    pub(super) fn nearest_grounded_log(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<[f32; 3]> {
+        let view = View::open(stream, collisions);
+        let dimension = stream.current_dimension();
+        grounded_logs(&view, self, feet, &[], now)
+            .into_iter()
+            .find_map(|cell| {
+                let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                (self.within_material_radius(pos)
+                    && !self.is_wood_site_exhausted(dimension, pos, now))
+                .then_some(pos)
+            })
+    }
+
+    /// Retire a wood site that had no log or no route on arrival so it is not
+    /// offered again.
+    fn mark_failed_wood_goal(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let dimension = stream.current_dimension();
+        if let Some(goal) = self.collect2.explore_goal {
+            self.collect2
+                .explore_failed
+                .push((cell_of(goal), now + Duration::from_secs(600)));
+            if self.collect2.explore_is_wood_site {
+                self.mark_wood_site_exhausted(dimension, goal, now);
+            }
+        }
+        self.mark_wood_site_exhausted(dimension, feet, now);
+    }
+
     /// Execute one brain `gather_wood` decision with the ported
     /// movement-and-collect design. Mirrors the pathfind call site's
     /// outcome handling so decision records stay identical.
@@ -462,6 +503,7 @@ impl Gear {
         }
         if self.collect2.started_at.is_some_and(|at| now.saturating_sub(at) > SKILL_TIMEOUT) {
             tracing::info!(?feet, "Collect2 trip ended with no reachable log");
+            self.mark_failed_wood_goal(stream, feet, now);
             self.collect2.reset();
             return self.finish_decision("collect2_timeout", now, stream, player, feet);
         }
@@ -794,6 +836,7 @@ impl Gear {
                                 return MenuOutcome::Active;
                             }
                             None => {
+                                self.mark_failed_wood_goal(stream, feet, now);
                                 self.collect2.reset();
                                 return self.finish_decision("collect2_no_log", now, stream, player, feet);
                             }

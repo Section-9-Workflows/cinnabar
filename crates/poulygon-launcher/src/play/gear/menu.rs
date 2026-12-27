@@ -1220,22 +1220,34 @@ pub(in crate::play) fn offer(
         );
     }
     let local_tree_goal = state.nearest.get("trees").copied();
-    let remembered_tree_goal = if local_tree_goal.is_none() {
-        gear.remembered_tree(dimension, feet, super::super::progress::stamp())
-            .filter(|(_, dist)| *dist > SCAN_RADIUS as f32)
-            .map(|(sighting, _)| sighting.position)
-            .filter(|goal| gear.within_material_radius(*goal))
+    let live_log_goal = if local_tree_goal.is_none() && !dark {
+        gear.nearest_grounded_log(stream, collisions, feet, now)
     } else {
         None
     };
-    let far_tree_goal = if local_tree_goal.is_none() {
+    let remembered_tree_goal = if local_tree_goal.is_none() && live_log_goal.is_none() {
+        gear.remembered_tree(dimension, feet, super::super::progress::stamp())
+            .filter(|(_, dist)| *dist > SCAN_RADIUS as f32)
+            .map(|(sighting, _)| sighting.position)
+            .filter(|goal| {
+                gear.within_material_radius(*goal)
+                    && !gear.is_wood_site_exhausted(dimension, *goal, now)
+            })
+    } else {
+        None
+    };
+    let far_tree_goal = if local_tree_goal.is_none() && live_log_goal.is_none() {
         gear.best_far_wood_site(dimension, feet, 0., now)
             .filter(|goal| gear.within_material_radius(*goal))
     } else {
         None
     };
-    let tree_goal = local_tree_goal.or(remembered_tree_goal).or(far_tree_goal);
-    let known_tree = tree_goal.is_some() && local_tree_goal.is_none();
+    let tree_goal = local_tree_goal
+        .or(live_log_goal)
+        .or(remembered_tree_goal)
+        .or(far_tree_goal);
+    let known_tree =
+        local_tree_goal.is_none() && (remembered_tree_goal.is_some() || far_tree_goal.is_some());
     let has_local_wild_tree = !state.tree_cells.is_empty() || local_tree_goal.is_some();
     // Wool for a bed without the wood to finish it. Three planks make the bed;
     // four more make a table when none is close enough to use.
