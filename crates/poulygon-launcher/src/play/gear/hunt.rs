@@ -466,7 +466,7 @@ pub(super) fn offer_food_choices(
     state: &menu::MenuState,
     now: Duration,
     add: &mut impl FnMut(&str, &str, Value, Option<[f32; 3]>),
-) {
+) -> bool {
     let can_use = player
         .facts
         .game_mode_capabilities()
@@ -551,6 +551,7 @@ pub(super) fn offer_food_choices(
         recover_params["kind"] = json!("recover_drops");
         recover_params["position"] = json!(goal);
         add("collect_drops", reason, recover_params, Some(goal));
+        true
     } else if let Some(animal) = live_hunt {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {
@@ -688,6 +689,7 @@ pub(super) fn offer_food_choices(
             None,
         );
     }
+    false
 }
 
 fn gained_matching(
