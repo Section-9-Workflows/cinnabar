@@ -1487,6 +1487,48 @@ pub(in crate::play) fn offer(
         out.retain(|offer| offer["id"] != "follow_route");
     }
     gear.drop_late_trips(&mut out, feet, state);
+    let home_unready = !gear.camp.bed_registered || !has_pickaxe;
+    let mut kept = Vec::with_capacity(out.len());
+    for offer in out {
+        let id = offer["id"].as_str().unwrap_or_default();
+        let goal = offer["goal"].as_array().and_then(|a| {
+            Some([
+                a.first()?.as_f64()? as f32,
+                a.get(1)?.as_f64()? as f32,
+                a.get(2)?.as_f64()? as f32,
+            ])
+        });
+        if offer["params"]["kind"] == "recover_drops" {
+            let mut reasons = Vec::new();
+            if dark {
+                reasons.push("night");
+            }
+            if goal.is_some_and(|goal| !gear.within_day_home_radius(goal)) {
+                reasons.push("far_from_home");
+            }
+            reasons.push("recent_death_drop_site");
+            gear.log_drop_skip(&reasons.join(","), goal, now);
+            continue;
+        }
+        if home_unready
+            && matches!(
+                id,
+                "gather_wood"
+                    | "hunt_animals"
+                    | "forage_food"
+                    | "collect_drops"
+                    | "explore"
+                    | "follow_route"
+                    | "mine"
+                    | "work_on_monument"
+            )
+            && goal.is_none_or(|goal| !gear.within_day_home_radius(goal))
+        {
+            continue;
+        }
+        kept.push(offer);
+    }
+    out = kept;
     let blocked = gear.home_blocked.is_some_and(|(at, until, missing_fill)| {
         now < until && horizontal(at, feet) < 2. && (at[1] - feet[1]).abs() < 1.
             && (!missing_fill || super::repair::fill_material(player).is_none())
@@ -1596,6 +1638,22 @@ impl Gear {
         self.active_decision.as_ref().is_some_and(|active| {
             now.saturating_sub(active.started_at) >= UNREACHABLE_EXPLORE_WINDOW
         })
+    }
+
+    fn log_drop_skip(&self, reason: &str, position: Option<[f32; 3]>, now: Duration) {
+        let throttled = self
+            .drop_skip_log
+            .borrow()
+            .as_ref()
+            .is_some_and(|(last, at)| last == reason && now.saturating_sub(*at) < Duration::from_secs(30));
+        if !throttled {
+            tracing::info!(
+                reason = reason,
+                position = ?position,
+                "Skipping death-drop return trip"
+            );
+            *self.drop_skip_log.borrow_mut() = Some((reason.to_owned(), now));
+        }
     }
 
     fn note_unreachable_failure(&mut self, reason: &str, now: Duration) {

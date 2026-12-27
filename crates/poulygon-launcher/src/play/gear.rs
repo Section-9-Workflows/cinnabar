@@ -538,6 +538,8 @@ pub struct Gear {
     /// no progress, or a pathfind timeout. Explore stays on the menu
     /// for a short window after that so the brain can leave the pocket.
     pub(super) last_unreachable_failure_at: Option<Duration>,
+    /// Last logged reason for skipping our own death-drop return trip.
+    pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
     pub(super) explore_offer_cache:
         std::cell::Cell<Option<(Duration, [i32; 3], Option<[f32; 3]>)>>,
