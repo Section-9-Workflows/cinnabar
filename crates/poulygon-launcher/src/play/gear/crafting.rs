@@ -600,6 +600,10 @@ impl Gear {
             || self.refuge_ready(stream, collisions)
             || self.adopted_home_verified(stream, collisions)
             || self.shelter.as_ref().is_some_and(|s| s.has_door(stream, collisions));
+        // Hold wood for the bed and door until both are built. A spare table
+        // or wooden tool burns the planks those need and restarts the wood
+        // chain after every death.
+        let saving_home_wood = !has_bed || !has_door_or_refuge;
         let placed_table = self.known_crafting_table(stream, collisions, feet, menu_home, now);
         let owns_home_table = self
             .camp
@@ -628,21 +632,27 @@ impl Gear {
         let saving_iron = ["minecraft:iron_boots", "minecraft:iron_helmet",
             "minecraft:iron_leggings", "minecraft:iron_chestplate", "minecraft:shield"]
             .iter().any(|item| super::outfit::needs_defense_piece(player, item));
-        let need_axe = !(saving_iron && axe_id == "minecraft:iron_axe") && !has_stone_or_better_axe && (has_any_pick || !has_any_axe) && (axe_boards == 0 || boards >= axe_boards);
+        let need_axe = !(saving_iron && axe_id == "minecraft:iron_axe")
+            && !has_stone_or_better_axe
+            && !saving_home_wood
+            && (has_any_pick || !has_any_axe)
+            && (axe_boards == 0 || boards >= axe_boards);
         let need_iron_sword = !saving_iron && !has_iron_or_better_sword && iron >= 2;
         let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
-        let need_wooden_sword = !has_any_sword && sword_boards > 0;
+        let need_wooden_sword = !has_any_sword && sword_boards > 0 && !saving_home_wood;
         let need_iron_pick = !saving_iron && !has_iron_or_better_pick && iron >= 3;
         let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
-        let need_wooden_pick = !has_any_pick && pick_boards > 0;
+        let need_wooden_pick = !has_any_pick && pick_boards > 0 && !saving_home_wood;
         let need_door = !has_door_or_refuge
             && ((self.shelter.is_some() && !self.home_adopted_now())
                 || (has_any_sword && has_any_pick));
 
         let need_own_chest = self.needs_home_chest(stream, collisions);
         let chests_carried = count(player, |id| id == "minecraft:chest");
-        let need_chest =
-            need_own_chest && chests_carried == 0 && boards + logs * 4 >= CHEST_BOARDS;
+        let need_chest = need_own_chest
+            && !saving_home_wood
+            && chests_carried == 0
+            && boards + logs * 4 >= CHEST_BOARDS;
 
         let raw_iron = count(player, |id| id == "minecraft:raw_iron") > 0;
         let need_own_furnace = self.needs_home_furnace(stream, collisions)
@@ -679,7 +689,7 @@ impl Gear {
         // Do not craft or place a spare table away from home while our own
         // table stands at home and no urgent tool or bed needs one here.
         let suppress_spare_table =
-            owns_home_table && !need_bed && has_any_pick && has_any_sword;
+            (owns_home_table || saving_home_wood) && !need_bed;
         let need_table =
             placed_table.is_none() && tables_carried == 0 && need_workbench_item && !suppress_spare_table;
         let need_place_table =
