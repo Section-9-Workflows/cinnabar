@@ -416,6 +416,37 @@ impl Gear {
             return Ok(false);
         }
 
+        let home_door = self.shelter.as_ref().and_then(|site| {
+            (site.dimension == stream.current_dimension()
+                && site.closed_door(stream, collisions)
+                && !site.contains(feet))
+                .then(|| {
+                    let approach = site.cell(-1, 0, 0);
+                    (
+                        site.mouth,
+                        [
+                            approach[0] as f32 + 0.5,
+                            approach[1] as f32,
+                            approach[2] as f32 + 0.5,
+                        ],
+                    )
+                })
+        });
+        if let Some((mouth, approach)) = home_door
+            && horizontal_dist(feet, approach) <= 2.6
+            && (feet[1] - approach[1]).abs() <= 1.6
+        {
+            close(player);
+            self.clear_pathfind_flags();
+            self.door_hands_off = false;
+            self.goal = Some(approach);
+            if now >= self.next_action {
+                self.use_block = Some((mouth, false));
+                self.note("Opening our home door to place the bed");
+            }
+            return Ok(false);
+        }
+
         let target = self
             .bed_state
             .place_target
