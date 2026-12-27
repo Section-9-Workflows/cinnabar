@@ -623,11 +623,16 @@ impl Gear {
         let has_stone_or_better_axe = count(player, |id| {
             matches!(id, "minecraft:stone_axe" | "minecraft:iron_axe" | "minecraft:diamond_axe" | "minecraft:netherite_axe")
         }) > 0;
-        let need_axe = !has_stone_or_better_axe && (has_any_pick || !has_any_axe) && (axe_boards == 0 || boards >= axe_boards);
-        let need_iron_sword = !has_iron_or_better_sword && iron >= 2;
+        // Leave enough ingots for the next piece between furnace batches.
+        // The planner can still request either tool by recipe.
+        let saving_iron = ["minecraft:iron_boots", "minecraft:iron_helmet",
+            "minecraft:iron_leggings", "minecraft:iron_chestplate", "minecraft:shield"]
+            .iter().any(|item| super::outfit::needs_defense_piece(player, item));
+        let need_axe = !(saving_iron && axe_id == "minecraft:iron_axe") && !has_stone_or_better_axe && (has_any_pick || !has_any_axe) && (axe_boards == 0 || boards >= axe_boards);
+        let need_iron_sword = !saving_iron && !has_iron_or_better_sword && iron >= 2;
         let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
         let need_wooden_sword = !has_any_sword && sword_boards > 0;
-        let need_iron_pick = !has_iron_or_better_pick && iron >= 3;
+        let need_iron_pick = !saving_iron && !has_iron_or_better_pick && iron >= 3;
         let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
         let need_wooden_pick = !has_any_pick && pick_boards > 0;
         let need_door = !has_door_or_refuge
@@ -639,7 +644,10 @@ impl Gear {
         let need_chest =
             need_own_chest && chests_carried == 0 && boards + logs * 4 >= CHEST_BOARDS;
 
-        let need_own_furnace = self.needs_home_furnace(stream, collisions);
+        let raw_iron = count(player, |id| id == "minecraft:raw_iron") > 0;
+        let need_own_furnace = self.needs_home_furnace(stream, collisions)
+            || (raw_iron && (self.missing_furnace(stream, collisions, player)
+                || count(player, |id| id == FURNACE_ITEM) > 0));
         let furnaces_carried = count(player, |id| id == FURNACE_ITEM);
         let raw_meat_carried =
             count(player, |id| smelt::SMELT_PAIRS.iter().skip(1).any(|&(inp, _)| inp == id)) > 0;
@@ -711,6 +719,44 @@ impl Gear {
             )
         {
             return Some((CraftStep::Bed, table_goal.or(place_goal)));
+        }
+        // An interrupted transfer can leave all the iron in our furnace.
+        if let Some(("minecraft:iron_ingot", goal)) =
+            self.next_smelt_step(stream, collisions, player, feet, false, now)
+        {
+            return Some((CraftStep::Smelt("minecraft:iron_ingot"), Some(goal)));
+        }
+        if raw_iron && need_own_furnace {
+            if furnaces_carried > 0
+                && let Some(spot) = self.home_fixture_spots(stream, collisions, feet, now).beside_table
+            {
+                return Some((CraftStep::PlaceFurnace, Some(spot.stand)));
+            }
+            if need_furnace && table_goal.is_some()
+                && step_recipe_ready(player, CraftStep::Furnace, allow_drop)
+            {
+                return Some((CraftStep::Furnace, table_goal));
+            }
+        }
+        if let Some(id) = iron_outfit && table_goal.is_some()
+            && step_recipe_ready(player, CraftStep::Armor(id), allow_drop)
+        {
+            return Some((CraftStep::Armor(id), table_goal));
+        }
+        let needs_fuel = raw_iron && smelt::find_fuel_slot_for(player, "minecraft:iron_ingot").is_none();
+        if logs > 0 && (needs_fuel || (super::outfit::needs_shield_planks(player) && boards < 6))
+            && step_recipe_ready(player, CraftStep::Planks, allow_drop)
+        {
+            return Some((CraftStep::Planks, None));
+        }
+        if table_goal.is_some() && !has_stone_or_better_pick && sticks >= 2 {
+            let pick = if cobble >= 3 { "minecraft:stone_pickaxe" } else { "minecraft:wooden_pickaxe" };
+            let step = CraftStep::Tool(pick);
+            if (cobble >= 3 || !has_any_pick) && has_materials(player, step)
+                && step_recipe_ready(player, step, allow_drop)
+            {
+                return Some((step, table_goal));
+            }
         }
         // 0b. Replacement stone pickaxe when no pickaxe is carried and cobblestone
         // plus wood for any missing sticks or table are carried: one choice does
@@ -865,7 +911,7 @@ impl Gear {
             ),
             (need_door && boards >= 6, CraftStep::Door),
             (need_chest && boards >= CHEST_BOARDS, CraftStep::Chest),
-            (food_furnace || need_own_furnace, CraftStep::Furnace),
+            (need_furnace && (food_furnace || need_own_furnace), CraftStep::Furnace),
             (
                 iron_outfit.is_some(),
                 CraftStep::Armor(iron_outfit.unwrap_or("minecraft:shield")),
@@ -1200,6 +1246,15 @@ impl Gear {
                     }
                 }
             });
+            if !requested_ready && requested.is_some_and(|item| matches!(
+                CraftStep::from_item(item), CraftStep::Bed | CraftStep::Furnace
+                    | CraftStep::PlaceFurnace | CraftStep::Smelt("minecraft:iron_ingot")
+                    | CraftStep::Armor(_) | CraftStep::Tool("minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe")
+            )) {
+                close(player);
+                self.craft_state = CraftState::default();
+                return Err("craft_prerequisites_changed");
+            }
             let resolved = if requested_ready {
                 requested.map(str::to_owned)
             } else {
@@ -1817,5 +1872,14 @@ impl Gear {
         } else {
             self.bed_used(target, placement, dimension, now);
         }
+    }
+}
+
+/// The station used by the actual executor for a selected recipe.
+pub(super) fn recipe_station(item: &str) -> Option<&'static str> {
+    match CraftStep::from_item(item) {
+        CraftStep::Smelt(_) => Some(FURNACE_ITEM),
+        step if step.needs_workbench() => Some("minecraft:crafting_table"),
+        _ => None,
     }
 }

@@ -334,7 +334,7 @@ fn carried_durability(
 }
 
 /// Best carried wearable upgrade, or a fresher same-tier replacement for a worn near-break piece.
-fn best_unequipped_upgrade(
+pub(super) fn best_unequipped_upgrade(
     stream: &WorldStream,
     player: &PlayerState,
 ) -> Option<(InventoryTarget, bool, u8, String)> {

@@ -888,6 +888,9 @@ impl MandersLink {
     pub fn outcome_message(&self, mut message: serde_json::Value) {
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("outcome");
+        if message["skill"].is_null() && message["choice"].is_string() {
+            message["skill"] = message["choice"].clone();
+        }
         message["session"] = serde_json::json!(self.session);
         self.stamp(&mut message);
         self.send_live_best_effort(&message);

@@ -681,7 +681,7 @@ pub fn run(
                 for frame in std::mem::take(&mut game.gear.menu_interventions) {
                     game.manders.telemetry_frame(frame);
                 }
-                for outcome in std::mem::take(&mut game.gear.menu_outcomes) {
+                for mut outcome in std::mem::take(&mut game.gear.menu_outcomes) {
                     game.record_terminal_outcome(&outcome);
                     let v3_frame = super::gear::contract_v3::skill_terminal_frame(
                         &outcome,
@@ -690,6 +690,9 @@ pub fn run(
                         game.gear.last_craft_ack.as_ref(),
                         None,
                     );
+                    if v3_frame["placed_block"].is_object() {
+                        outcome["delta"]["world"] = v3_frame["placed_block"].clone();
+                    }
                     game.manders.telemetry_frame(v3_frame);
                     game.manders.outcome_message(outcome);
                 }
@@ -786,7 +789,7 @@ pub fn run(
                     let decision_pending = alive && game.manders.decision_pending();
                     let can_send_obs = !game.manders.in_observation_cooldown();
                     let offer_started = Instant::now();
-                    let candidates = if alive && (can_send_obs || decision_pending) {
+                    let mut candidates = if alive && (can_send_obs || decision_pending) {
                         super::gear::menu::offer(
                             &game.stream,
                             &resources.collisions,
@@ -799,6 +802,7 @@ pub fn run(
                     } else {
                         Vec::new()
                     };
+                    super::gear::contract_v3::type_skill_targets(&mut candidates);
                     offer_ms = offer_started.elapsed().as_secs_f64() * 1000.;
                     if can_send_obs {
                         let ledger = game.player.inventory.ledger();
@@ -990,6 +994,9 @@ pub fn run(
                         let (v3_goal, v3_task, continue_semantics) =
                             game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
                         observation["item_counts"] = observation["inventory"].clone();
+                        observation["skill_options"] = serde_json::json!(
+                            super::gear::contract_v3::skill_options(&candidates, &recipe_prereqs, &game.player)
+                        );
                         observation["recipe_prerequisites"] = serde_json::json!(recipe_prereqs);
                         observation["goal"] = v3_goal;
                         observation["task"] = v3_task;
@@ -1036,6 +1043,17 @@ pub fn run(
                                         offered.and_then(|c| c.get("params")).and_then(|p| p.as_object())
                                 {
                                     for (key, value) in offered {
+                                        params.entry(key.clone()).or_insert_with(|| value.clone());
+                                    }
+                                }
+                                // Menu v2 omits text ore identifiers and equipment targets.
+                                if matches!(candidate.as_str(), "mine" | "equip" | "hunt_animals" | "gather_wood" | "place_bed" | "craft")
+                                    && let Some(fields) = offered.and_then(|c| c["params"].as_object())
+                                {
+                                    for (key, value) in fields {
+                                        if candidate == "craft" && params.get("item").is_some_and(|item| Some(item) != fields.get("item")) {
+                                            continue;
+                                        }
                                         params.entry(key.clone()).or_insert_with(|| value.clone());
                                     }
                                 }

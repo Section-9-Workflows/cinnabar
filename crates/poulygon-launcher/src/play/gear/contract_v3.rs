@@ -377,7 +377,22 @@ impl Gear {
             })
         };
 
+        let furnace = self.known_own_furnace(stream, collisions, feet, now);
+        let pending = self.furnace_pending_output == Some("minecraft:iron_ingot");
+        let lit = furnace.is_some_and(|cell| super::terrain::identifier(stream, collisions, cell)
+            == Some("minecraft:lit_furnace"));
+        let mut ingot = entry("minecraft:iron_ingot", &[
+            ("minecraft:raw_iron", 1, count(player, |id| id == "minecraft:raw_iron")),
+            ("fuel", u32::from(!lit), u32::from(super::crafting::smelt::find_fuel_slot_for(player, "minecraft:iron_ingot").is_some())),
+        ], false);
+        ingot["station"] = json!({"item":"minecraft:furnace","in_reach":furnace.is_some(),"pending":pending,"lit":lit});
+        ingot["ready"] = json!(self.can_smelt_now(stream,collisions,player,feet,"minecraft:iron_ingot",now));
+        let mut place = entry("place_furnace", &[("minecraft:furnace", 1, count(player, |id| id == "minecraft:furnace"))], false);
+        if place["ready"] == true {
+            place["ready"] = json!(furnace.is_none() && self.home_fixture_spots(stream, collisions, feet, now).beside_table.is_some());
+        }
         vec![
+            ingot, place,
             entry("minecraft:planks", &[("minecraft:log", 1, logs)], false),
             entry("minecraft:crafting_table", &[("minecraft:planks", 4, boards)], false),
             entry("minecraft:stick", &[("minecraft:planks", 2, boards)], false),
@@ -417,8 +432,7 @@ impl Gear {
                 true,
             ),
             entry("minecraft:door", &[("minecraft:planks", 6, boards)], true),
-            entry("minecraft:furnace", &[("minecraft:cobblestone", 8, cobble)], true),
-            entry("place_furnace", &[("minecraft:furnace", 1, count(player, |id| id == "minecraft:furnace"))], false),
+            entry("minecraft:furnace", &[("minecraft:cobblestone", super::crafting::smelt::FURNACE_COBBLE, cobble)], true),
             entry(
                 "minecraft:cooked_chicken",
                 &[
@@ -543,5 +557,77 @@ impl Gear {
             "progress": progress,
         });
         (goal, task, "hold_running_skill")
+    }
+}
+
+/// Offer exact craft targets to the planner alongside the menu's default recipe.
+/// Movement and hunting inherit the menu's route, time and structure checks.
+pub(in crate::play) fn skill_options(
+    candidates: &[Value],
+    recipes: &[Value],
+    player: &PlayerState,
+) -> Vec<Value> {
+    let mut options = Vec::new();
+    for offer in candidates {
+        let id = offer["id"].as_str().unwrap_or_default();
+        let params = &offer["params"];
+        let chain = match id {
+            "hunt_animals" if params["kind"] == "bed_wool" => "bed",
+            "place_bed" => "bed",
+            "gather_wood" => "bed_iron",
+            "mine" if params["ore"].is_string() => "iron",
+            "equip" => "iron",
+            "craft" => {
+                for recipe in recipes {
+                    let item = recipe["item"].as_str().unwrap_or_default();
+                    let chain = match item {
+                        "minecraft:planks" | "minecraft:crafting_table" => "bed_iron",
+                        "minecraft:bed" => "bed",
+                        "minecraft:stick" | "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe"
+                        | "minecraft:furnace" | "place_furnace" | "minecraft:iron_ingot"
+                        | "minecraft:shield" | "minecraft:iron_boots" | "minecraft:iron_helmet"
+                        | "minecraft:iron_chestplate" | "minecraft:iron_leggings" => "iron",
+                        _ => continue,
+                    };
+                    options.push(json!({
+                        "chain":chain, "id":id, "params":{"item":item},
+                        "ready": recipe["ready"] == true || params["item"] == item,
+                        "prerequisite":item,
+                    }));
+                }
+                if params["item"] != super::crafting::PLACE_TABLE_ITEM {
+                    continue;
+                }
+                "bed_iron"
+            }
+            _ => continue,
+        };
+        options.push(json!({
+            "chain":chain, "id":id, "params":params, "goal":offer["goal"], "ready":true,
+            "matching_wool":matching_wool_count(player), "planks":count(player,planks),
+            "stone_pick_or_better":count(player,super::crafting::is_stone_or_better_pickaxe)>0,
+        }));
+    }
+    options
+}
+
+/// Preserve v2 item strings while exposing typed targets to newer planners.
+pub(in crate::play) fn type_skill_targets(candidates: &mut [Value]) {
+    for offer in candidates {
+        match offer["id"].as_str() {
+            Some("craft") => {
+                if let Some(item) = offer["params"]["item"].as_str() {
+                    let station = super::crafting::recipe_station(item);
+                    let recipe = json!({"output":item,"station":station});
+                    offer["params"]["recipe"] = recipe;
+                }
+            }
+            Some("mine" | "hunt_animals" | "gather_wood" | "place_bed" | "follow_route")
+                if offer["goal"].is_array() && offer["params"]["position"].is_null() =>
+            {
+                offer["params"]["position"] = offer["goal"].clone();
+            }
+            _ => {}
+        }
     }
 }

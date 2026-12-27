@@ -1278,6 +1278,9 @@ pub(in crate::play) fn offer(
                 | "minecraft:netherite_pickaxe"
         )
     });
+    if let Some((_, _, _, item)) = super::outfit::best_unequipped_upgrade(stream, player) {
+        add("equip", "Wear the carried upgrade", json!({"item": item}), None);
+    }
     if has_pickaxe {
         let has_mineable_ore = state.ore_cells.iter().any(|&cell| {
             terrain::identifier(stream, collisions, cell).is_some_and(|id| {
@@ -1287,21 +1290,47 @@ pub(in crate::play) fn offer(
         let remembered_iron = has_stone_plus_pick
             .then(|| gear.remembered_ore(dimension, feet, super::super::progress::stamp(), Some("iron")))
             .flatten()
-            .filter(|(_, dist)| *dist > SCAN_RADIUS as f32);
-        if has_stone_plus_pick && state.nearest.contains_key("iron_ore") {
+            .filter(|(site, dist)| *dist > SCAN_RADIUS as f32 && gear.within_day_home_radius(site.position));
+        let cobble = inv.get("minecraft:cobblestone").copied().unwrap_or_default();
+        let need_stone = if !has_stone_plus_pick {
+            3
+        } else if inv.contains_key("minecraft:raw_iron") && gear.missing_furnace(stream, collisions, player) {
+            super::crafting::smelt::FURNACE_COBBLE
+        } else {
+            0
+        };
+        if cobble < need_stone && let Some(cell) = state.stone_cells.iter()
+            .filter(|&&p| terrain::identifier(stream, collisions, p) == Some(mining::STONE))
+            .min_by(|a,b| distance(feet,a.map(|v| v as f32)).total_cmp(&distance(feet,b.map(|v| v as f32))))
+        {
+            add("mine", "Mine stone for cobblestone to craft a pickaxe or furnace",
+                json!({"ore": mining::STONE, "required": need_stone, "available": cobble,
+                    "block":{"cell":cell,"item":mining::STONE}}),
+                Some(cell.map(|v| v as f32 + 0.5)));
+        } else if has_stone_plus_pick && !state.iron_ore_cells.is_empty()
+            && let Some((stand, cell, _)) =
+                gear.reachable_target(stream, collisions, feet, now, &state.iron_ore_cells)
+        {
             add(
                 "mine",
                 "Iron ore within scan range",
-                json!({"ore": "minecraft:iron_ore"}),
-                state.nearest.get("iron_ore").copied(),
+                json!({"ore": mining::IRON,
+                    "block":{"cell":cell,"item":terrain::identifier(stream, collisions, cell)}}),
+                Some(stand),
             );
         } else if let Some((sighting, _)) = remembered_iron {
             add(
                 "mine",
                 "Remembered iron ore beyond scan range",
-                json!({"ore": "minecraft:iron_ore", "known": true}),
+                json!({"ore": mining::IRON, "known": true, "position":sighting.position}),
                 Some(sighting.position),
             );
+        } else if has_stone_plus_pick && !inv.contains_key("minecraft:raw_iron")
+            && let Some(cell) = mining::stair(stream, collisions, feet, state)
+        {
+            add("mine", "Expose the next step toward iron in natural ground",
+                json!({"ore": mining::STAIR, "target": cell,
+                    "block":{"cell":cell,"item":terrain::identifier(stream, collisions, cell)}}), Some(cell.map(|v| v as f32 + 0.5)));
         } else if has_mineable_ore && state.nearest.contains_key("ore") {
             add(
                 "mine",
@@ -1558,6 +1587,8 @@ pub(in crate::play) fn offer(
     }
     out
 }
+
+mod mining;
 
 fn mined_item_total(map: &BTreeMap<String, u32>) -> u32 {
     map.iter()
@@ -1938,6 +1969,36 @@ impl Gear {
                 }
             }
             "gather_wood" => Err("gather_unavailable"),
+            "equip" => {
+                let item = super::contract_v3::param_recipe_or_item(&active.params).unwrap_or_default();
+                let worn = super::outfit::worn_outfit_map(player);
+                if let Some((slot, _)) = worn.iter().find(|(_, id)| id.as_str() == item) {
+                    super::close(player);
+                    self.record_brain_execution(choice, now, self.last_tick);
+                    let mut done = active.clone();
+                    done.succeeded = true;
+                    let mut record = self.decision_record(&done, "succeeded", None, player);
+                    record["delta"]["equipment"] = json!({"slot":slot,"item":item});
+                    tracing::info!(item, slot = *slot, "Server confirmed worn outfit piece");
+                    self.active_decision = None;
+                    return MenuOutcome::Finished(record);
+                } else if now.saturating_sub(active.started_at) >= Duration::from_secs(12) {
+                    Err("equip_unconfirmed")
+                } else if player.inventory.ledger().pending_request_count() != 0 {
+                    Ok("equip_pending")
+                } else if super::outfit::best_unequipped_upgrade(stream, player)
+                    .is_none_or(|(_, _, _, id)| id != item)
+                {
+                    Err("upgrade_unavailable")
+                } else {
+                    if player.inventory.ledger().window_kind().is_some() {
+                        super::close(player);
+                    } else {
+                        self.equip_outfit(stream, player, now);
+                    }
+                    Ok("equip_pending")
+                }
+            }
             "mine" => {
                 let has_any_pick = super::count(player, |id| id.ends_with("_pickaxe")) > 0;
                 if !has_any_pick {
@@ -1954,6 +2015,33 @@ impl Gear {
                             | "minecraft:netherite_pickaxe"
                     )
                 }) > 0;
+                let requested = active.params.get("ore").and_then(Value::as_str);
+                let iron = matches!(requested, Some(mining::IRON | "iron" | "minecraft:deepslate_iron_ore"));
+                let stone = requested == Some(mining::STONE);
+                let stair = requested == Some(mining::STAIR);
+                if (iron || stair) && !has_stone_plus_pick {
+                    return self.finish_decision("stone_pickaxe_required", now, stream, player, feet);
+                }
+                if stair && let Some(pinned) = active.pinned_target
+                    && matches!(terrain::identifier(stream, collisions, pinned), Some("minecraft:air" | "minecraft:cave_air"))
+                {
+                    let goal = [pinned[0] as f32 + 0.5, pinned[1] as f32, pinned[2] as f32 + 0.5];
+                    if !dark && feet[1] > goal[1] + 0.8 && horizontal(feet, goal) > 0.5
+                        && now.saturating_sub(active.started_at) < Duration::from_secs(10)
+                    {
+                        self.goal = Some(goal);
+                        self.record_brain_execution(choice, now, self.last_tick);
+                        return MenuOutcome::Active;
+                    }
+                    self.record_brain_execution(choice, now, self.last_tick);
+                    let mut done = active.clone();
+                    done.succeeded = true;
+                    let mut record = self.decision_record(&done, "succeeded", None, player);
+                    record["delta"]["world"] = json!({"cell":pinned,"before":active.params.get("block")
+                        .and_then(|b| b.get("item")), "after":terrain::identifier(stream,collisions,pinned)});
+                    self.active_decision = None;
+                    return MenuOutcome::Finished(record);
+                }
                 // If our pinned ore/stone block just broke, collect its dropped item
                 // before picking another block or failing out.
                 if let Some(pinned) = active.pinned_target
@@ -1966,8 +2054,7 @@ impl Gear {
                     self.mine_drop_cell = Some((active.decision_id.clone(), pinned, now));
                 }
                 let inv_now = inventory_snapshot(player);
-                let already_mined = mined_item_total(&inv_now)
-                    > mined_item_total(&active.before_inventory);
+                let already_mined = mining::gained(&active, &inv_now);
                 if already_mined {
                     self.mine_drop_cell = None;
                     self.record_brain_execution(choice, now, self.last_tick);
@@ -2049,7 +2136,8 @@ impl Gear {
                         self.mine_drop_cell = None;
                     }
                 }
-                if let Some(outcome) = self.known_ore_travel(
+                if !stone && !stair && super::contract_v3::param_block_cell(&active.params).is_none()
+                    && let Some(outcome) = self.known_ore_travel(
                     stream,
                     collisions,
                     player,
@@ -2075,7 +2163,29 @@ impl Gear {
                         })
                     })
                     .collect();
-                let target = super::contract_v3::param_block_cell(&active.params).or_else(|| {
+                let target = if stair {
+                    let cut = mining::stair(stream, collisions, feet, &state);
+                    if cut.is_none() || cut != super::contract_v3::param_block_cell(&active.params) {
+                        return self.finish_decision("stair_no_longer_safe", now, stream, player, feet);
+                    }
+                    cut
+                } else if iron || stone {
+                    let cells = if iron { &state.iron_ore_cells } else { &state.stone_cells };
+                    let valid = |cell| terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                        if iron { matches!(id, mining::IRON | "minecraft:deepslate_iron_ore") }
+                        else { id == mining::STONE }
+                    });
+                    let found = if let Some(cell) = super::contract_v3::param_block_cell(&active.params) {
+                        (cells.contains(&cell) && valid(cell)).then_some(cell)
+                    } else { active.pinned_target.filter(|&cell| valid(cell)).or_else(|| {
+                        let cells = cells.iter().copied().filter(|&cell| valid(cell)).collect::<Vec<_>>();
+                        self.reachable_target(stream, collisions, feet, now, &cells).map(|(_,cell,_)| cell)
+                    }) };
+                    if found.is_none() {
+                        return self.finish_decision("requested_resource_unreachable", now, stream, player, feet);
+                    }
+                    found
+                } else { super::contract_v3::param_block_cell(&active.params).or_else(|| {
                     active.pinned_target.filter(|&cell| {
                         terrain::identifier(stream, collisions, cell).is_some_and(|id| {
                             super::terrain::natural_solid(id)
@@ -2088,7 +2198,7 @@ impl Gear {
                                     ))
                         })
                     })
-                });
+                }) };
                 let (pos, cell) = if let Some(cell) = target {
                     let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     (pos, cell)
@@ -2112,7 +2222,9 @@ impl Gear {
                     if block_id.is_some_and(super::terrain::natural_solid)
                         && terrain::first_constructed(stream, collisions, cell, &own_cells).is_none()
                     {
-                        super::close(player);
+                        if !iron && !stone && !stair {
+                            super::close(player);
+                        }
                         // Out of reach, walk there on a planned route. The
                         // older navigator circled one spot by the house for a
                         // minute and a half and never reported the blocked way.
@@ -2122,6 +2234,7 @@ impl Gear {
                             .sum::<f32>()
                             .sqrt();
                         if reach > super::INTERACTION_DISTANCE - 0.3 {
+                            super::close(player);
                             match self.go_to_with_pathfind(
                                 stream,
                                 collisions,
@@ -2147,6 +2260,19 @@ impl Gear {
                                 super::hunt::HuntPath::Arrived => {}
                             }
                         }
+                        if iron || stone || stair {
+                            if let Some(curr) = self.active_decision.as_mut() {
+                                curr.pinned_target = Some(cell);
+                            }
+                            let pick = items(player)
+                                .filter(|(_, id, _)| id.ends_with("_pickaxe"))
+                                .max_by_key(|(_, id, _)| super::tool_tier(id))
+                                .map(|(slot, _, _)| slot);
+                            if let Some(slot) = pick && !super::equip(player, slot, stream.local_player_runtime_id()) {
+                                self.record_brain_execution(choice, now, self.last_tick);
+                                return MenuOutcome::Active;
+                            }
+                        }
                         let is_soil = block_id.is_some_and(|id| {
                             matches!(
                                 id,
@@ -2162,7 +2288,9 @@ impl Gear {
                                     | "minecraft:soul_soil"
                             )
                         });
-                        super::select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
+                        if !iron && !stone && !stair {
+                            super::select_tool(player, if is_soil { "_shovel" } else { "_pickaxe" });
+                        }
                         self.mine = Some(cell);
                         self.mine_exact = true;
                         self.goal = Some(pos);
@@ -2374,8 +2502,7 @@ impl Gear {
                 .sum()
         };
         let logs_gained = log_total(&inv) > log_total(&active.before_inventory);
-        let mined_gained =
-            mined_item_total(&inv) > mined_item_total(&active.before_inventory);
+        let mined_gained = mining::gained(&active, &inv);
         let monument_gained = self.campaign.monument_placed > active.before_monument_placed;
         let hunger_up = active
             .before_hunger

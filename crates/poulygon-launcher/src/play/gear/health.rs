@@ -3,7 +3,7 @@ use super::{Gear, RELOCATION_LEG, close, equip, items, select_tool, terrain};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 /// Conservative automatic-food policy; unfamiliar foods and harmful effects stay excluded.
 pub(crate) fn safe_food(id: &str) -> bool {
@@ -142,13 +142,7 @@ fn prey_priority(actor: &client_world::ActorSnapshot) -> u8 {
 /// Largest stack of one wool colour currently carried. The bed recipe
 /// takes three of a single colour, not three mixed colours.
 pub(crate) fn wool_of_one_colour(player: &PlayerState) -> u32 {
-    let mut by_colour: BTreeMap<&str, u32> = BTreeMap::new();
-    for (_, id, count) in items(player) {
-        if id.ends_with("_wool") || id == "minecraft:wool" {
-            *by_colour.entry(id).or_default() += count;
-        }
-    }
-    by_colour.into_values().max().unwrap_or(0)
+    super::crafting::matching_wool_count(player)
 }
 
 /// Ensure no player-built pen, fence, or structure surrounds the animal.

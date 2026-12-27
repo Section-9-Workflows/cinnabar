@@ -19,7 +19,7 @@ use std::time::Duration;
 
 pub(super) const FURNACE_ITEM: &str = "minecraft:furnace";
 pub(super) const PLACE_FURNACE_ITEM: &str = "place_furnace";
-pub(super) const FURNACE_COBBLE: u32 = 8;
+pub(in super::super) const FURNACE_COBBLE: u32 = 8;
 pub(super) const CHARCOAL_ITEM: &str = "minecraft:charcoal";
 
 const SMELT_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -85,14 +85,14 @@ pub(super) fn smelt_output_static(output: &str) -> Option<&'static str> {
 /// Picks one carried fuel stack for smelting `output_id`:
 /// coal/charcoal first (never when smelting charcoal), then burnable planks,
 /// then burnable logs.
-pub(super) fn find_fuel_slot_for(player: &PlayerState, output_id: &str) -> Option<(u8, String)> {
+pub(in super::super) fn find_fuel_slot_for(player: &PlayerState, output_id: &str) -> Option<(u8, String)> {
     let allow_coal = output_id != CHARCOAL_ITEM;
     items(player)
         .filter(|(_, id, n)| {
             *n > 0
                 && ((allow_coal && matches!(*id, "minecraft:coal" | "minecraft:charcoal"))
                     || is_burnable_planks(id)
-                    || is_burnable_log(id))
+                    || (output_id != "minecraft:iron_ingot" && is_burnable_log(id)))
         })
         .min_by_key(|(_, id, _)| {
             if matches!(*id, "minecraft:coal" | "minecraft:charcoal") {
@@ -118,9 +118,21 @@ pub(super) fn has_smelt_materials(player: &PlayerState, output_id: &str, lit: bo
 }
 
 impl Gear {
+    /// A furnace left at home still belongs to us while its chunk is unloaded.
+    pub(in super::super) fn missing_furnace(
+        &self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries, player: &PlayerState,
+    ) -> bool {
+        count(player, |id| id == FURNACE_ITEM) == 0
+            && !self.camp.owned.iter().any(|(cell, kind)| {
+                kind == FURNACE_ITEM
+                    && terrain::identifier(stream, collisions, *cell).is_none_or(is_furnace_block)
+            })
+    }
+
+
     /// Returns the nearest furnace we own within local walking reach.
     /// Never scans or adopts existing house or other players' furnaces.
-    pub(super) fn known_own_furnace(
+    pub(in super::super) fn known_own_furnace(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -156,7 +168,7 @@ impl Gear {
     }
 
     /// True when `output_id` can be smelted or collected from our own furnace now.
-    pub(super) fn can_smelt_now(
+    pub(in super::super) fn can_smelt_now(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
