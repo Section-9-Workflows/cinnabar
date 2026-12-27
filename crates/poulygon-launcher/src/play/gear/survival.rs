@@ -46,7 +46,7 @@ fn creeper(stream: &WorldStream, feet: [f32; 3], lit_only: bool) -> Option<[f32;
             matches!(&a.kind, protocol::ActorKind::Entity { identifier }
             if identifier.as_ref() == "minecraft:creeper")
         })
-        .filter(|a| !lit_only || ignited(a))
+        .filter(|a| !a.life().dead && (!lit_only || ignited(a)))
         .map(|a| a.position)
         .filter(|p| distance(*p, feet).hypot(p[1] - feet[1]) < CLEAR)
         .min_by(|a, b| distance(*a, feet).total_cmp(&distance(*b, feet)))
@@ -80,6 +80,77 @@ fn hazard(stream: &WorldStream, blocks: &Blocks, feet: [f32; 3]) -> Option<&'sta
         .actor(stream.local_player_runtime_id())
         .is_some_and(|a| a.is_on_fire())
         .then_some("fire")
+}
+
+/// Check the full player sweep before moving away from a threat. This also
+/// admits grass, slabs and uneven ground where the body still fits.
+fn backstep(
+    stream: &WorldStream,
+    blocks: &Blocks,
+    feet: [f32; 3],
+    threat: [f32; 3],
+) -> Option<[f32; 3]> {
+    use crate::play::observer::navigation::{PLANNED_DROP, passage_with_drop, standing_with_drop};
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        blocks.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let mut best = None;
+    let d = distance(feet, threat);
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let x = feet[0].floor() + dx as f32 + 0.5;
+            let z = feet[2].floor() + dz as f32 + 0.5;
+            let gain = (x - threat[0]).hypot(z - threat[2]) - d;
+            if gain <= 0. {
+                continue;
+            }
+            let Some(goal) = standing_with_drop(&world, x, z, feet[1], PLANNED_DROP) else {
+                continue;
+            };
+            let bad = |cell| {
+                terrain::identifier(stream, blocks, cell).is_none_or(|id| {
+                    matches!(
+                        id,
+                        "minecraft:fire"
+                            | "minecraft:soul_fire"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                            | "minecraft:magma"
+                            | "minecraft:cactus"
+                            | "minecraft:campfire"
+                            | "minecraft:soul_campfire"
+                            | "minecraft:sweet_berry_bush"
+                    )
+                })
+            };
+            if [0.25, 0.5, 0.75, 1.].into_iter().any(|f| {
+                let x = (feet[0] + (x - feet[0]) * f).floor() as i32;
+                let z = (feet[2] + (z - feet[2]) * f).floor() as i32;
+                let y = feet[1].max(goal[1]).floor() as i32;
+                (y - 1..=y + 1).any(|h| bad([x, h, z]))
+            }) || bad([
+                x.floor() as i32,
+                (goal[1] - 0.01).floor() as i32,
+                z.floor() as i32,
+            ]) || bad(goal.map(|v| v.floor() as i32))
+            {
+                continue;
+            }
+            let Some(jump) = passage_with_drop(&world, feet, goal, PLANNED_DROP) else {
+                continue;
+            };
+            let score = gain - if jump { 0.45 } else { 0. } - (feet[1] - goal[1]).max(0.) * 0.12;
+            if best.is_none_or(|(old, _)| score > old) {
+                best = Some((score, goal));
+            }
+        }
+    }
+    best.map(|(_, goal)| goal)
 }
 
 /// Choose a loaded, dry landing without cutting any terrain.
@@ -386,13 +457,20 @@ impl Gear {
                         self.light_home(stream, blocks, player, feet, &active, blocked, now)
                     }
                     "fight" => if let Some(p) = creeper(stream, feet, false) {
-                        self.goal = step(stream, blocks, feet, Some(p), false);
+                        self.goal = backstep(stream, blocks, feet, p);
+                        if self.goal.is_none() {
+                            eprintln!(
+                                "Survival backstep blocked distance={:.1} fuse={}",
+                                distance(feet, p),
+                                creeper(stream, feet, true).is_some()
+                            );
+                        }
                         self.pursue(Objective::Escape, "Back away from the creeper");
                         self.goal.map(|_| false).ok_or("no_safe_backstep")
                     } else if let Some(actor) = stream
                         .authority()
                         .remote_actors()
-                        .filter(|a| crate::play::observer::hostile(a))
+                        .filter(|a| !a.life().dead && crate::play::observer::hostile(a))
                         .filter(|a| {
                             distance(feet, a.position).hypot(feet[1] - a.position[1])
                                 <= if matches!(&a.kind,protocol::ActorKind::Entity { identifier }
@@ -568,7 +646,10 @@ impl Gear {
         };
         if reason != s.reflex {
             tracing::info!(?reason, previous=?s.reflex, choice, ?feet, "MANDERS_CLIENT_REFLEXES");
-            eprintln!("Survival reflex reason={reason:?} previous={:?} choice={choice}", s.reflex);
+            eprintln!(
+                "Survival reflex reason={reason:?} previous={:?} choice={choice}",
+                s.reflex
+            );
             s.reflex = reason;
         }
         let backing = (choice == "fight")
@@ -578,14 +659,10 @@ impl Gear {
             || backing.is_some()
             || matches!(choice, "unstuck" | "self_preservation")
         {
-            let goal = if reason.is_some() || backing.is_some() {
-                step(
-                    stream,
-                    blocks,
-                    feet,
-                    backing.or(fuse),
-                    danger == Some("fire"),
-                )
+            let goal = if let Some(threat) = backing.or(fuse) {
+                backstep(stream, blocks, feet, threat)
+            } else if reason.is_some() {
+                step(stream, blocks, feet, None, danger == Some("fire"))
             } else {
                 s.step
             };
