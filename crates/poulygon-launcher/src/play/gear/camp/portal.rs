@@ -731,25 +731,60 @@ impl Gear {
         let (_, plan) =
             build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
-            if self.rejected.iter().any(|(c, until)| *c == p && *until > now) {
+            if self.rejected.iter().any(|(c, until)| *c == p && *until > now)
+                || (self.home_adopted_now() && self.too_close_to_adopted_house(p))
+            {
                 continue;
             }
             let Some(item) = mats.for_material(mat) else {
                 continue;
             };
-            if !self.monument_cell_safe(stream, collisions, p, &own, &exempt) {
-                continue;
+            let ground = [p[0], p[1] - 1, p[2]];
+            let mut options: Vec<([i32; 3], u8, bool)> = Vec::with_capacity(5);
+            options.push((ground, 1, true));
+            options.push(([p[0] + 1, p[1], p[2]], 4, false));
+            options.push(([p[0] - 1, p[1], p[2]], 5, false));
+            options.push(([p[0], p[1], p[2] + 1], 2, false));
+            options.push(([p[0], p[1], p[2] - 1], 3, false));
+            for (support, face, is_bottom) in options {
+                let Some(sid) = terrain::identifier(stream, collisions, support) else {
+                    continue;
+                };
+                let own_support = own.contains(&support)
+                    && (is_solid_monument_block(sid) || terrain::natural_solid(sid));
+                if !(terrain::natural_solid(sid) || own_support) {
+                    continue;
+                }
+                if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
+                    || (!is_bottom
+                        && cell_near_constructed(
+                            stream,
+                            collisions,
+                            support,
+                            MONUMENT_GUARD_RADIUS,
+                            &exempt,
+                        ))
+                {
+                    continue;
+                }
+                let stand = if is_bottom {
+                    monument_stand_beside(stream, collisions, p, feet)
+                } else {
+                    foundation_stand(stream, collisions, p, support, face, feet)
+                };
+                let Some(stand) = stand else {
+                    continue;
+                };
+                return Some(MonumentTarget {
+                    cell: p,
+                    ground,
+                    support,
+                    face,
+                    stand,
+                    mat,
+                    item: item.to_owned(),
+                });
             }
-            let Some(stand) = monument_stand_beside(stream, collisions, p, feet) else {
-                continue;
-            };
-            return Some(MonumentTarget {
-                cell: p,
-                ground: [p[0], p[1] - 1, p[2]],
-                stand,
-                mat,
-                item: item.to_owned(),
-            });
         }
         None
     }
@@ -975,7 +1010,11 @@ impl Gear {
         if self.camp.monument.decision_id != active.decision_id
             || self.camp.monument.started_at != Some(active.started_at)
         {
+            let foundation = self.camp.monument.foundation.clone();
+            let foundation_sent_at = self.camp.monument.foundation_sent_at;
             self.camp.monument.reset_execution();
+            self.camp.monument.foundation = foundation;
+            self.camp.monument.foundation_sent_at = foundation_sent_at;
             self.camp.monument.decision_id = active.decision_id.clone();
             self.camp.monument.started_at = Some(active.started_at);
             self.clear_pathfind_flags();
@@ -995,19 +1034,21 @@ impl Gear {
             self.camp.monument.sent_at = Some(now);
             if let Some(target) = self.camp.monument.target.clone() {
                 eprintln!(
-                    "Monument: placement sent cell={:?} support={:?} block={}",
-                    target.cell, target.ground, target.item
+                    "Monument: placement sent cell={:?} support={:?} face={} block={}",
+                    target.cell, target.support, target.face, target.item
                 );
                 tracing::info!(
                     position = ?target.cell,
-                    support = ?target.ground,
+                    support = ?target.support,
+                    face = target.face,
                     block = %target.item,
                     "Monument block placement sent"
                 );
                 self.events.push(json!({
                     "kind": "monument_place_requested",
                     "position": target.cell,
-                    "support": target.ground,
+                    "support": target.support,
+                    "face": target.face,
                     "block": target.item,
                 }));
                 self.camp.pending_place = Some((target.cell, target.item));
@@ -1211,7 +1252,7 @@ impl Gear {
         self.camp.monument.site_wait_since = None;
 
         let in_position = !overlaps_player(feet, target.cell)
-            && Self::sees_top(stream, collisions, target.ground, feet).0;
+            && sees_face(stream, collisions, target.support, target.face, feet);
         if !in_position {
             self.camp.monument.armed_next_action = None;
             self.camp.monument.aim_wait_since = None;
@@ -1285,8 +1326,8 @@ impl Gear {
                 return self.skip_monument_target(player, target.cell, now, "monument_aim_timeout");
             }
             self.camp.monument.armed_next_action = Some(self.next_action);
-            self.use_block = Some((target.ground, true));
-            self.use_face = Some(1);
+            self.use_block = Some((target.support, true));
+            self.use_face = Some(target.face);
             self.pursue(Objective::BuildHome, "Brain choice: work on monument");
             self.note(&format!(
                 "Placing {} on the monument",

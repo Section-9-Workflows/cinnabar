@@ -453,6 +453,8 @@ impl CarriedMaterials {
 pub(super) struct MonumentTarget {
     pub cell: [i32; 3],
     pub ground: [i32; 3],
+    pub support: [i32; 3],
+    pub face: u8,
     pub stand: [f32; 3],
     pub mat: Material,
     pub item: String,
