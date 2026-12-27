@@ -1363,6 +1363,15 @@ impl Gear {
             "t": now.as_secs_f64(),
             "time": super::progress::stamp(),
         });
+        let _ = writeln!(
+            std::io::stderr(),
+            "Home/bed state change path={path} reason={reason} old={old} new={new} position={:?} objective={} last_decision={:?} t={:.3} time={}",
+            feet,
+            self.objective.id(),
+            record["last_decision"],
+            now.as_secs_f64(),
+            record["time"],
+        );
         tracing::info!(
             path,
             reason,
