@@ -345,15 +345,18 @@ impl Gear {
         // Server-confirmed log: the inventory ledger gained one. The
         // skill run does not end here; it continues into the starter
         // chain (pickaxe, then cobblestone) before handing back.
-        if log_count(player) >= self.collect2.before_logs + 1 {
-            if !self.collect2.chain {
-                tracing::info!(position = ?feet, "Collect2 confirmed a log in inventory");
-                self.collect2.chain = true;
-                self.collect2.chain_since = Some(now);
-                self.collect2.started_at = Some(now);
-            }
-            self.collect2.before_logs = log_count(player);
-            self.collect2.chain_needs_log = false;
+        if log_count(player) >= self.collect2.before_logs + 1
+            && !self.collect2.chain
+        {
+            tracing::info!(position = ?feet, "Collect2 confirmed a log in inventory");
+            let held_pos = self.collect2.held_pos;
+            let held_until = self.collect2.held_until;
+            let outcome = self.finish_chain(&active, player);
+            self.collect2.chain = true;
+            self.collect2.chain_since = Some(now);
+            self.collect2.held_pos = held_pos;
+            self.collect2.held_until = held_until;
+            return outcome;
         }
         // Death-drop recovery: while the chain holds materials, note
         // where they were last carried. If they all vanish, go back
