@@ -2123,6 +2123,9 @@ impl Gear {
             }
             return;
         }
+        if alive {
+            self.auto_bed_mission(player, feet, now);
+        }
         if alive
             && self
                 .active_decision

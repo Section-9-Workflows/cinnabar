@@ -5,8 +5,8 @@ use super::super::crafting::table::{
     replaceable_for_table, stand_near_block,
 };
 use super::super::drive::{STEP_RADIUS, one_step_away};
-use super::super::menu::{ActiveDecision, MenuState};
-use super::super::{Gear, Objective, close, count, door, equip, items, terrain};
+use super::super::menu::{ActiveDecision, MenuState, inventory_snapshot};
+use super::super::{Gear, Objective, close, count, door, equip, health, items, planks, terrain};
 use super::{
     BED_AIM_TIMEOUT, BED_APPROACH_STALL_TIMEOUT, BED_POSITION_STALL_TIMEOUT, BedOffer,
     CARDINAL_DIRS, HOME_BED_DIST, HOME_BED_DY, classify_bed_refusal, is_bed_block,
@@ -242,6 +242,71 @@ impl Gear {
             reason: "Place carried bed inside our home and set respawn",
             goal,
         })
+    }
+
+    pub(in crate::play::gear) fn auto_bed_mission(
+        &mut self,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.active_decision.is_some()
+            || self.camp.bed_registered
+            || self.camp.bed_cell().is_some()
+        {
+            return;
+        }
+        let has_bed = count(player, is_bed) > 0;
+        let wool = super::super::health::wool_of_one_colour(player);
+        let planks = count(player, super::super::planks);
+        let (choice, params, reason) = if has_bed {
+            let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
+                return;
+            };
+            if !self.at_home(feet)
+                || horizontal_dist(feet, home) > HOME_BED_DIST
+                || (feet[1] - home[1]).abs() > HOME_BED_DY
+            {
+                return;
+            }
+            ("place_bed", std::collections::BTreeMap::new(), "carried bed at home")
+        } else if wool >= 3 && planks >= 3 {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("item".to_owned(), json!("minecraft:bed"));
+            ("craft", params, "wool and planks ready")
+        } else {
+            return;
+        };
+        let timeout =
+            super::super::menu::timeout_for(choice, &params, &self.menu_state, feet, player);
+        self.active_decision = Some(ActiveDecision {
+            choice: choice.to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: super::super::super::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player.facts.hunger().map(|h| {
+                f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+            }),
+            before_inventory: super::super::menu::inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.home_bed_diagnostic(
+            "bed_mission_started",
+            serde_json::Value::Null,
+            json!({"choice": choice, "wool": wool, "planks": planks}),
+            reason,
+            Some(feet),
+            now,
+        );
     }
 
     /// Places our carried bed on a clear two-block floor spot inside our
