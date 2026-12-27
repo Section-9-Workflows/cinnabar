@@ -984,14 +984,29 @@ impl Gear {
             return false;
         }
         let (dimension, mouth) = (site.dimension, site.mouth);
-        self.events.push(serde_json::json!({
-            "kind": "shelter_repair_started",
-            "dimension": dimension,
-            "mouth": mouth,
-            "cells": &holes,
-            "attempt": self.shell_attempt_seq.wrapping_add(1),
-        }));
-        self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+        if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
+            self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+            self.shell_diag_attempt = self.shell_attempt_seq;
+            self.events.push(serde_json::json!({
+                "kind": "shelter_repair_started",
+                "dimension": dimension,
+                "mouth": mouth,
+                "cells": &holes,
+                "attempt": self.shell_attempt_seq,
+            }));
+            self.home_bed_diagnostic(
+                "home_shell_repair",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "mouth": mouth,
+                    "missing_count": holes.len(),
+                    "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                }),
+                "shell_holes_detected",
+                Some(feet),
+                now,
+            );
+        }
         self.begin_shell_repair(holes, mouth, now);
         let active = self.repair_active(stream, collisions, player, feet, now);
         if !active && self.repair.is_none() {
@@ -1055,7 +1070,18 @@ impl Gear {
         let room_clear = site.room_clear(stream, collisions);
         let mouth = site.mouth;
         let door_cell = site.cell(0, -1, 0);
+        let center = [
+            site.cell(1, 0, 0)[0] as f32 + 0.5,
+            site.cell(1, 0, 0)[1] as f32,
+            site.cell(1, 0, 0)[2] as f32 + 0.5,
+        ];
+        let inside = site.contains(feet);
         drop(site);
+        if !holes.is_empty() && !inside {
+            self.goal = Some(center);
+            self.note("Walking inside our home to patch the shell");
+            return;
+        }
         if !holes.is_empty()
             && self
                 .last_restore_skip_at
