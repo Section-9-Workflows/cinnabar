@@ -237,7 +237,7 @@ impl Gear {
 
     /// One tick of the return trip, which succeeds once the items are carried
     /// again. `None` when this choice never had anything to fetch.
-    pub(super) fn recover_drops(
+    pub(in super::super) fn recover_drops(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

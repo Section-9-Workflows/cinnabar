@@ -1065,6 +1065,7 @@ pub(in crate::play) fn offer(
     };
     add("continue", "Keep the current local work step", json!({}), gear.goal);
     super::hunt::offer_food_choices(stream, collisions, player, gear, feet, state, now, &mut add);
+    let collect_offered = out.iter().any(|offer| offer["id"] == "collect_drops");
     let heal_means = gear.can_nourish(
         stream,
         collisions,
@@ -1374,7 +1375,7 @@ pub(in crate::play) fn offer(
     if let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now) {
         add("place_bed", offer.reason, json!({}), offer.goal);
     }
-    if !out.iter().any(|offer| offer["id"] == "collect_drops")
+    if !collect_offered
         && state.nearest.contains_key("dropped_items")
         && state.resources.get("dropped_items").copied().unwrap_or(0) > 0
     {
