@@ -200,25 +200,21 @@ impl Gear {
     pub(in crate::play) fn survival_proposals(&self, menu: &[Value]) -> Vec<Value> {
         let mut proposals: Vec<_> = menu
             .iter()
-            .filter(|v| {
-                matches!(
-                    v["id"].as_str(),
-                    Some("fight" | "flee" | "self_preservation" | "unstuck" | "torch_placing")
-                )
-            })
+            .filter(|v| v["params"]["survival_skill"].is_string())
             .map(|v| {
                 json!({"source":"survival_mode","id":v["id"],"params":v["params"],
                 "reason":v["reason"],"offered":true})
             })
             .collect();
         if let Some(reason) = self.reflex_reason() {
-            let id = if reason == "creeper_fuse" {
+            let id = "flee";
+            let skill = if reason == "creeper_fuse" {
                 "flee"
             } else {
                 "self_preservation"
             };
             proposals.push(
-                json!({"source":"survival_reflex","id":id,"params":{"hazard":reason},
+                json!({"source":"survival_reflex","id":id,"params":{"hazard":reason,"survival_skill":skill,"survival_head":id},
                 "reason":reason,"offered":menu.iter().any(|v| v["id"]==id)}),
             );
         }
@@ -716,5 +712,169 @@ impl Gear {
         } else if choice == "flee" && moving && !self.hide_sealed && self.hide.is_none() {
             input.sprint.held = true;
         }
+    }
+}
+
+/// Assign one meaning per scored action. Preserve a real flight route when
+/// choosing a head for a different recovery action.
+pub(in crate::play) fn score_survival(menu: &mut Vec<Value>) {
+    for (skill, heads) in [
+        ("self_preservation", &["flee", "heal"][..]),
+        ("dig_out", &["follow_route", "flee"][..]),
+        ("unstuck", &["follow_route", "flee"][..]),
+        ("torch_placing", &["craft", "build_shelter"][..]),
+    ] {
+        let Some(i) = menu.iter().position(|c| c["id"] == skill) else {
+            continue;
+        };
+        let mut offer = menu.remove(i);
+        let head = if let Some(&free) = heads
+            .iter()
+            .find(|h| !menu.iter().any(|c| c["id"].as_str() == Some(**h)))
+        {
+            free
+        } else {
+            // A blocked route can be replaced by a recovery route. Preserve
+            // targeted crafts, flight from a hostile and other survival offers.
+            let replacement = match skill {
+                "self_preservation" => "heal",
+                "torch_placing" => "build_shelter",
+                _ => "follow_route",
+            };
+            let Some(index) = menu
+                .iter()
+                .position(|c| c["id"] == replacement && c["params"]["survival_skill"].is_null())
+            else {
+                continue;
+            };
+            menu.remove(index);
+            replacement
+        };
+        offer["id"] = json!(head);
+        offer["params"]["survival_skill"] = json!(skill);
+        offer["params"]["survival_head"] = json!(head);
+        menu.push(offer);
+    }
+    for offer in menu {
+        if matches!(offer["id"].as_str(), Some("fight" | "flee"))
+            && offer["params"]["survival_skill"].is_null()
+        {
+            offer["params"]["survival_skill"] = offer["id"].clone();
+            offer["params"]["survival_head"] = offer["id"].clone();
+            if offer["goal"].is_array() {
+                offer["params"]["goal"] = offer["goal"].clone();
+            }
+        }
+    }
+}
+
+/// Retain only the survival parameters from each observation sent to the brain.
+/// A delayed route decision must never start a newly offered dig or vice versa.
+#[derive(Default)]
+pub(in crate::play) struct Offers(std::collections::VecDeque<(u64, Vec<(String, Value)>)>);
+
+impl Offers {
+    /// Remember the exact offer that a decision sequence can refer to.
+    pub(in crate::play) fn remember(&mut self, seq: u64, menu: &[Value]) {
+        if seq == 0 || self.0.back().is_some_and(|(n, _)| *n == seq) {
+            return;
+        }
+        let fields = menu
+            .iter()
+            .filter_map(|c| {
+                c["params"]["survival_skill"].as_str()?;
+                Some((c["id"].as_str()?.to_owned(), c["params"].clone()))
+            })
+            .collect();
+        self.0.push_back((seq, fields));
+        if self.0.len() > 128 {
+            self.0.pop_front();
+        }
+    }
+
+    /// Reject a changed binding even if the model's action name still matches.
+    pub(in crate::play) fn matches(
+        &self,
+        seq: Option<u64>,
+        candidate: &str,
+        menu: &[Value],
+    ) -> bool {
+        let Some(live) = menu.iter().find(|c| c["id"] == candidate) else {
+            return false;
+        };
+        let original = self
+            .0
+            .iter()
+            .rev()
+            .find(|(n, _)| Some(*n) == seq)
+            .and_then(|(_, m)| m.iter().find(|(head, _)| head == candidate))
+            .map(|(_, params)| params);
+        match original {
+            Some(params) => params["survival_skill"] == live["params"]["survival_skill"],
+            None => live["params"]["survival_skill"].is_null(),
+        }
+    }
+
+    /// Use the parameters the model saw, including a moving flight target.
+    pub(in crate::play) fn resolve(
+        &self,
+        seq: Option<u64>,
+        head: &str,
+        params: &mut std::collections::BTreeMap<String, Value>,
+    ) -> String {
+        params.remove("survival_skill");
+        params.remove("survival_head");
+        if let Some((_, v)) = self
+            .0
+            .iter()
+            .rev()
+            .find(|(n, _)| Some(*n) == seq)
+            .and_then(|(_, m)| m.iter().find(|(name, _)| name == head))
+            && let (Some(skill), Some(fields)) = (v["survival_skill"].as_str(), v.as_object())
+        {
+            *params = fields.clone().into_iter().collect();
+            return skill.to_owned();
+        }
+        head.to_owned()
+    }
+}
+
+/// Annotate starts, terminal frames and outcomes using the original scored action.
+pub(in crate::play) fn receipt(frame: &mut Value) {
+    if frame["execution_source"] == "survival_reflex" {
+        return;
+    }
+    let Some(head) = frame["params"]["survival_head"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let Some(skill) = frame["params"]["survival_skill"]
+        .as_str()
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let key = if frame["kind"] == "outcome" {
+        "choice"
+    } else {
+        "skill"
+    };
+    if frame[key] != skill {
+        return;
+    }
+    frame[key] = json!(head);
+    frame["execution_source"] = json!("model");
+    frame["teacher_id"] = json!(skill);
+    frame["executed_skill"] = json!(skill);
+    frame["executed_params"] = frame["params"].clone();
+    if frame["model_proposal"].is_object() {
+        frame["model_proposal"]["choice"] = json!(head);
+    }
+    if frame["kind"] == "skill_started"
+        || frame["kind"] == "outcome" && frame["status"] != "started"
+    {
+        eprintln!(
+            "Survival receipt kind={} decision_id={} head={} skill={} status={} reason={} execution_source=model",
+            frame["kind"], frame["decision_id"], head, skill, frame["status"], frame["reason"]
+        );
     }
 }

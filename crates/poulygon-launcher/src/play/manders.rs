@@ -886,6 +886,7 @@ impl MandersLink {
 
     /// Spool and best-effort live-send a behavior-menu outcome record.
     pub fn outcome_message(&self, mut message: serde_json::Value) {
+        super::gear::survival::receipt(&mut message);
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["kind"] = serde_json::json!("outcome");
         if message["skill"].is_null() && message["choice"].is_string() {
@@ -904,6 +905,7 @@ impl MandersLink {
     /// (`skill_started`, `skill_completed`, `skill_blocked`, `intervention`),
     /// preserving its `kind`.
     pub fn telemetry_frame(&self, mut message: serde_json::Value) {
+        super::gear::survival::receipt(&mut message);
         message["v"] = serde_json::json!(PROTOCOL_VERSION);
         message["session"] = serde_json::json!(self.session);
         self.stamp(&mut message);

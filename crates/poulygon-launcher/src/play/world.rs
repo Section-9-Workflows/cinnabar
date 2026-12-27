@@ -211,6 +211,7 @@ pub fn run(
                         chat: super::home_claim::ChatCapture::default(),
                         last_attack_damage: None,
                         reflex_receipt: None,
+                        survival_offers: Default::default(),
                         props: Default::default(),
                         hand_palette: super::held::HandPalette::from_skin(&resources.skin),
                         life: Default::default(),
@@ -809,6 +810,7 @@ pub fn run(
                             &state, started.elapsed(), &mut candidates,
                         );
                     }
+                    super::gear::survival::score_survival(&mut candidates);
                     super::gear::contract_v3::type_skill_targets(&mut candidates);
                     offer_ms = offer_started.elapsed().as_secs_f64() * 1000.;
                     if can_send_obs {
@@ -871,6 +873,9 @@ pub fn run(
                                     feet,
                                     &game.player,
                                 );
+                                if let Some(head) = active.params.get("survival_head") {
+                                    seen["id"] = head.clone();
+                                }
                                 if let Some(waited) = game.gear.seconds_indoors(started.elapsed()) {
                                     seen["progress"]["seconds_indoors"] = waited.into();
                                 }
@@ -1019,7 +1024,12 @@ pub fn run(
                             }
                         }
                         let send_started = Instant::now();
+                        let before = game.manders.identity().1;
                         game.manders.observe(observation);
+                        let sent = game.manders.identity().1;
+                        if before != sent {
+                            game.survival_offers.remember(sent, &candidates);
+                        }
                         send_ms = send_started.elapsed().as_secs_f64() * 1000.;
                     }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
@@ -1034,7 +1044,7 @@ pub fn run(
                         match decision {
                             Some((candidate, mode, expires_ms, answered_seq, decision_id))
                                 if mode == "drive"
-                                    && candidates.iter().any(|c| c["id"] == candidate) =>
+                                    && game.survival_offers.matches(answered_seq, &candidate, &candidates) =>
                             {
                                 let mut params = game.manders.decision_params();
                                 let offered = candidates
@@ -1071,6 +1081,7 @@ pub fn run(
                                         params.insert("goal".to_owned(), goal.clone());
                                     }
                                 }
+                                let candidate = game.survival_offers.resolve(answered_seq, &candidate, &mut params);
                                 game.start_menu_decision(
                                     &candidate,
                                     params,
@@ -1533,6 +1544,7 @@ struct Game {
     player_log: super::player_log::PlayerLog,
     chat: super::home_claim::ChatCapture,
     last_attack_damage: Option<u64>,
+    survival_offers: super::gear::survival::Offers,
     reflex_receipt: Option<(super::gear::menu::ActiveDecision, serde_json::Value)>,
     props: super::props::Props,
     hand_palette: super::held::HandPalette,
@@ -1609,7 +1621,8 @@ impl Game {
             .map_or(0.,|d| d.as_secs_f64());
         let active = menu::ActiveDecision {
             choice: if reason=="creeper_fuse" {"flee"} else {"self_preservation"}.to_owned(),
-            params: [("hazard".to_owned(),json!(reason))].into_iter().collect(),
+            params: [("hazard".to_owned(),json!(reason)), ("survival_head".to_owned(),json!("flee")),
+                ("survival_skill".to_owned(),json!(if reason=="creeper_fuse" {"flee"} else {"self_preservation"}))].into_iter().collect(),
             decision_id: original.as_ref().and_then(|a| a.decision_id.clone())
                 .or_else(|| Some(format!("reflex-{}",now.as_nanos()))),
             answered_observation_seq: original.as_ref().and_then(|a| a.answered_observation_seq),
