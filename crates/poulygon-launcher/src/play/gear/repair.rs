@@ -433,18 +433,23 @@ impl Gear {
             }
             let aim = terrain::face_center(support, face);
             let ground_y = if offset[1] == -1 { hole[1] - 1 } else { hole[1] };
+            let stand_from = if face == 0 {
+                (hole[1] - 1) as f32
+            } else {
+                (ground_y + 2) as f32
+            };
             for (sx, sz) in [(0_i32, 0_i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let cx = hole[0] as f32 + 0.5 + sx as f32;
                 let cz = hole[2] as f32 + 0.5 + sz as f32;
                 let Some(stand) =
-                    super::super::observer::navigation::standing(&world, cx, cz, (ground_y + 2) as f32)
+                    super::super::observer::navigation::standing(&world, cx, cz, stand_from)
                 else {
                     continue;
                 };
                 let stand_cell = stand.map(|v| v.floor() as i32);
                 if stand_cell == hole
                     || stand_cell == [hole[0], hole[1] + 1, hole[2]]
-                    || stand[1] < hole[1] as f32 - 0.5
+                    || (face != 0 && stand[1] < hole[1] as f32 - 0.5)
                 {
                     continue;
                 }
