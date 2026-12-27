@@ -342,6 +342,58 @@ impl Gear {
             self.clear_pathfind_flags();
             return self.finish_decision("no_route", now, stream, player, feet);
         }
+        if active.choice == "flee" {
+            let sky = stream
+                .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+                .map(|(_, sky)| sky)
+                .unwrap_or(0);
+            let (since, start_feet, last_repath) = match self.flee_progress {
+                Some((started, feet_at, repath)) if started == active.started_at => {
+                    (started, feet_at, repath)
+                }
+                _ => {
+                    self.flee_progress = Some((active.started_at, active.started_feet, now));
+                    (active.started_at, active.started_feet, now)
+                }
+            };
+            let displacement = horizontal(feet, start_feet);
+            if now.saturating_sub(since) >= Duration::from_secs(10)
+                && displacement < 1.
+                && now.saturating_sub(last_repath) >= Duration::from_secs(5)
+            {
+                let elapsed = now.saturating_sub(since).as_secs_f64();
+                self.events.push(serde_json::json!({
+                    "kind": "flee_no_displacement",
+                    "decision_id": active.decision_id,
+                    "seconds": elapsed,
+                    "displacement": displacement,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    %elapsed,
+                    displacement,
+                    position = ?feet,
+                    "Flee made no progress; repathing"
+                );
+                self.pathfind.reset();
+                if sky < 12 {
+                    self.flee_shaft = true;
+                    self.pathfind
+                        .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
+                } else {
+                    self.flee_shaft = false;
+                    self.pathfind.start_flee(now);
+                }
+                self.flee_progress = Some((since, start_feet, now));
+            }
+            if self.flee_shaft && sky >= 12 {
+                self.flee_shaft = false;
+                self.pathfind.reset();
+            }
+        } else {
+            self.flee_progress = None;
+            self.flee_shaft = false;
+        }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
                 if let Some(step) = self.doorstep_exit(feet) {
@@ -486,7 +538,8 @@ impl Gear {
                     .solved_light_at([feet[0], feet[1] + 1., feet[2]])
                     .map(|(_, sky)| sky)
                     .unwrap_or(0);
-                if respawn_escape && close_hostile && sky < 12 {
+                if self.flee_shaft || (respawn_escape && close_hostile && sky < 12) {
+                    self.flee_shaft = true;
                     self.pathfind
                         .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
                     (

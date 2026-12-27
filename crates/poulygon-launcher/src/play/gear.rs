@@ -396,6 +396,10 @@ pub struct Gear {
     shell_repair_after: Duration,
     /// Zero-movement tracker for the breakout tunnel: (feet, since).
     still: Option<([f32; 3], Duration)>,
+    /// Flee displacement monitor: (decision start, start feet, last repath).
+    flee_progress: Option<(Duration, [f32; 3], Duration)>,
+    /// Whether the running flee is lifting straight out of a dark pocket.
+    flee_shaft: bool,
     digging: bool,
     excavation_safe: bool,
     placing_table: bool,
