@@ -1049,6 +1049,15 @@ impl Gear {
         let Some(site) = self.shelter.as_ref() else {
             return;
         };
+        if self.repair.as_ref().is_some_and(|job| job.shell) {
+            let active = self.repair_active(stream, collisions, player, feet, now);
+            if active {
+                self.door_hands_off = true;
+            } else if self.repair.is_none() {
+                self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+            }
+            return;
+        }
         let approach = site.cell(-2, 0, 0);
         let approach = [
             approach[0] as f32 + 0.5,
