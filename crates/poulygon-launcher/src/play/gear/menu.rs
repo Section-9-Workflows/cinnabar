@@ -1054,7 +1054,9 @@ pub(in crate::play) fn offer(
     let home_dist = state.home_distance;
     let mut out = Vec::new();
     let active_id = gear.active_decision.as_ref().map(|a| a.choice.as_str());
+    let mut collect_offered = false;
     let mut add = |id: &str, reason: &str, params: Value, goal: Option<[f32; 3]>| {
+        collect_offered |= id == "collect_drops";
         out.push(json!({
             "id": id,
             "reason": reason,
@@ -1065,7 +1067,6 @@ pub(in crate::play) fn offer(
     };
     add("continue", "Keep the current local work step", json!({}), gear.goal);
     super::hunt::offer_food_choices(stream, collisions, player, gear, feet, state, now, &mut add);
-    let collect_offered = out.iter().any(|offer| offer["id"] == "collect_drops");
     let heal_means = gear.can_nourish(
         stream,
         collisions,
