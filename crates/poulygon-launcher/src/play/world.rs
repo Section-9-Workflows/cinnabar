@@ -892,7 +892,6 @@ pub fn run(
                             .as_ref()
                             .and_then(|exec| exec.decision_id.clone()),
                         "sites": sites,
-                        "home_bed_diagnostics": game.gear.home_bed_diagnostics.clone(),
                         "chat": new_chat,
                         "storage": {
                             "pressure": storage_snap.pressure.as_str(),
@@ -932,6 +931,8 @@ pub fn run(
                     ] {
                         observation[key] = value;
                     }
+                    observation["home_bed_diagnostics"] =
+                        serde_json::json!(game.gear.home_bed_diagnostics);
                     let timing = game.manders.timing_snapshot();
                     let executed = game.gear.executed_brain.as_ref();
                     observation["observation_state_tick"] = serde_json::json!(Some(sequence));
