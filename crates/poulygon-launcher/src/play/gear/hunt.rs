@@ -414,6 +414,81 @@ fn bed_wool_params(
 }
 
 impl Gear {
+    pub(in crate::play::gear) fn auto_bed_wool_mission(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if !self.enabled
+            || self.dark
+            || self.active_decision.is_some()
+            || !needs_bed_wool(player, self.camp.bed_registered)
+        {
+            return;
+        }
+        let home = self.craft_home_anchor(self.menu_state.home);
+        let Some(animal) = pick_live_animal(
+            stream,
+            collisions,
+            self,
+            player,
+            feet,
+            home,
+            now,
+            true,
+        ) else {
+            return;
+        };
+        if actor_kind_str(animal) != "minecraft:sheep" {
+            return;
+        }
+        let goal = animal.position;
+        if home.is_some_and(|h| horizontal(feet, h) > 48. || horizontal(goal, h) > 48.) {
+            return;
+        }
+        let mut params = BTreeMap::new();
+        let wool = bed_wool_params(player, feet, "sheep_in_sight", Some(goal));
+        if let Some(obj) = wool.as_object() {
+            for (k, v) in obj {
+                params.insert(k.clone(), v.clone());
+            }
+        }
+        let choice = "hunt_animals";
+        let timeout = menu::timeout_for(choice, &params, &self.menu_state, feet, player);
+        self.active_decision = Some(menu::ActiveDecision {
+            choice: choice.to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: super::super::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+            before_inventory: menu::inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.home_bed_diagnostic(
+            "bed_mission_started",
+            Value::Null,
+            json!({"choice": choice, "goal": goal, "wool_held": health::wool_of_one_colour(player)}),
+            "bed_wool_trip",
+            Some(feet),
+            now,
+        );
+    }
+
     /// Whether a trip to `goal` leaves time to walk back to our bed
     /// before dusk. In the dark no time is left. Always true without a
     /// registered bed.

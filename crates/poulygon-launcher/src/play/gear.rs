@@ -2124,6 +2124,7 @@ impl Gear {
             return;
         }
         if alive {
+            self.auto_bed_wool_mission(stream, collisions, player, feet, now);
             self.auto_bed_mission(player, feet, now);
         }
         if alive
