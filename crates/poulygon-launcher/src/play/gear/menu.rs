@@ -1567,6 +1567,7 @@ impl Gear {
         if matches!(
             reason,
             "no_reachable_target" | "no_route" | "no_progress" | "pathfind_timeout"
+                | "known_ore_out_of_reach"
         ) {
             self.last_unreachable_failure_at = Some(now);
         }
@@ -2404,65 +2405,89 @@ impl Gear {
         }
         let epoch = super::super::progress::stamp();
         let want_kind = ore.map(|o| format!("{o}_ore"));
-        let sighting = goal
-            .and_then(|goal| {
-                self.map_memory
-                    .sightings
-                    .iter()
-                    .find(|s| {
-                        s.dimension == dimension
-                            && s.group == "ore"
-                            && s.stale_at.is_none()
-                            && horizontal(s.position, goal) <= 3.
-                    })
-                    .cloned()
+        let mut candidates: Vec<super::super::map_memory::Sighting> = self
+            .map_memory
+            .sightings
+            .iter()
+            .filter(|s| {
+                s.dimension == dimension
+                    && s.group == "ore"
+                    && s.stale_at.is_none()
+                    && s.expires_at.is_none_or(|until| until > epoch)
+                    && want_kind
+                        .as_ref()
+                        .is_none_or(|kind| s.detail == *kind || s.kind == *kind)
             })
-            .or_else(|| {
-                self.map_memory
-                    .nearest(dimension, feet, epoch, "ore", want_kind.as_deref())
-                    .filter(|(_, dist)| *dist > SCAN_RADIUS as f32 - 1.)
-                    .map(|(s, _)| s.clone())
-            })?;
-        if horizontal(feet, sighting.position) > SCAN_RADIUS as f32 - 2. {
-            super::close(player);
-            self.goal = Some(sighting.position);
-            match self.go_to_with_pathfind(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                sighting.position,
-                3.5,
-                "Pathfind: walking to remembered ore",
-            ) {
-                super::hunt::HuntPath::Failed(reason) => {
-                    self.mark_known_target_stale(dimension, sighting.position, epoch);
-                    return Some(self.finish_decision(reason, now, stream, player, feet));
-                }
-                super::hunt::HuntPath::Active => {
-                    self.pursue(Objective::ImproveTools, "Brain choice: walk to remembered ore");
-                    self.note("Walking to remembered ore");
-                    self.record_brain_execution("mine", now, self.last_tick);
-                    return Some(MenuOutcome::Active);
-                }
-                super::hunt::HuntPath::Arrived => {}
+            .cloned()
+            .collect();
+        candidates.sort_by(|a, b| {
+            let da = horizontal(feet, a.position) + (a.position[1] - feet[1]).abs() * 0.5;
+            let db = horizontal(feet, b.position) + (b.position[1] - feet[1]).abs() * 0.5;
+            da.total_cmp(&db)
+        });
+        if let Some(goal) = goal {
+            if let Some(idx) = candidates
+                .iter()
+                .position(|s| horizontal(s.position, goal) <= 3.)
+            {
+                candidates.swap(0, idx);
+            } else {
+                candidates.insert(0, super::super::map_memory::Sighting {
+                    kind: want_kind.clone().unwrap_or_else(|| "iron_ore".to_owned()),
+                    group: "ore".to_owned(),
+                    detail: ore.unwrap_or("iron").to_owned(),
+                    dimension,
+                    position: goal,
+                    at: epoch,
+                    expires_at: None,
+                    stale_at: None,
+                });
             }
         }
-        let cell = sighting.position.map(|v| v.floor() as i32);
-        let confirmed_gone = super::terrain::identifier(stream, collisions, cell)
-            .is_some_and(|id| {
-                super::super::map_memory::block_sighting(id)
-                    .is_none_or(|(kind, group, _)| {
-                        kind != sighting.kind || group != sighting.group
-                    })
-            });
-        if confirmed_gone {
-            self.mark_known_target_stale(dimension, sighting.position, epoch);
-            Some(self.finish_decision("known_ore_gone", now, stream, player, feet))
-        } else {
-            Some(self.finish_decision("known_ore_out_of_reach", now, stream, player, feet))
+        let mut last_reason = "known_ore_out_of_reach";
+        for sighting in candidates.iter().take(8).cloned() {
+            let cell = sighting.position.map(|v| v.floor() as i32);
+            let confirmed_gone = super::terrain::identifier(stream, collisions, cell)
+                .is_some_and(|id| {
+                    super::super::map_memory::block_sighting(id)
+                        .is_none_or(|(kind, group, _)| {
+                            kind != sighting.kind || group != sighting.group
+                        })
+                });
+            if confirmed_gone {
+                self.mark_known_target_stale(dimension, sighting.position, epoch);
+                continue;
+            }
+            if horizontal(feet, sighting.position) > SCAN_RADIUS as f32 - 2. {
+                super::close(player);
+                self.goal = Some(sighting.position);
+                match self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    sighting.position,
+                    3.5,
+                    "Pathfind: walking to remembered ore",
+                ) {
+                    super::hunt::HuntPath::Failed(reason) => {
+                        self.mark_known_target_stale(dimension, sighting.position, epoch);
+                        last_reason = reason;
+                        continue;
+                    }
+                    super::hunt::HuntPath::Active => {
+                        self.pursue(Objective::ImproveTools, "Brain choice: walk to remembered ore");
+                        self.note("Walking to remembered ore");
+                        self.record_brain_execution("mine", now, self.last_tick);
+                        return Some(MenuOutcome::Active);
+                    }
+                    super::hunt::HuntPath::Arrived => {}
+                }
+            }
+            return None;
         }
+        Some(self.finish_decision(last_reason, now, stream, player, feet))
     }
 
     fn reachable_target(

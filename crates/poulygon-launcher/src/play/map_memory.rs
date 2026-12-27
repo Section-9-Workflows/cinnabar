@@ -447,6 +447,14 @@ impl gear::Gear {
         self.map_memory.mark_stale(dimension, position, now);
     }
 
+    /// True when our own placed furnace is recorded at home.
+    pub(super) fn own_furnace_placed(&self) -> bool {
+        self.camp
+            .owned
+            .iter()
+            .any(|(_, kind)| kind == "minecraft:furnace")
+    }
+
     /// Compact observation summary, additive to existing fields.
     pub(super) fn map_memory_summary(&self, dimension: i32, feet: [f32; 3], now: u64) -> Value {
         self.map_memory.summary(dimension, feet, now)

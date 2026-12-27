@@ -928,6 +928,7 @@ pub fn run(
                             feet,
                             super::progress::stamp(),
                         )),
+                        ("own_furnace_placed", serde_json::json!(game.gear.own_furnace_placed())),
                     ] {
                         observation[key] = value;
                     }

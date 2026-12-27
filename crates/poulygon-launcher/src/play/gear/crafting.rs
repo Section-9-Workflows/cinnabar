@@ -629,8 +629,10 @@ impl Gear {
 
         let need_own_furnace = self.needs_home_furnace(stream, collisions);
         let furnaces_carried = count(player, |id| id == FURNACE_ITEM);
+        let raw_meat_carried =
+            count(player, |id| smelt::SMELT_PAIRS.iter().skip(1).any(|&(inp, _)| inp == id)) > 0;
         let need_furnace =
-            need_own_furnace && furnaces_carried == 0 && cobble >= FURNACE_COBBLE;
+            (need_own_furnace || raw_meat_carried) && furnaces_carried == 0 && cobble >= FURNACE_COBBLE;
         let torches_missing = self.home_torches_missing(stream, collisions);
         let torches_carried = count(player, |id| id == "minecraft:torch");
         let need_torches = torches_missing > 0;
@@ -762,7 +764,7 @@ impl Gear {
         {
             return Some((CraftStep::PlaceChest, Some(spot.stand)));
         }
-        if need_own_furnace
+        if (need_own_furnace || raw_meat_carried)
             && furnaces_carried > 0
             && let Some(spot) =
                 self.home_fixture_spots(stream, collisions, feet, now).beside_table
@@ -806,7 +808,12 @@ impl Gear {
         {
             return Some((CraftStep::Smelt(output_id), Some(furnace_goal)));
         }
-        // 5-13. Bed, essential/stone tools, door, chest, shield/armor, furnace, then iron tool upgrades.
+        // 5-13. Bed, essential/stone tools, door, chest, furnace, shield/armor, then iron tool upgrades.
+        let food_furnace = need_furnace
+            && raw_meat_carried
+            && count(player, |id| {
+                matches!(id, "minecraft:coal" | "minecraft:charcoal") || is_log(id) || planks(id)
+            }) > 0;
         for (ready, step) in [
             (need_bed && boards >= 3, CraftStep::Bed),
             (
@@ -823,6 +830,7 @@ impl Gear {
             ),
             (need_door && boards >= 6, CraftStep::Door),
             (need_chest && boards >= CHEST_BOARDS, CraftStep::Chest),
+            (food_furnace || need_own_furnace, CraftStep::Furnace),
             (
                 iron_outfit.is_some(),
                 CraftStep::Armor(iron_outfit.unwrap_or("minecraft:shield")),
@@ -831,7 +839,6 @@ impl Gear {
                 leather_armor.is_some(),
                 CraftStep::Armor(leather_armor.unwrap_or("minecraft:leather_boots")),
             ),
-            (need_furnace, CraftStep::Furnace),
             (need_iron_sword && sticks >= 1, CraftStep::Tool("minecraft:iron_sword")),
             (need_iron_pick && sticks >= 2, CraftStep::Tool("minecraft:iron_pickaxe")),
         ] {
