@@ -685,13 +685,16 @@ pub fn run(
                 }
                 for mut outcome in std::mem::take(&mut game.gear.menu_outcomes) {
                     game.record_terminal_outcome(&outcome);
-                    let v3_frame = super::gear::contract_v3::skill_terminal_frame(
+                    let mut v3_frame = super::gear::contract_v3::skill_terminal_frame(
                         &outcome,
                         &game.player,
                         game.gear.last_placed_block,
                         game.gear.last_craft_ack.as_ref(),
                         None,
                     );
+                    if let Some(delta) = outcome.get("world_delta") {
+                        v3_frame["world_delta"] = delta.clone();
+                    }
                     if v3_frame["placed_block"].is_object() {
                         outcome["delta"]["world"] = v3_frame["placed_block"].clone();
                     }

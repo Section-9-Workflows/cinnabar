@@ -6,12 +6,15 @@ use player_state::PlayerState;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod evidence;
+
 const STALL: Duration = Duration::from_secs(5);
 const CLEAR: f32 = 7.;
 
 #[derive(Default)]
 pub(super) struct Survival {
     action: Option<Duration>,
+    exposure: Option<evidence::Exposure>,
     anchor: Option<([f32; 3], Duration)>,
     stuck: bool,
     edge: Option<[f32; 3]>,
@@ -61,7 +64,7 @@ fn hazard(stream: &WorldStream, blocks: &Blocks, feet: [f32; 3]) -> Option<&'sta
             [feet[0], feet[1] + dy, feet[2]].map(|v| v.floor() as i32),
         )
     };
-    let head = at(1.62);
+    let head = at(protocol::PLAYER_NETWORK_OFFSET);
     for id in [at(0.05), head].into_iter().flatten() {
         match id {
             "minecraft:lava" | "minecraft:flowing_lava" => return Some("lava"),
@@ -391,6 +394,8 @@ impl Gear {
         let elapsed = now.saturating_sub(active.started_at);
         if self.survival.action != Some(active.started_at) {
             self.survival.action = Some(active.started_at);
+            self.survival.exposure = (choice == "self_preservation")
+                .then(|| evidence::Exposure::read(stream, blocks, feet, self.survival.edge));
             eprintln!("Survival picked choice={choice}");
             self.survival.step = None;
             tracing::info!(
@@ -542,12 +547,21 @@ impl Gear {
             } else {
                 "failed"
             };
-            self.menu_outcomes.push(self.decision_record(
-                &done,
-                status,
-                done.failure_reason.clone(),
-                player,
-            ));
+            let mut record =
+                self.decision_record(&done, status, done.failure_reason.clone(), player);
+            if let Some(before) = self.survival.exposure.take() {
+                let delta = before.delta(stream, blocks, feet);
+                eprintln!(
+                    "Survival transition decision_id={:?} before={} after={} server_acknowledged={} source={}",
+                    done.decision_id,
+                    delta["hazard_before"],
+                    delta["hazard_after"],
+                    delta["server_acknowledged"],
+                    delta["ack_source"]
+                );
+                record["world_delta"] = delta;
+            }
+            self.menu_outcomes.push(record);
             self.active_decision = None;
             self.survival.step = None;
             self.goal = None;
