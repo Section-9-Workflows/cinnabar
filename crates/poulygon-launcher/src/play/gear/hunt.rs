@@ -555,12 +555,7 @@ impl Gear {
             .bed_cell()
             .filter(|_| self.camp.bed_registered)
             .map(|bed| bed.map(|v| v as f32 + 0.5))
-            .or_else(|| {
-                self.shelter
-                    .as_ref()
-                    .filter(|_| !self.home_adopted && self.shelter_habitable)
-                    .map(|site| site.center())
-            })
+            .or_else(|| self.home_center())
         else {
             return true;
         };

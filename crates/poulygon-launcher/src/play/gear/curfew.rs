@@ -52,6 +52,9 @@ impl Gear {
         active: &super::menu::ActiveDecision,
         feet: [f32; 3],
     ) -> bool {
+        if self.shelter.is_none() {
+            return false;
+        }
         let choice = active.choice.as_str();
         // Death drops despawn within about five minutes. Keep the return trip
         // running through dusk and night while those items still lie there;
@@ -64,10 +67,9 @@ impl Gear {
             return false;
         }
         if self.outside_workbench(choice, active.params.get("goal").and_then(position)) {
-            return self.home_ready_for_return() && (self.dark || !self.home_by_dark(feet, feet));
+            return self.dark || !self.home_by_dark(feet, feet);
         }
         is_trip(choice)
-            && self.home_ready_for_return()
             && !self.home_by_dark(feet, feet)
             && (!self.at_home(feet)
                 || self.dark
