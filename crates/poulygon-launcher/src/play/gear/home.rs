@@ -21,6 +21,8 @@ const HOME_RADIUS: i32 = 8;
 const HOME_STRUCTURE_CELLS: usize = 12;
 /// Daylight travel radius around our own home, in horizontal blocks.
 pub(super) const DAY_HOME_RADIUS: f32 = 40.;
+/// Daylight material-trip radius for wood and bed wool, in horizontal blocks.
+pub(super) const MATERIAL_TRIP_RADIUS: f32 = 80.;
 /// How long a revoked area is kept out of the trip's candidate set.
 const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 
@@ -246,13 +248,43 @@ impl Gear {
             .is_none_or(|dist| dist <= DAY_HOME_RADIUS)
     }
 
+    /// Whether a goal sits inside the wider daylight material-trip radius.
+    pub(super) fn within_material_radius(&self, goal: [f32; 3]) -> bool {
+        self.distance_from_home(goal)
+            .is_none_or(|dist| dist <= MATERIAL_TRIP_RADIUS)
+    }
+
+    /// Like `outside_day_home_radius` for a wider material trip.
+    pub(super) fn outside_material_radius(
+        &self,
+        feet: [f32; 3],
+        goal: Option<[f32; 3]>,
+    ) -> bool {
+        self.home_center().is_some_and(|center| {
+            let foot_dist = (feet[0] - center[0]).hypot(feet[2] - center[2]);
+            match goal {
+                Some(goal) => {
+                    let goal_dist = (goal[0] - center[0]).hypot(goal[2] - center[2]);
+                    goal_dist > MATERIAL_TRIP_RADIUS && goal_dist >= foot_dist - 1.
+                }
+                None => foot_dist > MATERIAL_TRIP_RADIUS,
+            }
+        })
+    }
+
     /// Whether a daylight position or goal has crossed the home radius.
+    /// A trip that heads inward toward home stays allowed even when the
+    /// player is already outside the radius.
     pub(super) fn outside_day_home_radius(&self, feet: [f32; 3], goal: Option<[f32; 3]>) -> bool {
         self.home_center().is_some_and(|center| {
-            (feet[0] - center[0]).hypot(feet[2] - center[2]) > DAY_HOME_RADIUS
-                || goal.is_some_and(|goal| {
-                    (goal[0] - center[0]).hypot(goal[2] - center[2]) > DAY_HOME_RADIUS
-                })
+            let foot_dist = (feet[0] - center[0]).hypot(feet[2] - center[2]);
+            match goal {
+                Some(goal) => {
+                    let goal_dist = (goal[0] - center[0]).hypot(goal[2] - center[2]);
+                    goal_dist > DAY_HOME_RADIUS && goal_dist >= foot_dist - 1.
+                }
+                None => foot_dist > DAY_HOME_RADIUS,
+            }
         })
     }
 

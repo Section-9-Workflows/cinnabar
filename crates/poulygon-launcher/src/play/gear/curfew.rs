@@ -100,11 +100,25 @@ impl Gear {
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
             let explicit_goal = position(&offer["goal"]);
-            // Work stays within reach of our own home at all hours. Without
-            // a registered home the radius bound does not apply.
+            // Work stays within reach of our own home at all hours. By day
+            // with no close hostile, material trips for wood or bed wool may
+            // reach the nearest known source up to the wider material radius.
+            let day_material = !self.dark
+                && !state.threats.iter().any(|t| {
+                    t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+                })
+                && (choice == "gather_wood"
+                    || (choice == "hunt_animals"
+                        && offer["params"]["kind"] == "bed_wool"));
             if (is_trip(choice) || choice == "follow_route")
                 && (self.outside_day_home_radius(feet, explicit_goal)
-                    || explicit_goal.is_some_and(|goal| !self.within_day_home_radius(goal)))
+                    || explicit_goal.is_some_and(|goal| {
+                        if day_material {
+                            !self.within_material_radius(goal)
+                        } else {
+                            !self.within_day_home_radius(goal)
+                        }
+                    }))
             {
                 return false;
             }

@@ -308,7 +308,7 @@ impl HuntState {
         self.sheep_seen
             .iter()
             .rev()
-            .find(|seen| gear.within_day_home_radius(seen.pos)
+            .find(|seen| gear.within_material_radius(seen.pos)
                 && time.saturating_sub(seen.checked) >= SHEEP_RECHECK_SECONDS)
             .map(|seen| seen.pos)
     }

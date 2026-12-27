@@ -2116,17 +2116,33 @@ impl Gear {
                             | "work_on_monument"
                     )
                 })
-            && self.outside_day_home_radius(
-                feet,
-                self.active_decision.as_ref().and_then(|active| {
+            && {
+                let active = self.active_decision.as_ref();
+                let choice = active.map(|a| a.choice.as_str()).unwrap_or_default();
+                let goal = active.and_then(|active| {
                     let a = active.params.get("goal")?.as_array()?;
                     Some([
                         a.first()?.as_f64()? as f32,
                         a.get(1)?.as_f64()? as f32,
                         a.get(2)?.as_f64()? as f32,
                     ])
-                }),
-            )
+                });
+                let day_material = !self.dark
+                    && !self.menu_state.threats.iter().any(|t| {
+                        t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+                    })
+                    && (choice == "gather_wood"
+                        || (choice == "hunt_animals"
+                            && active
+                                .and_then(|a| a.params.get("kind"))
+                                .and_then(serde_json::Value::as_str)
+                                == Some("bed_wool")));
+                if day_material {
+                    self.outside_material_radius(feet, goal)
+                } else {
+                    self.outside_day_home_radius(feet, goal)
+                }
+            }
         {
             self.clear_pathfind_flags();
             if let menu::MenuOutcome::Finished(record) =

@@ -1224,11 +1224,13 @@ pub(in crate::play) fn offer(
         gear.remembered_tree(dimension, feet, super::super::progress::stamp())
             .filter(|(_, dist)| *dist > SCAN_RADIUS as f32)
             .map(|(sighting, _)| sighting.position)
+            .filter(|goal| gear.within_material_radius(*goal))
     } else {
         None
     };
     let far_tree_goal = if local_tree_goal.is_none() {
         gear.best_far_wood_site(dimension, feet, 0., now)
+            .filter(|goal| gear.within_material_radius(*goal))
     } else {
         None
     };
@@ -1551,7 +1553,17 @@ pub(in crate::play) fn offer(
                     | "mine"
                     | "work_on_monument"
             )
-            && goal.is_some_and(|goal| !gear.within_day_home_radius(goal))
+            && goal.is_some_and(|goal| {
+                let material = !dark
+                    && (id == "gather_wood"
+                        || (id == "hunt_animals"
+                            && offer["params"]["kind"] == "bed_wool"));
+                if material {
+                    !gear.within_material_radius(goal)
+                } else {
+                    !gear.within_day_home_radius(goal)
+                }
+            })
         {
             continue;
         }
