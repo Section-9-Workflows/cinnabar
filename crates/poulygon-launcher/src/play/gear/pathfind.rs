@@ -479,24 +479,41 @@ impl Gear {
                 let homeward = (outside_home || respawn_escape)
                     .then(|| self.home_entrance().or_else(|| self.home_center()))
                     .flatten();
-                match self.flee_refuge(stream, collisions, feet).or(homeward) {
-                    Some(home) => self.pathfind.start_go_home(home, now),
-                    None => {
-                        if let Some(step) = self.doorstep_exit(feet) {
-                            self.clear_pathfind_flags();
-                            self.goal = Some(step);
-                            self.pursue(super::Objective::Escape, "Brain choice: fleeing");
-                            self.note("Exiting sanctuary doorway");
-                            return MenuOutcome::Active;
+                let close_hostile = self.menu_state.threats.iter().any(|t| {
+                    t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                });
+                let sky = stream
+                    .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+                    .map(|(_, sky)| sky)
+                    .unwrap_or(0);
+                if respawn_escape && close_hostile && sky < 12 {
+                    self.pathfind
+                        .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
+                    (
+                        "Pathfind: pillaring out of the mob pocket",
+                        super::Objective::Escape,
+                        "Brain choice: fleeing upward",
+                    )
+                } else {
+                    match self.flee_refuge(stream, collisions, feet).or(homeward) {
+                        Some(home) => self.pathfind.start_go_home(home, now),
+                        None => {
+                            if let Some(step) = self.doorstep_exit(feet) {
+                                self.clear_pathfind_flags();
+                                self.goal = Some(step);
+                                self.pursue(super::Objective::Escape, "Brain choice: fleeing");
+                                self.note("Exiting sanctuary doorway");
+                                return MenuOutcome::Active;
+                            }
+                            self.pathfind.start_flee(now);
                         }
-                        self.pathfind.start_flee(now);
                     }
+                    (
+                        "Pathfind: fleeing",
+                        super::Objective::Escape,
+                        "Brain choice: fleeing",
+                    )
                 }
-                (
-                    "Pathfind: fleeing",
-                    super::Objective::Escape,
-                    "Brain choice: fleeing",
-                )
             }
             "explore" => {
                 if let Some(step) = self.doorstep_exit(feet) {
