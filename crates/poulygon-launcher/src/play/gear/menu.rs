@@ -182,10 +182,9 @@ impl StandCache {
     }
 }
 
-/// Live 80c5c5b8 still spent about 490 ms in route_costs at y 54. Keep each
-/// frame's share of that search small, and reuse a finished graph while the
-/// feet cell stays the same.
-const ROUTE_SLICE: Duration = Duration::from_millis(30);
+/// Keep each frame's share of the route search small so walking ticks stay
+/// near 30+ Hz, and reuse a finished graph while the feet cell stays the same.
+const ROUTE_SLICE: Duration = Duration::from_millis(8);
 
 struct RouteSearch {
     dimension: i32,

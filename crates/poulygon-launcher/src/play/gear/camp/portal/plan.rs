@@ -400,6 +400,7 @@ pub(super) fn cell_near_constructed(
     terrain::constructed_near_exempt(stream, collisions, p, radius, exempt)
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CarriedMaterials {
     stone: Option<String>,
     timber: Option<String>,
@@ -470,21 +471,15 @@ pub(super) struct MonumentSupport {
     pub block: String,
 }
 
-/// Whether the eye of a player standing at `feet` sees `face` of `block`
-/// within interaction reach, without another block getting in the way.
-pub(super) fn sees_face(
-    stream: &WorldStream,
-    collisions: &PhysicsCollisionRegistries,
+/// Whether the eye of a player standing at `feet` sees `aim` on `face` of
+/// `block` within interaction reach, using an already-open `PaletteWorld`.
+fn sees_aim_in(
+    world: &sim::PaletteWorld<'_>,
+    aim: [f32; 3],
     block: [i32; 3],
     face: u8,
     feet: [f32; 3],
 ) -> bool {
-    let world = sim::PaletteWorld::for_movement(
-        stream.collision_store(),
-        collisions.registry(stream.network_id_mode()),
-        stream.current_dimension(),
-    );
-    let aim = terrain::face_center(block, face);
     let eye = [feet[0], feet[1] + 1.62, feet[2]];
     let delta: [f32; 3] = std::array::from_fn(|i| aim[i] - eye[i]);
     let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -506,6 +501,23 @@ pub(super) fn sees_face(
     hit.is_some_and(|h| h.block_pos == block && h.face == face)
 }
 
+/// Whether the eye of a player standing at `feet` sees `face` of `block`
+/// within interaction reach, without another block getting in the way.
+pub(super) fn sees_face(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    block: [i32; 3],
+    face: u8,
+    feet: [f32; 3],
+) -> bool {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    sees_aim_in(&world, terrain::face_center(block, face), block, face, feet)
+}
+
 /// Stand beside `cell` from which `face` of `anchor` is visible within reach.
 pub(super) fn foundation_stand(
     stream: &WorldStream,
@@ -520,6 +532,7 @@ pub(super) fn foundation_stand(
         collisions.registry(stream.network_id_mode()),
         stream.current_dimension(),
     );
+    let aim = terrain::face_center(anchor, face);
     let target_y = cell[1] as f32;
     let mut best: Option<([f32; 3], f32)> = None;
     for dx in -3_i32..=3 {
@@ -527,8 +540,14 @@ pub(super) fn foundation_stand(
             if dx == 0 && dz == 0 {
                 continue;
             }
+            let col_gap = (dx as f32).hypot(dz as f32);
+            if !(0.95..=3.8).contains(&col_gap) {
+                continue;
+            }
             let cx = cell[0] as f32 + dx as f32 + 0.5;
             let cz = cell[2] as f32 + dz as f32 + 0.5;
+            let mut seen = [[0u32; 3]; 6];
+            let mut seen_len = 0usize;
             for offset in [0.0_f32, 1.0, 2.0, -1.0, -2.0, 3.0] {
                 let Some(stand) = crate::play::observer::navigation::standing_with_drop(
                     &world,
@@ -539,8 +558,25 @@ pub(super) fn foundation_stand(
                 ) else {
                     continue;
                 };
+                let bits = [stand[0].to_bits(), stand[1].to_bits(), stand[2].to_bits()];
+                if seen[..seen_len].contains(&bits) {
+                    continue;
+                }
+                seen[seen_len] = bits;
+                seen_len += 1;
                 let dy = stand[1] - target_y;
                 if !(-2.55..=3.0).contains(&dy) || overlaps_player(stand, cell) {
+                    continue;
+                }
+                let gap = (stand[0] - (cell[0] as f32 + 0.5))
+                    .hypot(stand[2] - (cell[2] as f32 + 0.5));
+                if !(0.95..=3.8).contains(&gap) {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + dy.abs() * 2.0
+                    + (gap - 2.0).abs();
+                if best.is_some_and(|(_, b)| cost >= b) {
                     continue;
                 }
                 let stand_support = [
@@ -553,20 +589,10 @@ pub(super) fn foundation_stand(
                 {
                     continue;
                 }
-                let gap = (stand[0] - (cell[0] as f32 + 0.5))
-                    .hypot(stand[2] - (cell[2] as f32 + 0.5));
-                if !(0.95..=3.8).contains(&gap) {
+                if !sees_aim_in(&world, aim, anchor, face, stand) {
                     continue;
                 }
-                if !sees_face(stream, collisions, anchor, face, stand) {
-                    continue;
-                }
-                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
-                    + dy.abs() * 2.0
-                    + (gap - 2.0).abs();
-                if best.is_none_or(|(_, b)| cost < b) {
-                    best = Some((stand, cost));
-                }
+                best = Some((stand, cost));
             }
         }
     }
@@ -597,6 +623,7 @@ pub(super) fn monument_stand_beside(
         stream.current_dimension(),
     );
     let ground = [target[0], target[1] - 1, target[2]];
+    let aim = terrain::top_face(&world, ground)?;
     let target_y = target[1] as f32;
     let mut best: Option<([f32; 3], f32)> = None;
     for dx in -3_i32..=3 {
@@ -604,8 +631,14 @@ pub(super) fn monument_stand_beside(
             if dx == 0 && dz == 0 {
                 continue;
             }
+            let col_gap = (dx as f32).hypot(dz as f32);
+            if !(0.95..=3.8).contains(&col_gap) {
+                continue;
+            }
             let cx = target[0] as f32 + dx as f32 + 0.5;
             let cz = target[2] as f32 + dz as f32 + 0.5;
+            let mut seen = [[0u32; 3]; 6];
+            let mut seen_len = 0usize;
             for offset in [0.0_f32, 1.0, 2.0, -1.0, -2.0, 3.0] {
                 let Some(stand) = crate::play::observer::navigation::standing_with_drop(
                     &world,
@@ -616,8 +649,25 @@ pub(super) fn monument_stand_beside(
                 ) else {
                     continue;
                 };
+                let bits = [stand[0].to_bits(), stand[1].to_bits(), stand[2].to_bits()];
+                if seen[..seen_len].contains(&bits) {
+                    continue;
+                }
+                seen[seen_len] = bits;
+                seen_len += 1;
                 let dy = stand[1] - target_y;
                 if !(-2.55..=3.0).contains(&dy) || overlaps_player(stand, target) {
+                    continue;
+                }
+                let gap = (stand[0] - (target[0] as f32 + 0.5))
+                    .hypot(stand[2] - (target[2] as f32 + 0.5));
+                if !(0.95..=3.8).contains(&gap) {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + dy.abs() * 2.0
+                    + (gap - 2.0).abs();
+                if best.is_some_and(|(_, b)| cost >= b) {
                     continue;
                 }
                 let stand_support = [
@@ -630,20 +680,10 @@ pub(super) fn monument_stand_beside(
                 {
                     continue;
                 }
-                let gap = (stand[0] - (target[0] as f32 + 0.5))
-                    .hypot(stand[2] - (target[2] as f32 + 0.5));
-                if !(0.95..=3.8).contains(&gap) {
+                if !sees_aim_in(&world, aim, ground, 1, stand) {
                     continue;
                 }
-                if !Gear::sees_top(stream, collisions, ground, stand).0 {
-                    continue;
-                }
-                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
-                    + dy.abs() * 2.0
-                    + (gap - 2.0).abs();
-                if best.is_none_or(|(_, b)| cost < b) {
-                    best = Some((stand, cost));
-                }
+                best = Some((stand, cost));
             }
         }
     }

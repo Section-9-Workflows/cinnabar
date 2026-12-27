@@ -911,6 +911,22 @@ impl MandersLink {
         }
     }
 
+    /// True while `observe()` is guaranteed to return immediately because the
+    /// minimum sharp-event send interval has not elapsed since the last send.
+    pub fn in_observation_cooldown(&self) -> bool {
+        if self.out.is_none() {
+            return true;
+        }
+        let interval = observation_interval();
+        let min_interval = if state_change_observations() {
+            SHARP_EVENT_MIN_INTERVAL.min(interval)
+        } else {
+            interval
+        };
+        self.last_sent
+            .is_some_and(|at| at.elapsed() < min_interval)
+    }
+
     /// Capture observation + derived outcomes durably into local spool FIRST,
     /// then emit best-effort live WebSocket messages. Compacts repeated `sites`
     /// map bulk with lossless `sites_snapshot` change/checkpoint events.

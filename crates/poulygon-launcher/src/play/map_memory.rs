@@ -11,6 +11,7 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 pub(super) const MAP_MEMORY_VERSION: u32 = 1;
 const MAX_SIGHTINGS: usize = 360;
@@ -18,6 +19,7 @@ const SCAN_RADIUS: i32 = 12;
 const ANIMAL_TTL_SECS: u64 = 900;
 const DROP_TTL_SECS: u64 = 3600;
 const STALE_RETAIN_SECS: u64 = 300;
+const MAP_MEMORY_OBSERVE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Sighting {
@@ -40,6 +42,10 @@ pub(super) struct MapMemory {
     pub sightings: Vec<Sighting>,
     #[serde(default)]
     pub stale_removals: u64,
+    #[serde(skip)]
+    last_observe_at: Option<Duration>,
+    #[serde(skip)]
+    last_observe_cell: Option<(i32, [i32; 3])>,
 }
 
 fn default_version() -> u32 {
@@ -284,8 +290,20 @@ impl gear::Gear {
         state: &super::gear::menu::MenuState,
         sites: &Value,
         now: u64,
+        elapsed: Duration,
     ) {
         let dimension = stream.current_dimension();
+        let feet_cell = feet.map(|v| v.floor() as i32);
+        if self.map_memory.last_observe_cell == Some((dimension, feet_cell))
+            && self
+                .map_memory
+                .last_observe_at
+                .is_some_and(|at| elapsed.saturating_sub(at) < MAP_MEMORY_OBSERVE_INTERVAL)
+        {
+            return;
+        }
+        self.map_memory.last_observe_at = Some(elapsed);
+        self.map_memory.last_observe_cell = Some((dimension, feet_cell));
         for (kind, group, detail, cell) in &state.block_sightings {
             self.map_memory.note(
                 kind,
@@ -320,8 +338,8 @@ impl gear::Gear {
         }
         // Reconcile remembered block sightings in the scanned volume that were
         // not seen in this pass (for example a mined ore or chopped trunk).
-        let scan_sightings: Vec<Sighting> = self.map_memory.sightings.clone();
-        for sighting in scan_sightings {
+        let mut stale_positions = Vec::new();
+        for sighting in &self.map_memory.sightings {
             if sighting.dimension != dimension
                 || sighting.stale_at.is_some()
                 || !matches!(
@@ -354,8 +372,11 @@ impl gear::Gear {
                     })
             };
             if !observed {
-                self.map_memory.mark_stale(dimension, sighting.position, now);
+                stale_positions.push(sighting.position);
             }
+        }
+        for pos in stale_positions {
+            self.map_memory.mark_stale(dimension, pos, now);
         }
         for animal in &state.animals {
             let Some(kind) = animal["kind"].as_str() else {
@@ -380,15 +401,11 @@ impl gear::Gear {
             .iter()
             .filter_map(|a| parse_position(&a["position"]))
             .collect();
-        let animal_sightings: Vec<Sighting> = self
-            .map_memory
-            .sightings
-            .iter()
-            .filter(|s| s.group == "animals" && s.dimension == dimension)
-            .cloned()
-            .collect();
-        for sighting in animal_sightings {
-            if sighting.stale_at.is_some()
+        let mut stale_animals = Vec::new();
+        for sighting in &self.map_memory.sightings {
+            if sighting.group != "animals"
+                || sighting.dimension != dimension
+                || sighting.stale_at.is_some()
                 || horizontal(feet, sighting.position) > 32.
                 || animal_positions
                     .iter()
@@ -396,7 +413,10 @@ impl gear::Gear {
             {
                 continue;
             }
-            self.map_memory.mark_stale(dimension, sighting.position, now);
+            stale_animals.push(sighting.position);
+        }
+        for pos in stale_animals {
+            self.map_memory.mark_stale(dimension, pos, now);
         }
         for cell in &state.drop_cells {
             self.map_memory.note(

@@ -760,6 +760,7 @@ pub fn run(
                         &state,
                         &sites,
                         super::progress::stamp(),
+                        started.elapsed(),
                     );
                     if let Some(&tree_stand) = state.nearest.get("trees") {
                         game.gear
@@ -782,8 +783,10 @@ pub fn run(
                             a.get(2)?.as_f64()? as f32,
                         ])
                     });
+                    let decision_pending = alive && game.manders.decision_pending();
+                    let can_send_obs = !game.manders.in_observation_cooldown();
                     let offer_started = Instant::now();
-                    let candidates = if alive {
+                    let candidates = if alive && (can_send_obs || decision_pending) {
                         super::gear::menu::offer(
                             &game.stream,
                             &resources.collisions,
@@ -797,212 +800,214 @@ pub fn run(
                         Vec::new()
                     };
                     offer_ms = offer_started.elapsed().as_secs_f64() * 1000.;
-                    let ledger = game.player.inventory.ledger();
-                    let mut inventory = std::collections::BTreeMap::<String, u32>::new();
-                    for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
-                        if let Some(stack) = ledger.backing_stack(slot) {
-                            let id = ledger
-                                .negotiated_item_entry(stack.network_id)
-                                .map(|entry| entry.identifier.to_string())
-                                .unwrap_or_else(|| format!("network_id:{}", stack.network_id));
-                            *inventory.entry(id).or_default() += u32::from(stack.count);
-                        }
-                    }
-                    let worn_outfit = game.gear.worn_outfit(&game.player);
-                    let storage_snap = game.storage.snapshot();
-                    let mut observation = serde_json::json!({
-                        "frame": sequence,
-                        "t": started.elapsed().as_secs_f64(),
-                        "position": game.movement.feet().unwrap_or(game.position),
-                        "alive": life_snap.observed_alive(),
-                        "server_alive": life_snap.server_alive,
-                        "life_state": life_snap.life_state.as_str(),
-                        "respawn_state": life_snap.respawn_state.as_str(),
-                        "autonomy_active": autonomy_active,
-                        "health": game.ui.hud().health()
-                            .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
-                        "hunger": game.player.facts.hunger()
-                            .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
-                        "saturation": game.ui.gameplay_hud().saturation(),
-                        "last_damage": game.movement.retaliation.last_damage().map(|damage| {
-                            serde_json::json!({
-                                "kind": damage.source.clone()
-                                    .unwrap_or_else(|| "unknown".to_owned()),
-                                "amount": damage.amount,
-                                "age_seconds": started.elapsed()
-                                    .saturating_sub(damage.at).as_secs_f64(),
-                            })
-                        }),
-                        "night": game.environment
-                            .is_night(game.stream.current_dimension()),
-                        "storm": game.environment
-                            .prefer_refuge(game.stream.current_dimension())
-                            && !game.environment
-                                .is_night(game.stream.current_dimension()),
-                        "objective": objective,
-                        "objective_reason": game.gear.objective_reason,
-                        "progress_age_seconds": game.gear.progress_age(started.elapsed()),
-                        "equipment": game.gear.status,
-                        "navigation": game.observer.status,
-                        "inventory": inventory,
-                        "players_online": game.stream.authority().player_list_usernames(),
-                        "shelter_closed": game.gear.in_closed_refuge,
-                        "campaign": serde_json::to_value(&game.gear.campaign)
-                            .unwrap_or(serde_json::Value::Null),
-                        "candidates": candidates,
-                        "active_choice": game.gear.active_decision.as_ref().map(|active| {
-                            let mut seen = active.observation(
-                                started.elapsed().saturating_sub(active.started_at),
-                                feet,
-                                &game.player,
-                            );
-                            if let Some(waited) = game.gear.seconds_indoors(started.elapsed()) {
-                                seen["progress"]["seconds_indoors"] = waited.into();
+                    if can_send_obs {
+                        let ledger = game.player.inventory.ledger();
+                        let mut inventory = std::collections::BTreeMap::<String, u32>::new();
+                        for slot in 0..protocol::PLAYER_INVENTORY_SLOTS {
+                            if let Some(stack) = ledger.backing_stack(slot) {
+                                let id = ledger
+                                    .negotiated_item_entry(stack.network_id)
+                                    .map(|entry| entry.identifier.to_string())
+                                    .unwrap_or_else(|| format!("network_id:{}", stack.network_id));
+                                *inventory.entry(id).or_default() += u32::from(stack.count);
                             }
-                            seen
-                        }),
-                        "last_skill_outcome": game.last_skill_outcome.clone(),
-                        // Raw executed-action telemetry: the action the gear
-                        // actually carried out for the latest brain decision,
-                        // with its execution time and the decision it answers.
-                        // Additive fields; existing trainer/dashboard fields
-                        // above are unchanged.
-                        "executed_action": game
-                            .gear
-                            .executed_brain
-                            .as_ref()
-                            .map(|exec| exec.action.clone()),
-                        "executed_params": game
-                            .gear
-                            .executed_brain
-                            .as_ref()
-                            .map(|exec| exec.params.clone()),
-                        "executed_at": game
-                            .gear
-                            .executed_brain
-                            .as_ref()
-                            .map(|exec| exec.at.as_secs_f64()),
-                        "answered_observation_seq": game
-                            .gear
-                            .executed_brain
-                            .as_ref()
-                            .and_then(|exec| exec.answered_observation_seq),
-                        "answered_decision_id": game
-                            .gear
-                            .executed_brain
-                            .as_ref()
-                            .and_then(|exec| exec.decision_id.clone()),
-                        "sites": sites,
-                        "chat": new_chat,
-                        "storage": {
-                            "pressure": storage_snap.pressure.as_str(),
-                            "used_bytes": storage_snap.used_bytes,
-                            "cap_bytes": storage_snap.cap_bytes,
-                            "avail_bytes": storage_snap.avail_bytes,
-                            "reserve_bytes": storage_snap.reserve_bytes,
-                            "ready_segments": storage_snap.ready_segments,
-                            "quarantined_segments": storage_snap.quarantined_segments,
-                        },
-                    });
-                    for (key, value) in [
-                        ("menu_version", serde_json::json!(super::gear::menu::MENU_VERSION)),
-                        ("time_of_day", serde_json::json!(state.time_of_day)),
-                        ("dusk_near", serde_json::json!(state.dusk_near)),
-                        ("after_dawn", serde_json::json!(state.after_dawn)),
-                        ("seconds_until_dusk", serde_json::json!(state.seconds_until_dusk)),
-                        ("dimension", serde_json::json!(state.dimension)),
-                        ("threats", serde_json::json!(state.threats)),
-                        ("threat_count", serde_json::json!(state.threats.len())),
-                        ("nearby_animals", serde_json::json!(state.animals)),
-                        ("in_combat", serde_json::json!(state.in_combat)),
-                        ("nearby_players", serde_json::json!(state.nearby_players)),
-                        ("nearby_resources", serde_json::json!(state.resources)),
-                        ("nearest_resources", serde_json::json!(state.nearest)),
-                        ("home", serde_json::json!(state.home)),
-                        ("home_distance", serde_json::json!(state.home_distance)),
-                        ("bed", serde_json::json!(state.bed)),
-                        ("bed_distance", serde_json::json!(state.bed_distance)),
-                        ("sleeping", serde_json::json!(game.gear.sleeping())),
-                        ("worn_outfit", serde_json::json!(worn_outfit)),
-                        (
-                            "worn_armor_durability",
-                            serde_json::json!(game.gear.worn_armor_durability(&game.stream, &game.player)),
-                        ),
-                        ("map_memory", game.gear.map_memory_summary(
-                            dimension,
-                            feet,
-                            super::progress::stamp(),
-                        )),
-                        ("own_furnace_placed", serde_json::json!(game.gear.own_furnace_placed())),
-                    ] {
-                        observation[key] = value;
-                    }
-                    observation["home_bed_diagnostics"] =
-                        serde_json::json!(game.gear.home_bed_diagnostics);
-                    let timing = game.manders.timing_snapshot();
-                    let executed = game.gear.executed_brain.as_ref();
-                    observation["observation_state_tick"] = serde_json::json!(Some(sequence));
-                    observation["observation_state_at"] = serde_json::json!(state_at);
-                    observation["observation_state_monotonic_ms"] =
-                        serde_json::json!(state_monotonic_ms);
-                    observation["observation_sent_tick"] = serde_json::json!(Some(sequence));
-                    observation["decision_received_tick"] =
-                        serde_json::json!(timing.received_tick);
-                    observation["decision_received_at"] = serde_json::json!(timing.received_at);
-                    observation["decision_received_monotonic_ms"] =
-                        serde_json::json!(timing.received_monotonic_ms);
-                    observation["action_applied_tick"] =
-                        serde_json::json!(executed.and_then(|e| e.tick));
-                    observation["action_applied_at"] =
-                        serde_json::json!(executed.and_then(|_| timing.applied_at));
-                    observation["action_applied_monotonic_ms"] =
-                        serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
-                    let voxel_started = std::time::Instant::now();
-                    let (voxel, voxel_bytes) = game.voxel_view.build(
-                        &game.stream,
-                        &resources.collisions,
-                        feet,
-                        game.rotation[1],
-                        game.rotation[0],
-                    );
-                    voxel_ms = voxel_started.elapsed().as_secs_f64() * 1000.;
-                    observation["voxel"] = voxel;
-                    observation["voxel_build_ms"] = serde_json::json!(voxel_ms);
-                    observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
-                    let recipe_prereqs = game.gear.recipe_prerequisites(
-                        &game.stream,
-                        &resources.collisions,
-                        &game.player,
-                        feet,
-                        &state,
-                        started.elapsed(),
-                    );
-                    let (v3_goal, v3_task, continue_semantics) =
-                        game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
-                    observation["item_counts"] = observation["inventory"].clone();
-                    observation["recipe_prerequisites"] = serde_json::json!(recipe_prereqs);
-                    observation["goal"] = v3_goal;
-                    observation["task"] = v3_task;
-                    observation["continue_semantics"] = serde_json::json!(continue_semantics);
-                    if let Some(demo) = game.gear.teacher_observation_fields()
-                        && let (Some(dst), Some(src)) =
-                            (observation.as_object_mut(), demo.as_object())
-                    {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
                         }
+                        let worn_outfit = game.gear.worn_outfit(&game.player);
+                        let storage_snap = game.storage.snapshot();
+                        let mut observation = serde_json::json!({
+                            "frame": sequence,
+                            "t": started.elapsed().as_secs_f64(),
+                            "position": game.movement.feet().unwrap_or(game.position),
+                            "alive": life_snap.observed_alive(),
+                            "server_alive": life_snap.server_alive,
+                            "life_state": life_snap.life_state.as_str(),
+                            "respawn_state": life_snap.respawn_state.as_str(),
+                            "autonomy_active": autonomy_active,
+                            "health": game.ui.hud().health()
+                                .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
+                            "hunger": game.player.facts.hunger()
+                                .map(|h| f32::from(h.current()) / f32::from(h.maximum())),
+                            "saturation": game.ui.gameplay_hud().saturation(),
+                            "last_damage": game.movement.retaliation.last_damage().map(|damage| {
+                                serde_json::json!({
+                                    "kind": damage.source.clone()
+                                        .unwrap_or_else(|| "unknown".to_owned()),
+                                    "amount": damage.amount,
+                                    "age_seconds": started.elapsed()
+                                        .saturating_sub(damage.at).as_secs_f64(),
+                                })
+                            }),
+                            "night": game.environment
+                                .is_night(game.stream.current_dimension()),
+                            "storm": game.environment
+                                .prefer_refuge(game.stream.current_dimension())
+                                && !game.environment
+                                    .is_night(game.stream.current_dimension()),
+                            "objective": objective,
+                            "objective_reason": game.gear.objective_reason,
+                            "progress_age_seconds": game.gear.progress_age(started.elapsed()),
+                            "equipment": game.gear.status,
+                            "navigation": game.observer.status,
+                            "inventory": inventory,
+                            "players_online": game.stream.authority().player_list_usernames(),
+                            "shelter_closed": game.gear.in_closed_refuge,
+                            "campaign": serde_json::to_value(&game.gear.campaign)
+                                .unwrap_or(serde_json::Value::Null),
+                            "candidates": candidates,
+                            "active_choice": game.gear.active_decision.as_ref().map(|active| {
+                                let mut seen = active.observation(
+                                    started.elapsed().saturating_sub(active.started_at),
+                                    feet,
+                                    &game.player,
+                                );
+                                if let Some(waited) = game.gear.seconds_indoors(started.elapsed()) {
+                                    seen["progress"]["seconds_indoors"] = waited.into();
+                                }
+                                seen
+                            }),
+                            "last_skill_outcome": game.last_skill_outcome.clone(),
+                            // Raw executed-action telemetry: the action the gear
+                            // actually carried out for the latest brain decision,
+                            // with its execution time and the decision it answers.
+                            // Additive fields; existing trainer/dashboard fields
+                            // above are unchanged.
+                            "executed_action": game
+                                .gear
+                                .executed_brain
+                                .as_ref()
+                                .map(|exec| exec.action.clone()),
+                            "executed_params": game
+                                .gear
+                                .executed_brain
+                                .as_ref()
+                                .map(|exec| exec.params.clone()),
+                            "executed_at": game
+                                .gear
+                                .executed_brain
+                                .as_ref()
+                                .map(|exec| exec.at.as_secs_f64()),
+                            "answered_observation_seq": game
+                                .gear
+                                .executed_brain
+                                .as_ref()
+                                .and_then(|exec| exec.answered_observation_seq),
+                            "answered_decision_id": game
+                                .gear
+                                .executed_brain
+                                .as_ref()
+                                .and_then(|exec| exec.decision_id.clone()),
+                            "sites": sites,
+                            "chat": new_chat,
+                            "storage": {
+                                "pressure": storage_snap.pressure.as_str(),
+                                "used_bytes": storage_snap.used_bytes,
+                                "cap_bytes": storage_snap.cap_bytes,
+                                "avail_bytes": storage_snap.avail_bytes,
+                                "reserve_bytes": storage_snap.reserve_bytes,
+                                "ready_segments": storage_snap.ready_segments,
+                                "quarantined_segments": storage_snap.quarantined_segments,
+                            },
+                        });
+                        for (key, value) in [
+                            ("menu_version", serde_json::json!(super::gear::menu::MENU_VERSION)),
+                            ("time_of_day", serde_json::json!(state.time_of_day)),
+                            ("dusk_near", serde_json::json!(state.dusk_near)),
+                            ("after_dawn", serde_json::json!(state.after_dawn)),
+                            ("seconds_until_dusk", serde_json::json!(state.seconds_until_dusk)),
+                            ("dimension", serde_json::json!(state.dimension)),
+                            ("threats", serde_json::json!(state.threats)),
+                            ("threat_count", serde_json::json!(state.threats.len())),
+                            ("nearby_animals", serde_json::json!(state.animals)),
+                            ("in_combat", serde_json::json!(state.in_combat)),
+                            ("nearby_players", serde_json::json!(state.nearby_players)),
+                            ("nearby_resources", serde_json::json!(state.resources)),
+                            ("nearest_resources", serde_json::json!(state.nearest)),
+                            ("home", serde_json::json!(state.home)),
+                            ("home_distance", serde_json::json!(state.home_distance)),
+                            ("bed", serde_json::json!(state.bed)),
+                            ("bed_distance", serde_json::json!(state.bed_distance)),
+                            ("sleeping", serde_json::json!(game.gear.sleeping())),
+                            ("worn_outfit", serde_json::json!(worn_outfit)),
+                            (
+                                "worn_armor_durability",
+                                serde_json::json!(game.gear.worn_armor_durability(&game.stream, &game.player)),
+                            ),
+                            ("map_memory", game.gear.map_memory_summary(
+                                dimension,
+                                feet,
+                                super::progress::stamp(),
+                            )),
+                            ("own_furnace_placed", serde_json::json!(game.gear.own_furnace_placed())),
+                        ] {
+                            observation[key] = value;
+                        }
+                        observation["home_bed_diagnostics"] =
+                            serde_json::json!(game.gear.home_bed_diagnostics);
+                        let timing = game.manders.timing_snapshot();
+                        let executed = game.gear.executed_brain.as_ref();
+                        observation["observation_state_tick"] = serde_json::json!(Some(sequence));
+                        observation["observation_state_at"] = serde_json::json!(state_at);
+                        observation["observation_state_monotonic_ms"] =
+                            serde_json::json!(state_monotonic_ms);
+                        observation["observation_sent_tick"] = serde_json::json!(Some(sequence));
+                        observation["decision_received_tick"] =
+                            serde_json::json!(timing.received_tick);
+                        observation["decision_received_at"] = serde_json::json!(timing.received_at);
+                        observation["decision_received_monotonic_ms"] =
+                            serde_json::json!(timing.received_monotonic_ms);
+                        observation["action_applied_tick"] =
+                            serde_json::json!(executed.and_then(|e| e.tick));
+                        observation["action_applied_at"] =
+                            serde_json::json!(executed.and_then(|_| timing.applied_at));
+                        observation["action_applied_monotonic_ms"] =
+                            serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
+                        let voxel_started = std::time::Instant::now();
+                        let (voxel, voxel_bytes) = game.voxel_view.build(
+                            &game.stream,
+                            &resources.collisions,
+                            feet,
+                            game.rotation[1],
+                            game.rotation[0],
+                        );
+                        voxel_ms = voxel_started.elapsed().as_secs_f64() * 1000.;
+                        observation["voxel"] = voxel;
+                        observation["voxel_build_ms"] = serde_json::json!(voxel_ms);
+                        observation["voxel_bytes"] = serde_json::json!(voxel_bytes);
+                        let recipe_prereqs = game.gear.recipe_prerequisites(
+                            &game.stream,
+                            &resources.collisions,
+                            &game.player,
+                            feet,
+                            &state,
+                            started.elapsed(),
+                        );
+                        let (v3_goal, v3_task, continue_semantics) =
+                            game.gear.v3_goal_and_task(&game.player, feet, started.elapsed());
+                        observation["item_counts"] = observation["inventory"].clone();
+                        observation["recipe_prerequisites"] = serde_json::json!(recipe_prereqs);
+                        observation["goal"] = v3_goal;
+                        observation["task"] = v3_task;
+                        observation["continue_semantics"] = serde_json::json!(continue_semantics);
+                        if let Some(demo) = game.gear.teacher_observation_fields()
+                            && let (Some(dst), Some(src)) =
+                                (observation.as_object_mut(), demo.as_object())
+                        {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        let send_started = Instant::now();
+                        game.manders.observe(observation);
+                        send_ms = send_started.elapsed().as_secs_f64() * 1000.;
                     }
-                    let send_started = Instant::now();
-                    game.manders.observe(observation);
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
                     game.emit_menu_outcomes(started.elapsed(), feet, alive);
-                    send_ms = send_started.elapsed().as_secs_f64() * 1000.;
                     // Drive-mode brain decisions apply from the next tick, only
                     // while alive and to a candidate the menu just offered.
                     // A `continue` decision keeps the running choice; it never
                     // supersedes or restarts it, and never falls through to
                     // local rules while a choice is active.
-                    if alive && game.manders.decision_pending() {
+                    if decision_pending {
                         let decision = game.manders.decision(Some(sequence));
                         match decision {
                             Some((candidate, mode, expires_ms, answered_seq, decision_id))

@@ -17,6 +17,7 @@ use super::super::crafting::table::overlaps_player;
 use super::super::menu::ActiveDecision;
 use super::*;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::time::Instant;
 
 /// Guard radius around every monument cell against non-own constructed blocks.
@@ -62,6 +63,25 @@ const MONUMENT_SITE_WAIT: Duration = Duration::from_secs(120);
 
 /// Throttle between monument offer diagnostics when chunks are loaded.
 const MONUMENT_DIAG_INTERVAL: Duration = Duration::from_secs(60);
+/// Cache window for `monument_offer` target selection so menu offers do not
+/// rescan the monument plan and stands on every world-loop tick.
+const MONUMENT_OFFER_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct MonumentOfferCache {
+    at: Duration,
+    dimension: i32,
+    anchor: MonumentAnchor,
+    mats: CarriedMaterials,
+    owned_len: usize,
+    plugs_len: usize,
+    rejected_active: usize,
+    monument_placed: usize,
+    monument_total: usize,
+    anchor_loaded: bool,
+    home_adopted: bool,
+    feet_cell: [i32; 3],
+    target: Option<([f32; 3], [i32; 3], String)>,
+}
 
 /// Transient per-decision state for `work_on_monument`.
 #[derive(Default)]
@@ -80,6 +100,7 @@ pub(in super::super) struct MonumentState {
     attempts: u8,
     next_anchor_scan: Duration,
     next_diag_log: Duration,
+    offer_cache: RefCell<Option<MonumentOfferCache>>,
 }
 
 impl MonumentState {
@@ -94,6 +115,7 @@ impl MonumentState {
         self.walk_limit = Duration::ZERO;
         self.sent_at = None;
         self.attempts = 0;
+        self.offer_cache.borrow_mut().take();
     }
 }
 
@@ -638,45 +660,19 @@ impl Gear {
                 || terrain::identifier(stream, collisions, p) != Some("minecraft:air")
                 || self.rejected.iter().any(|(c, until)| *c == p && *until > now)
                 || (self.home_adopted_now() && self.too_close_to_adopted_house(p))
-                || cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
-                || monument_stand_beside(stream, collisions, p, feet).is_none()
             {
                 continue;
             }
-            let mut candidates: Vec<([i32; 3], [i32; 3], u8)> = Vec::with_capacity(5);
-            let ground = [p[0], p[1] - 1, p[2]];
-            candidates.push((ground, [p[0], p[1] - 2, p[2]], 1));
-            candidates.push((
-                [p[0] + 1, p[1], p[2]],
-                [p[0] + 2, p[1], p[2]],
-                4,
-            ));
-            candidates.push((
-                [p[0] - 1, p[1], p[2]],
-                [p[0] - 2, p[1], p[2]],
-                5,
-            ));
-            candidates.push((
-                [p[0], p[1], p[2] + 1],
-                [p[0], p[1], p[2] + 2],
-                2,
-            ));
-            candidates.push((
-                [p[0], p[1], p[2] - 1],
-                [p[0], p[1], p[2] - 2],
-                3,
-            ));
+            let candidates = [
+                ([p[0], p[1] - 1, p[2]], [p[0], p[1] - 2, p[2]], 1),
+                ([p[0] + 1, p[1], p[2]], [p[0] + 2, p[1], p[2]], 4),
+                ([p[0] - 1, p[1], p[2]], [p[0] - 2, p[1], p[2]], 5),
+                ([p[0], p[1], p[2] + 1], [p[0], p[1], p[2] + 2], 2),
+                ([p[0], p[1], p[2] - 1], [p[0], p[1], p[2] - 2], 3),
+            ];
+            let mut p_checked = false;
             for (cell, click, face) in candidates {
-                if terrain::identifier(stream, collisions, cell) != Some("minecraft:air")
-                    || cell_near_constructed(stream, collisions, cell, MONUMENT_GUARD_RADIUS, &exempt)
-                    || cell_near_constructed(
-                        stream,
-                        collisions,
-                        click,
-                        MONUMENT_GUARD_RADIUS,
-                        &exempt,
-                    )
-                {
+                if terrain::identifier(stream, collisions, cell) != Some("minecraft:air") {
                     continue;
                 }
                 let Some(click_id) = terrain::identifier(stream, collisions, click) else {
@@ -684,6 +680,25 @@ impl Gear {
                 };
                 if !terrain::natural_solid(click_id)
                     && !(own.contains(&click) && is_solid_monument_block(click_id))
+                {
+                    continue;
+                }
+                if !p_checked {
+                    if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
+                        || monument_stand_beside(stream, collisions, p, feet).is_none()
+                    {
+                        break;
+                    }
+                    p_checked = true;
+                }
+                if cell_near_constructed(stream, collisions, cell, MONUMENT_GUARD_RADIUS, &exempt)
+                    || cell_near_constructed(
+                        stream,
+                        collisions,
+                        click,
+                        MONUMENT_GUARD_RADIUS,
+                        &exempt,
+                    )
                 {
                     continue;
                 }
@@ -757,7 +772,8 @@ impl Gear {
         let (_, plan) =
             build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
         for (p, mat) in plan {
-            if self.rejected.iter().any(|(c, until)| *c == p && *until > now)
+            if terrain::identifier(stream, collisions, p) != Some("minecraft:air")
+                || self.rejected.iter().any(|(c, until)| *c == p && *until > now)
                 || (self.home_adopted_now() && self.too_close_to_adopted_house(p))
             {
                 continue;
@@ -766,12 +782,14 @@ impl Gear {
                 continue;
             };
             let ground = [p[0], p[1] - 1, p[2]];
-            let mut options: Vec<([i32; 3], u8, bool)> = Vec::with_capacity(5);
-            options.push((ground, 1, true));
-            options.push(([p[0] + 1, p[1], p[2]], 4, false));
-            options.push(([p[0] - 1, p[1], p[2]], 5, false));
-            options.push(([p[0], p[1], p[2] + 1], 2, false));
-            options.push(([p[0], p[1], p[2] - 1], 3, false));
+            let options = [
+                (ground, 1, true),
+                ([p[0] + 1, p[1], p[2]], 4, false),
+                ([p[0] - 1, p[1], p[2]], 5, false),
+                ([p[0], p[1], p[2] + 1], 2, false),
+                ([p[0], p[1], p[2] - 1], 3, false),
+            ];
+            let mut p_clear: Option<bool> = None;
             for (support, face, is_bottom) in options {
                 let Some(sid) = terrain::identifier(stream, collisions, support) else {
                     continue;
@@ -781,15 +799,20 @@ impl Gear {
                 if !(terrain::natural_solid(sid) || own_support) {
                     continue;
                 }
-                if cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
-                    || (!is_bottom
-                        && cell_near_constructed(
-                            stream,
-                            collisions,
-                            support,
-                            MONUMENT_GUARD_RADIUS,
-                            &exempt,
-                        ))
+                let clear = *p_clear.get_or_insert_with(|| {
+                    !cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
+                });
+                if !clear {
+                    break;
+                }
+                if !is_bottom
+                    && cell_near_constructed(
+                        stream,
+                        collisions,
+                        support,
+                        MONUMENT_GUARD_RADIUS,
+                        &exempt,
+                    )
                 {
                     continue;
                 }
@@ -833,7 +856,8 @@ impl Gear {
         if !home_ok {
             return None;
         }
-        let anchor = self.active_monument_anchor(stream.current_dimension())?;
+        let dimension = stream.current_dimension();
+        let anchor = self.active_monument_anchor(dimension)?;
         let mats = CarriedMaterials::from_player(player);
         if !mats.has_any() {
             return None;
@@ -843,19 +867,72 @@ impl Gear {
         {
             return None;
         }
-        if terrain::identifier(stream, collisions, anchor.origin).is_some()
-            && let Some(target) = self.next_monument_target(stream, collisions, player, feet, now)
-        {
-            if horizontal(feet, target.stand) > MONUMENT_OFFER_MAX_DISTANCE {
+        let anchor_loaded = terrain::identifier(stream, collisions, anchor.origin).is_some();
+        let target_info = if anchor_loaded {
+            let feet_cell = feet.map(|v| v.floor() as i32);
+            let owned_len = self.camp.owned.len();
+            let plugs_len = self.own_plugs.len();
+            let rejected_active = self
+                .rejected
+                .iter()
+                .filter(|(_, until)| *until > now)
+                .count();
+            let home_adopted = self.home_adopted_now();
+            let cached = self.camp.monument.offer_cache.borrow();
+            let hit = cached.as_ref().filter(|entry| {
+                now.saturating_sub(entry.at) < MONUMENT_OFFER_CACHE_TTL
+                    && entry.dimension == dimension
+                    && entry.anchor == anchor
+                    && entry.mats == mats
+                    && entry.owned_len == owned_len
+                    && entry.plugs_len == plugs_len
+                    && entry.rejected_active == rejected_active
+                    && entry.monument_placed == self.campaign.monument_placed
+                    && entry.monument_total == self.campaign.monument_total
+                    && entry.anchor_loaded == anchor_loaded
+                    && entry.home_adopted == home_adopted
+                    && (entry.feet_cell[0] - feet_cell[0]).abs() <= 4
+                    && (entry.feet_cell[1] - feet_cell[1]).abs() <= 2
+                    && (entry.feet_cell[2] - feet_cell[2]).abs() <= 4
+            });
+            if let Some(entry) = hit {
+                entry.target.clone()
+            } else {
+                drop(cached);
+                let computed = self
+                    .next_monument_target(stream, collisions, player, feet, now)
+                    .map(|t| (t.stand, t.cell, t.item));
+                *self.camp.monument.offer_cache.borrow_mut() = Some(MonumentOfferCache {
+                    at: now,
+                    dimension,
+                    anchor,
+                    mats,
+                    owned_len,
+                    plugs_len,
+                    rejected_active,
+                    monument_placed: self.campaign.monument_placed,
+                    monument_total: self.campaign.monument_total,
+                    anchor_loaded,
+                    home_adopted,
+                    feet_cell,
+                    target: computed.clone(),
+                });
+                computed
+            }
+        } else {
+            None
+        };
+        if let Some((stand, cell, item)) = target_info {
+            if horizontal(feet, stand) > MONUMENT_OFFER_MAX_DISTANCE {
                 return None;
             }
             return Some((
-                target.stand,
+                stand,
                 "Place monument block on natural ground",
                 json!({
                     "anchor": anchor.origin,
-                    "target": target.cell,
-                    "block": target.item,
+                    "target": cell,
+                    "block": item,
                 }),
             ));
         }
@@ -878,6 +955,7 @@ impl Gear {
         reason: &'static str,
     ) -> Result<bool, &'static str> {
         self.rejected.push((cell, now + Duration::from_secs(60)));
+        self.camp.monument.offer_cache.borrow_mut().take();
         self.clear_pathfind_flags();
         self.camp.monument.target = None;
         self.camp.monument.armed_next_action = None;
@@ -1172,10 +1250,23 @@ impl Gear {
         let anchor_loaded = terrain::identifier(stream, collisions, anchor.origin).is_some();
         let own = self.own_placed_cells();
         let exempt = self.own_guard_exempt_cells(dimension);
-        if !anchor_loaded
-            || (self.next_monument_target(stream, collisions, player, feet, now).is_none()
-                && horizontal(feet, anchor.center_pos()) > 2.0)
-        {
+        let current_target = self.camp.monument.target.clone();
+        let keep_target = anchor_loaded
+            && current_target.as_ref().is_some_and(|t| {
+                !self
+                    .rejected
+                    .iter()
+                    .any(|(c, until)| *c == t.cell && *until > now)
+                    && self.monument_target_safe(stream, collisions, t, &own, &exempt)
+                    && super::super::count(player, |id| id == t.item) > 0
+            });
+        let fresh_target = if anchor_loaded && !keep_target {
+            self.next_monument_target(stream, collisions, player, feet, now)
+        } else {
+            None
+        };
+        let has_ready_target = keep_target || fresh_target.is_some();
+        if !anchor_loaded || (!has_ready_target && horizontal(feet, anchor.center_pos()) > 2.0) {
             if !CarriedMaterials::from_player(player).has_any() {
                 return Err("missing_materials");
             }
@@ -1217,9 +1308,7 @@ impl Gear {
                 foundation,
             );
         }
-        if self
-            .next_monument_target(stream, collisions, player, feet, now)
-            .is_none()
+        if !has_ready_target
             && let Some(foundation) =
                 self.monument_foundation(stream, collisions, player, feet, now)
         {
@@ -1235,18 +1324,8 @@ impl Gear {
                 foundation,
             );
         }
-        let current_target = self.camp.monument.target.clone();
-        let keep_target = current_target.as_ref().is_some_and(|t| {
-            !self
-                .rejected
-                .iter()
-                .any(|(c, until)| *c == t.cell && *until > now)
-                && self.monument_target_safe(stream, collisions, t, &own, &exempt)
-                && super::super::count(player, |id| id == t.item) > 0
-        });
         if !keep_target {
-            self.camp.monument.target =
-                self.next_monument_target(stream, collisions, player, feet, now);
+            self.camp.monument.target = fresh_target;
             self.camp.monument.position_wait_since = None;
             self.camp.monument.aim_wait_since = None;
             self.camp.monument.armed_next_action = None;
