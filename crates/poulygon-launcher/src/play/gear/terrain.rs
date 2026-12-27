@@ -241,6 +241,15 @@ pub(in super::super) fn constructed_near_exempt(
     radius: i32,
     exempt: &[[i32; 3]],
 ) -> bool {
+    let exempt: &[[i32; 3]] = if exempt.iter().any(|e| {
+        (e[0] - p[0]).abs() <= radius
+            && (e[2] - p[2]).abs() <= radius
+            && (p[1] - 2..=p[1] + 4).contains(&e[1])
+    }) {
+        exempt
+    } else {
+        &[]
+    };
     if exempt.is_empty() {
         let dimension = stream.current_dimension();
         if let Some(hit) = CACHE.with(|cache| {
@@ -306,6 +315,15 @@ pub(in super::super) fn first_constructed_in(
     p: [i32; 3],
     exempt: &[[i32; 3]],
 ) -> Option<(String, [i32; 3])> {
+    let exempt: &[[i32; 3]] = if exempt.iter().any(|e| {
+        (e[0] - p[0]).abs() <= 3
+            && (e[2] - p[2]).abs() <= 3
+            && (p[1] - 6..=p[1] + 12).contains(&e[1])
+    }) {
+        exempt
+    } else {
+        &[]
+    };
     if exempt.is_empty() {
         let dimension = blocks.dimension;
         if let Some(hit) = CACHE.with(|cache| {
@@ -521,6 +539,61 @@ pub fn identifier<'a>(
 
 pub fn runtime_id(stream: &WorldStream, p: [i32; 3]) -> Option<u32> {
     Blocks::of(stream).runtime_id(p)
+}
+
+/// Read a block identifier straight from the chunk store without inserting into
+/// `TerrainCache`, so wide-area scans never evict the local observation cache.
+pub(in super::super) fn identifier_uncached<'a>(
+    stream: &WorldStream,
+    collisions: &'a PhysicsCollisionRegistries,
+    p: [i32; 3],
+) -> Option<&'a str> {
+    let section = stream.collision_store().sub_chunk_ref(world::SubChunkKey::new(
+        stream.current_dimension(),
+        p[0] >> 4,
+        p[1] >> 4,
+        p[2] >> 4,
+    ))?;
+    let id = section.runtime_id(0, (p[0] & 15) as u8, (p[1] & 15) as u8, (p[2] & 15) as u8)?;
+    collisions.block_identifier(stream.network_id_mode(), id)
+}
+
+/// Find the lowest cell in column `(wx, wz)` across `y_min..=y_max` matching
+/// `predicate`, looking up each 16-block sub-chunk once without touching
+/// `TerrainCache`.
+pub(in super::super) fn first_in_column_uncached(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    wx: i32,
+    wz: i32,
+    y_min: i32,
+    y_max: i32,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Option<[i32; 3]> {
+    let store = stream.collision_store();
+    let dimension = stream.current_dimension();
+    let mode = stream.network_id_mode();
+    let sx = wx >> 4;
+    let sz = wz >> 4;
+    let lx = (wx & 15) as u8;
+    let lz = (wz & 15) as u8;
+    let mut y = y_min;
+    while y <= y_max {
+        let sy = y >> 4;
+        let section_end = (((sy + 1) << 4) - 1).min(y_max);
+        if let Some(section) = store.sub_chunk_ref(world::SubChunkKey::new(dimension, sx, sy, sz)) {
+            for cy in y..=section_end {
+                if let Some(runtime) = section.runtime_id(0, lx, (cy & 15) as u8, lz)
+                    && let Some(id) = collisions.block_identifier(mode, runtime)
+                    && predicate(id)
+                {
+                    return Some([wx, cy, wz]);
+                }
+            }
+        }
+        y = section_end + 1;
+    }
+    None
 }
 
 fn runtime_id_in(store: &world::ChunkStore, dimension: i32, p: [i32; 3]) -> Option<u32> {

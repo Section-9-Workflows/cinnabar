@@ -14,6 +14,7 @@ use crate::play::observer::pathfind::{
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 mod search;
@@ -27,6 +28,24 @@ type Cell = [i32; 3];
 const SCAN_RADIUS: i32 = 48;
 const SKILL_TIMEOUT: Duration = Duration::from_secs(120);
 const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
+/// Reuse the live grounded-log offer result while the player stays nearby so
+/// `menu::offer` does not rescan 48-block rings on every world-loop tick.
+const LIVE_LOG_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Per-tick slice budget when refreshing `nearest_grounded_log` across rings.
+const LIVE_LOG_OFFER_BUDGET: Duration = Duration::from_millis(4);
+/// Frame budget for active `collect2` trunk scans.
+const GROUNDED_SCAN_BUDGET: Duration = Duration::from_millis(12);
+
+struct LiveLogCache {
+    at: Duration,
+    dimension: i32,
+    origin_feet: [f32; 3],
+    origin_cell: Cell,
+    exhausted_count: usize,
+    next_radius: i32,
+    scan_best: Option<(Cell, [f32; 3], f32)>,
+    result: Option<(Cell, [f32; 3])>,
+}
 
 
 #[derive(Default)]
@@ -67,6 +86,7 @@ pub(super) struct Collector {
     /// Ground already scanned for trunks without a result, with the time
     /// it may be searched again. Kept when a run ends.
     explored: Vec<([f32; 3], Duration)>,
+    live_log_cache: RefCell<Option<LiveLogCache>>,
     // Same-run starter chain after the first confirmed log: craft a
     // wooden pickaxe at a placed table, then mine cobblestone.
     chain: bool,
@@ -100,48 +120,63 @@ impl Collector {
 /// from any player build. Canopy logs over air never qualify.
 fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, Duration)], now: Duration) -> Vec<Cell> {
     let base = cell_of(feet);
-    let own = gear.own_structure_cells(view.stream.current_dimension());
+    let dimension = view.stream.current_dimension();
+    let mut own: Option<Vec<Cell>> = None;
     let mut out: Vec<(Cell, f32)> = Vec::new();
     let started = Instant::now();
+    let mut checked_cols: u32 = 0;
     // Near rings first, walking only the perimeter of each ring so a scan cut
-    // short by its frame budget still returns the closest trunks.
+    // short by its frame budget still returns the closest trunks. Read columns
+    // straight from sub-chunks so scanning 48-block rings never evicts the
+    // local `TerrainCache`.
     let mut scan_column = |wx: i32, wz: i32| {
-        for y in (base[1] - 16)..=(base[1] + 24) {
-            let cell = [wx, y, wz];
-            if !view.id(cell).is_some_and(log) {
-                continue;
-            }
-            if view.id([wx, y - 1, wz]).is_some_and(log) {
-                break; // only the column base is a candidate
-            }
-            if !solid_support(view.id([wx, y - 1, wz])) {
-                break;
-            }
-            if tried.iter().any(|(c, until)| *c == cell && *until > now) {
-                break;
-            }
-            if terrain::constructed_near(view.stream, view.collisions, cell, 3)
-                || terrain::threatens_structure(view.stream, view.collisions, cell, &own)
-            {
-                break;
-            }
-            let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
-            out.push((cell, d));
-            break;
+        let Some(cell) = terrain::first_in_column_uncached(
+            view.stream,
+            view.collisions,
+            wx,
+            wz,
+            base[1] - 16,
+            base[1] + 24,
+            log,
+        ) else {
+            return;
+        };
+        let below = terrain::identifier_uncached(view.stream, view.collisions, [wx, cell[1] - 1, wz]);
+        if below.is_some_and(log) || !solid_support(below) {
+            return;
         }
+        if tried.iter().any(|(c, until)| *c == cell && *until > now) {
+            return;
+        }
+        let own_cells = own.get_or_insert_with(|| gear.own_structure_cells(dimension));
+        if terrain::constructed_near(view.stream, view.collisions, cell, 3)
+            || terrain::threatens_structure(view.stream, view.collisions, cell, own_cells)
+        {
+            return;
+        }
+        let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
+        out.push((cell, d));
     };
     scan_column(base[0], base[2]);
-    for radius in 1..=SCAN_RADIUS {
-        if started.elapsed() >= Duration::from_millis(20) {
+    'rings: for radius in 1..=SCAN_RADIUS {
+        if started.elapsed() >= GROUNDED_SCAN_BUDGET {
             break;
         }
         for dx in -radius..=radius {
             scan_column(base[0] + dx, base[2] - radius);
             scan_column(base[0] + dx, base[2] + radius);
+            checked_cols += 2;
+            if checked_cols & 15 == 0 && started.elapsed() >= GROUNDED_SCAN_BUDGET {
+                break 'rings;
+            }
         }
         for dz in (-radius + 1)..radius {
             scan_column(base[0] - radius, base[2] + dz);
             scan_column(base[0] + radius, base[2] + dz);
+            checked_cols += 2;
+            if checked_cols & 15 == 0 && started.elapsed() >= GROUNDED_SCAN_BUDGET {
+                break 'rings;
+            }
         }
     }
     finish_logs(out)
@@ -281,8 +316,29 @@ fn in_mine_reach(feet: [f32; 3], cell: Cell) -> bool {
 
 
 impl Gear {
+    fn valid_live_log(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        dimension: i32,
+        cell: Cell,
+        pos: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if !self.within_material_radius(pos) || self.is_wood_site_exhausted(dimension, pos, now) {
+            return false;
+        }
+        if !terrain::identifier_uncached(stream, collisions, cell).is_some_and(log) {
+            return false;
+        }
+        let below = terrain::identifier_uncached(stream, collisions, [cell[0], cell[1] - 1, cell[2]]);
+        !below.is_some_and(log) && solid_support(below)
+    }
+
     /// Nearest grounded wild log actually present in the loaded chunks and
     /// inside the daytime material radius, for an honest `gather_wood` goal.
+    /// Cached across ticks and bounded to a short per-tick ring slice so
+    /// `menu::offer` never stalls the world loop or evicts `TerrainCache`.
     pub(super) fn nearest_grounded_log(
         &self,
         stream: &WorldStream,
@@ -290,16 +346,149 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> Option<[f32; 3]> {
-        let view = View::open(stream, collisions);
         let dimension = stream.current_dimension();
-        grounded_logs(&view, self, feet, &[], now)
-            .into_iter()
-            .find_map(|cell| {
-                let pos = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-                (self.within_material_radius(pos)
-                    && !self.is_wood_site_exhausted(dimension, pos, now))
-                .then_some(pos)
-            })
+        let exhausted_count = self.exhausted_wood_sites.len();
+        let mut slot = self.collect2.live_log_cache.borrow_mut();
+
+        let reusable = slot.as_ref().is_some_and(|cache| {
+            cache.dimension == dimension
+                && cache.exhausted_count == exhausted_count
+                && horizontal(feet, cache.origin_feet) <= 4.0
+                && (feet[1] - cache.origin_feet[1]).abs() <= 3.0
+                && (cache.next_radius <= SCAN_RADIUS
+                    || now.saturating_sub(cache.at) < LIVE_LOG_CACHE_TTL)
+        });
+
+        let mut cached_invalid = false;
+        if reusable {
+            let cache = slot.as_ref().unwrap();
+            if cache.next_radius > SCAN_RADIUS {
+                match cache.result {
+                    Some((cell, pos))
+                        if self.valid_live_log(stream, collisions, dimension, cell, pos, now) =>
+                    {
+                        return Some(pos);
+                    }
+                    Some(_) => cached_invalid = true,
+                    None => return None,
+                }
+            }
+        }
+
+        if !reusable || cached_invalid {
+            let prev_valid = slot.as_ref().and_then(|cache| {
+                (cache.dimension == dimension)
+                    .then_some(cache.result)
+                    .flatten()
+                    .filter(|&(cell, pos)| {
+                        self.valid_live_log(stream, collisions, dimension, cell, pos, now)
+                    })
+            });
+            *slot = Some(LiveLogCache {
+                at: now,
+                dimension,
+                origin_feet: feet,
+                origin_cell: cell_of(feet),
+                exhausted_count,
+                next_radius: 0,
+                scan_best: None,
+                result: prev_valid,
+            });
+        }
+
+        let cache = slot.as_mut().unwrap();
+        let base = cache.origin_cell;
+        let origin_feet = cache.origin_feet;
+        let mut own: Option<Vec<Cell>> = None;
+        let started = Instant::now();
+        let mut checked_cols: u32 = 0;
+
+        let mut check_column = |wx: i32, wz: i32, best: &mut Option<(Cell, [f32; 3], f32)>| {
+            let cx = wx as f32 + 0.5;
+            let cz = wz as f32 + 0.5;
+            let d = (cx - origin_feet[0]).hypot(cz - origin_feet[2]);
+            if best.is_some_and(|(_, _, best_d)| d >= best_d) {
+                return;
+            }
+            if !self.within_material_radius([cx, origin_feet[1], cz]) {
+                return;
+            }
+            let Some(cell) = terrain::first_in_column_uncached(
+                stream,
+                collisions,
+                wx,
+                wz,
+                base[1] - 16,
+                base[1] + 24,
+                log,
+            ) else {
+                return;
+            };
+            let below = terrain::identifier_uncached(stream, collisions, [wx, cell[1] - 1, wz]);
+            if below.is_some_and(log) || !solid_support(below) {
+                return;
+            }
+            let pos = [cx, cell[1] as f32, cz];
+            if self.is_wood_site_exhausted(dimension, pos, now) {
+                return;
+            }
+            let own_cells = own.get_or_insert_with(|| self.own_structure_cells(dimension));
+            if terrain::constructed_near(stream, collisions, cell, 3)
+                || terrain::threatens_structure(stream, collisions, cell, own_cells)
+            {
+                return;
+            }
+            *best = Some((cell, pos, d));
+        };
+
+        let mut timed_out = false;
+        while cache.next_radius <= SCAN_RADIUS {
+            let radius = cache.next_radius;
+            if cache
+                .scan_best
+                .is_some_and(|(_, _, best_d)| radius as f32 > best_d + 1.0)
+            {
+                cache.next_radius = SCAN_RADIUS + 1;
+                break;
+            }
+            if radius == 0 {
+                check_column(base[0], base[2], &mut cache.scan_best);
+            } else {
+                'ring: {
+                    for dx in -radius..=radius {
+                        check_column(base[0] + dx, base[2] - radius, &mut cache.scan_best);
+                        check_column(base[0] + dx, base[2] + radius, &mut cache.scan_best);
+                        checked_cols += 2;
+                        if checked_cols & 15 == 0 && started.elapsed() >= LIVE_LOG_OFFER_BUDGET {
+                            timed_out = true;
+                            break 'ring;
+                        }
+                    }
+                    for dz in (-radius + 1)..radius {
+                        check_column(base[0] - radius, base[2] + dz, &mut cache.scan_best);
+                        check_column(base[0] + radius, base[2] + dz, &mut cache.scan_best);
+                        checked_cols += 2;
+                        if checked_cols & 15 == 0 && started.elapsed() >= LIVE_LOG_OFFER_BUDGET {
+                            timed_out = true;
+                            break 'ring;
+                        }
+                    }
+                }
+            }
+            cache.next_radius = radius + 1;
+            if timed_out || started.elapsed() >= LIVE_LOG_OFFER_BUDGET {
+                break;
+            }
+        }
+
+        if cache.next_radius > SCAN_RADIUS {
+            cache.at = now;
+            cache.result = cache.scan_best.map(|(cell, pos, _)| (cell, pos));
+        } else if let Some((cell, pos, _)) = cache.scan_best {
+            cache.result = Some((cell, pos));
+        }
+
+        cache.result.map(|(_, pos)| pos)
     }
 
     /// Retire a wood site that had no log or no route on arrival so it is not
@@ -320,6 +509,7 @@ impl Gear {
             }
         }
         self.mark_wood_site_exhausted(dimension, feet, now);
+        self.collect2.live_log_cache.borrow_mut().take();
     }
 
     /// Execute one brain `gather_wood` decision with the ported
