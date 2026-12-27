@@ -2033,7 +2033,7 @@ impl Gear {
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive
-            && self.ready_outfit(player, stream.local_player_runtime_id(), now, escaping)
+            && self.ready_outfit(stream, player, stream.local_player_runtime_id(), now, escaping)
         {
             return;
         }

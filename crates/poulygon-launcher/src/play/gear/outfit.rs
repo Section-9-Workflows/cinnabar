@@ -11,8 +11,12 @@ use super::{Gear, Objective, close, count, equip, items, planks};
 use chunk_pipeline::WorldStream;
 use inventory::inventory_ledger::{InventoryTarget, PlayerInventorySlot};
 use player_state::PlayerState;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
+
+/// Fraction of remaining durability at or below which a worn piece needs replacement.
+const NEAR_BREAK_FRACTION: f32 = 0.2;
 
 /// How long background outfit equipping waits before backing off.
 const OUTFIT_MOVE_WAIT: Duration = Duration::from_secs(6);
@@ -156,11 +160,12 @@ pub(super) fn needs_shield_planks(player: &PlayerState) -> bool {
     best_owned_offhand_tier(player) < 2 && count(player, |id| id == "minecraft:iron_ingot") >= 1
 }
 
-/// Returns the highest-priority iron outfit piece (shield first, then iron armor)
-/// craftable from carried iron ingots and planks for slots not yet wearing or
+/// Returns the highest-priority defensive outfit piece (shield, diamond, then iron)
+/// craftable from carried ingots, diamonds and planks for slots not yet wearing or
 /// carrying equal-or-better gear.
 pub(super) fn next_iron_outfit_craft(player: &PlayerState) -> Option<&'static str> {
     let iron = count(player, |id| id == "minecraft:iron_ingot");
+    let diamonds = count(player, |id| id == "minecraft:diamond");
     let boards = count(player, planks);
     let offhand = best_owned_offhand_tier(player);
     let helm = best_owned_armor_tier(player, 0);
@@ -169,6 +174,14 @@ pub(super) fn next_iron_outfit_craft(player: &PlayerState) -> Option<&'static st
     let boots = best_owned_armor_tier(player, 3);
     if offhand < 2 && iron >= 1 && boards >= 6 {
         Some("minecraft:shield")
+    } else if diamonds >= 8 && chest < 6 {
+        Some("minecraft:diamond_chestplate")
+    } else if diamonds >= 7 && legs < 6 {
+        Some("minecraft:diamond_leggings")
+    } else if diamonds >= 5 && helm < 6 {
+        Some("minecraft:diamond_helmet")
+    } else if diamonds >= 4 && boots < 6 {
+        Some("minecraft:diamond_boots")
     } else if iron >= 8 && chest < 5 {
         Some("minecraft:iron_chestplate")
     } else if iron >= 7 && legs < 5 {
@@ -203,6 +216,17 @@ pub(super) fn next_leather_craft(player: &PlayerState) -> Option<&'static str> {
     }
 }
 
+/// True when `id` would improve the defensive piece worn or carried for its slot.
+pub(super) fn needs_defense_piece(player: &PlayerState, id: &str) -> bool {
+    if let Some((slot, tier)) = armor_piece(id) {
+        return best_owned_armor_tier(player, slot) < tier;
+    }
+    if offhand_tier(id) > 0 {
+        return best_owned_offhand_tier(player) < offhand_tier(id);
+    }
+    true
+}
+
 /// Returns server-confirmed worn armor and offhand items keyed by slot name.
 pub(super) fn worn_outfit_map(player: &PlayerState) -> BTreeMap<&'static str, String> {
     let ledger = player.inventory.ledger();
@@ -228,18 +252,114 @@ pub(super) fn worn_outfit_map(player: &PlayerState) -> BTreeMap<&'static str, St
     out
 }
 
-/// Best carried wearable upgrade stronger than what is currently worn.
-fn best_unequipped_upgrade(player: &PlayerState) -> Option<(InventoryTarget, bool, u8, String)> {
+/// Remaining and maximum durability of one server-confirmed worn equipment slot.
+fn slot_durability(
+    stream: &WorldStream,
+    player: &PlayerState,
+    target: InventoryTarget,
+) -> Option<(u32, u32)> {
+    let ledger = player.inventory.ledger();
+    let PlayerInventorySlot::Present(stack) = ledger.authoritative_gear_slot_state(target)? else {
+        return None;
+    };
+    let id = ledger
+        .negotiated_item_entry(stack.network_id)
+        .map(|entry| entry.identifier.as_ref())
+        .unwrap_or("");
+    let maximum = stream
+        .authority()
+        .inventory_ui()
+        .item_durability(stack.network_id)
+        .maximum()
+        .or_else(|| assets::item::durability::builtin_item_durability(id).maximum())?;
+    let correction = ledger
+        .presented_target_overlay(target)
+        .and_then(|overlay| overlay.durability_correction)
+        .filter(|damage| *damage >= 0)
+        .and_then(|damage| u32::try_from(damage).ok());
+    let damage = correction.or_else(|| protocol::item_extra_damage(&stack.extra_data))?;
+    Some((maximum.saturating_sub(damage), maximum))
+}
+
+/// Server-confirmed worn item and durability keyed by defensive slot name.
+pub(super) fn worn_armor_durability_map(
+    stream: &WorldStream,
+    player: &PlayerState,
+) -> BTreeMap<&'static str, Value> {
+    let specs = [
+        ("helmet", InventoryTarget::Armor(0)),
+        ("chestplate", InventoryTarget::Armor(1)),
+        ("leggings", InventoryTarget::Armor(2)),
+        ("boots", InventoryTarget::Armor(3)),
+        ("offhand", InventoryTarget::Offhand),
+    ];
+    let mut out = BTreeMap::new();
+    for (name, target) in specs {
+        let Some((remaining, maximum)) = slot_durability(stream, player, target) else {
+            continue;
+        };
+        let fraction = remaining as f32 / maximum as f32;
+        out.insert(
+            name,
+            json!({
+                "durability": remaining,
+                "max_durability": maximum,
+                "fraction": fraction,
+            }),
+        );
+    }
+    out
+}
+
+/// True when the worn piece in `target` is close to breaking.
+fn worn_near_break(stream: &WorldStream, player: &PlayerState, target: InventoryTarget) -> bool {
+    slot_durability(stream, player, target).is_some_and(|(remaining, maximum)| {
+        maximum > 0 && remaining as f32 / maximum as f32 <= NEAR_BREAK_FRACTION
+    })
+}
+
+fn carried_durability(
+    stream: &WorldStream,
+    player: &PlayerState,
+    inv_slot: u8,
+) -> Option<u32> {
+    let stack = player.inventory.ledger().backing_stack(inv_slot)?;
+    let maximum = stream
+        .authority()
+        .inventory_ui()
+        .item_durability(stack.network_id)
+        .maximum()?;
+    let damage = protocol::item_extra_damage(&stack.extra_data).unwrap_or(0);
+    Some(maximum.saturating_sub(damage))
+}
+
+/// Best carried wearable upgrade, or a fresher same-tier replacement for a worn near-break piece.
+fn best_unequipped_upgrade(
+    stream: &WorldStream,
+    player: &PlayerState,
+) -> Option<(InventoryTarget, bool, u8, String)> {
     for armor_slot in 0..4u8 {
         let target = InventoryTarget::Armor(armor_slot);
         let (known, empty, worn) = worn_state(player, target);
         if !known {
             continue;
         }
+        let replacement = worn_near_break(stream, player, target)
+            .then(|| slot_durability(stream, player, target).map(|(remaining, _)| remaining))
+            .flatten();
         let best = items(player)
             .filter_map(|(inv_slot, id, _)| {
                 let (s, tier) = armor_piece(id)?;
-                (s == armor_slot && tier > worn).then_some((inv_slot, tier, id))
+                if s != armor_slot || tier < worn {
+                    return None;
+                }
+                if tier > worn {
+                    return Some((inv_slot, tier, id));
+                }
+                (replacement.is_some()
+                    && carried_durability(stream, player, inv_slot)
+                        .is_some_and(|carried| Some(carried) > replacement))
+                    .then_some((inv_slot, tier, id))
             })
             .max_by_key(|&(_, tier, _)| tier);
         if let Some((inv_slot, _, id)) = best {
@@ -249,10 +369,22 @@ fn best_unequipped_upgrade(player: &PlayerState) -> Option<(InventoryTarget, boo
     let target = InventoryTarget::Offhand;
     let (known, empty, worn) = worn_state(player, target);
     if known {
+        let replacement = worn_near_break(stream, player, target)
+            .then(|| slot_durability(stream, player, target).map(|(remaining, _)| remaining))
+            .flatten();
         let best = items(player)
             .filter_map(|(inv_slot, id, _)| {
                 let tier = offhand_tier(id);
-                (tier > worn).then_some((inv_slot, tier, id))
+                if tier < worn {
+                    return None;
+                }
+                if tier > worn {
+                    return Some((inv_slot, tier, id));
+                }
+                (replacement.is_some()
+                    && carried_durability(stream, player, inv_slot)
+                        .is_some_and(|carried| Some(carried) > replacement))
+                    .then_some((inv_slot, tier, id))
             })
             .max_by_key(|&(_, tier, _)| tier);
         if let Some((inv_slot, _, id)) = best {
@@ -344,6 +476,7 @@ impl Gear {
     /// Returns whether the tick waits for the equip transfer to finish.
     pub(super) fn ready_outfit(
         &mut self,
+        stream: &WorldStream,
         player: &mut PlayerState,
         runtime_id: u64,
         now: Duration,
@@ -406,7 +539,7 @@ impl Gear {
                 "target": format!("{pending_target:?}"),
             }));
         }
-        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(player) else {
+        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(stream, player) else {
             if self.outfit_move.since.is_none() {
                 return false;
             }
@@ -517,7 +650,7 @@ impl Gear {
         {
             return false;
         }
-        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(player) else {
+        let Some((target, empty, inv_slot, id)) = best_unequipped_upgrade(stream, player) else {
             return false;
         };
         let runtime_id = stream.local_player_runtime_id();
@@ -654,5 +787,13 @@ impl Gear {
 
     pub fn worn_outfit(&self, player: &PlayerState) -> BTreeMap<&'static str, String> {
         worn_outfit_map(player)
+    }
+
+    pub fn worn_armor_durability(
+        &self,
+        stream: &WorldStream,
+        player: &PlayerState,
+    ) -> BTreeMap<&'static str, Value> {
+        worn_armor_durability_map(stream, player)
     }
 }

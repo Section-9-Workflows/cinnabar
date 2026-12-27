@@ -154,6 +154,10 @@ impl<'a> CraftStep<'a> {
             "minecraft:iron_pickaxe" => Self::Tool("minecraft:iron_pickaxe"),
             "minecraft:iron_sword" => Self::Tool("minecraft:iron_sword"),
             "minecraft:shield" => Self::Armor("minecraft:shield"),
+            "minecraft:diamond_helmet" => Self::Armor("minecraft:diamond_helmet"),
+            "minecraft:diamond_chestplate" => Self::Armor("minecraft:diamond_chestplate"),
+            "minecraft:diamond_leggings" => Self::Armor("minecraft:diamond_leggings"),
+            "minecraft:diamond_boots" => Self::Armor("minecraft:diamond_boots"),
             "minecraft:iron_helmet" => Self::Armor("minecraft:iron_helmet"),
             "minecraft:iron_chestplate" => Self::Armor("minecraft:iron_chestplate"),
             "minecraft:iron_leggings" => Self::Armor("minecraft:iron_leggings"),
@@ -213,6 +217,10 @@ impl<'a> CraftStep<'a> {
             Self::Tool("minecraft:iron_pickaxe") => "Craft an iron pickaxe at the crafting table",
             Self::Tool("minecraft:iron_sword") => "Craft an iron sword at the crafting table",
             Self::Armor("minecraft:shield") => "Craft a shield from iron ingot and planks at the crafting table",
+            Self::Armor("minecraft:diamond_helmet") => "Craft a diamond helmet from diamonds at the crafting table",
+            Self::Armor("minecraft:diamond_chestplate") => "Craft a diamond chestplate from diamonds at the crafting table",
+            Self::Armor("minecraft:diamond_leggings") => "Craft diamond leggings from diamonds at the crafting table",
+            Self::Armor("minecraft:diamond_boots") => "Craft diamond boots from diamonds at the crafting table",
             Self::Armor("minecraft:iron_helmet") => "Craft an iron helmet from iron ingots at the crafting table",
             Self::Armor("minecraft:iron_chestplate") => "Craft an iron chestplate from iron ingots at the crafting table",
             Self::Armor("minecraft:iron_leggings") => "Craft iron leggings from iron ingots at the crafting table",
@@ -506,6 +514,10 @@ fn has_materials(player: &PlayerState, step: CraftStep<'_>) -> bool {
         CraftStep::Armor("minecraft:shield") => {
             count(player, |id| id == "minecraft:iron_ingot") >= 1 && count(player, planks) >= 6
         }
+        CraftStep::Armor("minecraft:diamond_boots") => count(player, |id| id == "minecraft:diamond") >= 4,
+        CraftStep::Armor("minecraft:diamond_helmet") => count(player, |id| id == "minecraft:diamond") >= 5,
+        CraftStep::Armor("minecraft:diamond_leggings") => count(player, |id| id == "minecraft:diamond") >= 7,
+        CraftStep::Armor("minecraft:diamond_chestplate") => count(player, |id| id == "minecraft:diamond") >= 8,
         CraftStep::Armor("minecraft:iron_boots") => count(player, |id| id == "minecraft:iron_ingot") >= 4,
         CraftStep::Armor("minecraft:iron_helmet") => count(player, |id| id == "minecraft:iron_ingot") >= 5,
         CraftStep::Armor("minecraft:iron_leggings") => count(player, |id| id == "minecraft:iron_ingot") >= 7,
@@ -815,6 +827,22 @@ impl Gear {
         {
             return Some((CraftStep::Smelt(output_id), Some(furnace_goal)));
         }
+        // A carried or locally craftable table unlocks a defensive armor or shield
+        // craft in one choice, with the table prepared first.
+        if let Some(item) = iron_outfit
+            && let Some((_, prep_goal)) = self.defense_craft_prep(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                CraftStep::Armor(item),
+            )
+            && has_materials(player, CraftStep::Armor(item))
+            && step_recipe_ready(player, CraftStep::Armor(item), allow_drop)
+        {
+            return Some((CraftStep::Armor(item), prep_goal));
+        }
         // 5-13. Bed, essential/stone tools, door, chest, furnace, shield/armor, then iron tool upgrades.
         let food_furnace = need_furnace
             && raw_meat_carried
@@ -933,6 +961,56 @@ impl Gear {
         } else {
             CraftStep::CraftingTable
         }
+    }
+
+    /// Preparation step needed before a defensive armor or shield recipe can run
+    /// when no crafting table is already in reach, using a carried or newly made table.
+    fn defense_craft_prep(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        step: CraftStep<'_>,
+    ) -> Option<(CraftStep<'static>, Option<[f32; 3]>)> {
+        let CraftStep::Armor(item) = step else {
+            return None;
+        };
+        if self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+        {
+            return None;
+        }
+        let allow_drop = now >= self.craft_drop_blocked_until;
+        let boards = count(player, planks);
+        let table_carried = count(player, |id| id == "minecraft:crafting_table") > 0;
+        let reserved = if item == "minecraft:shield" {
+            6
+        } else {
+            0
+        };
+        if table_carried && (reserved == 0 || boards >= reserved) {
+            let place_goal = self.craft_home_anchor(self.menu_state.home).filter(|home| {
+                horizontal_dist(feet, *home) <= HOME_TABLE_APPROACH_DIST
+                    && (feet[1] - home[1]).abs() <= HOME_TABLE_APPROACH_DY
+            });
+            return Some((CraftStep::PlaceCraftingTable, place_goal));
+        }
+        if boards >= 4 + reserved
+            && has_submittable_workbench_recipe(player, "minecraft:crafting_table", allow_drop)
+        {
+            return Some((CraftStep::CraftingTable, None));
+        }
+        let needed_boards = 4 + reserved + u32::from(boards < 4 + reserved) * 4;
+        if count(player, is_log) > 0
+            && boards < needed_boards
+            && find_craftable_recipe(player, "minecraft:planks", allow_drop).is_some()
+        {
+            return Some((CraftStep::Planks, None));
+        }
+        None
     }
 
     /// Honest precondition check for offering `"craft"` in the behavior menu.
@@ -1061,6 +1139,29 @@ impl Gear {
                                     .is_some())
                             && step_recipe_ready(player, next, allow_drop)
                     }
+                    CraftStep::Armor(_) => {
+                        has_materials(player, step)
+                            && step_recipe_ready(player, step, allow_drop)
+                            && (self
+                                .known_crafting_table(
+                                    stream,
+                                    collisions,
+                                    feet,
+                                    self.menu_state.home,
+                                    now,
+                                )
+                                .is_some()
+                                || self
+                                    .defense_craft_prep(
+                                        stream,
+                                        collisions,
+                                        player,
+                                        feet,
+                                        now,
+                                        step,
+                                    )
+                                    .is_some())
+                    }
                     CraftStep::Tool("minecraft:stone_pickaxe")
                         if count(player, |id| id.ends_with("_pickaxe")) == 0
                             && count(player, |id| id == "minecraft:cobblestone") >= 3 =>
@@ -1131,6 +1232,21 @@ impl Gear {
                     let step = self.next_stone_pick_step(stream, collisions, player, feet, now);
                     self.craft_state.for_prep = step != CraftStep::Tool("minecraft:stone_pickaxe");
                     step.item_id().to_owned()
+                }
+                CraftStep::Armor(_) => {
+                    if let Some((prep, _)) = self.defense_craft_prep(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        CraftStep::from_item(&item),
+                    ) {
+                        self.craft_state.for_prep = true;
+                        prep.item_id().to_owned()
+                    } else {
+                        item
+                    }
                 }
                 _ => item,
             };

@@ -344,6 +344,7 @@ impl Gear {
         let sticks = count(player, |id| id == "minecraft:stick");
         let cobble = count(player, |id| id == "minecraft:cobblestone");
         let iron = count(player, |id| id == "minecraft:iron_ingot");
+        let diamonds = count(player, |id| id == "minecraft:diamond");
         let coal_or_charcoal =
             count(player, |id| matches!(id, "minecraft:coal" | "minecraft:charcoal"));
         let fuel = coal_or_charcoal + count(player, is_log) + count(player, planks);
@@ -351,7 +352,8 @@ impl Gear {
         let wool = matching_wool_count(player);
         let table_in_reach = self
             .known_crafting_table(stream, collisions, feet, state.home, now)
-            .is_some();
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
 
         let entry = |output: &str, ingredients: &[(&str, u32, u32)], needs_table: bool| {
             let have_all = ingredients.iter().all(|(_, req, avail)| avail >= req);
@@ -366,11 +368,12 @@ impl Gear {
                     json!({ "item": item, "required": req, "available": avail })
                 })
                 .collect();
+            let needed = super::outfit::needs_defense_piece(player, output);
             json!({
                 "item": output,
                 "ingredients": ing,
                 "station": station,
-                "ready": have_all && (!needs_table || table_in_reach),
+                "ready": needed && have_all && (!needs_table || table_in_reach),
             })
         };
 
@@ -435,6 +438,26 @@ impl Gear {
             entry(
                 "minecraft:shield",
                 &[("minecraft:iron_ingot", 1, iron), ("minecraft:planks", 6, boards)],
+                true,
+            ),
+            entry(
+                "minecraft:diamond_boots",
+                &[("minecraft:diamond", 4, diamonds)],
+                true,
+            ),
+            entry(
+                "minecraft:diamond_helmet",
+                &[("minecraft:diamond", 5, diamonds)],
+                true,
+            ),
+            entry(
+                "minecraft:diamond_leggings",
+                &[("minecraft:diamond", 7, diamonds)],
+                true,
+            ),
+            entry(
+                "minecraft:diamond_chestplate",
+                &[("minecraft:diamond", 8, diamonds)],
                 true,
             ),
             entry("minecraft:iron_boots", &[("minecraft:iron_ingot", 4, iron)], true),
