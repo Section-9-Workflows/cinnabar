@@ -1119,8 +1119,8 @@ impl Gear {
             && now >= self.shell_repair_after
             && super::repair::fill_material(player).is_some()
         {
-            self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
-            if self.shell_diag_attempt != self.shell_attempt_seq {
+            if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
+                self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
                 self.shell_diag_attempt = self.shell_attempt_seq;
                 self.home_bed_diagnostic(
                     "home_shell_repair",
@@ -1345,13 +1345,13 @@ impl Gear {
                 // finishes; otherwise a running job would abort on the next tick.
                 let no_placement = !self.shell_repair_sent;
                 self.shell_repair_sent = false;
-                self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
-                self.events
-                    .push(serde_json::json!({"kind":"shelter_repair_started",
-                    "dimension":dimension,"mouth":mouth,"cells":&holes,
-                    "attempt":self.shell_attempt_seq}));
-                if self.shell_diag_attempt != self.shell_attempt_seq {
+                if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
+                    self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
                     self.shell_diag_attempt = self.shell_attempt_seq;
+                    self.events
+                        .push(serde_json::json!({"kind":"shelter_repair_started",
+                        "dimension":dimension,"mouth":mouth,"cells":&holes,
+                        "attempt":self.shell_attempt_seq}));
                     self.home_bed_diagnostic(
                         "home_shell_repair",
                         serde_json::Value::Null,

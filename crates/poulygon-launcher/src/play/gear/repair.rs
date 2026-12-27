@@ -142,6 +142,22 @@ impl Gear {
             "skipped": job.skipped,
             "remaining": job.cells.len(),
         }));
+        if job.shell {
+            self.home_bed_diagnostic(
+                "home_restore_result",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "reason": reason,
+                    "skip_reason": job.skip_reason,
+                    "placement_sent": job.placement_sent,
+                    "remaining": job.cells.len(),
+                    "filled": job.total.saturating_sub(job.cells.len() + job.skipped),
+                }),
+                "shell_repair_finished",
+                None,
+                std::time::Duration::ZERO,
+            );
+        }
     }
 
     /// Run the repair job for one tick; returns true while the
