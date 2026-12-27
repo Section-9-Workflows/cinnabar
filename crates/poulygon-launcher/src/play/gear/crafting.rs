@@ -786,7 +786,14 @@ impl Gear {
         }
         let need_base_sword = need_stone_sword || need_wooden_sword;
         let need_base_pick = need_stone_pick || need_wooden_pick;
-        let base_sword_id = if need_stone_sword {
+        // When no sword is carried, prefer the wooden sword the campaign asks
+        // for if its real recipe is already craftable, instead of insisting on
+        // a stone sword that spends cobblestone and a longer table trip.
+        let wooden_sword_ready = !has_any_sword
+            && step_recipe_ready(player, CraftStep::Tool("minecraft:wooden_sword"), allow_drop);
+        let base_sword_id = if wooden_sword_ready {
+            "minecraft:wooden_sword"
+        } else if need_stone_sword {
             "minecraft:stone_sword"
         } else {
             sword_id
