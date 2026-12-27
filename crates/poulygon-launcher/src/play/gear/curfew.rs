@@ -27,6 +27,12 @@ fn position(value: &Value) -> Option<[f32; 3]> {
     ])
 }
 
+/// Whether a choice id and `params.kind` mean the return trip for our own death drops.
+fn is_recover_drops(choice: &str, kind: Option<&str>) -> bool {
+    matches!(choice, "collect_drops" | "hunt_animals")
+        && kind == Some("recover_drops")
+}
+
 impl Gear {
     /// A workbench outside the room requires a trip even on home grounds.
     /// Inventory crafting has no destination and can run behind a closed door.
@@ -47,6 +53,16 @@ impl Gear {
         feet: [f32; 3],
     ) -> bool {
         let choice = active.choice.as_str();
+        // Death drops despawn within about five minutes. Keep the return trip
+        // running through dusk and night while those items still lie there;
+        // player safety is not a gate on fetching our own gear.
+        if is_recover_drops(
+            choice,
+            active.params.get("kind").and_then(Value::as_str),
+        ) && self.lost_drops_open(stream.current_dimension())
+        {
+            return false;
+        }
         if self.outside_workbench(choice, active.params.get("goal").and_then(position)) {
             return self.home_ready_for_return() && (self.dark || !self.home_by_dark(feet, feet));
         }
@@ -83,6 +99,11 @@ impl Gear {
             || state.hunger.is_some_and(|h| h < 0.35);
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
+            // A death-drop return trip is only offered while the drops remain,
+            // and must survive dusk and night inside that short window.
+            if is_recover_drops(choice, offer["params"]["kind"].as_str()) {
+                return true;
+            }
             // The clock allows trips before the overnight mobs have cleared.
             if self.after_dawn && self.in_closed_refuge && offer["params"]["kind"] == "bed_wool" {
                 return false;

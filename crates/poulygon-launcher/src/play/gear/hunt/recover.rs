@@ -144,6 +144,11 @@ impl Gear {
         json!(self.hunt.lost)
     }
 
+    /// Whether the last death's drops may still lie there in `dimension`.
+    pub(in crate::play::gear) fn lost_drops_open(&self, dimension: i32) -> bool {
+        self.hunt.lost.as_ref().is_some_and(|lost| lost.open(dimension))
+    }
+
     /// Restore the saved record, including "nothing left to fetch". A save
     /// from an older client has no record and keeps what the loss itself says.
     pub(super) fn restore_lost_drops(&mut self, saved: &Value) {
