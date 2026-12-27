@@ -29,12 +29,12 @@ const HARVEST_PATIENCE: Duration = Duration::from_secs(8);
 /// Maximum horizontal distance to collect dropped food, wool, or leather.
 const DROP_COLLECT_RADIUS: f32 = 16.;
 /// Radius around a kill site to finish collecting remaining drops.
-const KILL_DROP_RADIUS: f32 = 10.;
+const KILL_DROP_RADIUS: f32 = 16.;
 /// Minimum time to wait at a kill site so Bedrock's death animation finishes
 /// and drops spawn before concluding the kill yielded nothing.
 const POST_KILL_MIN_WAIT: Duration = Duration::from_secs(3);
 /// Maximum time spent collecting drops from a single kill site.
-const POST_KILL_MAX_WAIT: Duration = Duration::from_secs(12);
+const POST_KILL_MAX_WAIT: Duration = Duration::from_secs(30);
 /// Give up on an animal if approach makes no closer progress for this long.
 const APPROACH_GIVEUP: Duration = Duration::from_secs(20);
 /// Cooldown before retrying an unreachable animal.
@@ -124,6 +124,7 @@ pub(super) struct HuntState {
     /// Committed short travel leg toward a far live animal: (runtime_id, leg, started_at).
     approach_leg: Option<(u64, [f32; 3], Duration)>,
     kill_site: Option<KillSite>,
+    drop_stuck: Option<([f32; 3], Duration)>,
     search_trip: Option<([f32; 3], [f32; 3], Duration)>,
     unreachable_animals: Vec<(u64, Duration)>,
     /// Animals hunt has targeted, each seen roaming wild at the time.
@@ -416,6 +417,47 @@ fn bed_wool_params(
 }
 
 impl Gear {
+    fn drop_pickup_stalled(
+        &mut self,
+        drop_pos: [f32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let near = horizontal(feet, drop_pos) <= 1.5 && (feet[1] - drop_pos[1]).abs() <= 2.5;
+        if !near {
+            if self
+                .hunt
+                .drop_stuck
+                .is_some_and(|(pos, _)| (pos[0] - drop_pos[0]).abs() > 0.1 || (pos[2] - drop_pos[2]).abs() > 0.1)
+            {
+                self.hunt.drop_stuck = None;
+            }
+            return false;
+        }
+        let since = match self.hunt.drop_stuck {
+            Some((pos, at)) if (pos[0] - drop_pos[0]).abs() <= 0.1 && (pos[2] - drop_pos[2]).abs() <= 0.1 => at,
+            _ => {
+                self.hunt.drop_stuck = Some((drop_pos, now));
+                return false;
+            }
+        };
+        if now.saturating_sub(since) < Duration::from_secs(6) {
+            return false;
+        }
+        self.hunt.drop_stuck = None;
+        self.rejected
+            .push((drop_pos.map(|v| v.floor() as i32), now + Duration::from_secs(120)));
+        self.home_bed_diagnostic(
+            "bed_wool_drop_unreachable",
+            serde_json::Value::Null,
+            json!({"drop": drop_pos, "feet": feet}),
+            "drop_pickup_stalled",
+            Some(feet),
+            now,
+        );
+        true
+    }
+
     pub(in crate::play::gear) fn auto_bed_wool_mission(
         &mut self,
         stream: &WorldStream,
@@ -1377,16 +1419,18 @@ impl Gear {
                         ));
                     }
                     HuntPath::Active | HuntPath::Arrived => {
-                        self.pursue(
-                            Objective::RecoverItems,
-                            if hunt_mode {
-                                "Brain choice: collect remaining hunt drops"
-                            } else {
-                                "Brain choice: collect remaining food drops"
-                            },
-                        );
-                        self.note("Collecting remaining wool and food drops");
-                        return FoodChoiceStep::Active;
+                        if !self.drop_pickup_stalled(drop_pos, feet, now) {
+                            self.pursue(
+                                Objective::RecoverItems,
+                                if hunt_mode {
+                                    "Brain choice: collect remaining hunt drops"
+                                } else {
+                                    "Brain choice: collect remaining food drops"
+                                },
+                            );
+                            self.note("Collecting remaining wool and food drops");
+                            return FoodChoiceStep::Active;
+                        }
                     }
                 }
             }
@@ -1426,9 +1470,11 @@ impl Gear {
                         ));
                     }
                     HuntPath::Active | HuntPath::Arrived => {
-                        self.pursue(Objective::RecoverItems, "Brain choice: collect hunt drops");
-                        self.note("Hunting: collecting drops from kill");
-                        return FoodChoiceStep::Active;
+                        if !self.drop_pickup_stalled(drop_pos, feet, now) {
+                            self.pursue(Objective::RecoverItems, "Brain choice: collect hunt drops");
+                            self.note("Hunting: collecting drops from kill");
+                            return FoodChoiceStep::Active;
+                        }
                     }
                 }
             }
@@ -1457,7 +1503,7 @@ impl Gear {
             self.hunt.kill_site = None;
         }
 
-        if let Some(drop_pos) = nearest_wild_drop(
+        while let Some(drop_pos) = nearest_wild_drop(
             stream,
             collisions,
             feet,
@@ -1485,6 +1531,9 @@ impl Gear {
                     ));
                 }
                 HuntPath::Active | HuntPath::Arrived => {
+                    if self.drop_pickup_stalled(drop_pos, feet, now) {
+                        continue;
+                    }
                     self.pursue(
                         Objective::RecoverItems,
                         if hunt_mode {
