@@ -2155,6 +2155,7 @@ impl Gear {
         if alive {
             self.auto_bed_wool_mission(stream, collisions, player, feet, now);
             self.auto_bed_mission(player, feet, now);
+            self.home_door_mission(stream, collisions, player, feet, now);
         }
         if alive
             && self

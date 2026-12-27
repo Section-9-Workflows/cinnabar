@@ -54,6 +54,19 @@ const FILL_PRIORITY: &[&str] = &[
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
 
+pub(super) fn fill_material_shell(player: &PlayerState) -> Option<(u8, String)> {
+    let carried: Vec<(u8, &str)> = items(player)
+        .filter(|(_, _, count)| *count > 0)
+        .map(|(slot, id, _)| (slot, id))
+        .collect();
+    for wanted in FILL_PRIORITY {
+        if let Some((slot, _)) = carried.iter().find(|(_, id)| id == wanted) {
+            return Some((*slot, (*wanted).to_string()));
+        }
+    }
+    None
+}
+
 pub(super) fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
         .filter(|(_, _, count)| *count > 0)
@@ -188,7 +201,12 @@ impl Gear {
             self.end_repair(&job, "sealed");
             return false;
         }
-        let Some((slot, material)) = fill_material(player) else {
+        let material_choice = if job.shell {
+            fill_material_shell(player)
+        } else {
+            fill_material(player)
+        };
+        let Some((slot, material)) = material_choice else {
             self.end_repair(&job, "no_material");
             return false;
         };

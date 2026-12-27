@@ -1,6 +1,9 @@
 //! A small hillside refuge uses native mining and door placement.
 use super::super::observer::navigation;
-use super::{Gear, door, equip, items, select_tool, terrain};
+use super::{
+    Gear, count, door, equip, items, menu::ActiveDecision, menu::inventory_snapshot,
+    menu::timeout_for, planks, select_tool, terrain,
+};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -968,7 +971,7 @@ impl Gear {
         if site.intact_shell(stream, collisions)
             || now < self.shell_repair_after
             || self.shell_repairs >= SHELL_REPAIR_TRIES
-            || super::repair::fill_material(player).is_none()
+            || super::repair::fill_material_shell(player).is_none()
         {
             return false;
         }
@@ -1028,6 +1031,87 @@ impl Gear {
             && self.shelter.as_ref().is_some_and(|site| {
                 !site.intact_shell(stream, collisions) && now < self.shell_repair_after
             })
+    }
+
+    pub(in crate::play::gear) fn home_door_mission(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if !self.enabled
+            || self.active_decision.is_some()
+            || self.home_adopted_now()
+            || count(player, door) > 0
+        {
+            return;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return;
+        };
+        if site.dimension != stream.current_dimension()
+            || site.has_door(stream, collisions)
+        {
+            return;
+        }
+        let table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        if !table {
+            return;
+        }
+        let mut by_kind: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for (_, id, n) in items(player) {
+            if planks(id) || super::crafting::is_log(id) {
+                *by_kind.entry(id.to_owned()).or_default() += n;
+            }
+        }
+        let board_total = count(player, planks);
+        let choice = if board_total >= 6 {
+            "minecraft:door"
+        } else if by_kind
+            .iter()
+            .any(|(id, n)| super::crafting::is_log(id) && *n >= 2)
+        {
+            "minecraft:planks"
+        } else {
+            return;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), serde_json::json!(choice));
+        let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        self.active_decision = Some(ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: crate::play::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+            before_inventory: inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.home_bed_diagnostic(
+            "home_door_mission",
+            serde_json::Value::Null,
+            serde_json::json!({"choice": choice, "boards": board_total}),
+            "door_materials_ready",
+            Some(feet),
+            now,
+        );
     }
 
     pub(in crate::play::gear) fn restore_home_at_day(
@@ -1096,7 +1180,7 @@ impl Gear {
                 .last_restore_skip_at
                 .is_none_or(|at| now.saturating_sub(at) >= SHELL_REPAIR_SPACING)
         {
-            let reason = if super::repair::fill_material(player).is_none() {
+            let reason = if super::repair::fill_material_shell(player).is_none() {
                 "no_fill_material"
             } else if self.repair.is_some() {
                 "repair_in_progress"
@@ -1126,7 +1210,7 @@ impl Gear {
         if !holes.is_empty()
             && self.repair.is_none()
             && now >= self.shell_repair_after
-            && super::repair::fill_material(player).is_some()
+            && super::repair::fill_material_shell(player).is_some()
         {
             if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
                 self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
