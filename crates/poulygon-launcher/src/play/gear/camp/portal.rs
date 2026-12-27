@@ -56,6 +56,8 @@ const MONUMENT_WALK_LIMIT: Duration = Duration::from_secs(45);
 const MONUMENT_AIM_TIMEOUT: Duration = Duration::from_secs(6);
 /// Maximum failed cell attempts within one `work_on_monument` decision.
 const MAX_MONUMENT_ATTEMPTS: u8 = 4;
+/// Maximum time to keep walking to the monument site while no cell is ready.
+const MONUMENT_SITE_WAIT: Duration = Duration::from_secs(120);
 
 /// Throttle between monument offer diagnostics when chunks are loaded.
 const MONUMENT_DIAG_INTERVAL: Duration = Duration::from_secs(60);
@@ -69,6 +71,7 @@ pub(in super::super) struct MonumentState {
     armed_next_action: Option<Duration>,
     aim_wait_since: Option<Duration>,
     position_wait_since: Option<Duration>,
+    site_wait_since: Option<Duration>,
     walk_limit: Duration,
     sent_at: Option<Duration>,
     attempts: u8,
@@ -82,6 +85,7 @@ impl MonumentState {
         self.armed_next_action = None;
         self.aim_wait_since = None;
         self.position_wait_since = None;
+        self.site_wait_since = None;
         self.walk_limit = Duration::ZERO;
         self.sent_at = None;
         self.attempts = 0;
@@ -863,43 +867,12 @@ impl Gear {
         // Walk toward the persisted anchor while its chunks are unloaded or no
         // placeable cell is ready yet; the site's local terrain is loaded on
         // arrival, where the next tick picks a confirmed air cell.
-        if terrain::identifier(stream, collisions, anchor.origin).is_none() {
-            if !CarriedMaterials::from_player(player).has_any() {
-                return Err("missing_materials");
-            }
-            let goal = anchor.center_pos();
-            close(player);
-            if !self.bed_walk_with_pathfind(
-                stream,
-                collisions,
-                player,
-                feet,
-                goal,
-                6.0,
-                now,
-                "Pathfind: walking to the monument site",
-            ) {
-                self.goal = Some(goal);
-            }
-            if self.pathfind_placed_cut
-                || self.mine.is_some_and(|c| {
-                    terrain::identifier(stream, collisions, c)
-                        .is_some_and(terrain::is_constructed)
-                })
-            {
-                self.mine = None;
-                self.mine_exact = false;
-                self.pathfind_placed_cut = false;
-            }
-            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
-            self.note("Walking to the monument site");
-            return Ok(false);
-        }
-
+        let anchor_loaded = terrain::identifier(stream, collisions, anchor.origin).is_some();
         let own = self.own_placed_cells();
         let exempt = self.own_guard_exempt_cells(dimension);
-        if self.next_monument_target(stream, collisions, player, feet, now).is_none()
-            && horizontal(feet, anchor.center_pos()) > 6.0
+        if !anchor_loaded
+            || (self.next_monument_target(stream, collisions, player, feet, now).is_none()
+                && horizontal(feet, anchor.center_pos()) > 2.0)
         {
             if !CarriedMaterials::from_player(player).has_any() {
                 return Err("missing_materials");
@@ -912,7 +885,7 @@ impl Gear {
                 player,
                 feet,
                 goal,
-                6.0,
+                1.5,
                 now,
                 "Pathfind: walking to the monument site",
             ) {
@@ -958,12 +931,21 @@ impl Gear {
                 });
         }
         let Some(target) = self.camp.monument.target.clone() else {
-            return if CarriedMaterials::from_player(player).has_any() {
-                Err("no_plan")
-            } else {
-                Err("missing_materials")
-            };
+            if !CarriedMaterials::from_player(player).has_any() {
+                return Err("missing_materials");
+            }
+            let since = *self.camp.monument.site_wait_since.get_or_insert(now);
+            if now.saturating_sub(since) >= MONUMENT_SITE_WAIT {
+                return Err("monument_no_target");
+            }
+            let goal = anchor.center_pos();
+            close(player);
+            self.goal = Some(goal);
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Standing by the monument site for a placeable cell");
+            return Ok(false);
         };
+        self.camp.monument.site_wait_since = None;
 
         let in_position = !overlaps_player(feet, target.cell)
             && Self::sees_top(stream, collisions, target.ground, feet).0;

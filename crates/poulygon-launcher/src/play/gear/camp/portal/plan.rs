@@ -515,7 +515,7 @@ pub(super) fn monument_stand_beside(
                 }
                 let gap = (stand[0] - (target[0] as f32 + 0.5))
                     .hypot(stand[2] - (target[2] as f32 + 0.5));
-                if !(1.15..=3.8).contains(&gap) {
+                if !(0.95..=3.8).contains(&gap) {
                     continue;
                 }
                 if !Gear::sees_top(stream, collisions, ground, stand).0 {
