@@ -458,6 +458,119 @@ pub(super) struct MonumentTarget {
     pub item: String,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct MonumentSupport {
+    pub cell: [i32; 3],
+    pub anchor: [i32; 3],
+    pub face: u8,
+    pub stand: [f32; 3],
+    pub target: [i32; 3],
+    pub block: String,
+}
+
+/// Whether the eye of a player standing at `feet` sees `face` of `block`
+/// within interaction reach, without another block getting in the way.
+pub(super) fn sees_face(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    block: [i32; 3],
+    face: u8,
+    feet: [f32; 3],
+) -> bool {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let aim = terrain::face_center(block, face);
+    let eye = [feet[0], feet[1] + 1.62, feet[2]];
+    let delta: [f32; 3] = std::array::from_fn(|i| aim[i] - eye[i]);
+    let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !(0.01..=super::super::super::INTERACTION_DISTANCE).contains(&distance) {
+        return false;
+    }
+    let hit = world
+        .block_interaction_ray_current(
+            sim::Vec3::new(eye[0].into(), eye[1].into(), eye[2].into()),
+            sim::Vec3::new(
+                (delta[0] / distance).into(),
+                (delta[1] / distance).into(),
+                (delta[2] / distance).into(),
+            ),
+            f64::from(distance) + 0.01,
+        )
+        .ok()
+        .flatten();
+    hit.is_some_and(|h| h.block_pos == block && h.face == face)
+}
+
+/// Stand beside `cell` from which `face` of `anchor` is visible within reach.
+pub(super) fn foundation_stand(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: [i32; 3],
+    anchor: [i32; 3],
+    face: u8,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let target_y = cell[1] as f32;
+    let mut best: Option<([f32; 3], f32)> = None;
+    for dx in -3_i32..=3 {
+        for dz in -3_i32..=3 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let cx = cell[0] as f32 + dx as f32 + 0.5;
+            let cz = cell[2] as f32 + dz as f32 + 0.5;
+            for offset in [0.0_f32, 1.0, 2.0, -1.0, -2.0, 3.0] {
+                let Some(stand) = crate::play::observer::navigation::standing_with_drop(
+                    &world,
+                    cx,
+                    cz,
+                    target_y + offset,
+                    4.0,
+                ) else {
+                    continue;
+                };
+                let dy = stand[1] - target_y;
+                if !(-2.55..=3.0).contains(&dy) || overlaps_player(stand, cell) {
+                    continue;
+                }
+                let stand_support = [
+                    stand[0].floor() as i32,
+                    (stand[1] - 0.1).floor() as i32,
+                    stand[2].floor() as i32,
+                ];
+                if terrain::identifier(stream, collisions, stand_support)
+                    .is_some_and(|id| id.ends_with("_leaves"))
+                {
+                    continue;
+                }
+                let gap = (stand[0] - (cell[0] as f32 + 0.5))
+                    .hypot(stand[2] - (cell[2] as f32 + 0.5));
+                if !(0.95..=3.8).contains(&gap) {
+                    continue;
+                }
+                if !sees_face(stream, collisions, anchor, face, stand) {
+                    continue;
+                }
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + dy.abs() * 2.0
+                    + (gap - 2.0).abs();
+                if best.is_none_or(|(_, b)| cost < b) {
+                    best = Some((stand, cost));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in super::super::super) struct PortalSummary {
     pub motif: &'static str,
@@ -576,7 +689,8 @@ pub(super) fn log_site_diagnostics(
                 let ground = [p[0], p[1] - 1, p[2]];
                 let gid = terrain::identifier(stream, collisions, ground);
                 let supported = gid.is_some_and(terrain::natural_solid)
-                    || (own.contains(&ground) && gid.is_some_and(is_solid_monument_block));
+                    || (own.contains(&ground)
+                        && gid.is_some_and(|id| is_solid_monument_block(id) || terrain::natural_solid(id)));
                 if !supported {
                     no_support += 1;
                     if unsupported_samples.len() < 8 {

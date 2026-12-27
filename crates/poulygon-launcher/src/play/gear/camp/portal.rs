@@ -8,9 +8,10 @@ mod plan;
 pub(in super::super) use plan::{MonumentAnchor, PortalSummary};
 pub use plan::MonumentPlacement;
 use plan::{
-    CarriedMaterials, Material, MonumentTarget, build_plan_for_anchor, cell_near_constructed,
-    horizontal, is_fluid, is_monument_block, is_solid_monument_block, log_site_diagnostics,
-    monument_stand_beside, static_monument_block_id,
+    CarriedMaterials, Material, MonumentSupport, MonumentTarget, build_plan_for_anchor,
+    cell_near_constructed, foundation_stand, horizontal, is_fluid, is_monument_block,
+    is_solid_monument_block, log_site_diagnostics, monument_stand_beside, sees_face,
+    static_monument_block_id,
 };
 use super::super::crafting::table::overlaps_player;
 use super::super::menu::ActiveDecision;
@@ -72,6 +73,8 @@ pub(in super::super) struct MonumentState {
     aim_wait_since: Option<Duration>,
     position_wait_since: Option<Duration>,
     site_wait_since: Option<Duration>,
+    foundation: Option<MonumentSupport>,
+    foundation_sent_at: Option<Duration>,
     walk_limit: Duration,
     sent_at: Option<Duration>,
     attempts: u8,
@@ -86,6 +89,8 @@ impl MonumentState {
         self.aim_wait_since = None;
         self.position_wait_since = None;
         self.site_wait_since = None;
+        self.foundation = None;
+        self.foundation_sent_at = None;
         self.walk_limit = Duration::ZERO;
         self.sent_at = None;
         self.attempts = 0;
@@ -166,7 +171,8 @@ impl Gear {
         let Some(ground_id) = terrain::identifier(stream, collisions, ground) else {
             return false;
         };
-        let own_solid_support = own.contains(&ground) && is_solid_monument_block(ground_id);
+        let own_solid_support = own.contains(&ground)
+            && (is_solid_monument_block(ground_id) || terrain::natural_solid(ground_id));
         let natural_support = terrain::natural_solid(ground_id);
         if !natural_support && !own_solid_support {
             return false;
@@ -604,6 +610,108 @@ impl Gear {
         })
     }
 
+    /// Finds a natural block foundation cell that unlocks a plan cell whose
+    /// ground is air. Only empty air cells clear of other players' constructed
+    /// blocks are eligible, and the foundation block is placed against natural
+    /// terrain or our own blocks, never against another player's build.
+    fn monument_foundation(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<MonumentSupport> {
+        let dimension = stream.current_dimension();
+        let anchor = self.active_monument_anchor(dimension)?;
+        let block = super::super::items(player)
+            .find(|(_, id, _)| *id == "minecraft:dirt")
+            .or_else(|| super::super::items(player).find(|(_, id, _)| *id == "minecraft:cobblestone"))
+            .map(|(_, id, _)| id.to_owned())?;
+        let own = self.own_placed_cells();
+        let exempt = self.own_guard_exempt_cells(dimension);
+        let (_, plan) =
+            build_plan_for_anchor(stream, collisions, anchor, !self.home_adopted_now(), true, &own);
+        let mut best: Option<(MonumentSupport, f32)> = None;
+        for (p, mat) in plan {
+            if matches!(mat, Material::Torch)
+                || terrain::identifier(stream, collisions, p) != Some("minecraft:air")
+                || self.rejected.iter().any(|(c, until)| *c == p && *until > now)
+                || (self.home_adopted_now() && self.too_close_to_adopted_house(p))
+                || cell_near_constructed(stream, collisions, p, MONUMENT_GUARD_RADIUS, &exempt)
+                || monument_stand_beside(stream, collisions, p, feet).is_none()
+            {
+                continue;
+            }
+            let mut candidates: Vec<([i32; 3], [i32; 3], u8)> = Vec::with_capacity(5);
+            let ground = [p[0], p[1] - 1, p[2]];
+            candidates.push((ground, [p[0], p[1] - 2, p[2]], 1));
+            candidates.push((
+                [p[0] + 1, p[1], p[2]],
+                [p[0] + 2, p[1], p[2]],
+                4,
+            ));
+            candidates.push((
+                [p[0] - 1, p[1], p[2]],
+                [p[0] - 2, p[1], p[2]],
+                5,
+            ));
+            candidates.push((
+                [p[0], p[1], p[2] + 1],
+                [p[0], p[1], p[2] + 2],
+                2,
+            ));
+            candidates.push((
+                [p[0], p[1], p[2] - 1],
+                [p[0], p[1], p[2] - 2],
+                3,
+            ));
+            for (cell, click, face) in candidates {
+                if terrain::identifier(stream, collisions, cell) != Some("minecraft:air")
+                    || cell_near_constructed(stream, collisions, cell, MONUMENT_GUARD_RADIUS, &exempt)
+                    || cell_near_constructed(
+                        stream,
+                        collisions,
+                        click,
+                        MONUMENT_GUARD_RADIUS,
+                        &exempt,
+                    )
+                {
+                    continue;
+                }
+                let Some(click_id) = terrain::identifier(stream, collisions, click) else {
+                    continue;
+                };
+                if !terrain::natural_solid(click_id)
+                    && !(own.contains(&click) && is_solid_monument_block(click_id))
+                {
+                    continue;
+                }
+                let Some(stand) =
+                    foundation_stand(stream, collisions, cell, click, face, feet)
+                else {
+                    continue;
+                };
+                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                    + (stand[1] - feet[1]).abs() * 2.0;
+                if best.as_ref().is_none_or(|(_, b)| cost < *b) {
+                    best = Some((
+                        MonumentSupport {
+                            cell,
+                            anchor: click,
+                            face,
+                            stand,
+                            target: p,
+                            block: block.clone(),
+                        },
+                        cost,
+                    ));
+                }
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
     fn next_monument_target(
         &self,
         stream: &WorldStream,
@@ -722,6 +830,133 @@ impl Gear {
         close(player);
         self.camp.monument.reset_execution();
         Err(reason)
+    }
+
+    fn monument_foundation_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        f: MonumentSupport,
+    ) -> Result<bool, &'static str> {
+        let actual = terrain::identifier(stream, collisions, f.cell);
+        if actual.is_some_and(|id| {
+            id == f.block || terrain::natural_solid(id) || is_solid_monument_block(id)
+        }) {
+            let block_id = actual.unwrap_or(&f.block).to_owned();
+            if !self.camp.owned.iter().any(|(q, _)| *q == f.cell) {
+                self.camp.owned.push((f.cell, block_id.clone()));
+            }
+            self.camp.monument.foundation = None;
+            self.camp.monument.foundation_sent_at = None;
+            self.camp.monument.target = None;
+            self.camp.monument.site_wait_since = None;
+            eprintln!(
+                "Monument: foundation confirmed cell={:?} block={} target={:?}",
+                f.cell, block_id, f.target
+            );
+            tracing::info!(
+                position = ?f.cell,
+                block = %block_id,
+                target = ?f.target,
+                "Monument foundation confirmed by server"
+            );
+            self.events.push(json!({
+                "kind": "monument_foundation_confirmed",
+                "position": f.cell,
+                "block": block_id,
+                "target": f.target,
+            }));
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Foundation ready for monument block");
+            return Ok(false);
+        }
+        if let Some(sent) = self.camp.monument.foundation_sent_at {
+            if now.saturating_sub(sent) >= MONUMENT_CONFIRM_TIMEOUT {
+                self.rejected.push((f.cell, now + Duration::from_secs(60)));
+                self.camp.monument.foundation = None;
+                self.camp.monument.foundation_sent_at = None;
+                self.clear_pathfind_flags();
+            }
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Waiting for server confirmation of monument foundation");
+            return Ok(false);
+        }
+        if super::super::count(player, |id| id == f.block) == 0 {
+            self.camp.monument.foundation = None;
+            return Err("missing_materials");
+        }
+        close(player);
+        let in_position =
+            !overlaps_player(feet, f.cell) && sees_face(stream, collisions, f.anchor, f.face, feet);
+        if !in_position {
+            if horizontal(feet, f.stand) > 1.2 || (feet[1] - f.stand[1]).abs() > 0.8 {
+                if !self.bed_walk_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    f.stand,
+                    0.85,
+                    now,
+                    "Pathfind: walking to the monument site",
+                ) {
+                    self.goal = Some(f.stand);
+                }
+                if self.pathfind_placed_cut
+                    || self.mine.is_some_and(|c| {
+                        terrain::identifier(stream, collisions, c)
+                            .is_some_and(terrain::is_constructed)
+                    })
+                {
+                    self.mine = None;
+                    self.mine_exact = false;
+                    self.pathfind_placed_cut = false;
+                }
+            } else {
+                self.clear_pathfind_flags();
+                self.goal = Some(f.stand);
+            }
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Walking into position to place a monument foundation block");
+            return Ok(false);
+        }
+        self.clear_pathfind_flags();
+        self.goal = None;
+        let Some(slot) = items(player)
+            .find(|(_, id, _)| *id == f.block)
+            .map(|(slot, _, _)| slot)
+        else {
+            self.camp.monument.foundation = None;
+            return Ok(false);
+        };
+        if !equip(player, slot, stream.local_player_runtime_id()) {
+            self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+            self.note("Preparing monument foundation block");
+            return Ok(false);
+        }
+        if now >= self.next_action {
+            self.use_block = Some((f.anchor, true));
+            self.use_face = Some(f.face);
+            self.camp.monument.foundation_sent_at = Some(now);
+            eprintln!(
+                "Monument: foundation sent cell={:?} anchor={:?} face={} block={} target={:?}",
+                f.cell, f.anchor, f.face, f.block, f.target
+            );
+            self.events.push(json!({
+                "kind": "monument_foundation_requested",
+                "position": f.cell,
+                "anchor": f.anchor,
+                "face": f.face,
+                "block": f.block,
+                "target": f.target,
+            }));
+        }
+        self.pursue(Objective::BuildHome, "Brain choice: work on monument");
+        self.note("Placing natural foundation for the monument");
+        Ok(false)
     }
 
     /// Executes one tick of the brain's `work_on_monument` choice: walks to the
@@ -904,6 +1139,34 @@ impl Gear {
             self.pursue(Objective::BuildHome, "Brain choice: work on monument");
             self.note("Walking to the monument site");
             return Ok(false);
+        }
+        if let Some(foundation) = self.camp.monument.foundation.clone() {
+            return self.monument_foundation_step(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                foundation,
+            );
+        }
+        if self
+            .next_monument_target(stream, collisions, player, feet, now)
+            .is_none()
+            && let Some(foundation) =
+                self.monument_foundation(stream, collisions, player, feet, now)
+        {
+            self.camp.monument.foundation = Some(foundation.clone());
+            self.camp.monument.foundation_sent_at = None;
+            self.camp.monument.target = None;
+            return self.monument_foundation_step(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                foundation,
+            );
         }
         let current_target = self.camp.monument.target.clone();
         let keep_target = current_target.as_ref().is_some_and(|t| {
