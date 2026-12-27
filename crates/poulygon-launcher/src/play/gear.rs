@@ -2083,7 +2083,6 @@ impl Gear {
             return;
         }
         if alive
-            && self.daylight()
             && self
                 .active_decision
                 .as_ref()

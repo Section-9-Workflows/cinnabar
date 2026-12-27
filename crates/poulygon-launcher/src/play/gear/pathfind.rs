@@ -322,8 +322,7 @@ impl Gear {
             }
             return MenuOutcome::Active;
         }
-        if self.daylight()
-            && matches!(active.choice.as_str(), "explore" | "follow_route")
+        if matches!(active.choice.as_str(), "explore" | "follow_route")
             && self.outside_day_home_radius(feet, self.goal)
         {
             self.clear_pathfind_flags();
@@ -472,7 +471,7 @@ impl Gear {
                 )
             }
             "flee" => {
-                let outside_home = self.daylight() && self.outside_day_home_radius(feet, None);
+                let outside_home = self.outside_day_home_radius(feet, None);
                 let homeward = outside_home
                     .then(|| self.home_entrance().or_else(|| self.home_center()))
                     .flatten();

@@ -99,6 +99,15 @@ impl Gear {
             || state.hunger.is_some_and(|h| h < 0.35);
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
+            let explicit_goal = position(&offer["goal"]);
+            // Work stays within reach of our own home at all hours. Without
+            // a registered home the radius bound does not apply.
+            if (is_trip(choice) || choice == "follow_route")
+                && (self.outside_day_home_radius(feet, explicit_goal)
+                    || explicit_goal.is_some_and(|goal| !self.within_day_home_radius(goal)))
+            {
+                return false;
+            }
             // A death-drop return trip is only offered while the drops remain,
             // and must survive dusk and night inside that short window.
             if is_recover_drops(choice, offer["params"]["kind"].as_str()) {
@@ -114,20 +123,10 @@ impl Gear {
             {
                 return true;
             }
-            let explicit_goal = position(&offer["goal"]);
             let goal = explicit_goal.unwrap_or(feet);
             if self.outside_workbench(choice, explicit_goal) {
                 return !self.dark && self.home_by_dark_with_margin(feet, goal, 24.)
                     && explicit_goal.is_none_or(|goal| self.within_day_home_radius(goal));
-            }
-            // By day, work stays within reach of our own home. Without a
-            // registered home or after dark the radius bound does not apply.
-            if !(state.night || state.storm)
-                && (is_trip(choice) || choice == "follow_route")
-                && (self.outside_day_home_radius(feet, explicit_goal)
-                    || explicit_goal.is_some_and(|goal| !self.within_day_home_radius(goal)))
-            {
-                return false;
             }
             // Newly offered trips require a margin over the running-trip
             // cutoff so rough terrain or a step away from home does not trip
