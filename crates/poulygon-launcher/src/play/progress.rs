@@ -168,6 +168,18 @@ impl Progress {
         if let Ok(camp) = serde_json::from_value(self.data["camp"].clone()) {
             gear.camp = camp;
         }
+        if self.data["latest_bed_event"].is_object() {
+            gear.latest_bed_event = Some(self.data["latest_bed_event"].clone());
+        } else if !gear.camp.bed_registered && gear.camp.bed_cell().is_none() {
+            gear.home_bed_diagnostic(
+                "bed_lost",
+                serde_json::json!({"registered": false}),
+                serde_json::json!({"bed": null, "reason": "restored_unregistered"}),
+                "restore_bed_missing",
+                None,
+                Duration::ZERO,
+            );
+        }
         if self.data["campaign"].is_object() {
             let num = |key: &str| self.data["campaign"][key].as_u64().unwrap_or(0) as usize;
             gear.seed_campaign(
@@ -577,6 +589,12 @@ impl Progress {
                 self.data["campaign"] = saved;
                 self.dirty_save = true;
             }
+        }
+        if let Some(event) = gear.latest_bed_event.as_ref()
+            && self.data.get("latest_bed_event") != Some(event)
+        {
+            self.data["latest_bed_event"] = event.clone();
+            self.dirty_save = true;
         }
         if self.alive != Some(alive) {
             if !alive {

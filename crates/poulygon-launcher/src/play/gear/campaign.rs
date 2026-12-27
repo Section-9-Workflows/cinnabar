@@ -90,7 +90,9 @@ pub struct CampaignPlan {
     #[serde(skip)]
     cached_mouth: Option<[i32; 3]>,
     #[serde(skip)]
-    home_refuge_verified: Option<(bool, Duration)>,
+    home_refuge_verified: Option<(bool, Duration, u64)>,
+    #[serde(skip)]
+    pub home_terms: serde_json::Value,
 }
 
 impl CampaignPlan {
@@ -181,7 +183,7 @@ impl Gear {
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         now: Duration,
-    ) -> bool {
+    ) -> (bool, bool) {
         let loaded = self.shelter.as_ref().is_some_and(|site| {
             site.dimension == stream.current_dimension()
                 && terrain::identifier(stream, collisions, site.mouth).is_some()
@@ -195,7 +197,7 @@ impl Gear {
             if self
                 .campaign
                 .home_refuge_verified
-                .is_none_or(|(prev, _)| prev != ok)
+                .is_none_or(|(prev, _, _)| prev != ok)
             {
                 self.home_bed_diagnostic(
                     "home_refuge_verified",
@@ -206,11 +208,103 @@ impl Gear {
                     now,
                 );
             }
-            self.campaign.home_refuge_verified = Some((ok, now));
-            ok
+            self.campaign.home_refuge_verified = Some((ok, now, crate::play::progress::stamp()));
+            (ok, true)
         } else {
-            self.campaign.home_refuge_verified.is_some_and(|(ok, _)| ok)
+            (
+                self.campaign
+                    .home_refuge_verified
+                    .is_some_and(|(ok, _, _)| ok),
+                false,
+            )
         }
+    }
+
+    fn update_home_terms(
+        &mut self,
+        home_refuge_ok: bool,
+        home_loaded: bool,
+        room0_ready: bool,
+        has_table: bool,
+        bed_bound: bool,
+        has_chest: bool,
+    ) {
+        let now = crate::play::progress::stamp();
+        let reason_refuge = if !home_loaded {
+            if self.campaign.home_refuge_verified.is_some() {
+                "home not loaded, last verified"
+            } else {
+                "home not verified yet"
+            }
+        } else if home_refuge_ok {
+            "refuge verified"
+        } else {
+            "refuge shell unverified"
+        };
+        let bed_lost = self
+            .latest_bed_event
+            .as_ref()
+            .is_some_and(|event| event["path"] == "bed_lost");
+        let reasons = [
+            reason_refuge,
+            if room0_ready {
+                "room 0 ready"
+            } else {
+                "room 0 missing"
+            },
+            if has_table {
+                "owned crafting table"
+            } else {
+                "no owned table"
+            },
+            if bed_bound {
+                "bed registered"
+            } else if bed_lost {
+                "bed missing since bed_lost"
+            } else {
+                "bed not registered"
+            },
+            if has_chest {
+                "owned chest"
+            } else {
+                "no owned chest"
+            },
+        ];
+        let values = [
+            home_refuge_ok,
+            room0_ready,
+            has_table,
+            bed_bound,
+            has_chest,
+        ];
+        let keys = [
+            "home_refuge_ok",
+            "room0_ready",
+            "has_table",
+            "bed_bound",
+            "has_chest",
+        ];
+        let mut terms = serde_json::Map::new();
+        for ((key, ok), reason) in keys.iter().zip(values).zip(reasons) {
+            let prev_time = self.campaign.home_terms[key]["last_verified_unix"]
+                .as_u64()
+                .unwrap_or(now);
+            let prev_ok = self.campaign.home_terms[key]["ok"].as_bool();
+            let last_verified_unix = if prev_ok == Some(ok) {
+                prev_time
+            } else {
+                now
+            };
+            terms.insert(
+                (*key).to_owned(),
+                serde_json::json!({
+                    "ok": ok,
+                    "last_verified_unix": last_verified_unix,
+                    "reason": reason,
+                }),
+            );
+        }
+        self.campaign.home_terms = serde_json::Value::Object(terms);
     }
     /// Seeds the campaign counters from the saved state at startup.
     ///
@@ -302,7 +396,7 @@ impl Gear {
         };
         let has_sword = count(player, sword) > 0;
         let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
-        let home_refuge_ok = self.home_refuge_state(stream, collisions, now);
+        let (home_refuge_ok, home_loaded) = self.home_refuge_state(stream, collisions, now);
         let adopted_home = self.adopted_home_verified(stream, collisions);
         let shelter_has_door = self
             .shelter
@@ -340,6 +434,14 @@ impl Gear {
             + usize::from(has_table)
             + usize::from(bed_bound)
             + usize::from(has_chest);
+        self.update_home_terms(
+            home_refuge_ok,
+            home_loaded,
+            room0_ready,
+            has_table,
+            bed_bound,
+            has_chest,
+        );
         let has_bed_item = count(player, |id| id.ends_with("_bed") || id == "minecraft:bed") > 0;
         let has_wool = health::wool_of_one_colour(player) >= 3;
         let sheep_near = animal_near(stream, feet, "minecraft:sheep", 32.);
@@ -610,6 +712,7 @@ impl Gear {
             cached_owned_len: owned_len,
             cached_mouth: anchor_origin,
             home_refuge_verified: self.campaign.home_refuge_verified,
+            home_terms: self.campaign.home_terms.clone(),
         };
     }
 

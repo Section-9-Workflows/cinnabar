@@ -621,6 +621,7 @@ pub struct Gear {
     craft_failure: Option<String>,
     pub events: Vec<serde_json::Value>,
     pub(in crate::play) home_bed_diagnostics: Vec<serde_json::Value>,
+    pub(in crate::play) latest_bed_event: Option<serde_json::Value>,
     pub(super) menu_outcomes: Vec<serde_json::Value>,
     /// Contract v3 safety-rule intervention frames emitted by structure/home guards.
     pub(super) menu_interventions: Vec<serde_json::Value>,
@@ -1386,6 +1387,12 @@ impl Gear {
             t = now.as_secs_f64(),
             "Home/bed state change"
         );
+        if matches!(
+            path,
+            "bed_lost" | "bed_placed" | "bed_registered" | "bed_replacement_crafted"
+        ) {
+            self.latest_bed_event = Some(record.clone());
+        }
         self.events.push(record.clone());
         self.home_bed_diagnostics.push(record);
         if self.home_bed_diagnostics.len() > 12 {

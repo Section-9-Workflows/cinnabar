@@ -941,8 +941,14 @@ pub fn run(
                         ] {
                             observation[key] = value;
                         }
-                        observation["home_bed_diagnostics"] =
-                            serde_json::json!(game.gear.home_bed_diagnostics);
+                        observation["home_terms"] = game.gear.campaign.home_terms.clone();
+                        let mut diagnostics = game.gear.home_bed_diagnostics.clone();
+                        if let Some(event) = game.gear.latest_bed_event.as_ref()
+                            && !diagnostics.iter().any(|item| item == event)
+                        {
+                            diagnostics.push(event.clone());
+                        }
+                        observation["home_bed_diagnostics"] = serde_json::json!(diagnostics);
                         let timing = game.manders.timing_snapshot();
                         let executed = game.gear.executed_brain.as_ref();
                         observation["observation_state_tick"] = serde_json::json!(Some(sequence));
