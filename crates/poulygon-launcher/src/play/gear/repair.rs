@@ -257,11 +257,12 @@ impl Gear {
                 plan = Self::roof_fill_plan(stream, collisions, target, feet, &full_solid);
             }
             if plan.is_none() {
-                if full_solid(below) {
-                    if let Some(stand) = terrain::stand_beside(stream, collisions, target, feet) {
-                        plan = Some((target, below, 1_u8, stand));
-                    }
-                } else {
+                if full_solid(below)
+                    && let Some(stand) = terrain::stand_beside(stream, collisions, target, feet)
+                {
+                    plan = Some((target, below, 1_u8, stand));
+                }
+                if plan.is_none() {
                     let options = [
                         ([target[0] + 1, target[1], target[2]], 4),
                         ([target[0] - 1, target[1], target[2]], 5),
@@ -270,13 +271,13 @@ impl Gear {
                         ([target[0], target[1] + 1, target[2]], 0),
                     ];
                     for (cell, face) in options {
-                        if full_solid(cell) {
-                            if let Some(stand) = terrain::stand_for_fill_face(
+                        if full_solid(cell)
+                            && let Some(stand) = terrain::stand_for_fill_face(
                                 stream, collisions, target, cell, face, feet,
-                            ) {
-                                plan = Some((target, cell, face, stand));
-                                break;
-                            }
+                            )
+                        {
+                            plan = Some((target, cell, face, stand));
+                            break;
                         }
                     }
                 }
