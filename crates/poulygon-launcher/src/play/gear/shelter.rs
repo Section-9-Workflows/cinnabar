@@ -1129,7 +1129,6 @@ impl Gear {
         now: Duration,
     ) {
         if !self.enabled
-            || self.dark
             || self.active_decision.as_ref().is_some_and(|active| {
                 matches!(active.choice.as_str(), "sleep_in_bed" | "rest" | "flee" | "fight")
             })
