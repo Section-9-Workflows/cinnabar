@@ -98,7 +98,11 @@ impl Gear {
                     0
                 }
             } else if id == "minecraft:bed" {
-                1
+                if self.bed_stash_until.is_some_and(|until| now < until) {
+                    0
+                } else {
+                    1
+                }
             } else if super::super::health::reserve_food(id) {
                 8
             } else if id.ends_with("_sword")

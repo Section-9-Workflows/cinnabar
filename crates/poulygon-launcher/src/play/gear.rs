@@ -394,6 +394,8 @@ pub struct Gear {
     last_hardened_at: Option<Duration>,
     last_torch_at: Option<Duration>,
     last_wood_mission_at: Option<Duration>,
+    last_bed_mission_at: Option<Duration>,
+    bed_stash_until: Option<Duration>,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
     home_last_holed: bool,
@@ -2011,6 +2013,10 @@ impl Gear {
             self.restore_home_at_day(stream, collisions, player, feet, now);
             if self.at_home(feet)
                 && (self.dusk_near || self.dark || now >= self.camp.store_due)
+                && !self.active_decision.as_ref().is_some_and(|a| {
+                    matches!(a.choice.as_str(), "place_bed" | "sleep_in_bed")
+                })
+                && self.repair.is_none()
             {
                 self.camp.deposit_done = false;
                 self.manage_stores(stream, collisions, player, feet, now);

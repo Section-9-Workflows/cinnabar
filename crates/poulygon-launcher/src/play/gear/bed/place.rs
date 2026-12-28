@@ -253,6 +253,9 @@ impl Gear {
         if self.active_decision.is_some()
             || self.camp.bed_registered
             || self.camp.bed_cell().is_some()
+            || self
+                .last_bed_mission_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30))
         {
             return;
         }
@@ -263,7 +266,13 @@ impl Gear {
             let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
                 return;
             };
+            let inside_room = self.in_closed_refuge
+                || self
+                    .shelter
+                    .as_ref()
+                    .is_some_and(|site| site.contains(feet));
             if !self.at_home(feet)
+                || !inside_room
                 || horizontal_dist(feet, home) > HOME_BED_DIST
                 || (feet[1] - home[1]).abs() > HOME_BED_DY
             {
@@ -279,6 +288,7 @@ impl Gear {
         };
         let timeout =
             super::super::menu::timeout_for(choice, &params, &self.menu_state, feet, player);
+        self.last_bed_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: choice.to_owned(),
             params,
@@ -307,6 +317,22 @@ impl Gear {
             Some(feet),
             now,
         );
+    }
+
+    fn mark_bed_for_stash(&mut self, now: Duration, feet: [f32; 3], reason: &str) {
+        if self.bed_stash_until.is_none_or(|until| now >= until) {
+            self.bed_stash_until = Some(now + Duration::from_secs(600));
+            self.camp.deposit_done = false;
+            self.camp.store_due = Duration::ZERO;
+            self.home_bed_diagnostic(
+                "bed_stashed_for_night",
+                Value::Null,
+                json!({"reason": reason, "attempts": self.bed_state.place_attempts}),
+                "bed_place_failed_twice",
+                Some(feet),
+                now,
+            );
+        }
     }
 
     /// Places our carried bed on a clear two-block floor spot inside our
@@ -418,6 +444,7 @@ impl Gear {
                     "attempts": self.bed_state.place_attempts,
                     "position": feet,
                 }));
+                self.mark_bed_for_stash(now, feet, "bed_placement_failed");
                 return Err("bed_placement_failed");
             }
         }
@@ -584,7 +611,11 @@ impl Gear {
                         "reason": "bed_placement_unreachable",
                         "position": feet,
                     }));
+                    self.mark_bed_for_stash(now, feet, "bed_placement_unreachable");
                     return Err("bed_placement_unreachable");
+                }
+                if self.bed_state.place_attempts >= 2 {
+                    self.mark_bed_for_stash(now, feet, "bed_placement_unreachable");
                 }
                 return Ok(false);
             }
@@ -635,7 +666,11 @@ impl Gear {
                         "reason": "bed_aim_timeout",
                         "position": feet,
                     }));
+                    self.mark_bed_for_stash(now, feet, "bed_aim_timeout");
                     return Err("bed_aim_timeout");
+                }
+                if self.bed_state.place_attempts >= 2 {
+                    self.mark_bed_for_stash(now, feet, "bed_aim_timeout");
                 }
                 return Ok(false);
             }
