@@ -572,54 +572,9 @@ impl Gear {
         let Some(home) = self.menu_state.home else {
             return;
         };
-        let dimension = stream.current_dimension();
-        let own = self.own_structure_cells(dimension);
-        let base = feet.map(|v| v.floor() as i32);
-        let mut best: Option<(f32, [i32; 3], String)> = None;
-        for dy in -3_i32..=2 {
-            for dx in -10_i32..=10 {
-                for dz in -10_i32..=10 {
-                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
-                    let center = [
-                        cell[0] as f32 + 0.5,
-                        cell[1] as f32,
-                        cell[2] as f32 + 0.5,
-                    ];
-                    if super::crafting::table::horizontal_dist(center, home) > 16. {
-                        continue;
-                    }
-                    let Some(id) = terrain::identifier(stream, collisions, cell) else {
-                        continue;
-                    };
-                    let natural = matches!(
-                        id,
-                        "minecraft:dirt"
-                            | "minecraft:coarse_dirt"
-                            | "minecraft:grass_block"
-                            | "minecraft:stone"
-                    );
-                    if !natural
-                        || own.contains(&cell)
-                        || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
-                        || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
-                    {
-                        continue;
-                    }
-                    let above = [cell[0], cell[1] + 1, cell[2]];
-                    if terrain::identifier(stream, collisions, above)
-                        .is_some_and(|id| id != "minecraft:air")
-                    {
-                        continue;
-                    }
-                    let cost = super::crafting::table::horizontal_dist(feet, center)
-                        + (feet[1] - center[1]).abs() * 2.;
-                    if best.as_ref().is_none_or(|(b, _, _)| cost < *b) {
-                        best = Some((cost, cell, id.to_owned()));
-                    }
-                }
-            }
-        }
-        let Some((_, cell, id)) = best else {
+        let Some((cell, id)) =
+            self.natural_fill_cell(stream, collisions, feet, 10, 16., Some(home), now)
+        else {
             return;
         };
         let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
@@ -651,4 +606,160 @@ impl Gear {
             );
         }
     }
+
+    fn natural_fill_cell(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        radius: i32,
+        max_home_dist: f32,
+        home: Option<[f32; 3]>,
+        now: Duration,
+    ) -> Option<([i32; 3], String)> {
+        let own = self.own_structure_cells(stream.current_dimension());
+        let base = feet.map(|v| v.floor() as i32);
+        let mut best: Option<(f32, [i32; 3], String)> = None;
+        for dy in -3_i32..=2 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let center = [
+                        cell[0] as f32 + 0.5,
+                        cell[1] as f32,
+                        cell[2] as f32 + 0.5,
+                    ];
+                    if home.is_some_and(|h| {
+                        super::crafting::table::horizontal_dist(center, h) > max_home_dist
+                    }) {
+                        continue;
+                    }
+                    let Some(id) = terrain::identifier(stream, collisions, cell) else {
+                        continue;
+                    };
+                    let natural = matches!(
+                        id,
+                        "minecraft:dirt"
+                            | "minecraft:coarse_dirt"
+                            | "minecraft:grass_block"
+                            | "minecraft:stone"
+                    );
+                    if !natural
+                        || own.contains(&cell)
+                        || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
+                        || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
+                    {
+                        continue;
+                    }
+                    let above = [cell[0], cell[1] + 1, cell[2]];
+                    if terrain::identifier(stream, collisions, above)
+                        .is_some_and(|id| id != "minecraft:air")
+                    {
+                        continue;
+                    }
+                    let mut cost = super::crafting::table::horizontal_dist(feet, center)
+                        + (feet[1] - center[1]).abs() * 2.;
+                    if let Some(h) = home {
+                        let foot_dist = super::crafting::table::horizontal_dist(feet, h);
+                        let cell_dist = super::crafting::table::horizontal_dist(center, h);
+                        if cell_dist > foot_dist + 1. {
+                            cost += (cell_dist - foot_dist) * 2.;
+                        }
+                    }
+                    if best.as_ref().is_none_or(|(b, _, _)| cost < *b) {
+                        best = Some((cost, cell, id.to_owned()));
+                    }
+                }
+            }
+        }
+        best.map(|(_, cell, id)| (cell, id))
+    }
+
+    pub(in crate::play::gear) fn respawn_fill_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.respawn_fill_until.is_none()
+            || now >= self.respawn_fill_until.unwrap_or(now)
+            || self.at_home(feet)
+            || self.repair.is_some()
+            || placeable_count(player) >= 16
+        {
+            self.respawn_fill_until = None;
+            return;
+        }
+        if self.respawn_fill_count >= 24 {
+            self.respawn_fill_until = None;
+            return;
+        }
+        let home = self.menu_state.home;
+        let max_home_dist = home
+            .map(|h| super::crafting::table::horizontal_dist(feet, h) + 4.)
+            .unwrap_or(24.)
+            .min(96.);
+        let Some((cell, id)) =
+            self.natural_fill_cell(stream, collisions, feet, 8, max_home_dist, home, now)
+        else {
+            return;
+        };
+        if self
+            .last_respawn_fill_dig
+            .is_some_and(|(at, c)| c == cell && now.saturating_sub(at) < Duration::from_secs(10))
+            && self.mine == Some(cell)
+        {
+            return;
+        }
+        let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+        self.goal = Some(center);
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        super::select_tool(
+            player,
+            if id == "minecraft:stone" {
+                "_pickaxe"
+            } else {
+                "_shovel"
+            },
+        );
+        self.pursue(Objective::SecureShelter, "Gathering fill after respawn");
+        self.note("Gathering natural ground for the trip home");
+        if self
+            .last_respawn_fill_dig
+            .is_none_or(|(at, c)| c != cell || now.saturating_sub(at) >= Duration::from_secs(10))
+        {
+            self.last_respawn_fill_dig = Some((now, cell));
+            self.respawn_fill_count += 1;
+            self.home_bed_diagnostic(
+                "respawn_fill_gather",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "cell": cell,
+                    "block": id,
+                    "carried": placeable_count(player),
+                    "cap": 24,
+                    "home_distance": home
+                        .map(|h| super::crafting::table::horizontal_dist(feet, h)),
+                }),
+                "respawn_fill",
+                Some(feet),
+                now,
+            );
+        }
+    }
+}
+
+pub(super) fn placeable_count(player: &PlayerState) -> u32 {
+    items(player)
+        .filter(|(_, id, count)| {
+            *count > 0
+                && (FILL_PRIORITY.contains(id)
+                    || id.ends_with("_planks")
+                    || id.ends_with("_log"))
+        })
+        .map(|(_, _, count)| count)
+        .sum()
 }

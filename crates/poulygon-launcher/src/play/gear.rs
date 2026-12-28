@@ -398,6 +398,10 @@ pub struct Gear {
     bed_stash_until: Option<Duration>,
     last_bed_trip_log: Option<Duration>,
     fill_gather_until: Option<Duration>,
+    awaiting_respawn_fill: bool,
+    respawn_fill_until: Option<Duration>,
+    respawn_fill_count: u32,
+    last_respawn_fill_dig: Option<(Duration, [i32; 3])>,
     last_fill_dig: Option<([i32; 3], Duration)>,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
@@ -2061,6 +2065,7 @@ impl Gear {
                 self.fill_gather_until = Some(now + Duration::from_secs(120));
             }
             self.gather_fill_step(stream, collisions, player, feet, now);
+            self.respawn_fill_step(stream, collisions, player, feet, now);
             if self.repair.is_none()
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_some()
@@ -2417,6 +2422,7 @@ impl Gear {
             self.tree = None;
             self.waiting_craft = None;
             self.respawn_cave_until = Some(now + Duration::from_secs(180));
+            self.awaiting_respawn_fill = true;
             self.note("Waiting for respawn before gathering");
             return;
         }
@@ -2424,6 +2430,25 @@ impl Gear {
             self.respawn_cave_until = None;
         }
         self.dark = prefer_refuge;
+        if self.awaiting_respawn_fill && !self.dark {
+            self.awaiting_respawn_fill = false;
+            if !self.at_home(feet) && repair::placeable_count(player) < 16 {
+                self.respawn_fill_until = Some(now + Duration::from_secs(60));
+                self.respawn_fill_count = 0;
+                self.home_bed_diagnostic(
+                    "respawn_fill_gather",
+                    serde_json::Value::Null,
+                    serde_json::json!({
+                        "carried": repair::placeable_count(player),
+                        "cap": 24,
+                        "window_secs": 60,
+                    }),
+                    "respawn_fill_start",
+                    Some(feet),
+                    now,
+                );
+            }
+        }
         let home_dist = self
             .home_center()
             .map(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]))
