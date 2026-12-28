@@ -37,6 +37,47 @@ fn log_go_home_route(
     }
 }
 
+fn note_route_leg(
+    log: &std::cell::RefCell<Option<(String, Duration)>>,
+    events: &mut Vec<serde_json::Value>,
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    skeleton_risk: f32,
+    now: Duration,
+) {
+    let Some(leg) = crate::play::observer::navigation::leg_cost(
+        |_, to| {
+            super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                .map(|id| id == "minecraft:air")
+        },
+        feet,
+        goal,
+        skeleton_risk,
+    ) else {
+        return;
+    };
+    let source = format!("leg_{}", leg.kind);
+    let should_log = log.borrow().as_ref().is_none_or(|(prev, at)| {
+        prev != &source || now.saturating_sub(*at) >= Duration::from_secs(30)
+    });
+    if should_log {
+        events.push(serde_json::json!({
+            "kind": "route_leg",
+            "kind_of_leg": leg.kind,
+            "cell": leg.cell,
+            "cost": leg.cost,
+            "skeleton_risk": leg.skeleton_risk,
+        }));
+        tracing::info!(
+            kind = leg.kind, cell = ?leg.cell, cost = leg.cost, skeleton_risk = leg.skeleton_risk,
+            "Costed route leg"
+        );
+        *log.borrow_mut() = Some((source, now));
+    }
+}
+
 impl Gear {
     pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
         self.pathfind.refuge_shell = shell.clone();
@@ -384,6 +425,15 @@ impl Gear {
                 .is_none_or(|home| horizontal(feet, home) > 4.)
         {
             self.clear_pathfind_flags();
+            let blocking_cell = feet.map(|v| v.floor() as i32);
+            self.events.push(serde_json::json!({
+                "kind": "route_search_failed",
+                "choice": "go_home",
+                "blocking_cell": blocking_cell,
+                "goal": self.goal,
+            }));
+            tracing::info!(cell = ?blocking_cell, "Route search failed");
+            self.go_home_no_route_since = Some(now);
             return self.finish_decision("no_route", now, stream, player, feet);
         }
         if active.choice == "flee" {
@@ -479,89 +529,6 @@ impl Gear {
                 self.pursue(super::Objective::SecureShelter, "Returning home after a stalled flee");
                 return MenuOutcome::Active;
             }
-        }
-        let unarmed = super::count(player, super::sword) == 0
-            && super::count(player, |id| id.ends_with("_pickaxe")) == 0;
-        let in_spawn_cave = self.spawn_death_zone.is_some_and(|z| {
-            horizontal(feet, z) <= 20. && feet[1] <= z[1] + 6.
-        });
-        if self.dark && !self.camp.bed_registered && in_spawn_cave {
-            let sky = stream
-                .solved_light_at([feet[0], feet[1] + 1., feet[2]])
-                .map(|(_, sky)| sky)
-                .unwrap_or(0);
-            if sky < 12 {
-                self.pathfind
-                    .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
-                self.pursue(super::Objective::Escape, "Pillaring out of the spawn death cave");
-                return MenuOutcome::Active;
-            }
-        }
-        if self.dark
-            && !self.camp.bed_registered
-            && unarmed
-            && self.outside_day_home_radius(feet, None)
-            && !self.home_reachable_at_night(feet)
-            && !self.at_home(feet)
-            && !self.in_own_refuge(stream, collisions, feet)
-            && matches!(
-                active.choice.as_str(),
-                "go_home"
-                    | "flee"
-                    | "explore"
-                    | "follow_route"
-                    | "build_shelter"
-                    | "gather_wood"
-            )
-            && self.dig_in(stream, collisions, player, feet, now, true, true, true)
-        {
-            self.pursue(super::Objective::Escape, "Sealing a night hide until daylight");
-            return MenuOutcome::Active;
-        }
-        let open_shell = self.shelter.as_ref().is_some_and(|site| {
-            site.dimension == stream.current_dimension()
-                && site.loaded(stream, collisions)
-                && (!site.has_door(stream, collisions) || !site.intact_shell(stream, collisions))
-        });
-        let critical_low = self.health_fraction.is_some_and(|h| h <= 0.3);
-        let near_open_shell = self.home_center().is_some_and(|home| {
-            horizontal(feet, home) <= 20.
-                && feet[1] >= home[1] - if critical_low { 10. } else { 4. }
-        });
-        if self.dark
-            && !self.camp.bed_registered
-            && open_shell
-            && near_open_shell
-            && !self.covered()
-            && !self.in_closed_refuge
-            && (critical_low
-                || matches!(
-                    active.choice.as_str(),
-                    "go_home"
-                        | "flee"
-                        | "build_shelter"
-                        | "gather_wood"
-                        | "explore"
-                        | "follow_route"
-                ))
-            && self.dig_in(stream, collisions, player, feet, now, true, true, true)
-        {
-            if self
-                .shell_hide_log
-                .get()
-                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30))
-            {
-                self.shell_hide_log.set(Some(now));
-                self.events.push(serde_json::json!({
-                    "kind": "night_shell_hide",
-                    "position": feet,
-                    "reason": if critical_low { "critical_health_open_shell" } else { "open_shell" },
-                    "health": self.health_fraction,
-                }));
-                tracing::info!(position = ?feet, health = ?self.health_fraction, "Sealing a covered pocket beside our open home");
-            }
-            self.pursue(super::Objective::Escape, "Sealing a covered pocket beside our open home");
-            return MenuOutcome::Active;
         }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
@@ -741,6 +708,29 @@ impl Gear {
                     else {
                         return MenuOutcome::None;
                     };
+                    if home_reached(feet, home) {
+                        self.clear_pathfind_flags();
+                        let mut done = active;
+                        done.succeeded = true;
+                        let record = self.decision_record(&done, "succeeded", None, player);
+                        self.active_decision = None;
+                        return MenuOutcome::Finished(record);
+                    }
+                    let skeleton_risk = f32::from(
+                        self.menu_state.threats.iter().any(|t| {
+                            t["distance"].as_f64().unwrap_or(f64::MAX) <= 20.
+                        }),
+                    );
+                    note_route_leg(
+                        &self.go_home_route_log,
+                        &mut self.events,
+                        stream,
+                        collisions,
+                        feet,
+                        home,
+                        skeleton_risk,
+                        now,
+                    );
                     self.pathfind.start_go_home(home, now);
                     (
                         "Pathfind: going home",
@@ -956,7 +946,7 @@ impl Gear {
 
     /// Cut a 1x2 passage or bridge a gap toward our own door when no walkable
     /// route exists. Only natural ground is broken; constructed blocks stay.
-    fn home_path_toward(
+    pub(in crate::play::gear) fn home_path_toward(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

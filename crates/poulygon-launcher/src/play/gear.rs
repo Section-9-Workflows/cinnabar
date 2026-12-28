@@ -85,6 +85,24 @@ pub struct BrainExecution {
     pub tick: Option<u64>,
 }
 
+/// One owner for the night and respawn "get safe" job: reach cover, seal,
+/// wait until daylight, then walk home.
+#[derive(Default)]
+pub(in crate::play) struct GetSafeTask {
+    pub active: bool,
+    pub started_at: Duration,
+    pub step: &'static str,
+    pub logged_step: &'static str,
+    pub progress_blocks: f32,
+    pub blocked_reason: Option<String>,
+    pub blocker_cell: Option<[i32; 3]>,
+    pub no_seal_until: Duration,
+    pub repath_at: Duration,
+    pub leg_key: String,
+    pub leg_log_at: Duration,
+    pub last_feet: Option<[f32; 3]>,
+}
+
 #[derive(Default)]
 pub struct Gear {
     survival: survival::Survival,
@@ -572,8 +590,9 @@ pub struct Gear {
     pub(super) hide_hold_since: Option<Duration>,
     /// Last logged suppression of an outward door/bed mission at night or in danger.
     pub(super) night_trip_suppress_log: std::cell::Cell<Option<Duration>>,
-    /// Last logged near-home open-shell night hide.
-    pub(super) shell_hide_log: std::cell::Cell<Option<Duration>>,
+    pub(in crate::play) get_safe: GetSafeTask,
+    pub(in crate::play) get_safe_handoff_blocked_until: Duration,
+    pub(in crate::play) go_home_no_route_since: Option<Duration>,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
@@ -2196,6 +2215,12 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if self.enabled
+            && alive
+            && self.tick_get_safe(stream, collisions, player, feet, now, alive)
+        {
+            return;
+        }
         if !alive {
             self.survival = Default::default();
         } else if self.run_survival(stream, collisions, player, feet, now, route_blocked) {

@@ -703,7 +703,7 @@ impl Gear {
     /// Seal the step just left. Only cells this dig-in cut are filled, and the
     /// shaft goes no deeper once the plug is in. Returns true while sealing
     /// needs the tick.
-    pub(super) fn seal_shaft(
+    pub(in crate::play::gear) fn seal_shaft(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
