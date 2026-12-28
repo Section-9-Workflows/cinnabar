@@ -1455,7 +1455,6 @@ impl Gear {
         if self.hide.is_none() {
             self.hide_deepen_to = None;
             self.hide_deepen_blocked = None;
-            self.hide_hold_since = None;
         } else if self.hide_deepen_blocked.is_some_and(|cell| cell != base) {
             self.hide_deepen_blocked = None;
         }
@@ -2606,22 +2605,6 @@ impl Gear {
                 // step once it has landed instead of surfacing. Daytime
                 // hides still give up so a stuck bot is not pinned forever.
                 if self.dark || force {
-                    let hold_since = *self.hide_hold_since.get_or_insert(now);
-                    let close_threat = self.menu_state.threats.iter().any(|t| {
-                        t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
-                    });
-                    if now.saturating_sub(hold_since) >= Duration::from_secs(8) || close_threat {
-                        self.hide = None;
-                        self.hide_hold_since = None;
-                        self.avoid_spot(feet, now);
-                        self.events.push(serde_json::json!({
-                            "kind": "hide_ended",
-                            "reason": "no_step_hold_abandoned",
-                            "position": feet,
-                        }));
-                        self.dig_refusal = Some("no_step");
-                        return false;
-                    }
                     self.goal = None;
                     self.pursue(
                         super::super::strategy::Objective::Escape,

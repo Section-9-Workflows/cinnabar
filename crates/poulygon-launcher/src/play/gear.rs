@@ -404,8 +404,6 @@ pub struct Gear {
     flee_progress: Option<(Duration, [f32; 3], Duration)>,
     /// Whether the running flee is lifting straight out of a dark pocket.
     flee_shaft: bool,
-    /// Since when a night dig-in has been holding still for footing.
-    hide_hold_since: Option<Duration>,
     /// Repeated route timeouts on a stalled flee.
     flee_timeouts: u8,
     /// Mechanics drive: exit water to dry land, then head home.
