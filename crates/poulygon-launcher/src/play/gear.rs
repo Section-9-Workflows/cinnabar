@@ -2141,8 +2141,7 @@ impl Gear {
                         a.get(2)?.as_f64()? as f32,
                     ])
                 });
-                let day_material = self.camp.bed_registered
-                    && !self.dark
+                let day_material = !self.dark
                     && !self.menu_state.threats.iter().any(|t| {
                         t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                     })
