@@ -455,8 +455,33 @@ impl Gear {
                     .filter(|p| self.wool_in_range(*p))
                     .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
                     .map(|p| (p, "sheep_sighting"))
-            })?;
-        let (goal, source) = goal;
+            });
+        let (goal, source) = goal.unwrap_or_else(|| {
+            let near_home = self
+                .distance_from_home(feet)
+                .is_none_or(|d| d <= super::home::DAY_HOME_RADIUS);
+            let safe = !state
+                .threats
+                .iter()
+                .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.);
+            if near_home && safe {
+                let remembered = self
+                    .hunt
+                    .sheep_seen
+                    .iter()
+                    .map(|s| s.pos)
+                    .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)));
+                match remembered {
+                    Some(pos) => (pos, "wool_search"),
+                    None => (feet, "wool_search"),
+                }
+            } else {
+                return (feet, "wool_unavailable");
+            }
+        });
+        if source == "wool_unavailable" {
+            return None;
+        }
         let mut params = bed_wool_params(player, feet, source, Some(goal))
             .as_object()
             .cloned()
