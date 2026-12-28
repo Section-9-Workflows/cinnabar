@@ -1133,6 +1133,9 @@ impl Gear {
             || self.home_adopted_now()
             || count(player, door) > 0
             || self.camp.bed_registered
+            || self
+                .last_wood_mission_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30))
         {
             return;
         }
@@ -1166,7 +1169,9 @@ impl Gear {
             let mut params = std::collections::BTreeMap::new();
             params.insert("known".to_owned(), serde_json::json!(false));
             let timeout = timeout_for("gather_wood", &params, &self.menu_state, feet, player);
-            self.active_decision = Some(ActiveDecision {
+            self.last_wood_mission_at = Some(now);
+            self.last_wood_mission_at = Some(now);
+        self.active_decision = Some(ActiveDecision {
                 choice: "gather_wood".to_owned(),
                 params,
                 decision_id: None,
@@ -1200,6 +1205,7 @@ impl Gear {
         let mut params = std::collections::BTreeMap::new();
         params.insert("item".to_owned(), serde_json::json!(choice));
         let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        self.last_wood_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,
