@@ -1336,6 +1336,8 @@ impl Gear {
                 }));
                 tracing::info!(position = ?feet, "Home route resumed from current position");
                 self.home_route_goal = None;
+                self.home_route_stall_streak = 0;
+                self.home_route_pillar_until = now;
                 self.home_route_last_feet = Some(feet);
                 self.home_route_progress_at = now;
                 self.home_route_leg_started_at = now;
@@ -1362,6 +1364,10 @@ impl Gear {
             self.home_route_status = "started";
             self.home_route_reason = None;
             self.home_route_leg_index = 0;
+            self.home_route_failed_cells.clear();
+            self.home_route_stall_streak = 0;
+            self.home_route_heading_offset = 0.;
+            self.home_route_pillar_until = now;
             self.home_route_last_feet = Some(feet);
             self.home_route_progress_at = now;
             self.home_route_leg_started_at = now;
@@ -1406,8 +1412,6 @@ impl Gear {
         let dx = home[0] - feet[0];
         let dz = home[2] - feet[2];
         let dist = dx.hypot(dz).max(0.001);
-        let span = (20. / dist).min(1.);
-        let waypoint = [feet[0] + dx * span, feet[1], feet[2] + dz * span];
         let prev = self.home_route_last_feet.unwrap_or(feet);
         let moved = (feet[0] - prev[0]).hypot(feet[2] - prev[2]);
         self.home_route_last_feet = Some(feet);
@@ -1426,6 +1430,7 @@ impl Gear {
                 self.home_route_status = "running";
                 self.home_route_reason = None;
                 self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
+                self.home_route_stall_streak = 0;
                 self.home_route_goal = None;
                 self.clear_pathfind_flags();
                 return true;
@@ -1435,16 +1440,44 @@ impl Gear {
                 && now.saturating_sub(self.home_route_leg_started_at) >= Duration::from_secs(10));
             if failed {
                 let reason = if stalled { "leg_stalled" } else { "leg_no_route" };
+                let goal_cell = goal.map(|v| v.floor() as i32);
+                self.home_route_stall_streak = self.home_route_stall_streak.saturating_add(1);
                 self.events.push(json!({
                     "kind": "home_route_leg_failed", "reason": reason,
+                    "stall_streak": self.home_route_stall_streak,
                     "cell": base, "position": feet, "goal": goal,
                 }));
-                tracing::info!(reason, cell = ?base, goal = ?goal, "Home route leg failed; replanning");
+                tracing::info!(
+                    reason, streak = self.home_route_stall_streak, cell = ?base,
+                    goal = ?goal, "Home route leg failed; replanning"
+                );
                 self.home_route_status = "failed";
                 self.home_route_reason = Some(reason.to_owned());
                 self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
                 self.home_route_goal = None;
                 self.clear_pathfind_flags();
+                if self.home_route_stall_streak >= 2 {
+                    if !self.home_route_failed_cells.contains(&goal_cell) {
+                        self.home_route_failed_cells.push(goal_cell);
+                    }
+                    let sign = if self.home_route_leg_index % 2 == 0 { 1. } else { -1. };
+                    self.home_route_heading_offset += sign * 0.6;
+                    self.home_route_stall_streak = 0;
+                    self.home_route_pillar_until = now + Duration::from_secs(6);
+                    self.events.push(json!({
+                        "kind": "home_route_waypoint_rejected", "reason": "stalled_twice",
+                        "cell": goal_cell, "position": feet,
+                        "heading_offset": self.home_route_heading_offset,
+                    }));
+                    tracing::info!(
+                        cell = ?goal_cell, heading_offset = self.home_route_heading_offset,
+                        "Rejected stalled waypoint and pivoting the home route"
+                    );
+                    self.pathfind
+                        .start_go_to([feet[0], feet[1] + 3., feet[2]], 1.5, now);
+                    self.pursue(Objective::SecureShelter, "Home route: pillar out of stalled leg");
+                    return true;
+                }
                 self.home_path_toward(stream, collisions, player, feet, home, now);
                 self.pursue(Objective::SecureShelter, "Home route: costed dig or climb leg");
                 return true;
@@ -1456,20 +1489,52 @@ impl Gear {
             self.pursue(Objective::SecureShelter, "Home route: following costed leg");
             return true;
         }
-        let Some(leg) = crate::play::observer::navigation::leg_cost(
-            |_, to| {
-                super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
-                    .map(|id| id == "minecraft:air")
-            },
-            feet,
-            waypoint,
-            skeleton_risk,
-        ) else {
+        if now < self.home_route_pillar_until {
+            self.pathfind
+                .start_go_to([feet[0], feet[1] + 3., feet[2]], 1.5, now);
+            self.pursue(Objective::SecureShelter, "Home route: pillar out of stalled leg");
+            return true;
+        }
+        let base_angle = dz.atan2(dx);
+        let mut planned = None;
+        for attempt in 0..6 {
+            let angle = base_angle + self.home_route_heading_offset
+                + (attempt as f32) * 0.6 * if attempt % 2 == 0 { 1. } else { -1. };
+            let candidate = [
+                feet[0] + angle.cos() * 20.,
+                feet[1],
+                feet[2] + angle.sin() * 20.,
+            ];
+            let cell = candidate.map(|v| v.floor() as i32);
+            if self.home_route_failed_cells.contains(&cell) {
+                continue;
+            }
+            if let Some(leg) = crate::play::observer::navigation::leg_cost(
+                |_, to| {
+                    super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                        .map(|id| id == "minecraft:air")
+                },
+                feet,
+                candidate,
+                skeleton_risk,
+            ) {
+                planned = Some((candidate, leg));
+                break;
+            }
+        }
+        let Some((waypoint, leg)) = planned else {
             self.events.push(json!({
-                "kind": "home_route_leg_failed", "reason": "leg_too_long",
-                "cell": base, "position": feet, "goal": waypoint,
+                "kind": "home_route_leg_failed", "reason": "all_headings_blocked",
+                "cell": base, "position": feet, "goal": home,
             }));
-            self.home_path_toward(stream, collisions, player, feet, home, now);
+            self.home_route_status = "failed";
+            self.home_route_reason = Some("all_headings_blocked".to_owned());
+            self.home_route_heading_offset = 0.;
+            self.home_route_failed_cells.clear();
+            self.home_route_pillar_until = now + Duration::from_secs(6);
+            self.pathfind
+                .start_go_to([feet[0], feet[1] + 3., feet[2]], 1.5, now);
+            self.pursue(Objective::SecureShelter, "Home route: pillar out of blocked pocket");
             return true;
         };
         self.home_route_goal = Some(waypoint);
