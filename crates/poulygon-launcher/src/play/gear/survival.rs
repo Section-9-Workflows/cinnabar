@@ -966,8 +966,24 @@ impl Gear {
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
-        let daylight_clear = !self.dark && !close_hostile;
+        let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
+        let daylight_clear = !self.dark && !close_hostile && !low_health;
         if daylight_clear {
+            let choice = self
+                .active_decision
+                .as_ref()
+                .map(|a| a.choice.as_str())
+                .unwrap_or_default();
+            if choice != "go_home" {
+                let reason = format!("daylight_executor_{}", if choice.is_empty() { "none" } else { choice });
+                self.events.push(json!({
+                    "kind": "get_safe_handoff", "reason": reason,
+                    "choice": choice, "position": feet,
+                }));
+                tracing::info!(reason, choice, position = ?feet, "Get safe released the daytime tick");
+                self.get_safe.active = false;
+                return false;
+            }
             if self.get_safe.step == "hold" {
                 self.set_get_safe_step("walk_home", feet);
             }
@@ -1308,6 +1324,35 @@ impl Gear {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
+        let daylight_clear = !self.dark && !close_hostile && !low_health;
+        if self.home_route_active && daylight_clear {
+            let brain_choice = self
+                .active_decision
+                .as_ref()
+                .map(|a| a.choice.as_str())
+                .unwrap_or_default();
+            let progressed = now.saturating_sub(self.home_route_progress_at) < Duration::from_secs(12);
+            if brain_choice != "go_home" || !progressed {
+                let reason = if brain_choice != "go_home" {
+                    format!("daylight_executor_{}", if brain_choice.is_empty() { "none" } else { brain_choice })
+                } else {
+                    "daylight_no_progress".to_owned()
+                };
+                self.events.push(json!({
+                    "kind": "get_safe_handoff", "reason": reason,
+                    "choice": brain_choice, "position": feet,
+                }));
+                tracing::info!(reason, choice = brain_choice, position = ?feet, "Get safe released the daytime tick");
+                self.home_route_active = false;
+                self.home_route_goal = None;
+                self.home_route_interrupted_at = None;
+                self.home_route_unstuck_active = false;
+                self.mine = None;
+                self.mine_exact = false;
+                self.get_safe.active = false;
+                return false;
+            }
+        }
         if self.home_route_active {
             if close_hostile || low_health {
                 let reason = if low_health { "low_health" } else { "close_hostile" };
@@ -1369,6 +1414,17 @@ impl Gear {
             if home_reached(feet, home) {
                 return false;
             }
+            let takeback_reason = if self.dark {
+                "night"
+            } else if self.respawn_cave_until.is_some() {
+                "respawn"
+            } else {
+                "go_home_choice"
+            };
+            self.events.push(json!({
+                "kind": "get_safe_takeback", "reason": takeback_reason, "position": feet,
+            }));
+            tracing::info!(reason = takeback_reason, position = ?feet, "Get safe took the tick");
             self.home_route_active = true;
             self.home_route_goal = None;
             self.home_route_started_at = now;
