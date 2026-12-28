@@ -438,6 +438,21 @@ impl Gear {
         }
         let unarmed = super::count(player, super::sword) == 0
             && super::count(player, |id| id.ends_with("_pickaxe")) == 0;
+        let in_spawn_cave = self.spawn_death_zone.is_some_and(|z| {
+            horizontal(feet, z) <= 20. && feet[1] <= z[1] + 6.
+        });
+        if self.dark && !self.camp.bed_registered && in_spawn_cave {
+            let sky = stream
+                .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+                .map(|(_, sky)| sky)
+                .unwrap_or(0);
+            if sky < 12 {
+                self.pathfind
+                    .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
+                self.pursue(super::Objective::Escape, "Pillaring out of the spawn death cave");
+                return MenuOutcome::Active;
+            }
+        }
         if self.dark
             && !self.camp.bed_registered
             && unarmed

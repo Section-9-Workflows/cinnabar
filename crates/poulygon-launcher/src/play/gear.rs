@@ -557,6 +557,8 @@ pub struct Gear {
     /// After a respawn without a bed at home, keep the first trip on the
     /// fastest route out of the mob cave and back to our own shelter.
     pub(super) respawn_cave_until: Option<Duration>,
+    /// Centre of the dense underground death cluster near world spawn.
+    pub(super) spawn_death_zone: Option<[f32; 3]>,
     /// Last logged reason for skipping our own death-drop return trip.
     pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
@@ -1954,6 +1956,31 @@ impl Gear {
         sites: &serde_json::Value,
     ) {
         self.excavation_safe = excavation_safe;
+        self.spawn_death_zone = sites["deaths"].as_array().and_then(|arr| {
+            let mut sx = 0f32;
+            let mut sy = 0f32;
+            let mut sz = 0f32;
+            let mut total = 0u32;
+            for entry in arr {
+                let a = entry.as_array()?;
+                let (Some(x), Some(y), Some(z), Some(count)) = (
+                    a.first()?.as_f64(),
+                    a.get(1)?.as_f64(),
+                    a.get(2)?.as_f64(),
+                    a.get(3)?.as_u64(),
+                ) else {
+                    continue;
+                };
+                if (-120.0..=-90.0).contains(&x) && (-30.0..=18.0).contains(&z) && y <= 58. && count >= 2 {
+                    let w = count as f32;
+                    sx += x as f32 * w;
+                    sy += y as f32 * w;
+                    sz += z as f32 * w;
+                    total += count as u32;
+                }
+            }
+            (total >= 6).then_some([sx / total as f32, sy / total as f32, sz / total as f32])
+        });
         self.brain_food_candidates =
             std::env::var_os("POULYGON_BRAIN_FOOD").is_some_and(|v| v == "1");
         self.observe_real_progress(player, feet, now);
