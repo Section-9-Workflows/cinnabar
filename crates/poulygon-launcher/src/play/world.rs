@@ -1664,6 +1664,31 @@ impl Game {
             return;
         }
         if let Some(active) = self.gear.active_decision.as_ref()
+            && active.choice == "go_home"
+            && self.gear.dusk_return_active
+            && matches!(
+                choice,
+                "hunt_animals"
+                    | "forage_food"
+                    | "collect_drops"
+                    | "gather_wood"
+                    | "explore"
+                    | "follow_route"
+                    | "build_shelter"
+                    | "mine"
+                    | "work_on_monument"
+                    | "craft"
+            )
+        {
+            self.gear.events.push(serde_json::json!({
+                "kind": "dusk_go_home_hold",
+                "next_choice": choice,
+                "decision_id": active.decision_id,
+            }));
+            tracing::info!(next_choice = choice, "Holding go_home through the pre-dusk return window");
+            return;
+        }
+        if let Some(active) = self.gear.active_decision.as_ref()
             && active.choice == "gather_wood"
             && now.saturating_sub(active.started_at) < Duration::from_secs(90)
             && !matches!(

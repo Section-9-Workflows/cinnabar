@@ -1617,6 +1617,23 @@ pub(in crate::play) fn offer(
         {
             continue;
         }
+        if gear.dusk_return_active
+            && matches!(
+                id,
+                "hunt_animals"
+                    | "forage_food"
+                    | "collect_drops"
+                    | "gather_wood"
+                    | "explore"
+                    | "follow_route"
+                    | "mine"
+                    | "build_shelter"
+                    | "work_on_monument"
+                    | "craft"
+            )
+        {
+            continue;
+        }
         kept.push(offer);
     }
     out = kept;

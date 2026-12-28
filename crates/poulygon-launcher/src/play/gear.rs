@@ -559,6 +559,8 @@ pub struct Gear {
     pub(super) respawn_cave_until: Option<Duration>,
     /// Centre of the dense underground death cluster near world spawn.
     pub(super) spawn_death_zone: Option<[f32; 3]>,
+    /// Whether the distance-sized pre-dusk return window is open.
+    pub(in crate::play) dusk_return_active: bool,
     /// Last logged reason for skipping our own death-drop return trip.
     pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
@@ -2385,6 +2387,22 @@ impl Gear {
             self.respawn_cave_until = None;
         }
         self.dark = prefer_refuge;
+        let home_dist = self
+            .home_center()
+            .map(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]))
+            .unwrap_or(0.);
+        let was_dusk_return = self.dusk_return_active;
+        self.dusk_return_active = !self.dark
+            && home_dist > 20.
+            && self.seconds_until_dusk.is_some_and(|left| left <= home_dist / 2. + 30.);
+        if self.dusk_return_active && !was_dusk_return {
+            self.events.push(serde_json::json!({
+                "kind": "dusk_return_window",
+                "home_distance": home_dist,
+                "seconds_until_dusk": self.seconds_until_dusk,
+                "position": feet,
+            }));
+        }
         // Give up a committed return walk before any safety branch can take the
         // tick, so the reason is still reported when cover owns this frame.
         if let Some(reason) = self.return_give_up(stream, feet) {
