@@ -692,9 +692,25 @@ impl Gear {
         {
             return;
         }
+        let shell_intact = self.shelter.as_ref().is_some_and(|site| {
+            site.dimension == stream.current_dimension()
+                && site.loaded(stream, collisions)
+                && site.shell_status(stream, collisions).0
+        });
+        if shell_intact {
+            self.fill_gather_until = None;
+            return;
+        }
         let Some(home) = self.menu_state.home else {
             return;
         };
+        if self.mine.is_some()
+            && self
+                .last_fill_dig
+                .is_some_and(|(_, at)| now.saturating_sub(at) < Duration::from_secs(10))
+        {
+            return;
+        }
         let Some((cell, id)) =
             self.natural_fill_cell(stream, collisions, player, feet, 10, 16., Some(home), now)
         else {
