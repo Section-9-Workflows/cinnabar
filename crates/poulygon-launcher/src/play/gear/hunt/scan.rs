@@ -597,6 +597,7 @@ pub(super) fn wool_travel_goal(
     now: Duration,
 ) -> Option<[f32; 3]> {
     if let Some(ground) = gear.hunt.sheep_ground(gear, now)
+        && (ground[1] - feet[1]).abs() <= 6.
         && horizontal(feet, ground) > 8.
     {
         return Some(ground);

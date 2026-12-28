@@ -452,7 +452,7 @@ impl Gear {
                     .sheep_seen
                     .iter()
                     .map(|s| s.pos)
-                    .filter(|p| self.wool_in_range(*p))
+                    .filter(|p| self.wool_in_range(*p) && (p[1] - feet[1]).abs() <= 6.)
                     .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
                     .map(|p| (p, "sheep_sighting"))
             });
@@ -2223,7 +2223,10 @@ impl Gear {
             {
                 self.hunt.sheep_ground_empty(ground);
             }
-            let ground = self.hunt.sheep_ground(self, now);
+            let ground = self
+                .hunt
+                .sheep_ground(self, now)
+                .filter(|g| (g[1] - feet[1]).abs() <= 6.);
             let goal = if ground.is_some() {
                 self.hunt.sweep_goal = None;
                 ground
