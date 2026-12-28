@@ -2266,9 +2266,8 @@ impl Gear {
                         if ground.is_none() {
                             self.hunt.sweep_goal = None;
                             self.leave_ground(goal, now);
-                        } else if horizontal(feet, goal) <= 14. {
-                            self.hunt.sheep_ground_empty(goal);
                         } else {
+                            self.hunt.sheep_ground_empty(goal);
                             self.hunt.sheep_backoff_until =
                                 Some(now + Duration::from_secs(30));
                         }
@@ -2298,6 +2297,26 @@ impl Gear {
                         }
                     }
                     HuntPath::Active => {
+                        if ground.is_some() && horizontal(feet, goal) > 8. {
+                            let since = *self.hunt.route_blocked_since.get_or_insert(now);
+                            if now.saturating_sub(since) > APPROACH_GIVEUP {
+                                self.hunt.sheep_ground_empty(goal);
+                                self.hunt.sheep_backoff_until =
+                                    Some(now + Duration::from_secs(30));
+                                self.hunt.route_blocked_since = None;
+                                if wool_travel_goal(stream, collisions, self, feet, now).is_some() {
+                                    self.maybe_eat_mid_trip(active, stream, player, false);
+                                    self.pursue(
+                                        Objective::StockFood,
+                                        "Brain choice: travel for bed wool",
+                                    );
+                                    self.note("Hunting: searching open grass for sheep");
+                                    return FoodChoiceStep::Active;
+                                }
+                            }
+                        } else {
+                            self.hunt.route_blocked_since = None;
+                        }
                         self.maybe_eat_mid_trip(active, stream, player, false);
                         self.pursue(
                             Objective::StockFood,
