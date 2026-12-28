@@ -16,7 +16,7 @@ impl Gear {
         self.note(message);
         false
     }
-    pub(super) fn manage_stores(
+    pub(in crate::play::gear) fn manage_stores(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -41,6 +41,7 @@ impl Gear {
         if self.camp.deposit_done && now < self.camp.store_due {
             return false;
         }
+        let stash_for_night = self.dark || self.dusk_near;
         self.pursue(
             Objective::StoreSupplies,
             "Verify and deposit supplies in the owned chest",
@@ -74,8 +75,31 @@ impl Gear {
             self.camp.stored = stored;
         }
         self.camp.storage_verified = Some(super::super::super::progress::stamp());
+        let mut wool_counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for (_, id, n) in items(player) {
+            if id.ends_with("_wool") || id == "minecraft:wool" {
+                *wool_counts.entry(id.to_owned()).or_default() += n;
+            }
+        }
+        let main_wool = wool_counts.values().copied().max().unwrap_or(0);
         let reserve = |id: &str| -> u32 {
-            if super::super::health::reserve_food(id) {
+            if stash_for_night
+                && (super::super::planks(id)
+                    || super::super::log(id)
+                    || super::super::door(id)
+                    || id.ends_with("_wool")
+                    || id == "minecraft:bed")
+            {
+                0
+            } else if id.ends_with("_wool") {
+                if wool_counts.get(id).copied().unwrap_or(0) >= main_wool {
+                    3
+                } else {
+                    0
+                }
+            } else if id == "minecraft:bed" {
+                1
+            } else if super::super::health::reserve_food(id) {
                 8
             } else if id.ends_with("_sword")
                 || id.ends_with("_pickaxe")

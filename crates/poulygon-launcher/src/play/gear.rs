@@ -2008,6 +2008,12 @@ impl Gear {
         self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
         if alive {
             self.restore_home_at_day(stream, collisions, player, feet, now);
+            if self.at_home(feet)
+                && (self.dusk_near || self.dark || now >= self.camp.store_due)
+            {
+                self.camp.deposit_done = false;
+                self.manage_stores(stream, collisions, player, feet, now);
+            }
         }
         self.refresh_own_table(stream, collisions, feet, now);
         // Passive execution state upkeep (no choice override): keep stillness,
@@ -2169,6 +2175,7 @@ impl Gear {
             self.auto_bed_wool_mission(stream, collisions, player, feet, now);
             self.auto_bed_mission(player, feet, now);
             self.home_door_mission(stream, collisions, player, feet, now);
+            self.home_wood_mission(player, feet, now);
         }
         if alive
             && self

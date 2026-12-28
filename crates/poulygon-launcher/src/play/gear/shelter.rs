@@ -1,4 +1,5 @@
 //! A small hillside refuge uses native mining and door placement.
+use super::crafting::table::horizontal_dist;
 use super::super::observer::navigation;
 use super::{
     Gear, count, door, equip, items, menu::ActiveDecision, menu::inventory_snapshot,
@@ -1119,6 +1120,107 @@ impl Gear {
                 now,
             );
         }
+    }
+
+    pub(in crate::play::gear) fn home_wood_mission(
+        &mut self,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if !self.enabled
+            || self.active_decision.is_some()
+            || self.home_adopted_now()
+            || count(player, door) > 0
+            || self.camp.bed_registered
+        {
+            return;
+        }
+        let boards = count(player, planks);
+        let logs = count(player, |id| super::crafting::is_log(id));
+        let choice = if boards >= 6 {
+            return;
+        } else if logs > 0 {
+            "minecraft:planks"
+        } else {
+            let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
+                return;
+            };
+            let tree = self
+                .menu_state
+                .tree_cells
+                .iter()
+                .copied()
+                .filter(|cell| {
+                    let p = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+                    horizontal_dist(p, home) <= 40.
+                })
+                .min_by(|a, b| {
+                    let pa = [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5];
+                    let pb = [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5];
+                    horizontal_dist(feet, pa).total_cmp(&horizontal_dist(feet, pb))
+                });
+            let Some(tree) = tree else {
+                return;
+            };
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("known".to_owned(), serde_json::json!(false));
+            let timeout = timeout_for("gather_wood", &params, &self.menu_state, feet, player);
+            self.active_decision = Some(ActiveDecision {
+                choice: "gather_wood".to_owned(),
+                params,
+                decision_id: None,
+                answered_observation_seq: None,
+                started_epoch: crate::play::progress::stamp() as f64,
+                started_at: now,
+                timeout,
+                started_feet: feet,
+                before_health: self.health_fraction,
+                before_hunger: player
+                    .facts
+                    .hunger()
+                    .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+                before_inventory: inventory_snapshot(player),
+                before_monument_placed: self.camp.monument_placements.len(),
+                pinned_target: None,
+                started_emitted: false,
+                succeeded: false,
+                failure_reason: None,
+            });
+            self.home_bed_diagnostic(
+                "home_wood_mission",
+                serde_json::Value::Null,
+                serde_json::json!({"tree": tree}),
+                "local_log_for_door_and_bed",
+                Some(feet),
+                now,
+            );
+            return;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), serde_json::json!(choice));
+        let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        self.active_decision = Some(ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: crate::play::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+            before_inventory: inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
     }
 
     pub(in crate::play::gear) fn restore_home_at_day(
