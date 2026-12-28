@@ -933,7 +933,98 @@ impl Gear {
         }
         let base = feet.map(|v| v.floor() as i32);
         let own = self.own_structure_cells(stream.current_dimension());
-        for dy in 0..=2 {
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let face_visible = |support: [i32; 3], face: u8, at: [f32; 3]| -> (bool, f32) {
+            let aim = super::terrain::face_center(support, face);
+            let eye = sim::Vec3::new(at[0].into(), f64::from(at[1]) + 1.62, at[2].into());
+            let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+            let delta = aim_vec - eye;
+            let dist = delta.length_squared().sqrt();
+            let hit = world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten();
+            (
+                dist > 0.01
+                    && dist <= f64::from(super::INTERACTION_DISTANCE)
+                    && hit.is_some_and(|h| h.block_pos == support && h.face == face),
+                dist as f32,
+            )
+        };
+        if let Some((gap, face, sent, material)) = self.home_path_attempt.clone() {
+            if !air(gap)
+                && !matches!(id(gap), Some("minecraft:water" | "minecraft:flowing_water"))
+            {
+                self.events.push(serde_json::json!({
+                    "kind": "home_path_placed",
+                    "position": gap,
+                    "block": material,
+                }));
+                tracing::info!(position = ?gap, %material, "Home path bridge landed");
+                self.home_path_attempt = None;
+                self.home_path_misses = 0;
+                self.home_path_skip = None;
+                return false;
+            }
+            if now.saturating_sub(sent) >= Duration::from_millis(600) {
+                let (visible, dist) = face_visible([gap[0], gap[1] - 1, gap[2]], face, feet);
+                let reason = if super::repair::fill_material(player).is_none() {
+                    "wrong_held_item"
+                } else if !visible && dist > super::INTERACTION_DISTANCE {
+                    "out_of_reach"
+                } else if !visible {
+                    "no_reference_face"
+                } else {
+                    "server_refused"
+                };
+                self.home_path_misses = self.home_path_misses.saturating_add(1);
+                self.events.push(serde_json::json!({
+                    "kind": "home_path_miss",
+                    "position": gap,
+                    "reason": reason,
+                    "misses": self.home_path_misses,
+                }));
+                tracing::info!(position = ?gap, reason, misses = self.home_path_misses, "Home path bridge did not land");
+                self.home_path_attempt = None;
+                self.home_path_skip = Some((gap, now + Duration::from_secs(10)));
+                if self.home_path_misses >= 3 {
+                    self.home_path_misses = 0;
+                    let back = [base[0] - sx, base[1], base[2] - sz];
+                    if air(back) {
+                        self.clear_pathfind_flags();
+                        self.pathfind.start_go_to(
+                            [back[0] as f32 + 0.5, back[1] as f32, back[2] as f32 + 0.5],
+                            1.5,
+                            now,
+                        );
+                        self.pursue(super::Objective::SecureShelter, "Stepping back to bridge toward home");
+                        return true;
+                    }
+                }
+            } else {
+                return true;
+            }
+        }
+        let scan_throttled = self
+            .home_path_scan_log
+            .borrow()
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(5));
+        if !scan_throttled {
+            let at_feet = id([base[0] + sx, base[1], base[2] + sz]);
+            let at_head = id([base[0] + sx, base[1] + 1, base[2] + sz]);
+            self.events.push(serde_json::json!({
+                "kind": "home_path_scan",
+                "position": [base[0] + sx, base[1], base[2] + sz],
+                "at_feet": at_feet,
+                "at_head": at_head,
+            }));
+            *self.home_path_scan_log.borrow_mut() = Some(now);
+        }
+        for dy in -1..=2 {
             let ahead = [base[0] + sx, base[1] + dy, base[2] + sz];
             if let Some(block) = id(ahead)
                 && super::terrain::natural_solid(block)
@@ -961,16 +1052,36 @@ impl Gear {
         if (air(gap)
             || matches!(id(gap), Some("minecraft:water" | "minecraft:flowing_water")))
             && air([gap[0], gap[1] + 1, gap[2]])
+            && self
+                .home_path_skip
+                .is_none_or(|(cell, until)| cell != gap || now >= until)
         {
             let support = [gap[0], gap[1] - 1, gap[2]];
-            if id(support).is_some_and(super::terrain::natural_solid)
-                && let Some((slot, material)) = super::repair::fill_material(player)
+            let face = 1;
+            if let Some((slot, material)) = super::repair::fill_material(player)
+                && id(support).is_some_and(super::terrain::natural_solid)
             {
+                let (visible, dist) = face_visible(support, face, feet);
+                if !visible {
+                    let reason = if dist > super::INTERACTION_DISTANCE {
+                        "out_of_reach"
+                    } else {
+                        "no_reference_face"
+                    };
+                    self.events.push(serde_json::json!({
+                        "kind": "home_path_miss",
+                        "position": gap,
+                        "reason": reason,
+                    }));
+                    tracing::info!(position = ?gap, reason, "Cannot see a placement face toward our home door");
+                    return false;
+                }
                 self.clear_pathfind_flags();
                 super::close(player);
                 super::equip(player, slot, stream.local_player_runtime_id());
                 self.use_block = Some((support, true));
-                self.use_face = Some(0);
+                self.use_face = Some(face);
+                self.home_path_attempt = Some((gap, face, now, material.to_owned()));
                 self.events.push(serde_json::json!({
                     "kind": "home_path_block",
                     "action": "place",
@@ -1008,7 +1119,6 @@ impl Gear {
                 }
             }
         }
-        let _ = now;
         false
     }
 }

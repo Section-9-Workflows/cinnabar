@@ -566,6 +566,12 @@ pub struct Gear {
     pub(in crate::play) dusk_return_active: bool,
     /// Last logged go_home route source and time.
     pub(super) go_home_route_log: std::cell::RefCell<Option<(String, Duration)>>,
+    /// Pending home-path bridge placement: (gap cell, face, sent at, material).
+    pub(super) home_path_attempt: Option<([i32; 3], u8, Duration, String)>,
+    /// Consecutive unlanded bridge attempts and per-cell retry cooldown.
+    pub(super) home_path_misses: u8,
+    pub(super) home_path_skip: Option<([i32; 3], Duration)>,
+    pub(super) home_path_scan_log: std::cell::RefCell<Option<Duration>>,
     /// Last logged reason for skipping our own death-drop return trip.
     pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).
