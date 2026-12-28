@@ -721,12 +721,18 @@ impl Gear {
         // Remember a plug confirmed in the target cell before any early
         // return can drop the proof of placing.
         if self.hide_seal_since.is_some()
-            && self
-                .hide_seal_target
-                .is_some_and(|cell| terrain::identifier(stream, collisions, cell).is_some_and(|b| PLUGS.contains(&b)))
+            && let Some(cell) = self.hide_seal_target
+            && terrain::identifier(stream, collisions, cell).is_some_and(|b| PLUGS.contains(&b))
         {
-            let cell = self.hide_seal_target.unwrap();
             self.remember_plug(stream.current_dimension(), cell);
+            self.events.push(serde_json::json!({
+                "kind": "hide_seal_placed",
+                "reason": "landed",
+                "cell": cell,
+                "position": feet,
+            }));
+            tracing::info!(cell = ?cell, position = ?feet, "Night hide seal landed");
+            self.hide_seal_since = None;
         }
         // A cobblestone plug is as good as the stone around it.
         let solid = |p: [i32; 3]| {
@@ -919,6 +925,25 @@ impl Gear {
             if self.mine_plug(stream, collisions, base, now, pickaxe) {
                 return true;
             }
+            let own = self.own_structure_cells(stream.current_dimension());
+            let below = [base[0], base[1] - 2, base[2]];
+            let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .map(|(dx, dz)| [base[0] + dx, base[1], base[2] + dz]);
+            let dig = std::iter::once(below).chain(sides).find(|p| {
+                terrain::identifier(stream, collisions, *p)
+                    .is_some_and(|b| terrain::natural_solid(b) && !terrain::is_constructed(b))
+                    && terrain::first_constructed(stream, collisions, *p, &own).is_none()
+            });
+            if let Some(cell) = dig {
+                self.mine = Some(cell);
+                self.mine_exact = true;
+                self.events.push(serde_json::json!({
+                    "kind": "hide_seal_dig", "cell": cell, "position": feet,
+                }));
+                self.pursue(Objective::Escape, "Digging natural ground to seal the night hide");
+                return true;
+            }
             return self.give_up_open_shaft(base, now, "no_plug_to_seal");
         }
         let first = self.hide_seal_since.is_none();
@@ -932,6 +957,11 @@ impl Gear {
             self.hide_seal_since = None;
             self.hide_seal_retry = now + RETRY;
             self.events.push(serde_json::json!({
+                "kind": "hide_seal_miss", "cell": cell, "position": feet,
+                "reason": "server_refused",
+            }));
+            tracing::info!(cell = ?cell, position = ?feet, reason = "server_refused", "Night hide seal missed");
+            self.events.push(serde_json::json!({
                 "kind": "hide_seal_gave_up", "cell": cell, "position": feet,
                 "reason": "No plug appeared in the gap; trying again shortly",
             }));
@@ -944,10 +974,49 @@ impl Gear {
         if inside || feet[1] - base[1] as f32 > 0.1 {
             // Still dropping in, or standing half in the gap: step clear first.
             self.goal = Some([base[0] as f32 + 0.5, feet[1], base[2] as f32 + 0.5]);
-        } else if plug.is_some_and(|slot| equip(player, slot, stream.local_player_runtime_id())) {
-            close(player);
-            self.use_block = Some((support, true));
-            self.add_pending_plug(stream, collisions, cell, now);
+        } else if let Some(slot) = plug {
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let aim = terrain::face_center(support, 1);
+            let eye = sim::Vec3::new(f64::from(feet[0]), f64::from(feet[1]) + 1.62, f64::from(feet[2]));
+            let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+            let delta = aim_vec - eye;
+            let dist = delta.length_squared().sqrt();
+            let visible = dist > 0.01
+                && dist <= f64::from(super::super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == support && hit.face == 1);
+            if !visible {
+                let reason = if dist > f64::from(super::super::INTERACTION_DISTANCE) {
+                    "out_of_reach"
+                } else {
+                    "no_reference_face"
+                };
+                self.hide_seal_retry = now + RETRY;
+                self.events.push(serde_json::json!({
+                    "kind": "hide_seal_miss", "cell": cell, "position": feet,
+                    "reason": reason,
+                }));
+                tracing::info!(cell = ?cell, position = ?feet, reason, "Night hide seal has no visible placement face");
+                return false;
+            }
+            if equip(player, slot, stream.local_player_runtime_id()) {
+                close(player);
+                self.use_block = Some((support, true));
+                self.use_face = Some(1);
+                self.add_pending_plug(stream, collisions, cell, now);
+            } else {
+                self.events.push(serde_json::json!({
+                    "kind": "hide_seal_miss", "cell": cell, "position": feet,
+                    "reason": "wrong_held_item",
+                }));
+            }
         }
         true
     }

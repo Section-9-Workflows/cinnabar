@@ -502,6 +502,8 @@ impl Gear {
             && unarmed
             && self.outside_day_home_radius(feet, None)
             && !self.home_reachable_at_night(feet)
+            && !self.at_home(feet)
+            && !self.in_own_refuge(stream, collisions, feet)
             && matches!(
                 active.choice.as_str(),
                 "go_home"
