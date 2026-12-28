@@ -1235,7 +1235,74 @@ impl Gear {
                 )
             )
         };
+        if let Some(cell) = self.home_route_unstuck_target {
+            if air(cell) {
+                self.events.push(serde_json::json!({
+                    "kind": "route_unstuck_broke", "cell": cell, "position": feet,
+                }));
+                tracing::info!(cell = ?cell, position = ?feet, "Unstuck block break confirmed");
+                self.mine = None;
+                self.mine_exact = false;
+                self.home_route_unstuck_target = None;
+                self.home_route_unstuck_failures = 0;
+                return false;
+            }
+            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(4) {
+                return true;
+            }
+            self.home_route_unstuck_failures = self.home_route_unstuck_failures.saturating_add(1);
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_break_failed", "reason": "no_ack",
+                "cell": cell, "position": feet,
+                "failures": self.home_route_unstuck_failures,
+            }));
+            tracing::info!(
+                cell = ?cell, failures = self.home_route_unstuck_failures,
+                "Unstuck dig got no server break acknowledgement"
+            );
+            self.mine = None;
+            self.mine_exact = false;
+            self.home_route_unstuck_target = None;
+            if self.home_route_unstuck_failures >= 2 {
+                if !self.home_route_unstuck_failed_cells.contains(&cell) {
+                    self.home_route_unstuck_failed_cells.push(cell);
+                }
+                self.home_route_unstuck_failures = 0;
+                self.home_route_unstuck_cooldown = now + Duration::from_secs(4);
+                return false;
+            }
+            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
+            return true;
+        }
+        if now < self.home_route_unstuck_cooldown {
+            return true;
+        }
         let own = self.own_structure_cells(stream.current_dimension());
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let face_visible = |cell: [i32; 3]| -> (bool, f32) {
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            let aim = sim::Vec3::new(
+                (cell[0] as f64) + 0.5,
+                (cell[1] as f64) + 0.5,
+                (cell[2] as f64) + 0.5,
+            );
+            let delta = aim - eye;
+            let dist = delta.length_squared().sqrt();
+            let ray = world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten();
+            (
+                dist > 0.01
+                    && dist <= f64::from(super::INTERACTION_DISTANCE)
+                    && ray.is_some_and(|h| h.block_pos == cell),
+                dist as f32,
+            )
+        };
         let candidates = [
             [base[0], base[1] + 2, base[2]],
             [base[0] + 1, base[1], base[2]],
@@ -1245,6 +1312,9 @@ impl Gear {
             [base[0], base[1] - 1, base[2]],
         ];
         for cell in candidates {
+            if self.home_route_unstuck_failed_cells.contains(&cell) {
+                continue;
+            }
             let Some(block) = id(cell) else { continue };
             if !super::terrain::natural_solid(block)
                 || super::terrain::is_constructed(block)
@@ -1254,16 +1324,26 @@ impl Gear {
             {
                 continue;
             }
+            let (visible, dist) = face_visible(cell);
+            if !visible {
+                self.events.push(serde_json::json!({
+                    "kind": "route_unstuck_blocked", "reason": "no_reach_or_face",
+                    "cell": cell, "block": block, "position": feet, "distance": dist,
+                }));
+                continue;
+            }
             self.clear_pathfind_flags();
             super::close(player);
             super::select_tool(player, "_pickaxe");
             self.mine = Some(cell);
             self.mine_exact = true;
+            self.home_route_unstuck_target = Some(cell);
+            self.home_route_unstuck_sent_at = now;
             self.events.push(serde_json::json!({
                 "kind": "route_unstuck_dig", "cell": cell,
                 "block": block, "position": feet,
             }));
-            tracing::info!(cell = ?cell, %block, position = ?feet, "Unstuck digging a natural block");
+            tracing::info!(cell = ?cell, %block, position = ?feet, "Issued one unstuck dig");
             self.pursue(super::Objective::SecureShelter, "Home route: unstuck dig");
             return true;
         }
@@ -1290,11 +1370,6 @@ impl Gear {
             }));
             return false;
         }
-        let world = sim::PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
         let aim = super::terrain::face_center(support, 1);
         let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
         let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());

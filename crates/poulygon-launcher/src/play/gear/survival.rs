@@ -1311,6 +1311,12 @@ impl Gear {
         if self.home_route_active {
             if close_hostile || low_health {
                 let reason = if low_health { "low_health" } else { "close_hostile" };
+                if self.home_route_unstuck_active {
+                    self.home_route_unstuck_active = false;
+                    self.mine = None;
+                    self.mine_exact = false;
+                    self.home_route_unstuck_target = None;
+                }
                 if self.home_route_interrupted_at.is_none() {
                     self.events.push(json!({
                         "kind": "home_route_interrupted", "reason": reason, "position": feet,
@@ -1340,6 +1346,10 @@ impl Gear {
                 self.home_route_unstuck_active = false;
             self.home_route_unstuck_places = 0;
             self.home_route_unstuck_origin = None;
+            self.home_route_unstuck_target = None;
+            self.home_route_unstuck_failures = 0;
+            self.home_route_unstuck_failed_cells.clear();
+            self.home_route_unstuck_cooldown = now;
                 self.home_route_last_feet = Some(feet);
                 self.home_route_progress_at = now;
                 self.home_route_leg_started_at = now;
@@ -1372,6 +1382,10 @@ impl Gear {
             self.home_route_unstuck_active = false;
             self.home_route_unstuck_places = 0;
             self.home_route_unstuck_origin = None;
+            self.home_route_unstuck_target = None;
+            self.home_route_unstuck_failures = 0;
+            self.home_route_unstuck_failed_cells.clear();
+            self.home_route_unstuck_cooldown = now;
             self.home_route_last_feet = Some(feet);
             self.home_route_progress_at = now;
             self.home_route_leg_started_at = now;

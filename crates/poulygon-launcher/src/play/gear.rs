@@ -619,6 +619,11 @@ pub struct Gear {
     pub(in crate::play) home_route_unstuck_active: bool,
     pub(in crate::play) home_route_unstuck_since: Duration,
     pub(in crate::play) home_route_unstuck_origin: Option<[f32; 3]>,
+    pub(in crate::play) home_route_unstuck_target: Option<[i32; 3]>,
+    pub(in crate::play) home_route_unstuck_sent_at: Duration,
+    pub(in crate::play) home_route_unstuck_failures: u32,
+    pub(in crate::play) home_route_unstuck_failed_cells: Vec<[i32; 3]>,
+    pub(in crate::play) home_route_unstuck_cooldown: Duration,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
