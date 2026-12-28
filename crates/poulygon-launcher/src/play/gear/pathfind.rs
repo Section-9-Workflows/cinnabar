@@ -656,7 +656,13 @@ impl Gear {
                         }
                         let near_home = horizontal(feet, site.center()) <= 20.;
                         let stalling = self.route_blocked_hint
-                            || now.saturating_sub(active.started_at) >= Duration::from_secs(20);
+                            || now.saturating_sub(active.started_at) >= Duration::from_secs(8);
+                        if !near_home {
+                            self.go_home_doorstep_committed = false;
+                        }
+                        if near_home && horizontal(feet, approach_pos) <= 2.5 {
+                            self.go_home_doorstep_committed = false;
+                        }
                         if near_home
                             && stalling
                             && self.home_path_toward(
@@ -670,7 +676,11 @@ impl Gear {
                         {
                             return MenuOutcome::Active;
                         }
-                        if near_home && stalling && horizontal(feet, approach_pos) > 2.5 {
+                        if near_home
+                            && (stalling || self.go_home_doorstep_committed)
+                            && horizontal(feet, approach_pos) > 2.5
+                        {
+                            self.go_home_doorstep_committed = true;
                             log_go_home_route(
                                 &self.go_home_route_log,
                                 &mut self.events,

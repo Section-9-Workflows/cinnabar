@@ -573,6 +573,8 @@ pub struct Gear {
     pub(super) night_trip_suppress_log: std::cell::Cell<Option<Duration>>,
     /// Last logged near-home open-shell night hide.
     pub(super) shell_hide_log: std::cell::Cell<Option<Duration>>,
+    /// Whether a near-home go_home is committed to the doorstep waypoint.
+    pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
     pub(in crate::play) dusk_return_active: bool,
     /// Last logged go_home route source and time.
