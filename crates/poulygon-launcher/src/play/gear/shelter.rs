@@ -1187,7 +1187,7 @@ impl Gear {
         now: Duration,
     ) {
         if !self.enabled
-            || self.active_decision.is_some()
+            || self.dark
             || self.home_adopted_now()
             || count(player, door) > 0
             || self.camp.bed_registered
@@ -1204,9 +1204,10 @@ impl Gear {
         } else if logs > 0 {
             "minecraft:planks"
         } else {
-            let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
+            let home = self.craft_home_anchor(self.menu_state.home).unwrap_or(feet);
+            if horizontal_dist(feet, home) > 40. {
                 return;
-            };
+            }
             let tree = self
                 .menu_state
                 .tree_cells
@@ -1214,18 +1215,27 @@ impl Gear {
                 .copied()
                 .filter(|cell| {
                     let p = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-                    horizontal_dist(p, home) <= 40.
+                    horizontal_dist(p, home) <= 40. || horizontal_dist(p, feet) <= 24.
                 })
                 .min_by(|a, b| {
                     let pa = [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5];
                     let pb = [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5];
                     horizontal_dist(feet, pa).total_cmp(&horizontal_dist(feet, pb))
                 });
-            let Some(tree) = tree else {
+            if let Some(active) = self.active_decision.as_ref()
+                && !matches!(
+                    active.choice.as_str(),
+                    "hunt_animals"
+                        | "explore"
+                        | "follow_route"
+                        | "continue"
+                        | "collect_drops"
+                )
+            {
                 return;
-            };
+            }
             let mut params = std::collections::BTreeMap::new();
-            params.insert("known".to_owned(), serde_json::json!(false));
+            params.insert("known".to_owned(), serde_json::json!(tree.is_some()));
             let timeout = timeout_for("gather_wood", &params, &self.menu_state, feet, player);
             self.last_wood_mission_at = Some(now);
             self.last_wood_mission_at = Some(now);
@@ -1253,10 +1263,14 @@ impl Gear {
             self.home_bed_diagnostic(
                 "home_wood_mission",
                 serde_json::Value::Null,
-                serde_json::json!({"tree": tree}),
+                serde_json::json!({"tree": tree, "known": tree.is_some(), "boards": boards}),
                 "local_log_for_door_and_bed",
                 Some(feet),
                 now,
+            );
+            self.pursue(
+                super::strategy::Objective::EquipWeapon,
+                "Gathering a log for the home door",
             );
             return;
         };
