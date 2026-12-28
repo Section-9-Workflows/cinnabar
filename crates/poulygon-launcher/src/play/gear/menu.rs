@@ -2923,6 +2923,9 @@ impl Gear {
         };
         active.succeeded = false;
         active.failure_reason = Some(reason.to_owned());
+        if active.choice == "flee" && reason == "route_timeout" {
+            self.flee_timeouts = self.flee_timeouts.saturating_add(1);
+        }
         if active.choice == "go_home"
             && matches!(reason, "no_route" | "no_progress" | "no_material" | "pathfind_timeout")
         {

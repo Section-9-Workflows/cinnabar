@@ -357,7 +357,30 @@ impl Gear {
                 }
             };
             let displacement = horizontal(feet, start_feet);
-            if now.saturating_sub(since) >= Duration::from_secs(10)
+            let stalled = now.saturating_sub(since) >= Duration::from_secs(20)
+                && displacement < 1.;
+            if stalled || self.flee_timeouts >= 2 {
+                let elapsed = now.saturating_sub(since).as_secs_f64();
+                self.events.push(serde_json::json!({
+                    "kind": "flee_no_displacement",
+                    "decision_id": active.decision_id,
+                    "seconds": elapsed,
+                    "displacement": displacement,
+                    "route_timeouts": self.flee_timeouts,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    %elapsed,
+                    displacement,
+                    timeouts = self.flee_timeouts,
+                    position = ?feet,
+                    "Flee made no progress; exiting to dry land and heading home"
+                );
+                self.flee_timeouts = 0;
+                self.flee_shaft = false;
+                self.flee_escape_until = Some(now + Duration::from_secs(60));
+                self.pathfind.reset();
+            } else if now.saturating_sub(since) >= Duration::from_secs(10)
                 && displacement < 1.
                 && now.saturating_sub(last_repath) >= Duration::from_secs(5)
             {
@@ -369,12 +392,6 @@ impl Gear {
                     "displacement": displacement,
                     "position": feet,
                 }));
-                tracing::info!(
-                    %elapsed,
-                    displacement,
-                    position = ?feet,
-                    "Flee made no progress; repathing"
-                );
                 self.pathfind.reset();
                 if sky < 12 {
                     self.flee_shaft = true;
@@ -393,6 +410,31 @@ impl Gear {
         } else {
             self.flee_progress = None;
             self.flee_shaft = false;
+        }
+        if self.flee_escape_until.is_some_and(|until| now >= until) {
+            self.flee_escape_until = None;
+        }
+        if self.flee_escape_until.is_some()
+            && matches!(active.choice.as_str(), "flee" | "go_home")
+        {
+            let feet_cell = feet.map(|v| v.floor() as i32);
+            let in_water = super::terrain::identifier(stream, collisions, feet_cell)
+                .is_some_and(|id| matches!(id, "minecraft:water" | "minecraft:flowing_water"));
+            if in_water {
+                if !self.break_out_of_water(stream, collisions, player, feet, now)
+                    && let Some(dry) = nearest_dry_stand(stream, collisions, feet)
+                {
+                    self.pathfind.start_go_to(dry, 1.5, now);
+                    self.goal = Some(dry);
+                }
+                self.pursue(super::Objective::Escape, "Exiting water to dry ground");
+                return MenuOutcome::Active;
+            }
+            if let Some(home) = self.home_entrance().or_else(|| self.home_center()) {
+                self.pathfind.start_go_home(home, now);
+                self.pursue(super::Objective::SecureShelter, "Returning home after a stalled flee");
+                return MenuOutcome::Active;
+            }
         }
         let unarmed = super::count(player, super::sword) == 0
             && super::count(player, |id| id.ends_with("_pickaxe")) == 0;
@@ -701,4 +743,43 @@ impl Gear {
             }
         }
     }
+}
+
+/// Nearest dry standing cell around a player stuck in water.
+fn nearest_dry_stand(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+) -> Option<[f32; 3]> {
+    let base = feet.map(|v| v.floor() as i32);
+    for radius in 1..=12_i32 {
+        let mut best: Option<([i32; 3], f32)> = None;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                for dy in -4..=4 {
+                    let p = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if super::terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
+                        .is_some_and(super::terrain::natural_solid)
+                        && super::terrain::identifier(stream, collisions, p) == Some("minecraft:air")
+                        && super::terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
+                            == Some("minecraft:air")
+                    {
+                        let d = ((p[0] as f32 + 0.5 - feet[0]).powi(2)
+                            + (p[2] as f32 + 0.5 - feet[2]).powi(2))
+                            .sqrt();
+                        if best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((p, d));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((p, _)) = best {
+            return Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
+        }
+    }
+    None
 }
