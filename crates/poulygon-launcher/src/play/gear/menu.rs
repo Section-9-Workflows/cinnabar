@@ -1219,9 +1219,18 @@ pub(in crate::play) fn offer(
             Some(home),
         );
     }
+    let home_unready = !gear.camp.bed_registered || !has_pickaxe;
+    let in_radius = |goal: [f32; 3]| {
+        if home_unready {
+            gear.within_day_home_radius(goal)
+        } else {
+            gear.within_material_radius(goal)
+        }
+    };
     let local_tree_goal = state.nearest.get("trees").copied();
     let live_log_goal = if local_tree_goal.is_none() && !dark {
         gear.nearest_grounded_log(stream, collisions, feet, now)
+            .filter(|goal| in_radius(*goal))
     } else {
         None
     };
@@ -1230,15 +1239,13 @@ pub(in crate::play) fn offer(
             .filter(|(_, dist)| *dist > SCAN_RADIUS as f32)
             .map(|(sighting, _)| sighting.position)
             .filter(|goal| {
-                gear.within_material_radius(*goal)
-                    && !gear.is_wood_site_exhausted(dimension, *goal, now)
+                in_radius(*goal) && !gear.is_wood_site_exhausted(dimension, *goal, now)
             })
     } else {
         None
     };
     let far_tree_goal = if local_tree_goal.is_none() && live_log_goal.is_none() {
-        gear.best_far_wood_site(dimension, feet, 0., now)
-            .filter(|goal| gear.within_material_radius(*goal))
+        gear.best_far_wood_site(dimension, feet, 0., now).filter(|goal| in_radius(*goal))
     } else {
         None
     };
@@ -1530,7 +1537,6 @@ pub(in crate::play) fn offer(
         out.retain(|offer| offer["id"] != "follow_route");
     }
     gear.drop_late_trips(&mut out, feet, state);
-    let home_unready = !gear.camp.bed_registered || !has_pickaxe;
     let mut kept = Vec::with_capacity(out.len());
     for offer in out {
         let id = offer["id"].as_str().unwrap_or_default();
@@ -1565,17 +1571,7 @@ pub(in crate::play) fn offer(
                     | "mine"
                     | "work_on_monument"
             )
-            && goal.is_some_and(|goal| {
-                let material = !dark
-                    && (id == "gather_wood"
-                        || (id == "hunt_animals"
-                            && offer["params"]["kind"] == "bed_wool"));
-                if material {
-                    !gear.within_material_radius(goal)
-                } else {
-                    !gear.within_day_home_radius(goal)
-                }
-            })
+            && goal.is_some_and(|goal| !gear.within_day_home_radius(goal))
         {
             continue;
         }

@@ -116,7 +116,8 @@ impl Gear {
             // Work stays within reach of our own home at all hours. By day
             // with no close hostile, material trips for wood or bed wool may
             // reach the nearest known source up to the wider material radius.
-            let day_material = !self.dark
+            let day_material = self.camp.bed_registered
+                && !self.dark
                 && !state.threats.iter().any(|t| {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                 })
