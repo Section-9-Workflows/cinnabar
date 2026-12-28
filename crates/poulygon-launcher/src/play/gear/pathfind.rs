@@ -518,6 +518,47 @@ impl Gear {
             self.pursue(super::Objective::Escape, "Sealing a night hide until daylight");
             return MenuOutcome::Active;
         }
+        let open_shell = self.shelter.as_ref().is_some_and(|site| {
+            site.dimension == stream.current_dimension()
+                && site.loaded(stream, collisions)
+                && (!site.has_door(stream, collisions) || !site.intact_shell(stream, collisions))
+        });
+        let near_open_shell = self.home_center().is_some_and(|home| {
+            horizontal(feet, home) <= 20. && feet[1] >= home[1] - 4.
+        });
+        if self.dark
+            && !self.camp.bed_registered
+            && open_shell
+            && near_open_shell
+            && !self.covered()
+            && !self.in_closed_refuge
+            && matches!(
+                active.choice.as_str(),
+                "go_home"
+                    | "flee"
+                    | "build_shelter"
+                    | "gather_wood"
+                    | "explore"
+                    | "follow_route"
+            )
+            && self.dig_in(stream, collisions, player, feet, now, true, true, true)
+        {
+            if self
+                .shell_hide_log
+                .get()
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30))
+            {
+                self.shell_hide_log.set(Some(now));
+                self.events.push(serde_json::json!({
+                    "kind": "night_shell_hide",
+                    "position": feet,
+                    "reason": "open_shell",
+                }));
+                tracing::info!(position = ?feet, "Sealing a covered pocket beside our open home");
+            }
+            self.pursue(super::Objective::Escape, "Sealing a covered pocket beside our open home");
+            return MenuOutcome::Active;
+        }
         let (note, objective, reason) = match active.choice.as_str() {
             "gather_wood" => {
                 if let Some(step) = self.doorstep_exit(feet) {

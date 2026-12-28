@@ -571,6 +571,8 @@ pub struct Gear {
     pub(super) hide_hold_since: Option<Duration>,
     /// Last logged suppression of an outward door/bed mission at night or in danger.
     pub(super) night_trip_suppress_log: std::cell::Cell<Option<Duration>>,
+    /// Last logged near-home open-shell night hide.
+    pub(super) shell_hide_log: std::cell::Cell<Option<Duration>>,
     /// Whether the distance-sized pre-dusk return window is open.
     pub(in crate::play) dusk_return_active: bool,
     /// Last logged go_home route source and time.
