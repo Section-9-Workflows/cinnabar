@@ -404,6 +404,7 @@ pub struct Gear {
     last_respawn_fill_dig: Option<(Duration, [i32; 3])>,
     last_respawn_fill_start: Option<Duration>,
     last_fill_dig: Option<([i32; 3], Duration)>,
+    last_stance_diag: Option<Duration>,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
     home_last_holed: bool,

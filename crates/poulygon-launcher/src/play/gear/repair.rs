@@ -425,7 +425,30 @@ impl Gear {
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
         if !at_stance && !face_visible(feet) {
             self.active_decision = None;
-            self.pathfind.start_go_to(stand, 1.5, now);
+            self.pathfind.start_go_to(stand, 0.3, now);
+            if self
+                .last_stance_diag
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))
+            {
+                self.last_stance_diag = Some(now);
+                self.home_bed_diagnostic(
+                    "shell_repair_stance",
+                    serde_json::Value::Null,
+                    serde_json::json!({
+                        "target": target,
+                        "support": support,
+                        "face": face,
+                        "stand": stand,
+                        "feet": feet,
+                        "stand_gap": stand_gap,
+                        "stand_dy": stand_dy,
+                        "face_visible": face_visible(feet),
+                    }),
+                    "walking_to_stance",
+                    Some(feet),
+                    now,
+                );
+            }
         }
         if !at_stance && !face_visible(feet) {
             if job.shell && stand[1] > feet[1] + 0.5 {
