@@ -931,6 +931,12 @@ impl Gear {
                 repath_at: now,
                 leg_key: String::new(),
                 leg_log_at: now,
+                leg_goal: None,
+                leg_index: 0,
+                leg_started_at: now,
+                leg_progress_at: now,
+                leg_progress_blocks: 0.,
+                leg_last_feet: Some(feet),
                 last_feet: Some(feet),
             };
             self.events.push(json!({
@@ -951,11 +957,7 @@ impl Gear {
             if self.get_safe.step == "hold" {
                 self.set_get_safe_step("walk_home", feet);
             }
-            let recent_no_route = self
-                .go_home_no_route_since
-                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30));
             if self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home")
-                && !recent_no_route
                 && now >= self.get_safe_handoff_blocked_until
             {
                 self.get_safe_handoff_blocked_until = now + Duration::from_secs(2);
@@ -965,10 +967,6 @@ impl Gear {
                 tracing::info!(position = ?feet, "Get safe handed the tick to go_home");
                 self.get_safe.active = false;
                 return false;
-            }
-            if recent_no_route && now >= self.get_safe_handoff_blocked_until {
-                self.get_safe_handoff_blocked_until = now + Duration::from_secs(30);
-                self.note_get_safe_blocker("no_route_home", base, feet, now);
             }
         }
         let sky = stream
@@ -995,7 +993,13 @@ impl Gear {
             self.pursue(Objective::Escape, "Get safe: lifting out of the spawn cave");
             return true;
         }
-        if self.hide.is_some() && !self.covered() {
+        if daylight_clear && self.hide.is_some() && !self.covered() {
+            self.hide = None;
+            self.hide_seal_since = None;
+            self.hide_seal_target = None;
+            self.set_get_safe_step("walk_home", feet);
+        }
+        if !daylight_clear && self.hide.is_some() && !self.covered() {
             self.set_get_safe_step("seal", feet);
             self.gather_fill_step(stream, collisions, player, feet, now);
             if self.seal_shaft(stream, collisions, player, feet, None, now, false) {
@@ -1035,7 +1039,7 @@ impl Gear {
                 return true;
             }
             self.set_get_safe_step("walk_home", feet);
-        } else if !self.dark && self.camp.bed_registered {
+        } else if daylight_clear {
             self.set_get_safe_step("walk_home", feet);
         } else {
             self.set_get_safe_step("reach_cover", feet);
@@ -1083,12 +1087,13 @@ impl Gear {
         use crate::play::observer::pathfind::home_reached;
         if home_reached(feet, home) {
             self.events.push(json!({
-                "kind": "get_safe_leg_arrival", "cell": base, "position": feet,
+                "kind": "route_leg_arrived", "leg_index": self.get_safe.leg_index,
+                "cell": base, "position": feet, "home": true,
             }));
             self.events.push(json!({
                 "kind": "get_safe_completed", "step": "walk_home", "position": feet,
             }));
-            tracing::info!(cell = ?base, "Get safe leg arrival confirmed at home");
+            tracing::info!(cell = ?base, "Get safe route confirmed at home");
             self.get_safe.active = false;
             return false;
         }
@@ -1102,7 +1107,67 @@ impl Gear {
         let dist = dx.hypot(dz).max(0.001);
         let span = (20. / dist).min(1.);
         let waypoint = [feet[0] + dx * span, feet[1], feet[2] + dz * span];
-        if let Some(leg) = crate::play::observer::navigation::leg_cost(
+        if let Some(goal) = self.get_safe.leg_goal {
+            let closer = (feet[0] - goal[0]).hypot(feet[2] - goal[2]) <= 2.5
+                && (feet[1] - goal[1]).abs() <= 2.5;
+            let prev = self.get_safe.leg_last_feet.unwrap_or(feet);
+            let moved = (feet[0] - prev[0]).hypot(feet[2] - prev[2]);
+            self.get_safe.leg_last_feet = Some(feet);
+            self.get_safe.leg_progress_blocks += moved;
+            if closer || (self.get_safe.leg_progress_blocks >= 2. && self.route_blocked_hint)
+            {
+                self.events.push(json!({
+                    "kind": "route_leg_arrived", "leg_index": self.get_safe.leg_index,
+                    "cell": base, "position": feet,
+                    "distance_to_home": dist,
+                }));
+                tracing::info!(
+                    leg_index = self.get_safe.leg_index, cell = ?base,
+                    distance_to_home = dist, "Route leg arrival checked"
+                );
+                self.get_safe.leg_index += 1;
+                self.get_safe.leg_goal = None;
+                self.get_safe.leg_progress_blocks = 0.;
+                self.get_safe.leg_last_feet = Some(feet);
+                self.get_safe.leg_started_at = now;
+                self.get_safe.leg_progress_at = now;
+                self.clear_pathfind_flags();
+                return true;
+            }
+            let elapsed = now.saturating_sub(self.get_safe.leg_started_at);
+            let stalled = now.saturating_sub(self.get_safe.leg_progress_at) >= Duration::from_secs(12)
+                && self.get_safe.leg_progress_blocks < 0.5;
+            let failed = (self.route_blocked_hint && elapsed >= Duration::from_secs(10)) || stalled;
+            if failed {
+                let reason = if stalled { "leg_stalled" } else { "leg_no_route" };
+                self.events.push(json!({
+                    "kind": "route_leg_failed", "leg_index": self.get_safe.leg_index,
+                    "reason": reason, "cell": base, "position": feet,
+                    "goal": goal,
+                }));
+                tracing::info!(
+                    leg_index = self.get_safe.leg_index, reason, cell = ?base,
+                    "Route leg failed; replanning from current position"
+                );
+                self.get_safe.blocked_reason = Some(reason.to_owned());
+                self.get_safe.blocker_cell = Some(base);
+                self.get_safe.leg_index += 1;
+                self.get_safe.leg_goal = None;
+                self.get_safe.leg_progress_blocks = 0.;
+                self.get_safe.leg_last_feet = Some(feet);
+                self.get_safe.leg_started_at = now;
+                self.get_safe.leg_progress_at = now;
+                self.clear_pathfind_flags();
+                return true;
+            }
+            if now >= self.get_safe.repath_at {
+                self.get_safe.repath_at = now + Duration::from_secs(3);
+                self.pathfind.start_go_to(goal, 1.5, now);
+            }
+            self.pursue(Objective::SecureShelter, note);
+            return true;
+        }
+        let Some(leg) = crate::play::observer::navigation::leg_cost(
             |_, to| {
                 super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
                     .map(|id| id == "minecraft:air")
@@ -1110,38 +1175,38 @@ impl Gear {
             feet,
             waypoint,
             skeleton_risk,
-        ) {
-            let key = format!("{}:{}", leg.kind, leg.cell[0] / 4);
-            if key != self.get_safe.leg_key
-                || now.saturating_sub(self.get_safe.leg_log_at) >= Duration::from_secs(15)
-            {
-                self.get_safe.leg_key = key;
-                self.get_safe.leg_log_at = now;
-                self.events.push(json!({
-                    "kind": "get_safe_route_leg",
-                    "kind_of_leg": leg.kind,
-                    "cell": leg.cell,
-                    "cost": leg.cost,
-                    "skeleton_risk": leg.skeleton_risk,
-                }));
-                tracing::info!(
-                    kind = leg.kind, cell = ?leg.cell, cost = leg.cost,
-                    "Get safe walk_home leg"
-                );
-            }
-        } else {
-            self.get_safe_blocked("leg_too_long", base, feet, now);
+        ) else {
+            self.events.push(json!({
+                "kind": "route_leg_failed", "leg_index": self.get_safe.leg_index,
+                "reason": "leg_too_long", "cell": base, "position": feet,
+                "goal": waypoint,
+            }));
+            self.get_safe.blocked_reason = Some("leg_too_long".to_owned());
+            self.get_safe.blocker_cell = Some(base);
             return false;
-        }
+        };
+        self.get_safe.leg_goal = Some(waypoint);
+        self.get_safe.leg_started_at = now;
+        self.get_safe.leg_progress_at = now;
+        self.get_safe.leg_progress_blocks = 0.;
+        self.get_safe.leg_last_feet = Some(feet);
+        self.get_safe.repath_at = now;
+        self.get_safe.leg_log_at = now;
+        self.get_safe.leg_key = format!("{}:{}", leg.kind, leg.cell[0] / 4);
+        self.events.push(json!({
+            "kind": "route_leg_planned", "leg_index": self.get_safe.leg_index,
+            "kind_of_leg": leg.kind, "cell": leg.cell, "cost": leg.cost,
+            "skeleton_risk": leg.skeleton_risk, "position": feet, "goal": waypoint,
+        }));
+        tracing::info!(
+            leg_index = self.get_safe.leg_index, kind = leg.kind, cell = ?leg.cell,
+            cost = leg.cost, "Planned costed route leg toward home"
+        );
         if self.route_blocked_hint
             && self.home_path_toward(stream, collisions, player, feet, home, now)
         {
             self.pursue(Objective::SecureShelter, "Get safe: costed dig or fill leg toward home");
             return true;
-        }
-        if now >= self.get_safe.repath_at {
-            self.get_safe.repath_at = now + Duration::from_secs(3);
-            self.pathfind.start_go_home(home, now);
         }
         self.pursue(Objective::SecureShelter, note);
         true

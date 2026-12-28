@@ -100,6 +100,12 @@ pub(in crate::play) struct GetSafeTask {
     pub repath_at: Duration,
     pub leg_key: String,
     pub leg_log_at: Duration,
+    pub leg_goal: Option<[f32; 3]>,
+    pub leg_index: u32,
+    pub leg_started_at: Duration,
+    pub leg_progress_at: Duration,
+    pub leg_progress_blocks: f32,
+    pub leg_last_feet: Option<[f32; 3]>,
     pub last_feet: Option<[f32; 3]>,
 }
 
@@ -2123,8 +2129,15 @@ impl Gear {
             {
                 self.fill_gather_until = Some(now + Duration::from_secs(120));
             }
-            self.gather_fill_step(stream, collisions, player, feet, now);
-            self.respawn_fill_step(stream, collisions, player, feet, now);
+            let daylight_respawn_route = !self.dark
+                && self.respawn_cave_until.is_some()
+                && !self.menu_state.threats.iter().any(|t| {
+                    t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+                });
+            if !daylight_respawn_route {
+                self.gather_fill_step(stream, collisions, player, feet, now);
+                self.respawn_fill_step(stream, collisions, player, feet, now);
+            }
             self.home_shell_repair_if_due(stream, collisions, player, feet, now);
             if self.repair.is_none()
                 && self.at_home(feet)
