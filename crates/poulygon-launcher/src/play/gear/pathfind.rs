@@ -1408,3 +1408,143 @@ impl Gear {
         true
     }
 }
+
+impl Gear {
+    /// Dig a natural-block tunnel or staircase toward home when the walkable
+    /// route search cannot find a path. Uses the mine-once, server-confirmed
+    /// break helper and never takes items.
+    pub(in crate::play::gear) fn route_tunnel_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        home: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let air = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tall_grass"
+                        | "minecraft:fern"
+                )
+            )
+        };
+        if let Some(cell) = self.home_route_unstuck_target {
+            if air(cell) {
+                self.events.push(serde_json::json!({
+                    "kind": "route_tunnel_broke", "cell": cell, "position": feet,
+                }));
+                tracing::info!(cell = ?cell, position = ?feet, "Tunnel block break confirmed");
+                self.mine = None;
+                self.mine_exact = false;
+                self.home_route_unstuck_target = None;
+                self.home_route_unstuck_failures = 0;
+                return false;
+            }
+            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(4) {
+                return true;
+            }
+            self.home_route_unstuck_failures = self.home_route_unstuck_failures.saturating_add(1);
+            self.events.push(serde_json::json!({
+                "kind": "route_tunnel_break_failed", "reason": "no_ack",
+                "cell": cell, "position": feet,
+                "failures": self.home_route_unstuck_failures,
+            }));
+            self.mine = None;
+            self.mine_exact = false;
+            self.home_route_unstuck_target = None;
+            if self.home_route_unstuck_failures >= 2 {
+                if !self.home_route_unstuck_failed_cells.contains(&cell) {
+                    self.home_route_unstuck_failed_cells.push(cell);
+                }
+                self.home_route_unstuck_failures = 0;
+                self.home_route_unstuck_cooldown = now + Duration::from_secs(4);
+                return false;
+            }
+            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
+            return true;
+        }
+        if now < self.home_route_unstuck_cooldown {
+            return true;
+        }
+        let dx = home[0] - feet[0];
+        let dz = home[2] - feet[2];
+        let sx = if dx.abs() >= dz.abs() {
+            dx.signum() as i32
+        } else {
+            0
+        };
+        let sz = if sx == 0 { dz.signum() as i32 } else { 0 };
+        let own = self.own_structure_cells(stream.current_dimension());
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let face_visible = |cell: [i32; 3]| -> bool {
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            let aim = sim::Vec3::new(
+                (cell[0] as f64) + 0.5,
+                (cell[1] as f64) + 0.5,
+                (cell[2] as f64) + 0.5,
+            );
+            let delta = aim - eye;
+            let dist = delta.length_squared().sqrt();
+            dist > 0.01
+                && dist <= f64::from(super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == cell)
+        };
+        let candidates = [
+            [base[0] + sx, base[1] + 1, base[2] + sz],
+            [base[0] + sx, base[1] + 2, base[2] + sz],
+            [base[0] + sx, base[1], base[2] + sz],
+            [base[0] + sx, base[1] - 1, base[2] + sz],
+            [base[0], base[1] + 2, base[2]],
+        ];
+        for cell in candidates {
+            if self.home_route_unstuck_failed_cells.contains(&cell)
+                || !air([cell[0], cell[1] + 1, cell[2]])
+            {
+                continue;
+            }
+            let Some(block) = id(cell) else { continue };
+            if !super::terrain::natural_solid(block)
+                || super::terrain::is_constructed(block)
+                || super::terrain::first_constructed(stream, collisions, cell, &own).is_some()
+                || self.dig_refusal.is_some()
+                || !face_visible(cell)
+            {
+                continue;
+            }
+            self.clear_pathfind_flags();
+            super::close(player);
+            super::select_tool(player, "_pickaxe");
+            self.mine = Some(cell);
+            self.mine_exact = true;
+            self.home_route_unstuck_target = Some(cell);
+            self.home_route_unstuck_sent_at = now;
+            self.events.push(serde_json::json!({
+                "kind": "route_tunnel_dig", "cell": cell,
+                "block": block, "position": feet,
+            }));
+            tracing::info!(cell = ?cell, %block, position = ?feet, "Issued one tunnel dig toward home");
+            self.pursue(super::Objective::SecureShelter, "Home route: digging a tunnel toward home");
+            return true;
+        }
+        self.events.push(serde_json::json!({
+            "kind": "route_tunnel_blocked", "reason": "no_natural_step",
+            "cell": base, "position": feet,
+        }));
+        false
+    }
+}

@@ -1573,7 +1573,9 @@ impl Gear {
             self.home_route_unstuck_since = now;
             self.home_route_unstuck_origin = Some(feet);
             self.home_route_unstuck_places = 0;
-            self.route_unstuck(stream, collisions, player, feet, now, 3);
+            self.home_route_goal = Some(home);
+            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            self.pursue(Objective::SecureShelter, "Home route: tunnel or staircase leg");
             return true;
         };
         self.home_route_goal = Some(waypoint);
@@ -1591,10 +1593,9 @@ impl Gear {
         );
         self.home_route_status = "running";
         self.home_route_reason = None;
-        if self.route_blocked_hint
-            && self.home_path_toward(stream, collisions, player, feet, home, now)
-        {
-            self.pursue(Objective::SecureShelter, "Home route: costed dig or fill leg");
+        if self.route_blocked_hint {
+            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            self.pursue(Objective::SecureShelter, "Home route: tunnel or staircase leg");
             return true;
         }
         self.pursue(Objective::SecureShelter, "Home route: following costed leg");
