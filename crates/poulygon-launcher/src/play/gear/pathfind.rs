@@ -523,8 +523,10 @@ impl Gear {
                 && site.loaded(stream, collisions)
                 && (!site.has_door(stream, collisions) || !site.intact_shell(stream, collisions))
         });
+        let critical_low = self.health_fraction.is_some_and(|h| h <= 0.3);
         let near_open_shell = self.home_center().is_some_and(|home| {
-            horizontal(feet, home) <= 20. && feet[1] >= home[1] - 4.
+            horizontal(feet, home) <= 20.
+                && feet[1] >= home[1] - if critical_low { 10. } else { 4. }
         });
         if self.dark
             && !self.camp.bed_registered
@@ -532,15 +534,16 @@ impl Gear {
             && near_open_shell
             && !self.covered()
             && !self.in_closed_refuge
-            && matches!(
-                active.choice.as_str(),
-                "go_home"
-                    | "flee"
-                    | "build_shelter"
-                    | "gather_wood"
-                    | "explore"
-                    | "follow_route"
-            )
+            && (critical_low
+                || matches!(
+                    active.choice.as_str(),
+                    "go_home"
+                        | "flee"
+                        | "build_shelter"
+                        | "gather_wood"
+                        | "explore"
+                        | "follow_route"
+                ))
             && self.dig_in(stream, collisions, player, feet, now, true, true, true)
         {
             if self
@@ -552,9 +555,10 @@ impl Gear {
                 self.events.push(serde_json::json!({
                     "kind": "night_shell_hide",
                     "position": feet,
-                    "reason": "open_shell",
+                    "reason": if critical_low { "critical_health_open_shell" } else { "open_shell" },
+                    "health": self.health_fraction,
                 }));
-                tracing::info!(position = ?feet, "Sealing a covered pocket beside our open home");
+                tracing::info!(position = ?feet, health = ?self.health_fraction, "Sealing a covered pocket beside our open home");
             }
             self.pursue(super::Objective::Escape, "Sealing a covered pocket beside our open home");
             return MenuOutcome::Active;
