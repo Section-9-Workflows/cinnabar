@@ -2055,6 +2055,18 @@ impl Gear {
                 self.fill_gather_until = Some(now + Duration::from_secs(120));
             }
             self.gather_fill_step(stream, collisions, player, feet, now);
+            if self.repair.is_none()
+                && self.at_home(feet)
+                && repair::fill_material_shell(player).is_some()
+                && !self.active_decision.as_ref().is_some_and(|a| {
+                    matches!(
+                        a.choice.as_str(),
+                        "sleep_in_bed" | "rest" | "fight" | "flee" | "place_bed"
+                    )
+                })
+            {
+                self.shell_repair_due(stream, collisions, player, feet, now);
+            }
             if self.at_home(feet)
                 && (self.dusk_near || self.dark || now >= self.camp.store_due)
                 && !self.active_decision.as_ref().is_some_and(|a| {

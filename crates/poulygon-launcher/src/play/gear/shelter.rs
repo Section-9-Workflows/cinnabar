@@ -17,7 +17,7 @@ use excavation::SITE_PATIENCE;
 
 pub(super) const ROOM_DEPTH: i32 = 2;
 /// Patch attempts on a holed refuge shell before giving the refuge up.
-const SHELL_REPAIR_TRIES: u8 = 3;
+const SHELL_REPAIR_TRIES: u8 = 12;
 /// Least time between two patch attempts on the same shell.
 const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(15);
 /// Horizontal distance from the shelter approach within which a shell
