@@ -614,6 +614,19 @@ impl Gear {
                         let near_home = horizontal(feet, site.center()) <= 20.;
                         let stalling = self.route_blocked_hint
                             || now.saturating_sub(active.started_at) >= Duration::from_secs(20);
+                        if near_home
+                            && stalling
+                            && self.home_path_toward(
+                                stream,
+                                collisions,
+                                player,
+                                feet,
+                                approach_pos,
+                                now,
+                            )
+                        {
+                            return MenuOutcome::Active;
+                        }
                         if near_home && stalling && horizontal(feet, approach_pos) > 2.5 {
                             log_go_home_route(
                                 &self.go_home_route_log,
@@ -882,6 +895,121 @@ impl Gear {
                 .menu_state
                 .home
                 .is_some_and(|home| horizontal(feet, home) <= super::home::DAY_HOME_RADIUS)
+    }
+
+    /// Cut a 1x2 passage or bridge a gap toward our own door when no walkable
+    /// route exists. Only natural ground is broken; constructed blocks stay.
+    fn home_path_toward(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        target: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let air = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tall_grass"
+                        | "minecraft:fern"
+                )
+            )
+        };
+        let dx = target[0] - feet[0];
+        let dz = target[2] - feet[2];
+        let sx = if dx.abs() >= dz.abs() {
+            dx.signum() as i32
+        } else {
+            0
+        };
+        let sz = if sx == 0 { dz.signum() as i32 } else { 0 };
+        if sx == 0 && sz == 0 {
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let own = self.own_structure_cells(stream.current_dimension());
+        for dy in 0..=2 {
+            let ahead = [base[0] + sx, base[1] + dy, base[2] + sz];
+            if let Some(block) = id(ahead)
+                && super::terrain::natural_solid(block)
+                && !super::terrain::is_constructed(block)
+                && super::terrain::first_constructed(stream, collisions, ahead, &own).is_none()
+                && air([ahead[0], ahead[1] + 1, ahead[2]])
+            {
+                self.clear_pathfind_flags();
+                super::close(player);
+                super::select_tool(player, "_pickaxe");
+                self.mine = Some(ahead);
+                self.mine_exact = true;
+                self.events.push(serde_json::json!({
+                    "kind": "home_path_block",
+                    "action": "break",
+                    "position": ahead,
+                    "block": block,
+                }));
+                tracing::info!(position = ?ahead, %block, "Cutting a natural step toward our home door");
+                self.pursue(super::Objective::SecureShelter, "Cutting a passage toward our home door");
+                return true;
+            }
+        }
+        let gap = [base[0] + sx, base[1] - 1, base[2] + sz];
+        if (air(gap)
+            || matches!(id(gap), Some("minecraft:water" | "minecraft:flowing_water")))
+            && air([gap[0], gap[1] + 1, gap[2]])
+        {
+            let support = [gap[0], gap[1] - 1, gap[2]];
+            if id(support).is_some_and(super::terrain::natural_solid)
+                && let Some((slot, material)) = super::repair::fill_material(player)
+            {
+                self.clear_pathfind_flags();
+                super::close(player);
+                super::equip(player, slot, stream.local_player_runtime_id());
+                self.use_block = Some((support, true));
+                self.use_face = Some(0);
+                self.events.push(serde_json::json!({
+                    "kind": "home_path_block",
+                    "action": "place",
+                    "position": gap,
+                    "block": material,
+                }));
+                tracing::info!(position = ?gap, %material, "Bridging a gap toward our home door");
+                self.pursue(super::Objective::SecureShelter, "Bridging toward our home door");
+                return true;
+            }
+            for ddx in -2..=2 {
+                for ddz in -2..=2 {
+                    let c = [base[0] + ddx, base[1] - 1, base[2] + ddz];
+                    if matches!(
+                        id(c),
+                        Some("minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt")
+                    ) && super::terrain::first_constructed(stream, collisions, c, &own).is_none()
+                    {
+                        self.clear_pathfind_flags();
+                        super::close(player);
+                        super::select_tool(player, "_shovel");
+                        self.mine = Some(c);
+                        self.mine_exact = true;
+                        self.events.push(serde_json::json!({
+                            "kind": "home_path_block",
+                            "action": "gather",
+                            "position": c,
+                        }));
+                        self.pursue(
+                            super::Objective::SecureShelter,
+                            "Gathering dirt to bridge toward our home door",
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+        let _ = now;
+        false
     }
 }
 
