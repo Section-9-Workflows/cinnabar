@@ -16,6 +16,35 @@ impl Gear {
         self.note(message);
         false
     }
+    pub(in crate::play::gear) fn daytime_bed_stash_due(&self, player: &PlayerState) -> bool {
+        let mut wool_counts: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        let mut planks = 0;
+        let mut logs = 0;
+        let mut doors = 0;
+        let mut bed = 0;
+        for (_, id, count) in items(player) {
+            if id.ends_with("_wool") || id == "minecraft:wool" {
+                *wool_counts.entry(id.to_owned()).or_default() += count;
+            } else if super::super::planks(id) {
+                planks += count;
+            } else if super::super::crafting::is_log(id) {
+                logs += count;
+            } else if super::super::door(id) {
+                doors += count;
+            } else if id == "minecraft:bed" {
+                bed += count;
+            }
+        }
+        let main_wool = wool_counts.values().copied().max().unwrap_or(0);
+        let total_wool: u32 = wool_counts.values().copied().sum();
+        (main_wool >= 3 && total_wool > 3)
+            || bed > 0
+            || doors > 2
+            || planks > 32
+            || logs > 32
+    }
+
     pub(in crate::play::gear) fn manage_stores(
         &mut self,
         stream: &WorldStream,
@@ -42,6 +71,8 @@ impl Gear {
             return false;
         }
         let stash_for_night = self.dark || self.dusk_near;
+        let bed_stuff_day = !stash_for_night && self.daytime_bed_stash_due(player);
+        let stash_bed_parts = stash_for_night || bed_stuff_day;
         self.pursue(
             Objective::StoreSupplies,
             "Verify and deposit supplies in the owned chest",
@@ -90,6 +121,8 @@ impl Gear {
                     || id.ends_with("_wool")
                     || id == "minecraft:bed")
             {
+                0
+            } else if stash_bed_parts && id == "minecraft:bed" {
                 0
             } else if id.ends_with("_wool") {
                 if wool_counts.get(id).copied().unwrap_or(0) >= main_wool {

@@ -2132,7 +2132,10 @@ impl Gear {
                 self.shell_repair_due(stream, collisions, player, feet, now);
             }
             if self.at_home(feet)
-                && (self.dusk_near || self.dark || now >= self.camp.store_due)
+                && (self.dusk_near
+                    || self.dark
+                    || now >= self.camp.store_due
+                    || self.daytime_bed_stash_due(player))
                 && !self.active_decision.as_ref().is_some_and(|a| {
                     matches!(a.choice.as_str(), "place_bed" | "sleep_in_bed")
                 })

@@ -502,7 +502,22 @@ impl Movement {
             && !self.item_use.is_using()
             && let Some((target, placement)) = gear.use_block
         {
-            if self.gear_use(
+            if placement
+                && gear.repair.as_ref().is_some_and(|job| job.shell)
+                && !self
+                    .feet()
+                    .is_some_and(|feet| gear.shell_click_ray_ok(stream, collisions, feet))
+            {
+                gear.use_block = None;
+                gear.use_face = None;
+                gear.log_shell_cell_result(
+                    target,
+                    "ray_blocked",
+                    serde_json::json!({"send_check": true}),
+                    self.feet().unwrap_or_default(),
+                    elapsed,
+                );
+            } else if self.gear_use(
                 stream,
                 &world,
                 player,

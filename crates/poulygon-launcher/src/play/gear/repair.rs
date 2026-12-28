@@ -183,7 +183,35 @@ impl Gear {
     /// Run the repair job for one tick; returns true while the
     /// job owns the tick. Badly hurt bots pause the job and let
     /// survival logic run instead.
-    fn log_shell_cell_result(
+    pub(in crate::play) fn shell_click_ray_ok(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> bool {
+        let Some((support, face)) = self.use_face.and_then(|face| self.use_block.map(|(s, _)| (s, face))) else {
+            return true;
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let aim = terrain::face_center(support, face);
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+        let delta = aim_vec - eye;
+        let dist = delta.length_squared().sqrt();
+        dist > 0.01
+            && dist <= f64::from(super::INTERACTION_DISTANCE)
+            && world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten()
+                .is_some_and(|hit| hit.block_pos == support && hit.face == face)
+    }
+
+    pub(in crate::play) fn log_shell_cell_result(
         &mut self,
         target: [i32; 3],
         reason: &str,
