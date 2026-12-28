@@ -262,6 +262,7 @@ impl Gear {
         let has_bed = count(player, is_bed) > 0;
         let wool = super::super::health::wool_of_one_colour(player);
         let planks = count(player, super::super::planks);
+        let boards = planks + count(player, super::super::log) * 4;
         let (choice, params, reason) = if has_bed {
             let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
                 return;
@@ -283,6 +284,10 @@ impl Gear {
             let mut params = std::collections::BTreeMap::new();
             params.insert("item".to_owned(), json!("minecraft:bed"));
             ("craft", params, "wool and planks ready")
+        } else if wool >= 3 && boards >= 3 {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("item".to_owned(), json!("minecraft:planks"));
+            ("craft", params, "wool and a log ready for bed planks")
         } else {
             return;
         };

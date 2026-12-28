@@ -501,6 +501,7 @@ impl Gear {
             && !self.camp.bed_registered
             && unarmed
             && self.outside_day_home_radius(feet, None)
+            && !self.home_reachable_at_night(feet)
             && matches!(
                 active.choice.as_str(),
                 "go_home"
@@ -702,6 +703,17 @@ impl Gear {
                     .solved_light_at([feet[0], feet[1] + 1., feet[2]])
                     .map(|(_, sky)| sky)
                     .unwrap_or(0);
+                if self.home_reachable_at_night(feet) && !self.at_home(feet) {
+                    self.flee_shaft = false;
+                    if let Some(home) = self.home_entrance().or_else(|| self.home_center()) {
+                        self.pathfind.start_go_home(home, now);
+                        self.pursue(
+                            super::Objective::SecureShelter,
+                            "Sheltering inside our home at night",
+                        );
+                        return MenuOutcome::Active;
+                    }
+                }
                 if self.flee_shaft || (respawn_escape && close_hostile && sky < 12) {
                     self.flee_shaft = true;
                     self.pathfind
@@ -844,6 +856,15 @@ impl Gear {
                 self.finish_decision(&reason, now, stream, player, feet)
             }
         }
+    }
+
+    fn home_reachable_at_night(&self, feet: [f32; 3]) -> bool {
+        self.dark
+            && self.shelter.is_some()
+            && self
+                .menu_state
+                .home
+                .is_some_and(|home| horizontal(feet, home) <= super::home::DAY_HOME_RADIUS)
     }
 }
 

@@ -530,7 +530,6 @@ impl Gear {
                     if !natural
                         || own.contains(&cell)
                         || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
-                        || terrain::constructed_near(stream, collisions, cell, 2)
                         || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
                     {
                         continue;
