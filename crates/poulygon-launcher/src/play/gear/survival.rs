@@ -1887,14 +1887,16 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        if self.home_route_unstuck_target.is_none() {
+            self.home_route_unstuck_cooldown = Duration::ZERO;
+        }
         if let Some(cell) = self.home_route_unstuck_target {
-            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(5) {
+            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(4) {
                 return true;
             }
             self.home_route_unstuck_target = None;
             self.mine = None;
             self.mine_exact = false;
-            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
         }
         if now < self.home_route_unstuck_cooldown {
             return true;
@@ -1928,22 +1930,30 @@ impl Gear {
                 continue;
             }
             let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
-            let aim = sim::Vec3::new(
-                (cell[0] as f64) + 0.5,
-                (cell[1] as f64) + 0.5,
-                (cell[2] as f64) + 0.5,
-            );
-            let delta = aim - eye;
-            let dist = delta.length_squared().sqrt();
-            if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
-                continue;
+            let mut visible = false;
+            for face in 0..6u8 {
+                let aim = super::terrain::face_center(cell, face);
+                let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = aim_vec - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                    continue;
+                }
+                if world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == cell)
+                {
+                    visible = true;
+                    break;
+                }
             }
-            if !world
-                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.block_pos == cell)
-            {
+            if !visible {
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_mine_ray_miss", "cell": cell,
+                    "block": block, "position": feet,
+                }));
                 continue;
             }
             self.clear_pathfind_flags();
