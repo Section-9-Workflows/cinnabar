@@ -599,6 +599,7 @@ pub struct Gear {
     pub(in crate::play) get_safe: GetSafeTask,
     pub(in crate::play) get_safe_handoff_blocked_until: Duration,
     pub(in crate::play) go_home_no_route_since: Option<Duration>,
+    pub(in crate::play) aim_request: Option<[f32; 2]>,
     pub(in crate::play) home_route_active: bool,
     pub(in crate::play) home_route_goal: Option<[f32; 3]>,
     pub(in crate::play) home_route_leg_started_at: Duration,
@@ -1585,6 +1586,22 @@ impl Gear {
             .map(|(_, goal)| goal)
             .filter(|goal| (feet[0] - goal[0]).hypot(feet[2] - goal[2]) > 3.)
             .or(self.relocate_candidate_goal)
+    }
+
+    /// Request a camera aim pose (pitch, yaw in degrees) at a target cell.
+    /// The movement tick applies it before melee_frame so an exact-block mine
+    /// ray matches the camera aim.
+    pub(in crate::play) fn request_aim_at_cell(&mut self, feet: [f32; 3], cell: [i32; 3]) {
+        let dx = (cell[0] as f32 + 0.5) - feet[0];
+        let dy = (cell[1] as f32 + 0.5) - (feet[1] + 1.62);
+        let dz = (cell[2] as f32 + 0.5) - feet[2];
+        let pitch = (-dy).atan2(dx.hypot(dz)).to_degrees().clamp(-89., 89.);
+        let yaw = (-dx).atan2(dz).to_degrees();
+        self.aim_request = Some([pitch, yaw]);
+    }
+
+    pub(in crate::play) fn take_aim_request(&mut self) -> Option<[f32; 2]> {
+        self.aim_request.take()
     }
 
     fn stop(&mut self, player: &mut PlayerState, message: &str) {

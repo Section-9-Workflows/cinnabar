@@ -463,6 +463,9 @@ impl Movement {
         if let Some([yaw, pitch]) = self.physics.take_eased_rotation() {
             *rotation = [pitch, wire_yaw(yaw)];
         }
+        if let Some(aim) = gear.take_aim_request() {
+            *rotation = aim;
+        }
         self.melee_frame(
             stream,
             &world,

@@ -1758,23 +1758,34 @@ impl Gear {
         };
         let mut gear = self;
         if gear.hide.is_some() && !gear.covered() {
-            set_state(gear, "seal_sides");
             gear.gather_fill_step(stream, collisions, player, feet, now);
             let fills = pocket_fill_count(player);
-            if fills >= 2 && gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
-                gear.events.push(json!({
-                    "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
-                    "reason": "natural_face_sealed", "fill_count": fills,
-                }));
-                tracing::info!(cell = ?base, fills, "Night pocket sealed");
-                return true;
-            }
-            if fills < 2 {
-                set_state(gear, "gather_fill");
-                if gear.pocket_mine_attempt(stream, collisions, player, feet, now) {
+            if fills >= 2 {
+                set_state(gear, "seal_sides");
+                if gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
+                    gear.events.push(json!({
+                        "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
+                        "reason": "natural_face_sealed", "fill_count": fills,
+                    }));
+                    tracing::info!(cell = ?base, fills, "Night pocket sealed");
                     return true;
                 }
-                gear.pursue(Objective::Escape, "Get safe: gathering fill for the pocket");
+            } else {
+                set_state(gear, "gather_fill");
+                if gear.pocket_mine_attempt(stream, collisions, player, feet, now)
+                    || now.saturating_sub(gear.pocket_log_at) < Duration::from_secs(5)
+                {
+                    return true;
+                }
+                gear.pocket_log_at = now;
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_gather_stalled", "cell": base,
+                    "position": feet, "fill_count": fills,
+                }));
+                tracing::info!(cell = ?base, fills, "No reachable natural fill for the pocket");
+                gear.hide = None;
+                gear.hide_seal_since = None;
+                gear.hide_seal_target = None;
                 return true;
             }
             if now.saturating_sub(gear.pocket_started_at) >= Duration::from_secs(25)
@@ -1876,14 +1887,16 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        if self.home_route_unstuck_target.is_none() {
+            self.home_route_unstuck_cooldown = Duration::ZERO;
+        }
         if let Some(cell) = self.home_route_unstuck_target {
-            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(5) {
+            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(4) {
                 return true;
             }
             self.home_route_unstuck_target = None;
             self.mine = None;
             self.mine_exact = false;
-            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
         }
         if now < self.home_route_unstuck_cooldown {
             return true;
@@ -1917,27 +1930,36 @@ impl Gear {
                 continue;
             }
             let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
-            let aim = sim::Vec3::new(
-                (cell[0] as f64) + 0.5,
-                (cell[1] as f64) + 0.5,
-                (cell[2] as f64) + 0.5,
-            );
-            let delta = aim - eye;
-            let dist = delta.length_squared().sqrt();
-            if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
-                continue;
+            let mut visible = false;
+            for face in 0..6u8 {
+                let aim = super::terrain::face_center(cell, face);
+                let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = aim_vec - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                    continue;
+                }
+                if world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == cell)
+                {
+                    visible = true;
+                    break;
+                }
             }
-            if !world
-                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.block_pos == cell)
-            {
+            if !visible {
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_mine_ray_miss", "cell": cell,
+                    "block": block, "position": feet,
+                }));
                 continue;
             }
             self.clear_pathfind_flags();
             super::close(player);
             super::select_tool(player, "_pickaxe");
+            self.request_aim_at_cell(feet, cell);
             self.mine = Some(cell);
             self.mine_exact = true;
             self.home_route_unstuck_target = Some(cell);
