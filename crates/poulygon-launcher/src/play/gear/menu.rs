@@ -1637,7 +1637,29 @@ pub(in crate::play) fn offer(
         kept.push(offer);
     }
     out = kept;
-    if let Some(offer) = gear.wool_step_offer(stream, collisions, player, feet, state, now) {
+    if !state.night
+        && !state.storm
+        && !gear.camp.bed_registered
+        && super::count(player, super::crafting::is_bed) > 0
+    {
+        out.retain(|offer| {
+            matches!(
+                offer["id"].as_str(),
+                Some("continue" | "place_bed" | "go_home" | "eat" | "heal")
+            )
+        });
+        if !out.iter().any(|o| o["id"] == "place_bed")
+            && let Some(offer) = gear.place_bed_offer(stream, collisions, player, feet, state, now)
+        {
+            out.push(json!({
+                "id": "place_bed",
+                "reason": offer.reason,
+                "params": json!({}),
+                "goal": offer.goal,
+                "active_choice": false,
+            }));
+        }
+    } else if let Some(offer) = gear.wool_step_offer(stream, collisions, player, feet, state, now) {
         out.push(offer);
     }
     let blocked = gear.home_blocked.is_some_and(|(at, until, missing_fill)| {

@@ -207,6 +207,9 @@ impl Gear {
             fill_material(player)
         };
         let Some((slot, material)) = material_choice else {
+            if job.shell {
+                self.fill_gather_until = Some(now + Duration::from_secs(120));
+            }
             self.end_repair(&job, "no_material");
             return false;
         };
@@ -476,5 +479,106 @@ impl Gear {
             }
         }
         best.map(|(support, face, stand, _)| (hole, support, face, stand))
+    }
+
+    pub(in crate::play::gear) fn gather_fill_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.fill_gather_until.is_some_and(|until| now >= until) {
+            self.fill_gather_until = None;
+        }
+        if self.fill_gather_until.is_none()
+            || fill_material_shell(player).is_some()
+            || self.repair.is_some()
+        {
+            return;
+        }
+        let Some(home) = self.menu_state.home else {
+            return;
+        };
+        let dimension = stream.current_dimension();
+        let own = self.own_structure_cells(dimension);
+        let base = feet.map(|v| v.floor() as i32);
+        let mut best: Option<(f32, [i32; 3], String)> = None;
+        for dy in -3_i32..=2 {
+            for dx in -10_i32..=10 {
+                for dz in -10_i32..=10 {
+                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let center = [
+                        cell[0] as f32 + 0.5,
+                        cell[1] as f32,
+                        cell[2] as f32 + 0.5,
+                    ];
+                    if super::crafting::table::horizontal_dist(center, home) > 16. {
+                        continue;
+                    }
+                    let Some(id) = terrain::identifier(stream, collisions, cell) else {
+                        continue;
+                    };
+                    let natural = matches!(
+                        id,
+                        "minecraft:dirt"
+                            | "minecraft:coarse_dirt"
+                            | "minecraft:grass_block"
+                            | "minecraft:stone"
+                    );
+                    if !natural
+                        || own.contains(&cell)
+                        || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
+                        || terrain::constructed_near(stream, collisions, cell, 2)
+                        || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
+                    {
+                        continue;
+                    }
+                    let above = [cell[0], cell[1] + 1, cell[2]];
+                    if terrain::identifier(stream, collisions, above)
+                        .is_some_and(|id| id != "minecraft:air")
+                    {
+                        continue;
+                    }
+                    let cost = super::crafting::table::horizontal_dist(feet, center)
+                        + (feet[1] - center[1]).abs() * 2.;
+                    if best.as_ref().is_none_or(|(b, _, _)| cost < *b) {
+                        best = Some((cost, cell, id.to_owned()));
+                    }
+                }
+            }
+        }
+        let Some((_, cell, id)) = best else {
+            return;
+        };
+        let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
+        self.goal = Some(center);
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        super::select_tool(
+            player,
+            if id == "minecraft:stone" {
+                "_pickaxe"
+            } else {
+                "_shovel"
+            },
+        );
+        self.pursue(Objective::SecureShelter, "Gathering natural fill for our home shell");
+        self.note("Digging natural ground beside home for shell repair");
+        if self
+            .last_fill_dig
+            .is_none_or(|(c, at)| c != cell || now.saturating_sub(at) >= Duration::from_secs(10))
+        {
+            self.last_fill_dig = Some((cell, now));
+            self.home_bed_diagnostic(
+                "home_fill_gathered",
+                serde_json::Value::Null,
+                serde_json::json!({"cell": cell, "block": id}),
+                "no_fill_material",
+                Some(feet),
+                now,
+            );
+        }
     }
 }

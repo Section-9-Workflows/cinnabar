@@ -319,6 +319,24 @@ impl Gear {
         );
     }
 
+    pub(in crate::play::gear) fn log_bed_trip_priority(&mut self, feet: [f32; 3], now: Duration) {
+        if self
+            .last_bed_trip_log
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_bed_trip_log = Some(now);
+        self.home_bed_diagnostic(
+            "bed_trip_priority",
+            serde_json::Value::Null,
+            json!({"choice": "place_bed", "bed_held": true}),
+            "carried_bed_first",
+            Some(feet),
+            now,
+        );
+    }
+
     fn mark_bed_for_stash(&mut self, now: Duration, feet: [f32; 3], reason: &str) {
         if self.bed_stash_until.is_none_or(|until| now >= until) {
             self.bed_stash_until = Some(now + Duration::from_secs(600));
