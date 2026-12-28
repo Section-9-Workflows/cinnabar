@@ -37,6 +37,43 @@ fn log_go_home_route(
     }
 }
 
+fn note_route_leg(
+    log: &std::cell::RefCell<Option<(String, Duration)>>,
+    events: &mut Vec<serde_json::Value>,
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    feet: [f32; 3],
+    goal: [f32; 3],
+    skeleton_risk: f32,
+    now: Duration,
+) {
+    let Some(leg) = crate::play::observer::navigation::leg_cost(
+        |_, to| {
+            super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                .map(|id| id == "minecraft:air")
+        },
+        feet,
+        goal,
+        skeleton_risk,
+    ) else {
+        return;
+    };
+    let source = format!("leg_{}", leg.kind);
+    let should_log = log.borrow().as_ref().is_none_or(|(prev, at)| {
+        prev != &source || now.saturating_sub(*at) >= Duration::from_secs(30)
+    });
+    if should_log {
+        events.push(serde_json::json!({
+            "kind": "route_leg",
+            "kind_of_leg": leg.kind,
+            "cell": leg.cell,
+            "cost": leg.cost,
+            "skeleton_risk": leg.skeleton_risk,
+        }));
+        *log.borrow_mut() = Some((source, now));
+    }
+}
+
 impl Gear {
     pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
         self.pathfind.refuge_shell = shell.clone();
@@ -384,6 +421,12 @@ impl Gear {
                 .is_none_or(|home| horizontal(feet, home) > 4.)
         {
             self.clear_pathfind_flags();
+            self.events.push(serde_json::json!({
+                "kind": "route_search_failed",
+                "choice": "go_home",
+                "blocking_cell": feet.map(|v| v.floor() as i32),
+                "goal": self.goal,
+            }));
             return self.finish_decision("no_route", now, stream, player, feet);
         }
         if active.choice == "flee" {
@@ -658,6 +701,21 @@ impl Gear {
                     else {
                         return MenuOutcome::None;
                     };
+                    let skeleton_risk = f32::from(
+                        self.menu_state.threats.iter().any(|t| {
+                            t["distance"].as_f64().unwrap_or(f64::MAX) <= 20.
+                        }),
+                    );
+                    note_route_leg(
+                        &self.go_home_route_log,
+                        &mut self.events,
+                        stream,
+                        collisions,
+                        feet,
+                        home,
+                        skeleton_risk,
+                        now,
+                    );
                     self.pathfind.start_go_home(home, now);
                     (
                         "Pathfind: going home",

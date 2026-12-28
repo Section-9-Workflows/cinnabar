@@ -1667,3 +1667,48 @@ impl Navigator {
         }
     }
 }
+
+/// Maximum length of one costed route leg.
+pub const LEG_CAP: f32 = 20.;
+
+/// One leg of a route: how the player traverses it and what it costs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteLeg {
+    pub kind: &'static str,
+    pub cell: Cell,
+    pub cost: f32,
+    pub skeleton_risk: f32,
+}
+
+/// Price one route leg from `from` toward `to`, including skeleton line of sight.
+/// Returns `None` when the leg exceeds `LEG_CAP` or has no traversable action.
+pub fn leg_cost(
+    passable: impl Fn([f32; 3], [f32; 3]) -> Option<bool>,
+    from: [f32; 3],
+    to: [f32; 3],
+    skeleton_risk: f32,
+) -> Option<RouteLeg> {
+    let horizontal = (to[0] - from[0]).hypot(to[2] - from[2]);
+    if horizontal > LEG_CAP {
+        return None;
+    }
+    let rise = to[1] - from[1];
+    let cell = to.map(|v| v.floor() as i32);
+    let (kind, base) = if rise > 1.2 {
+        ("place_fill", horizontal + rise.abs() * 4.)
+    } else if rise > 0.35 {
+        ("climb", horizontal * 1.4 + rise * 2.)
+    } else if rise < -3. {
+        ("drop", horizontal + rise.abs() * 0.3)
+    } else if passable(from, to) == Some(true) {
+        ("walk", horizontal + rise.abs())
+    } else {
+        ("dig_natural", horizontal + 3.)
+    };
+    Some(RouteLeg {
+        kind,
+        cell,
+        cost: base + skeleton_risk * 5.,
+        skeleton_risk,
+    })
+}
