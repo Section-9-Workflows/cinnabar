@@ -942,6 +942,7 @@ impl Gear {
             self.get_safe.progress_blocks += (feet[0] - last[0]).hypot(feet[2] - last[2]);
         }
         self.get_safe.last_feet = Some(feet);
+        let base = feet.map(|v| v.floor() as i32);
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
@@ -950,13 +951,24 @@ impl Gear {
             if self.get_safe.step == "hold" {
                 self.set_get_safe_step("walk_home", feet);
             }
-            if self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home") {
+            let recent_no_route = self
+                .go_home_no_route_since
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30));
+            if self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home")
+                && !recent_no_route
+                && now >= self.get_safe_handoff_blocked_until
+            {
+                self.get_safe_handoff_blocked_until = now + Duration::from_secs(2);
                 self.events.push(json!({
                     "kind": "get_safe_handoff", "choice": "go_home", "position": feet,
                 }));
                 tracing::info!(position = ?feet, "Get safe handed the tick to go_home");
                 self.get_safe.active = false;
                 return false;
+            }
+            if recent_no_route && now >= self.get_safe_handoff_blocked_until {
+                self.get_safe_handoff_blocked_until = now + Duration::from_secs(30);
+                self.note_get_safe_blocker("no_route_home", base, feet, now);
             }
         }
         let sky = stream
@@ -973,7 +985,6 @@ impl Gear {
             self.get_safe.active = false;
             return false;
         }
-        let base = feet.map(|v| v.floor() as i32);
         let in_cave = self.spawn_death_zone.is_some_and(|z| {
             (feet[0] - z[0]).hypot(feet[2] - z[2]) <= 20. && feet[1] <= z[1] + 6.
         });
@@ -1123,10 +1134,10 @@ impl Gear {
             return false;
         }
         if self.route_blocked_hint
-            && now.saturating_sub(self.get_safe.leg_log_at) >= Duration::from_secs(12)
+            && self.home_path_toward(stream, collisions, player, feet, home, now)
         {
-            self.get_safe_blocked("no_route_home", base, feet, now);
-            return false;
+            self.pursue(Objective::SecureShelter, "Get safe: costed dig or fill leg toward home");
+            return true;
         }
         if now >= self.get_safe.repath_at {
             self.get_safe.repath_at = now + Duration::from_secs(3);

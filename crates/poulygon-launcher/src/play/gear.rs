@@ -591,6 +591,8 @@ pub struct Gear {
     /// Last logged suppression of an outward door/bed mission at night or in danger.
     pub(super) night_trip_suppress_log: std::cell::Cell<Option<Duration>>,
     pub(in crate::play) get_safe: GetSafeTask,
+    pub(in crate::play) get_safe_handoff_blocked_until: Duration,
+    pub(in crate::play) go_home_no_route_since: Option<Duration>,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.

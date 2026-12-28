@@ -433,6 +433,7 @@ impl Gear {
                 "goal": self.goal,
             }));
             tracing::info!(cell = ?blocking_cell, "Route search failed");
+            self.go_home_no_route_since = Some(now);
             return self.finish_decision("no_route", now, stream, player, feet);
         }
         if active.choice == "flee" {
@@ -945,7 +946,7 @@ impl Gear {
 
     /// Cut a 1x2 passage or bridge a gap toward our own door when no walkable
     /// route exists. Only natural ground is broken; constructed blocks stay.
-    fn home_path_toward(
+    pub(in crate::play::gear) fn home_path_toward(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
