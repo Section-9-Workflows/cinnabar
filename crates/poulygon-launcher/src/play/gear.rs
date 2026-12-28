@@ -393,6 +393,7 @@ pub struct Gear {
     last_door_mission_at: Option<Duration>,
     last_hardened_at: Option<Duration>,
     last_torch_at: Option<Duration>,
+    last_wood_mission_at: Option<Duration>,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
     home_last_holed: bool,
