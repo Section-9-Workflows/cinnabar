@@ -599,6 +599,13 @@ pub struct Gear {
     pub(in crate::play) get_safe: GetSafeTask,
     pub(in crate::play) get_safe_handoff_blocked_until: Duration,
     pub(in crate::play) go_home_no_route_since: Option<Duration>,
+    pub(in crate::play) home_route_active: bool,
+    pub(in crate::play) home_route_goal: Option<[f32; 3]>,
+    pub(in crate::play) home_route_leg_started_at: Duration,
+    pub(in crate::play) home_route_progress_at: Duration,
+    pub(in crate::play) home_route_last_feet: Option<[f32; 3]>,
+    pub(in crate::play) home_route_interrupted_at: Option<Duration>,
+    pub(in crate::play) home_route_repath_at: Duration,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
@@ -2228,6 +2235,12 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if self.enabled
+            && alive
+            && self.tick_home_route(stream, collisions, player, feet, now, alive)
+        {
+            return;
+        }
         if self.enabled
             && alive
             && self.tick_get_safe(stream, collisions, player, feet, now, alive)
