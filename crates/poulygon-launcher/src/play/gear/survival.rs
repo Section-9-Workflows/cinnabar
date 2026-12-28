@@ -927,6 +927,7 @@ impl Gear {
                 progress_blocks: 0.,
                 blocked_reason: None,
                 blocker_cell: None,
+                no_seal_until: now,
                 last_feet: Some(feet),
             };
             self.events.push(json!({
@@ -965,16 +966,30 @@ impl Gear {
         }
         if self.hide.is_some() && !self.covered() {
             self.set_get_safe_step("seal", feet);
+            self.gather_fill_step(stream, collisions, player, feet, now);
             if self.seal_shaft(stream, collisions, player, feet, None, now, false) {
                 self.pursue(Objective::Escape, "Get safe: sealing the covered pocket");
                 return true;
             }
-            if now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(90) {
-                self.get_safe_blocked("seal_no_fill", base, feet, now);
-                return false;
+            if now >= self.get_safe.no_seal_until
+                && now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(25)
+            {
+                self.get_safe.no_seal_until = now + Duration::from_secs(60);
+                self.note_get_safe_blocker("seal_no_fill", base, feet, now);
+                self.hide = None;
+                self.hide_seal_since = None;
+                self.hide_seal_target = None;
             }
-            self.pursue(Objective::Escape, "Get safe: waiting to seal the pocket");
+            self.pursue(Objective::Escape, "Get safe: seeking cover after unsealable pocket");
             return true;
+        }
+        if now < self.get_safe.no_seal_until {
+            self.set_get_safe_step("walk_home", feet);
+            if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
+                self.pathfind.start_go_home(home, now);
+                self.pursue(Objective::SecureShelter, "Get safe: leaving unsealable pocket");
+                return true;
+            }
         }
         if covered || self.hide.is_some() {
             if self.dark {
@@ -1032,7 +1047,7 @@ impl Gear {
         }
     }
 
-    fn get_safe_blocked(
+    fn note_get_safe_blocker(
         &mut self,
         reason: &str,
         cell: [i32; 3],
@@ -1046,6 +1061,16 @@ impl Gear {
         }));
         tracing::info!(reason, cell = ?cell, "Get safe task blocked");
         self.note_unreachable_failure(reason, now);
+    }
+
+    fn get_safe_blocked(
+        &mut self,
+        reason: &str,
+        cell: [i32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        self.note_get_safe_blocker(reason, cell, feet, now);
         self.get_safe.active = false;
     }
 }
