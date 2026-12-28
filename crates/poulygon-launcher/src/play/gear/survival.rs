@@ -923,6 +923,7 @@ impl Gear {
                 active: true,
                 started_at: now,
                 step: "reach_cover",
+                logged_step: "",
                 progress_blocks: 0.,
                 blocked_reason: None,
                 blocker_cell: None,
@@ -931,6 +932,7 @@ impl Gear {
             self.events.push(json!({
                 "kind": "get_safe_started", "position": feet, "reason": "night_or_respawn",
             }));
+            tracing::info!(position = ?feet, "Get safe task started");
         }
         if let Some(last) = self.get_safe.last_feet {
             self.get_safe.progress_blocks += (feet[0] - last[0]).hypot(feet[2] - last[2]);
@@ -946,6 +948,7 @@ impl Gear {
             self.events.push(json!({
                 "kind": "get_safe_completed", "step": step, "position": feet,
             }));
+            tracing::info!(step = step, position = ?feet, "Get safe task completed");
             self.get_safe.active = false;
             return false;
         }
@@ -954,14 +957,14 @@ impl Gear {
             (feet[0] - z[0]).hypot(feet[2] - z[2]) <= 20. && feet[1] <= z[1] + 6.
         });
         if sky < 12 && in_cave && !self.covered() {
-            self.get_safe.step = "reach_cover";
+            self.set_get_safe_step("reach_cover", feet);
             self.pathfind
                 .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
             self.pursue(Objective::Escape, "Get safe: lifting out of the spawn cave");
             return true;
         }
         if self.hide.is_some() && !self.covered() {
-            self.get_safe.step = "seal";
+            self.set_get_safe_step("seal", feet);
             if self.seal_shaft(stream, collisions, player, feet, None, now, false) {
                 self.pursue(Objective::Escape, "Get safe: sealing the covered pocket");
                 return true;
@@ -975,16 +978,16 @@ impl Gear {
         }
         if covered || self.hide.is_some() {
             if self.dark {
-                self.get_safe.step = "hold";
+                self.set_get_safe_step("hold", feet);
                 self.goal = None;
                 self.pursue(Objective::Escape, "Get safe: holding sealed cover until daylight");
                 return true;
             }
-            self.get_safe.step = "walk_home";
+            self.set_get_safe_step("walk_home", feet);
         } else if !self.dark && self.camp.bed_registered {
-            self.get_safe.step = "walk_home";
+            self.set_get_safe_step("walk_home", feet);
         } else {
-            self.get_safe.step = "reach_cover";
+            self.set_get_safe_step("reach_cover", feet);
             let before = self.dig_refusal;
             if self.dig_in(stream, collisions, player, feet, now, true, true, true) {
                 self.pursue(Objective::Escape, "Get safe: cutting a covered pocket");
@@ -1021,6 +1024,14 @@ impl Gear {
         false
     }
 
+    fn set_get_safe_step(&mut self, step: &'static str, feet: [f32; 3]) {
+        self.get_safe.step = step;
+        if self.get_safe.logged_step != step {
+            self.get_safe.logged_step = step;
+            tracing::info!(step = step, position = ?feet, "Get safe task step");
+        }
+    }
+
     fn get_safe_blocked(
         &mut self,
         reason: &str,
@@ -1033,6 +1044,7 @@ impl Gear {
         self.events.push(json!({
             "kind": "get_safe_blocked", "reason": reason, "cell": cell, "position": feet,
         }));
+        tracing::info!(reason, cell = ?cell, "Get safe task blocked");
         self.note_unreachable_failure(reason, now);
         self.get_safe.active = false;
     }

@@ -70,6 +70,10 @@ fn note_route_leg(
             "cost": leg.cost,
             "skeleton_risk": leg.skeleton_risk,
         }));
+        tracing::info!(
+            kind = leg.kind, cell = ?leg.cell, cost = leg.cost, skeleton_risk = leg.skeleton_risk,
+            "Costed route leg"
+        );
         *log.borrow_mut() = Some((source, now));
     }
 }
@@ -421,12 +425,14 @@ impl Gear {
                 .is_none_or(|home| horizontal(feet, home) > 4.)
         {
             self.clear_pathfind_flags();
+            let blocking_cell = feet.map(|v| v.floor() as i32);
             self.events.push(serde_json::json!({
                 "kind": "route_search_failed",
                 "choice": "go_home",
-                "blocking_cell": feet.map(|v| v.floor() as i32),
+                "blocking_cell": blocking_cell,
                 "goal": self.goal,
             }));
+            tracing::info!(cell = ?blocking_cell, "Route search failed");
             return self.finish_decision("no_route", now, stream, player, feet);
         }
         if active.choice == "flee" {
@@ -701,6 +707,14 @@ impl Gear {
                     else {
                         return MenuOutcome::None;
                     };
+                    if home_reached(feet, home) {
+                        self.clear_pathfind_flags();
+                        let mut done = active;
+                        done.succeeded = true;
+                        let record = self.decision_record(&done, "succeeded", None, player);
+                        self.active_decision = None;
+                        return MenuOutcome::Finished(record);
+                    }
                     let skeleton_risk = f32::from(
                         self.menu_state.threats.iter().any(|t| {
                             t["distance"].as_f64().unwrap_or(f64::MAX) <= 20.

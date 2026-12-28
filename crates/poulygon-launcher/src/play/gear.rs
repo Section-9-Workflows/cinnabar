@@ -92,6 +92,7 @@ pub(in crate::play) struct GetSafeTask {
     pub active: bool,
     pub started_at: Duration,
     pub step: &'static str,
+    pub logged_step: &'static str,
     pub progress_blocks: f32,
     pub blocked_reason: Option<String>,
     pub blocker_cell: Option<[i32; 3]>,
@@ -2211,6 +2212,12 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if self.enabled
+            && alive
+            && self.tick_get_safe(stream, collisions, player, feet, now, alive)
+        {
+            return;
+        }
         if !alive {
             self.survival = Default::default();
         } else if self.run_survival(stream, collisions, player, feet, now, route_blocked) {
@@ -2366,12 +2373,6 @@ impl Gear {
             ) {
                 self.menu_outcomes.push(record);
             }
-            return;
-        }
-        if self.enabled
-            && alive
-            && self.tick_get_safe(stream, collisions, player, feet, now, alive)
-        {
             return;
         }
         if self.enabled
