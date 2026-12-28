@@ -1309,10 +1309,9 @@ impl Gear {
             [base[0] - 1, base[1], base[2]],
             [base[0], base[1], base[2] + 1],
             [base[0], base[1], base[2] - 1],
-            [base[0], base[1] - 1, base[2]],
         ];
         for cell in candidates {
-            if self.home_route_unstuck_failed_cells.contains(&cell) {
+            if self.home_route_unstuck_failed_cells.contains(&cell) || cell[1] < base[1] {
                 continue;
             }
             let Some(block) = id(cell) else { continue };
@@ -1470,8 +1469,25 @@ impl Gear {
             self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
             return true;
         }
-        if now < self.home_route_unstuck_cooldown {
+        if now < self.home_route_unstuck_cooldown || now < self.home_route_tunnel_cooldown {
             return true;
+        }
+        let feet_cell = base;
+        if self.home_route_tunnel_cell == Some(feet_cell)
+            && self.home_route_tunnel_tries >= 2
+        {
+            if !self.home_route_tunnel_failed_cells.contains(&feet_cell) {
+                self.home_route_tunnel_failed_cells.push(feet_cell);
+            }
+            self.events.push(serde_json::json!({
+                "kind": "route_tunnel_cell_failed", "reason": "two_tries",
+                "cell": feet_cell, "position": feet,
+            }));
+            tracing::info!(cell = ?feet_cell, "Tunnel fuse exhausted for this feet cell");
+            self.home_route_tunnel_cell = None;
+            self.home_route_tunnel_tries = 0;
+            self.home_route_tunnel_cooldown = now + Duration::from_secs(10);
+            return false;
         }
         let dx = home[0] - feet[0];
         let dz = home[2] - feet[2];
@@ -1505,14 +1521,18 @@ impl Gear {
                     .is_some_and(|h| h.block_pos == cell)
         };
         let candidates = [
+            [base[0] + sx, base[1], base[2] + sz],
             [base[0] + sx, base[1] + 1, base[2] + sz],
             [base[0] + sx, base[1] + 2, base[2] + sz],
-            [base[0] + sx, base[1], base[2] + sz],
-            [base[0] + sx, base[1] - 1, base[2] + sz],
             [base[0], base[1] + 2, base[2]],
         ];
         for cell in candidates {
-            if self.home_route_unstuck_failed_cells.contains(&cell)
+            if cell[1] < base[1]
+                || cell[0] == base[0]
+                    && cell[2] == base[2]
+                    && cell[1] <= base[1]
+                || self.home_route_unstuck_failed_cells.contains(&cell)
+                || self.home_route_tunnel_failed_cells.contains(&cell)
                 || !air([cell[0], cell[1] + 1, cell[2]])
             {
                 continue;
@@ -1533,9 +1553,16 @@ impl Gear {
             self.mine_exact = true;
             self.home_route_unstuck_target = Some(cell);
             self.home_route_unstuck_sent_at = now;
+            if self.home_route_tunnel_cell != Some(feet_cell) {
+                self.home_route_tunnel_cell = Some(feet_cell);
+                self.home_route_tunnel_tries = 0;
+            }
+            self.home_route_tunnel_tries = self.home_route_tunnel_tries.saturating_add(1);
+            self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
             self.events.push(serde_json::json!({
                 "kind": "route_tunnel_dig", "cell": cell,
                 "block": block, "position": feet,
+                "tries": self.home_route_tunnel_tries,
             }));
             tracing::info!(cell = ?cell, %block, position = ?feet, "Issued one tunnel dig toward home");
             self.pursue(super::Objective::SecureShelter, "Home route: digging a tunnel toward home");

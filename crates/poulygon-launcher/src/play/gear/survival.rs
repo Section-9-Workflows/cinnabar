@@ -1395,6 +1395,10 @@ impl Gear {
             self.home_route_unstuck_failures = 0;
             self.home_route_unstuck_failed_cells.clear();
             self.home_route_unstuck_cooldown = now;
+            self.home_route_tunnel_cell = None;
+            self.home_route_tunnel_tries = 0;
+            self.home_route_tunnel_failed_cells.clear();
+            self.home_route_tunnel_cooldown = now;
                 self.home_route_last_feet = Some(feet);
                 self.home_route_progress_at = now;
                 self.home_route_leg_started_at = now;
@@ -1442,6 +1446,10 @@ impl Gear {
             self.home_route_unstuck_failures = 0;
             self.home_route_unstuck_failed_cells.clear();
             self.home_route_unstuck_cooldown = now;
+            self.home_route_tunnel_cell = None;
+            self.home_route_tunnel_tries = 0;
+            self.home_route_tunnel_failed_cells.clear();
+            self.home_route_tunnel_cooldown = now;
             self.home_route_last_feet = Some(feet);
             self.home_route_progress_at = now;
             self.home_route_leg_started_at = now;
@@ -1539,12 +1547,15 @@ impl Gear {
                     .is_some_and(|origin| origin.map(|v| v.floor() as i32) == base);
                 if same_feet {
                     self.home_route_goal = Some(home);
-                    self.events.push(json!({
-                        "kind": "route_tunnel_from_stall", "reason": "unstuck_failed_same_feet",
-                        "cell": base, "position": feet, "goal": home,
-                    }));
-                    tracing::info!(cell = ?base, position = ?feet, "Tunneling from a stalled feet cell");
-                    self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                    if now >= self.home_route_tunnel_cooldown {
+                        self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
+                        self.events.push(json!({
+                            "kind": "route_tunnel_from_stall", "reason": "unstuck_failed_same_feet",
+                            "cell": base, "position": feet, "goal": home,
+                        }));
+                        tracing::info!(cell = ?base, position = ?feet, "Tunneling from a stalled feet cell");
+                        self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                    }
                     self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
                     return true;
                 }
@@ -1598,7 +1609,10 @@ impl Gear {
                 return true;
             }
             self.home_route_goal = Some(home);
-            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            if now >= self.home_route_tunnel_cooldown {
+                self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
+                self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            }
             self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
             return true;
         }
