@@ -21,6 +21,7 @@ pub(crate) struct Repair {
     pub anchor: [i32; 3],
     pub started: Duration,
     pub target_since: Duration,
+    pub target_deadline: Option<Duration>,
     pub target: Option<[i32; 3]>,
     pub total: usize,
     /// Cells given up because no placement landed while in reach.
@@ -102,6 +103,7 @@ impl Gear {
             anchor,
             started: now,
             target_since: now,
+            target_deadline: None,
             target: None,
             total,
             skipped: 0,
@@ -129,6 +131,7 @@ impl Gear {
             anchor: mouth,
             started: now,
             target_since: now,
+            target_deadline: None,
             target: None,
             total,
             skipped: 0,
@@ -235,6 +238,7 @@ impl Gear {
         if job.target != Some(target) {
             job.target = Some(target);
             job.target_since = now;
+            job.target_deadline = Some(now + Duration::from_secs(12));
             self.home_bed_diagnostic(
                 "shell_repair_target",
                 serde_json::Value::Null,
@@ -337,7 +341,10 @@ impl Gear {
         }
         // A stance that cannot be reached must not hold the tick for the
         // whole job: the ten-second limit runs even while walking.
-        let expired = now.saturating_sub(job.target_since) > Duration::from_secs(10);
+        let expired = job
+            .target_deadline
+            .is_some_and(|deadline| now >= deadline)
+            || now.saturating_sub(job.target_since) > Duration::from_secs(10);
         if expired {
             let face_seen = job.plan.is_some();
             self.home_bed_diagnostic(
@@ -364,6 +371,7 @@ impl Gear {
                 "stance_not_reached"
             }.into());
             job.target = None;
+            job.target_deadline = None;
             job.plan = None;
             self.repair = Some(job);
             return true;
@@ -388,6 +396,7 @@ impl Gear {
             job.skipped += 1;
             job.skip_reason = Some(reason.into());
             job.target = None;
+            job.target_deadline = None;
             job.plan = None;
             self.repair = Some(job);
             return true;
@@ -414,6 +423,10 @@ impl Gear {
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
+        if !at_stance && !face_visible(feet) {
+            self.active_decision = None;
+            self.pathfind.start_go_to(stand, 1.5, now);
+        }
         if !at_stance && !face_visible(feet) {
             if job.shell && stand[1] > feet[1] + 0.5 {
                 if let Some(roof) = Self::roof_fill_plan(stream, collisions, target, feet, &full_solid)
@@ -510,7 +523,7 @@ impl Gear {
                 let stand_cell = stand.map(|v| v.floor() as i32);
                 if stand_cell == hole
                     || stand_cell == [hole[0], hole[1] + 1, hole[2]]
-                    || (face != 0 && stand[1] < hole[1] as f32 - 0.5)
+                    || stand[1] < hole[1] as f32 - 0.5
                 {
                     continue;
                 }
