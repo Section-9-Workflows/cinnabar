@@ -165,6 +165,10 @@ impl Gear {
                     "placement_sent": job.placement_sent,
                     "remaining": job.cells.len(),
                     "filled": job.total.saturating_sub(job.cells.len() + job.skipped),
+                    "target": job.target,
+                    "plan": job.plan,
+                    "skip_reason_last": job.skip_reason,
+                    "skipped": job.skipped,
                 }),
                 "shell_repair_finished",
                 None,
@@ -231,6 +235,20 @@ impl Gear {
         if job.target != Some(target) {
             job.target = Some(target);
             job.target_since = now;
+            self.home_bed_diagnostic(
+                "shell_repair_target",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "target": target,
+                    "material": material,
+                    "feet": feet,
+                    "remaining": job.cells.len(),
+                    "anchor": job.anchor,
+                }),
+                "target_selected",
+                Some(feet),
+                now,
+            );
         }
         if !equip(player, slot, stream.local_player_runtime_id()) {
             self.repair = Some(job);
@@ -322,6 +340,22 @@ impl Gear {
         let expired = now.saturating_sub(job.target_since) > Duration::from_secs(10);
         if expired {
             let face_seen = job.plan.is_some();
+            self.home_bed_diagnostic(
+                "shell_repair_skip",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "target": target,
+                    "reason": if face_seen { "face_chosen_but_no_landed_placement" } else { "stance_not_reached" },
+                    "plan": job.plan,
+                    "feet": feet,
+                    "horizontal": horizontal,
+                    "stance_y": stance_y,
+                    "placement_sent": job.placement_sent,
+                }),
+                if face_seen { "face_chosen_but_no_landed_placement" } else { "stance_not_reached" },
+                Some(feet),
+                now,
+            );
             job.cells.retain(|c| *c != target);
             job.skipped += 1;
             job.skip_reason = Some(if face_seen {
@@ -342,6 +376,14 @@ impl Gear {
             } else {
                 "no_solid_face"
             };
+            self.home_bed_diagnostic(
+                "shell_repair_skip",
+                serde_json::Value::Null,
+                serde_json::json!({"target": target, "reason": reason, "below": below, "feet": feet}),
+                reason,
+                Some(feet),
+                now,
+            );
             job.cells.retain(|c| *c != target);
             job.skipped += 1;
             job.skip_reason = Some(reason.into());
@@ -387,6 +429,22 @@ impl Gear {
             self.repair = Some(job);
             return true;
         }
+        self.home_bed_diagnostic(
+            "shell_repair_place",
+            serde_json::Value::Null,
+            serde_json::json!({
+                "target": target,
+                "support": support,
+                "face": face,
+                "stand": stand,
+                "feet": feet,
+                "at_stance": at_stance,
+                "face_visible": face_visible(feet),
+            }),
+            "placing_fill",
+            Some(feet),
+            now,
+        );
         self.use_block = Some((support, true));
         self.use_face = Some(face);
         self.pursue(Objective::Escape, "Repairing an accidental excavation");

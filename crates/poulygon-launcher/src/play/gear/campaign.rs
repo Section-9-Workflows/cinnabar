@@ -180,7 +180,7 @@ fn compact_pause(status: &str, fallback: &str) -> String {
 }
 
 impl Gear {
-    fn home_refuge_state(
+    pub(in crate::play::gear) fn home_refuge_state(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

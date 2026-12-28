@@ -2045,6 +2045,15 @@ impl Gear {
         self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
         if alive {
             self.restore_home_at_day(stream, collisions, player, feet, now);
+            if self.fill_gather_until.is_none()
+                && self.at_home(feet)
+                && repair::fill_material_shell(player).is_none()
+                && self.shelter.is_some()
+                && self.repair.is_none()
+                && !self.home_refuge_state(stream, collisions, now).0
+            {
+                self.fill_gather_until = Some(now + Duration::from_secs(120));
+            }
             self.gather_fill_step(stream, collisions, player, feet, now);
             if self.at_home(feet)
                 && (self.dusk_near || self.dark || now >= self.camp.store_due)

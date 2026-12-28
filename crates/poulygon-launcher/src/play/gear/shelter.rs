@@ -956,7 +956,7 @@ impl Gear {
     ) -> bool {
         if self.repair.as_ref().is_some_and(|job| job.shell) {
             if self.repair.as_ref().is_some_and(|job| {
-                now.saturating_sub(job.started) > Duration::from_secs(20)
+                now.saturating_sub(job.started) > Duration::from_secs(90)
             }) {
                 if let Some(job) = self.repair.take() {
                     self.end_repair(&job, "timeout");
