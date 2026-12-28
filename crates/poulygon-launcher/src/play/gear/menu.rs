@@ -1616,6 +1616,9 @@ pub(in crate::play) fn offer(
         kept.push(offer);
     }
     out = kept;
+    if let Some(offer) = gear.wool_step_offer(stream, collisions, player, feet, state, now) {
+        out.push(offer);
+    }
     let blocked = gear.home_blocked.is_some_and(|(at, until, missing_fill)| {
         now < until && horizontal(at, feet) < 2. && (at[1] - feet[1]).abs() < 1.
             && (!missing_fill || super::repair::fill_material(player).is_none())

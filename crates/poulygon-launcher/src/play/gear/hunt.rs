@@ -418,6 +418,68 @@ impl Gear {
         self.distance_from_home(goal).is_none_or(|d| d <= HUNT_SCAN_RADIUS)
     }
 
+    pub(in crate::play::gear) fn wool_step_offer(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        state: &menu::MenuState,
+        now: Duration,
+    ) -> Option<Value> {
+        if state.night
+            || state.storm
+            || self.camp.bed_registered
+            || !needs_bed_wool(player, self.camp.bed_registered)
+        {
+            return None;
+        }
+        let live = pick_live_animal(
+            stream,
+            collisions,
+            self,
+            player,
+            feet,
+            state.home,
+            now,
+            true,
+        );
+        let goal = live
+            .filter(|a| self.wool_in_range(a.position))
+            .map(|a| (a.position, "sheep_in_sight"))
+            .or_else(|| {
+                self.hunt
+                    .sheep_seen
+                    .iter()
+                    .map(|s| s.pos)
+                    .filter(|p| self.wool_in_range(*p))
+                    .min_by(|a, b| horizontal(feet, *a).total_cmp(&horizontal(feet, *b)))
+                    .map(|p| (p, "sheep_sighting"))
+            })?;
+        let (goal, source) = goal;
+        let mut params = bed_wool_params(player, feet, source, Some(goal))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(animal) = live {
+            params.insert(
+                "entity".to_owned(),
+                json!({
+                    "runtime_id": animal.runtime_id,
+                    "kind": "minecraft:sheep",
+                    "position": animal.position,
+                }),
+            );
+        }
+        Some(json!({
+            "id": "hunt_animals",
+            "reason": "Bed wool step: known sheep within home radius",
+            "params": Value::Object(params),
+            "goal": goal,
+            "active_choice": false,
+        }))
+    }
+
     /// Only a known source gets the daylight exception. A grass search still
     /// follows the ordinary trip rules.
     pub(super) fn daylight_wool_target(
