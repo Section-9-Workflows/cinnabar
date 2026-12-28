@@ -564,6 +564,8 @@ pub struct Gear {
     pub(super) spawn_death_zone: Option<[f32; 3]>,
     /// Whether the distance-sized pre-dusk return window is open.
     pub(in crate::play) dusk_return_active: bool,
+    /// Last logged go_home route source and time.
+    pub(super) go_home_route_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Last logged reason for skipping our own death-drop return trip.
     pub(super) drop_skip_log: std::cell::RefCell<Option<(String, Duration)>>,
     /// Cached verified-explore-goal check for the menu: (when, feet cell, goal).

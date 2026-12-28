@@ -19,6 +19,20 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl Gear {
+    fn log_go_home_route(&mut self, source: &str, now: Duration) {
+        let should_log = self.go_home_route_log.borrow().as_ref().is_none_or(|(prev, at)| {
+            prev != source || now.saturating_sub(*at) >= Duration::from_secs(30)
+        });
+        if should_log {
+            self.events.push(serde_json::json!({
+                "kind": "go_home_route",
+                "route_source": source,
+                "position": self.goal,
+            }));
+            *self.go_home_route_log.borrow_mut() = Some((source.to_owned(), now));
+        }
+    }
+
     pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
         self.pathfind.refuge_shell = shell.clone();
         self.reflex.refuge_shell = shell;
@@ -336,6 +350,28 @@ impl Gear {
         }
         if active.choice == "go_home"
             && self.route_blocked_hint
+            && (self.hide.is_some() || self.hide_sealed)
+            && !self.in_closed_refuge
+        {
+            self.hide_sealed = false;
+            self.hide = None;
+            self.goal = None;
+            self.mine = None;
+            self.use_block = None;
+            self.dig_out_to_surface(feet, now);
+            self.log_go_home_route("hide_cuts", now);
+            self.events.push(serde_json::json!({
+                "kind": "go_home_hide_exit",
+                "route_source": "hide_cuts",
+                "position": feet,
+                "decision_id": active.decision_id,
+            }));
+            tracing::info!(position = ?feet, "Exiting our own dug hide to walk home");
+            self.pursue(super::Objective::SecureShelter, "Exiting our own hide to walk home");
+            return MenuOutcome::Active;
+        }
+        if active.choice == "go_home"
+            && self.route_blocked_hint
             && now.saturating_sub(active.started_at) >= Duration::from_secs(12)
             && !self.in_closed_refuge
         {
@@ -535,6 +571,10 @@ impl Gear {
                             }
                             return MenuOutcome::None;
                         }
+                        self.log_go_home_route(
+                            if self.tunnel_out.is_some() { "surface_digout" } else { "surface_home" },
+                            now,
+                        );
                         self.pathfind.route_home(goal, false, now);
                         (
                             "Pathfind: going home",
