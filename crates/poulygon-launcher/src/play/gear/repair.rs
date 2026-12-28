@@ -38,14 +38,14 @@ pub(crate) struct Repair {
 
 /// Solid blocks a fill may use, most expendable first.
 const FILL_PRIORITY: &[&str] = &[
-    "minecraft:dirt",
     "minecraft:cobblestone",
-    "minecraft:cobbled_deepslate",
     "minecraft:stone",
+    "minecraft:cobbled_deepslate",
     "minecraft:deepslate",
     "minecraft:granite",
     "minecraft:diorite",
     "minecraft:andesite",
+    "minecraft:dirt",
     "minecraft:sand",
     "minecraft:gravel",
 ];

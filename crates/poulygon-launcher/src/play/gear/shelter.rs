@@ -5,6 +5,7 @@ use super::{
     menu::timeout_for, planks, select_tool, terrain,
 };
 use chunk_pipeline::WorldStream;
+use sim::CollisionWorld;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
@@ -17,7 +18,7 @@ pub(super) const ROOM_DEPTH: i32 = 2;
 /// Patch attempts on a holed refuge shell before giving the refuge up.
 const SHELL_REPAIR_TRIES: u8 = 3;
 /// Least time between two patch attempts on the same shell.
-const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(60);
+const SHELL_REPAIR_SPACING: Duration = Duration::from_secs(15);
 /// Horizontal distance from the shelter approach within which a shell
 /// repair attempt may start.
 const SHELL_REPAIR_REACH: f32 = 6.0;
@@ -1261,6 +1262,220 @@ impl Gear {
                 self.note("Replacing our home door by day");
             }
         }
+        self.shelter_torch_step(stream, collisions, player, feet, now);
+        self.harden_shell_step(stream, collisions, player, feet, now);
+    }
+
+    fn shelter_torch_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.last_torch_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(20)) {
+            return;
+        }
+        let existing: Vec<[i32; 3]> = self
+            .camp
+            .owned
+            .iter()
+            .filter(|(_, kind)| kind == "minecraft:torch")
+            .map(|(p, _)| *p)
+            .collect();
+        if existing.len() >= 6 {
+            return;
+        }
+        let torch_slot = items(player)
+            .find(|(_, id, n)| *n > 0 && *id == "minecraft:torch")
+            .map(|(s, _, _)| s);
+        if let Some(slot) = torch_slot {
+            let Some(site) = self.shelter.as_ref() else {
+                return;
+            };
+            let spot = site.shelter_torch_spot(stream, collisions, feet, &existing);
+            drop(site);
+            let Some((ground, stand)) = spot else {
+                return;
+            };
+            if (feet[0] - stand[0]).hypot(feet[2] - stand[2]) > 2.5
+                || (feet[1] - stand[1]).abs() > 1.2
+            {
+                self.goal = Some(stand);
+                return;
+            }
+            if !equip(player, slot, stream.local_player_runtime_id()) {
+                return;
+            }
+            super::close(player);
+            self.use_block = Some((ground, true));
+            self.use_face = Some(1);
+            self.last_torch_at = Some(now);
+            self.home_bed_diagnostic(
+                "home_torch_placed",
+                serde_json::Value::Null,
+                serde_json::json!({"ground": ground}),
+                "doorstep_light",
+                Some(feet),
+                now,
+            );
+            self.note("Lighting the outside of our home");
+            return;
+        }
+        if self.active_decision.is_some() {
+            return;
+        }
+        let fuel = count(player, |id| {
+            matches!(id, "minecraft:coal" | "minecraft:charcoal")
+        });
+        let choice = if fuel > 0 {
+            Some("minecraft:torch")
+        } else if count(player, |id| super::crafting::is_log(id)) > 0
+            && self.camp.owned.iter().any(|(_, kind)| kind == "minecraft:furnace")
+        {
+            Some("minecraft:charcoal")
+        } else {
+            None
+        };
+        let Some(choice) = choice else {
+            return;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), serde_json::json!(choice));
+        let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        self.active_decision = Some(ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: crate::play::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+            before_inventory: inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.last_torch_at = Some(now);
+        self.home_bed_diagnostic(
+            "home_torch_craft",
+            serde_json::Value::Null,
+            serde_json::json!({"item": choice}),
+            "doorstep_light",
+            Some(feet),
+            now,
+        );
+    }
+
+    fn harden_shell_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.last_hardened_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(20))
+        {
+            return;
+        }
+        let stone: u32 = count(player, |id| {
+            matches!(
+                id,
+                "minecraft:cobblestone" | "minecraft:stone" | "minecraft:cobbled_deepslate"
+            )
+        });
+        if stone < 8 {
+            return;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return;
+        };
+        let dirt_cells = site.dirt_shell_cells(stream, collisions);
+        let mouth = site.mouth;
+        drop(site);
+        let Some(target) = dirt_cells.first().copied() else {
+            return;
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let full_solid = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                terrain::shelter_shell_solid(id)
+                    || matches!(id, "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block")
+            }) && !matches!(p, c if c == target)
+        };
+        let options = [
+            ([target[0] + 1, target[1], target[2]], 4),
+            ([target[0] - 1, target[1], target[2]], 5),
+            ([target[0], target[1], target[2] + 1], 2),
+            ([target[0], target[1], target[2] - 1], 3),
+            ([target[0], target[1] + 1, target[2]], 0),
+            ([target[0], target[1] - 1, target[2]], 1),
+        ];
+        let eye = sim::Vec3::new(
+            feet[0].into(),
+            f64::from(feet[1]) + 1.62,
+            feet[2].into(),
+        );
+        let Some((support, face)) = options.into_iter().find(|(support, face)| {
+            if !full_solid(*support) {
+                return false;
+            }
+            let aim = terrain::face_center(*support, *face);
+            let target_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+            let delta = target_vec - eye;
+            let dist = delta.length_squared().sqrt();
+            dist > 0.01
+                && dist <= f64::from(super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.block_pos == *support && hit.face == *face)
+        }) else {
+            return;
+        };
+        let slot = items(player)
+            .find(|(_, id, n)| {
+                *n > 0
+                    && matches!(
+                        *id,
+                        "minecraft:cobblestone" | "minecraft:stone" | "minecraft:cobbled_deepslate"
+                    )
+            })
+            .map(|(s, _, _)| s);
+        let Some(slot) = slot else {
+            return;
+        };
+        if !equip(player, slot, stream.local_player_runtime_id()) {
+            return;
+        }
+        super::close(player);
+        self.use_block = Some((support, true));
+        self.use_face = Some(face);
+        self.last_hardened_at = Some(now);
+        self.home_bed_diagnostic(
+            "home_shell_hardened",
+            serde_json::Value::Null,
+            serde_json::json!({"target": target, "support": support, "face": face, "mouth": mouth}),
+            "cobble_over_dirt",
+            Some(feet),
+            now,
+        );
+        self.note("Replacing a dirt shell block with cobblestone");
     }
 
     pub(super) fn build_shelter(
