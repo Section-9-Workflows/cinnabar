@@ -183,6 +183,32 @@ impl Gear {
     /// Run the repair job for one tick; returns true while the
     /// job owns the tick. Badly hurt bots pause the job and let
     /// survival logic run instead.
+    fn log_shell_cell_result(
+        &mut self,
+        target: [i32; 3],
+        reason: &str,
+        detail: serde_json::Value,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        let mut new = serde_json::json!({"target": target, "reason": reason});
+        if let Some(obj) = new.as_object_mut()
+            && let Some(detail) = detail.as_object()
+        {
+            for (key, value) in detail {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        self.home_bed_diagnostic(
+            "shell_repair_cell_result",
+            serde_json::Value::Null,
+            new,
+            reason,
+            Some(feet),
+            now,
+        );
+    }
+
     pub(super) fn repair_active(
         &mut self,
         stream: &WorldStream,
@@ -202,8 +228,14 @@ impl Gear {
             self.end_repair(&job, "timeout");
             return false;
         }
+        let previous = job.cells.clone();
         job.cells
             .retain(|c| terrain::identifier(stream, collisions, *c) == Some("minecraft:air"));
+        for cell in previous.iter().copied() {
+            if !job.cells.contains(&cell) {
+                self.log_shell_cell_result(cell, "placed", serde_json::json!({}), feet, now);
+            }
+        }
         if job.cells.is_empty() {
             self.end_repair(&job, "sealed");
             return false;
@@ -216,6 +248,15 @@ impl Gear {
         let Some((slot, material)) = material_choice else {
             if job.shell {
                 self.fill_gather_until = Some(now + Duration::from_secs(120));
+                for cell in job.cells.iter().copied().take(12) {
+                    self.log_shell_cell_result(
+                        cell,
+                        "no_material",
+                        serde_json::json!({"remaining": job.cells.len()}),
+                        feet,
+                        now,
+                    );
+                }
             }
             self.end_repair(&job, "no_material");
             return false;
@@ -347,6 +388,13 @@ impl Gear {
             || now.saturating_sub(job.target_since) > Duration::from_secs(10);
         if expired {
             let face_seen = job.plan.is_some();
+            self.log_shell_cell_result(
+                target,
+                "ray_blocked",
+                serde_json::json!({"plan": job.plan, "feet": feet, "placement_sent": job.placement_sent}),
+                feet,
+                now,
+            );
             self.home_bed_diagnostic(
                 "shell_repair_skip",
                 serde_json::Value::Null,
@@ -420,6 +468,30 @@ impl Gear {
                     .flatten()
                     .is_some_and(|hit| hit.block_pos == support && hit.face == face)
         };
+        let stand_cell = stand.map(|v| v.floor() as i32);
+        let stance_free = stand_cell != target
+            && terrain::identifier(stream, collisions, stand_cell)
+                .is_none_or(|id| id == "minecraft:air" || id.contains("grass") || id.contains("tallgrass"));
+        let ray_from_stance = stance_free && face_visible(stand);
+        if !stance_free || !ray_from_stance {
+            let reason = if !stance_free { "no_stance" } else { "ray_blocked" };
+            self.log_shell_cell_result(
+                target,
+                reason,
+                serde_json::json!({"support": support, "face": face, "stand": stand}),
+                feet,
+                now,
+            );
+            job.cells.retain(|c| *c != target);
+            job.skipped += 1;
+            job.skip_reason = Some(reason.into());
+            job.target = None;
+            job.target_deadline = None;
+            job.plan = None;
+            job.placement_sent = false;
+            self.repair = Some(job);
+            return true;
+        }
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
