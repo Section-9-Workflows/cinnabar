@@ -982,6 +982,11 @@ impl Gear {
                 self.get_safe.active = false;
                 self.home_route_active = true;
                 self.home_route_goal = None;
+                self.home_route_started_at = now;
+                self.home_route_id = self.home_route_id.saturating_add(1);
+                self.home_route_status = "started";
+                self.home_route_reason = None;
+                self.home_route_leg_index = 0;
                 self.home_route_last_feet = Some(feet);
                 self.home_route_progress_at = now;
                 self.home_route_leg_started_at = now;
@@ -1313,6 +1318,8 @@ impl Gear {
                     }));
                     tracing::info!(reason, position = ?feet, "Home route interrupted");
                     self.home_route_interrupted_at = Some(now);
+                    self.home_route_status = "failed";
+                    self.home_route_reason = Some(reason.to_owned());
                 }
                 self.clear_pathfind_flags();
                 return false;
@@ -1322,6 +1329,8 @@ impl Gear {
                     return false;
                 }
                 self.home_route_interrupted_at = None;
+                self.home_route_status = "running";
+                self.home_route_reason = None;
                 self.events.push(json!({
                     "kind": "home_route_resumed", "position": feet,
                 }));
@@ -1348,6 +1357,11 @@ impl Gear {
             }
             self.home_route_active = true;
             self.home_route_goal = None;
+            self.home_route_started_at = now;
+            self.home_route_id = self.home_route_id.saturating_add(1);
+            self.home_route_status = "started";
+            self.home_route_reason = None;
+            self.home_route_leg_index = 0;
             self.home_route_last_feet = Some(feet);
             self.home_route_progress_at = now;
             self.home_route_leg_started_at = now;
@@ -1366,6 +1380,8 @@ impl Gear {
                 "kind": "home_route_arrived", "position": feet,
             }));
             tracing::info!(position = ?feet, "Home route arrived");
+            self.home_route_status = "arrived";
+            self.home_route_reason = None;
             if let Some(mut done) = self.active_decision.take() {
                 if done.choice == "go_home" {
                     done.succeeded = true;
@@ -1407,6 +1423,9 @@ impl Gear {
                     "distance_to_home": dist,
                 }));
                 tracing::info!(cell = ?base, distance_to_home = dist, "Home route leg arrived");
+                self.home_route_status = "running";
+                self.home_route_reason = None;
+                self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
                 self.home_route_goal = None;
                 self.clear_pathfind_flags();
                 return true;
@@ -1421,6 +1440,9 @@ impl Gear {
                     "cell": base, "position": feet, "goal": goal,
                 }));
                 tracing::info!(reason, cell = ?base, goal = ?goal, "Home route leg failed; replanning");
+                self.home_route_status = "failed";
+                self.home_route_reason = Some(reason.to_owned());
+                self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
                 self.home_route_goal = None;
                 self.clear_pathfind_flags();
                 self.home_path_toward(stream, collisions, player, feet, home, now);
@@ -1463,6 +1485,8 @@ impl Gear {
             kind = leg.kind, cell = ?leg.cell, cost = leg.cost,
             "Planned home route leg"
         );
+        self.home_route_status = "running";
+        self.home_route_reason = None;
         if self.route_blocked_hint
             && self.home_path_toward(stream, collisions, player, feet, home, now)
         {

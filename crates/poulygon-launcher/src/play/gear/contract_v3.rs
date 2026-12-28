@@ -519,6 +519,37 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> (Value, Value, &'static str) {
+        if self.home_route_active || self.home_route_interrupted_at.is_some() {
+            let state = match self.home_route_status {
+                "arrived" => "completed",
+                "failed" => "blocked",
+                _ => "running",
+            };
+            let current_leg = self.home_route_goal.map(|goal| json!(goal));
+            let distance = (feet[0] - self.home_center().unwrap_or(feet)[0])
+                .hypot(feet[2] - self.home_center().unwrap_or(feet)[2]);
+            let task = json!({
+                "id": format!("home_route-{}", self.home_route_id),
+                "task": "go_home",
+                "kind": "home_route",
+                "start": self.home_route_started_at.as_secs_f64(),
+                "current_leg": current_leg,
+                "status": self.home_route_status,
+                "state": state,
+                "step": "home_route_leg",
+                "elapsed_seconds": now.saturating_sub(self.home_route_started_at).as_secs_f64(),
+                "progress": {
+                    "home_distance": distance,
+                    "leg_index": self.home_route_leg_index,
+                    "blocks_closer": self.get_safe.progress_blocks,
+                    "server_acknowledged": player.inventory.ledger().pending_request_count() == 0
+                        && self.waiting_craft.is_none(),
+                },
+                "blocked_reason": self.home_route_reason,
+                "reason": self.home_route_reason,
+            });
+            return (Value::Null, task, "hold_running_skill");
+        }
         let Some(active) = self.active_decision.as_ref() else {
             if self.teacher.active
                 && let Some(action) = self.teacher.last_action.as_deref()
@@ -555,11 +586,15 @@ impl Gear {
                 let task = json!({
                     "id": "get_safe",
                     "task": "get_safe",
+                    "kind": "get_safe",
+                    "start": self.get_safe.started_at.as_secs_f64(),
+                    "status": self.get_safe.step,
                     "state": "running",
                     "step": self.get_safe.step,
                     "elapsed_seconds": now.saturating_sub(self.get_safe.started_at).as_secs_f64(),
                     "progress": { "blocks_closer": self.get_safe.progress_blocks },
                     "blocked_reason": self.get_safe.blocked_reason,
+                    "reason": self.get_safe.blocked_reason,
                     "blocker_cell": self.get_safe.blocker_cell,
                 });
                 return (Value::Null, task, "none");

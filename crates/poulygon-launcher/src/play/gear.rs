@@ -606,6 +606,11 @@ pub struct Gear {
     pub(in crate::play) home_route_last_feet: Option<[f32; 3]>,
     pub(in crate::play) home_route_interrupted_at: Option<Duration>,
     pub(in crate::play) home_route_repath_at: Duration,
+    pub(in crate::play) home_route_started_at: Duration,
+    pub(in crate::play) home_route_id: u32,
+    pub(in crate::play) home_route_status: &'static str,
+    pub(in crate::play) home_route_reason: Option<String>,
+    pub(in crate::play) home_route_leg_index: u32,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
