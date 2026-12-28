@@ -566,6 +566,8 @@ pub struct Gear {
     pub(super) respawn_cave_until: Option<Duration>,
     /// Centre of the dense underground death cluster near world spawn.
     pub(super) spawn_death_zone: Option<[f32; 3]>,
+    /// Since when the night dig-in has been holding without a legal cut.
+    pub(super) hide_hold_since: Option<Duration>,
     /// Whether the distance-sized pre-dusk return window is open.
     pub(in crate::play) dusk_return_active: bool,
     /// Last logged go_home route source and time.

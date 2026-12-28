@@ -1455,6 +1455,7 @@ impl Gear {
         if self.hide.is_none() {
             self.hide_deepen_to = None;
             self.hide_deepen_blocked = None;
+            self.hide_hold_since = None;
         } else if self.hide_deepen_blocked.is_some_and(|cell| cell != base) {
             self.hide_deepen_blocked = None;
         }
@@ -2605,6 +2606,71 @@ impl Gear {
                 // step once it has landed instead of surfacing. Daytime
                 // hides still give up so a stuck bot is not pinned forever.
                 if self.dark || force {
+                    let held = *self.hide_hold_since.get_or_insert(now);
+                    if now.saturating_sub(held) >= Duration::from_secs(4) {
+                        let own = self.own_structure_cells(stream.current_dimension());
+                        let diggable = |p: [i32; 3]| {
+                            terrain::identifier(stream, collisions, p)
+                                .is_some_and(|id| terrain::natural_solid(id) && !terrain::is_constructed(id))
+                                && terrain::first_constructed(stream, collisions, p, &own).is_none()
+                                && (terrain::identifier(stream, collisions, [p[0], p[1] + 1, p[2]])
+                                    == Some("minecraft:air"))
+                        };
+                        let below = [base[0], base[1] - 2, base[2]];
+                        let side = dirs.iter().find_map(|&(ux, uz)| {
+                            let p = [base[0] + ux, base[1], base[2] + uz];
+                            diggable(p).then_some(p)
+                        });
+                        let cut = side.or_else(|| diggable(below).then_some(below));
+                        if let Some(cell) = cut {
+                            let block = terrain::identifier(stream, collisions, cell);
+                            self.hide_hold_since = None;
+                            self.hide_shuffles = 0;
+                            self.mine = Some(cell);
+                            self.mine_exact = true;
+                            self.goal = None;
+                            if cell[1] < base[1] {
+                                self.hide_at_floor = false;
+                            }
+                            self.events.push(serde_json::json!({
+                                "kind": "hide_hold_cut",
+                                "cell": cell,
+                                "block": block,
+                                "position": feet,
+                            }));
+                            tracing::info!(cell = ?cell, ?block, "Cutting a 1x2 pocket after holding for footing");
+                            self.pursue(super::super::strategy::Objective::Escape, "Cutting natural cover to seal the night hide");
+                            return true;
+                        }
+                        if self.hide_shuffles < 12 {
+                            let soil = dirs.iter().find(|&&(ux, uz)| {
+                                let p = [base[0] + ux, base[1], base[2] + uz];
+                                terrain::identifier(stream, collisions, [p[0], p[1] - 1, p[2]])
+                                    .is_some_and(soft_clearable)
+                            });
+                            if let Some(&(ux, uz)) = soil {
+                                self.hide_hold_since = None;
+                                self.hide_shuffles = self.hide_shuffles.saturating_add(1);
+                                self.goal = Some([
+                                    (base[0] + ux) as f32 + 0.5,
+                                    base[1] as f32,
+                                    (base[2] + uz) as f32 + 0.5,
+                                ]);
+                                self.pursue(super::super::strategy::Objective::Escape, "Stepping onto diggable soil to finish the hide");
+                                self.note("Stepping onto diggable soil to finish the hide");
+                                return true;
+                            }
+                        }
+                        if now.saturating_sub(held) >= Duration::from_secs(12) {
+                            self.hide_hold_since = None;
+                            self.hide = None;
+                            self.avoid_spot(feet, now);
+                            self.events.push(serde_json::json!({
+                                "kind": "hide_ended", "reason": "no_step_hold_expired", "position": feet,
+                            }));
+                            return false;
+                        }
+                    }
                     self.goal = None;
                     self.pursue(
                         super::super::strategy::Objective::Escape,
@@ -2613,6 +2679,7 @@ impl Gear {
                     self.note("Holding for footing to finish the dig-in");
                     return true;
                 }
+                self.hide_hold_since = None;
                 self.hide = None;
                 self.avoid_spot(feet, now);
                 self.hide_retry_at = now + Duration::from_secs(1);
