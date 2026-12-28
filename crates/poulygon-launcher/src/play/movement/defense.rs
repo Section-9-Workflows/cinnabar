@@ -2,6 +2,23 @@
 use gameplay::melee::*;
 use std::time::Duration;
 
+
+fn log_fill_stage(
+    stream: &chunk_pipeline::WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    cell: [i32; 3],
+    stage: &str,
+    reason: &str,
+) {
+    let block = crate::play::gear::terrain::identifier(stream, collisions, cell)
+        .unwrap_or("unknown");
+    let constructed = crate::play::gear::terrain::is_constructed(block);
+    tracing::info!(
+        cell = ?cell, block, constructed, stage, reason,
+        "Pocket fill break stage"
+    );
+}
+
 impl super::Movement {
     pub fn weapon_slot(
         stream: &chunk_pipeline::WorldStream,
@@ -93,6 +110,12 @@ impl super::Movement {
             self.melee.observe_input(input.pressed, input.held);
         }
         let context = self.attack_context(stream, world, player, target, manual, now);
+        if let Some(cell) = exact_block {
+            match &context {
+                Ok(_) => log_fill_stage(stream, collisions, cell, "attack_context", "accepted"),
+                Err(reason) => log_fill_stage(stream, collisions, cell, "attack_context", reason),
+            }
+        }
         if manual.is_none()
             && let Some(target) = target
             && now >= self.attack_after
@@ -163,9 +186,24 @@ impl super::Movement {
             _ => None,
         };
         let mining_target = if manual.is_some() && matches!(crosshair, Crosshair::Block) {
-            self.destroy_target(stream, world, player, origin, direction, selection.clone())
-                .filter(|target| exact_block.is_none_or(|position| target.position == position))
+            let destroyed = self.destroy_target(stream, world, player, origin, direction, selection.clone());
+            if let Some(cell) = exact_block {
+                match destroyed.as_ref() {
+                    Some(t) if t.position == cell => {
+                        log_fill_stage(stream, collisions, cell, "destroy_target", "matches_chosen_cell");
+                    }
+                    Some(t) => {
+                        log_fill_stage(stream, collisions, cell, "destroy_target", "aim_hits_other_cell");
+                        tracing::info!(chosen = ?cell, actual = ?t.position, "Pocket fill aim hit another cell");
+                    }
+                    None => log_fill_stage(stream, collisions, cell, "destroy_target", "none"),
+                }
+            }
+            destroyed.filter(|target| exact_block.is_none_or(|position| target.position == position))
         } else {
+            if let Some(cell) = exact_block {
+                log_fill_stage(stream, collisions, cell, "crosshair", "not_block");
+            }
             None
         };
         if manual.is_some_and(|input| input.pressed) {
@@ -239,6 +277,9 @@ impl super::Movement {
                 },
             },
         );
+        if let Some(cell) = exact_block {
+            log_fill_stage(stream, collisions, cell, "dig_packet", "admitted_frame");
+        }
         admitted
             .mining
             .settle_inventory(player.inventory.ledger_mut());

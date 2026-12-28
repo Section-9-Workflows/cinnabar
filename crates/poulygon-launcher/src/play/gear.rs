@@ -632,6 +632,7 @@ pub struct Gear {
     pub(in crate::play) pocket_started_at: Duration,
     pub(in crate::play) pocket_state: &'static str,
     pub(in crate::play) pocket_relocations: u32,
+    pub(in crate::play) pocket_rejected_fill_cells: Vec<([i32; 3], Duration)>,
     pub(in crate::play) pocket_log_at: Duration,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
