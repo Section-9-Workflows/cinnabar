@@ -1534,6 +1534,20 @@ impl Gear {
                 self.home_route_unstuck_since = now;
                 self.home_route_unstuck_origin = Some(feet);
                 self.home_route_unstuck_places = 0;
+                let same_feet = self
+                    .home_route_unstuck_origin
+                    .is_some_and(|origin| origin.map(|v| v.floor() as i32) == base);
+                if same_feet {
+                    self.home_route_goal = Some(home);
+                    self.events.push(json!({
+                        "kind": "route_tunnel_from_stall", "reason": "unstuck_failed_same_feet",
+                        "cell": base, "position": feet, "goal": home,
+                    }));
+                    tracing::info!(cell = ?base, position = ?feet, "Tunneling from a stalled feet cell");
+                    self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                    self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
+                    return true;
+                }
                 if self.route_unstuck(stream, collisions, player, feet, now, 3) {
                     return true;
                 }
@@ -1583,10 +1597,9 @@ impl Gear {
             if self.route_unstuck(stream, collisions, player, feet, now, 3) {
                 return true;
             }
-            self.home_route_unstuck_active = false;
-            self.home_route_stall_streak = 0;
-            self.home_route_heading_offset += 0.6;
-            self.home_route_goal = None;
+            self.home_route_goal = Some(home);
+            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
             return true;
         }
         let base_angle = dz.atan2(dx);
