@@ -32,6 +32,7 @@ fn log_go_home_route(
             "kind": "go_home_route",
             "route_source": source,
         }));
+        tracing::info!(route_source = source, "Go home route");
         *log.borrow_mut() = Some((source.to_owned(), now));
     }
 }
@@ -378,6 +379,9 @@ impl Gear {
             && self.route_blocked_hint
             && now.saturating_sub(active.started_at) >= Duration::from_secs(12)
             && !self.in_closed_refuge
+            && self
+                .home_center()
+                .is_none_or(|home| horizontal(feet, home) > 4.)
         {
             self.clear_pathfind_flags();
             return self.finish_decision("no_route", now, stream, player, feet);
@@ -579,7 +583,9 @@ impl Gear {
                         let in_entry = horizontal(feet, landing) <= 1.4
                             && horizontal(feet, site.center()) < horizontal(landing, site.center())
                             && (feet[1] - landing[1]).abs() < 0.4;
-                        let reached = inside || (!loaded && at_step);
+                        let reached = inside
+                            || (loaded && !gap && at_step)
+                            || (!loaded && at_step);
                         if reached || in_entry
                             || self.repair.as_ref().is_some_and(|job| job.shell)
                         {
