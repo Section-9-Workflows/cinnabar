@@ -1680,7 +1680,14 @@ pub(in crate::play) fn offer(
             }));
         }
     } else if let Some(offer) = gear.wool_step_offer(stream, collisions, player, feet, state, now) {
-        out.push(offer);
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|o| o["id"] == "hunt_animals" && o["params"]["kind"] == "bed_wool")
+        {
+            *existing = offer;
+        } else {
+            out.push(offer);
+        }
     }
     let blocked = gear.home_blocked.is_some_and(|(at, until, missing_fill)| {
         now < until && horizontal(at, feet) < 2. && (at[1] - feet[1]).abs() < 1.
