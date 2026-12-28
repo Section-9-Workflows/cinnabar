@@ -573,7 +573,7 @@ impl Gear {
             return;
         };
         let Some((cell, id)) =
-            self.natural_fill_cell(stream, collisions, feet, 10, 16., Some(home), now)
+            self.natural_fill_cell(stream, collisions, player, feet, 10, 16., Some(home), now)
         else {
             return;
         };
@@ -611,6 +611,7 @@ impl Gear {
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
         feet: [f32; 3],
         radius: i32,
         max_home_dist: f32,
@@ -618,6 +619,8 @@ impl Gear {
         now: Duration,
     ) -> Option<([i32; 3], String)> {
         let own = self.own_structure_cells(stream.current_dimension());
+        let has_pick = items(player)
+            .any(|(_, id, count)| count > 0 && super::crafting::is_stone_or_better_pickaxe(id));
         let base = feet.map(|v| v.floor() as i32);
         let mut best: Option<(f32, [i32; 3], String)> = None;
         for dy in -3_i32..=2 {
@@ -639,11 +642,8 @@ impl Gear {
                     };
                     let natural = matches!(
                         id,
-                        "minecraft:dirt"
-                            | "minecraft:coarse_dirt"
-                            | "minecraft:grass_block"
-                            | "minecraft:stone"
-                    );
+                        "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
+                    ) || (has_pick && id == "minecraft:stone");
                     if !natural
                         || own.contains(&cell)
                         || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
@@ -702,7 +702,7 @@ impl Gear {
             .unwrap_or(24.)
             .min(96.);
         let Some((cell, id)) =
-            self.natural_fill_cell(stream, collisions, feet, 8, max_home_dist, home, now)
+            self.natural_fill_cell(stream, collisions, player, feet, 8, max_home_dist, home, now)
         else {
             return;
         };
