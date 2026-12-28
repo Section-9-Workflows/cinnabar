@@ -916,6 +916,9 @@ impl Gear {
             }
             return false;
         }
+        if self.tick_night_pocket(stream, collisions, player, feet, now, alive) {
+            return true;
+        }
         if !self.get_safe.active {
             let should_start = (self.dark
                 && !self.camp.bed_registered
@@ -1325,6 +1328,21 @@ impl Gear {
         });
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
         let daylight_clear = !self.dark && !close_hostile && !low_health;
+        if self.dark && self.home_route_active && self.respawn_cave_until.is_some() {
+            if let Some(home) = self.home_center().or_else(|| self.home_entrance())
+                && (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.
+            {
+                self.events.push(json!({
+                    "kind": "home_route_released", "reason": "night_respawn_far_from_home",
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
+                self.home_route_active = false;
+                self.home_route_goal = None;
+                self.clear_pathfind_flags();
+                return false;
+            }
+        }
         if self.home_route_active && daylight_clear {
             let brain_choice = self
                 .active_decision
@@ -1682,6 +1700,133 @@ impl Gear {
             return true;
         }
         self.pursue(Objective::SecureShelter, "Home route: following costed leg");
+        true
+    }
+}
+
+
+impl Gear {
+    /// Seal a pocket where the player stands after a night respawn far from
+    /// home, hold until dawn, then hand back to the home route.
+    pub(super) fn tick_night_pocket(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive || !self.dark || self.in_closed_refuge || self.covered() {
+            if self.pocket_origin.take().is_some() {
+                let reason = if !alive { "death" } else if !self.dark { "dawn" } else { "covered" };
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_release", "reason": reason,
+                    "position": feet, "state": self.pocket_state,
+                }));
+                tracing::info!(reason, position = ?feet, "Night pocket released");
+            }
+            return false;
+        }
+        let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
+            return false;
+        };
+        let far = (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.;
+        if !far && !self.respawn_cave_until.is_some() {
+            return false;
+        }
+        let close_hostile = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        });
+        if close_hostile {
+            return false;
+        }
+        let origin = *self.pocket_origin.get_or_insert(feet);
+        if self.pocket_started_at == Duration::ZERO {
+            self.pocket_started_at = now;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let set_state = |gear: &mut Gear, state: &'static str| {
+            if gear.pocket_state != state {
+                gear.pocket_state = state;
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_state", "state": state,
+                    "cell": base, "position": feet,
+                }));
+                tracing::info!(state, cell = ?base, position = ?feet, "Night pocket state");
+            }
+        };
+        let mut gear = self;
+        if gear.hide.is_some() && !gear.covered() {
+            set_state(gear, "seal_sides");
+            gear.gather_fill_step(stream, collisions, player, feet, now);
+            if gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
+                    "reason": "natural_face_sealed",
+                }));
+                tracing::info!(cell = ?base, "Night pocket sealed");
+                return true;
+            }
+            if now.saturating_sub(gear.pocket_started_at) >= Duration::from_secs(25)
+                && now >= gear.pocket_log_at + Duration::from_secs(10)
+            {
+                gear.pocket_log_at = now;
+                gear.pocket_relocations = gear.pocket_relocations.saturating_add(1);
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_relocate", "cell": base, "position": feet,
+                    "attempt": gear.pocket_relocations, "reason": "seal_no_fill",
+                }));
+                tracing::info!(cell = ?base, "Night pocket cannot be sealed here; relocating");
+                gear.hide = None;
+                gear.hide_seal_since = None;
+                gear.hide_seal_target = None;
+            }
+            gear.pursue(Objective::Escape, "Get safe: sealing pocket sides");
+            return true;
+        }
+        if gear.covered() {
+            set_state(gear, "hold");
+            gear.goal = None;
+            gear.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
+            return true;
+        }
+        if gear.pocket_relocations >= 3 {
+            set_state(gear, "hold_in_place");
+            gear.goal = None;
+            gear.pursue(Objective::Escape, "Get safe: holding where we stand");
+            return true;
+        }
+        set_state(gear, "dig_or_pillar");
+        let before = gear.dig_refusal;
+        if gear.dig_in(stream, collisions, player, feet, now, true, true, true) {
+            gear.events.push(json!({
+                "kind": "get_safe_pocket_started", "cell": base, "position": feet,
+                "reason": "night_far_from_home",
+            }));
+            tracing::info!(cell = ?base, "Night pocket dig started");
+            gear.pursue(Objective::Escape, "Get safe: digging or pillaring a pocket");
+            return true;
+        }
+        if before.is_none() && now.saturating_sub(gear.pocket_started_at) >= Duration::from_secs(20)
+            && now >= gear.pocket_log_at + Duration::from_secs(10)
+        {
+            gear.pocket_log_at = now;
+            gear.pocket_relocations = gear.pocket_relocations.saturating_add(1);
+            let toward = [
+                origin[0] + (home[0] - origin[0]).clamp(-10., 10.),
+                origin[1],
+                origin[2] + (home[2] - origin[2]).clamp(-10., 10.),
+            ];
+            gear.events.push(json!({
+                "kind": "get_safe_pocket_relocate", "cell": base, "position": feet,
+                "goal": toward, "attempt": gear.pocket_relocations,
+                "reason": "no_diggable_ground",
+            }));
+            tracing::info!(cell = ?base, goal = ?toward, "Moving to a natural face to seal a pocket");
+            gear.pathfind.start_go_to(toward, 1.5, now);
+        }
+        gear.pursue(Objective::Escape, "Get safe: seeking a natural face to seal");
         true
     }
 }

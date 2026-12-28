@@ -628,6 +628,11 @@ pub struct Gear {
     pub(in crate::play) home_route_tunnel_tries: u32,
     pub(in crate::play) home_route_tunnel_failed_cells: Vec<[i32; 3]>,
     pub(in crate::play) home_route_tunnel_cooldown: Duration,
+    pub(in crate::play) pocket_origin: Option<[f32; 3]>,
+    pub(in crate::play) pocket_started_at: Duration,
+    pub(in crate::play) pocket_state: &'static str,
+    pub(in crate::play) pocket_relocations: u32,
+    pub(in crate::play) pocket_log_at: Duration,
     /// Whether a near-home go_home is committed to the doorstep waypoint.
     pub(super) go_home_doorstep_committed: bool,
     /// Whether the distance-sized pre-dusk return window is open.
