@@ -26,8 +26,9 @@ use search::{
 type Cell = [i32; 3];
 
 const SCAN_RADIUS: i32 = 48;
-const SKILL_TIMEOUT: Duration = Duration::from_secs(120);
+const SKILL_TIMEOUT: Duration = Duration::from_secs(80);
 const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
+const TARGET_LEG_TIMEOUT: Duration = Duration::from_secs(16);
 /// Reuse the live grounded-log offer result while the player stays nearby so
 /// `menu::offer` does not rescan 48-block rings on every world-loop tick.
 const LIVE_LOG_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -77,6 +78,8 @@ pub(super) struct Collector {
     mining_target: Option<Cell>,
     search_at: Option<Duration>,
     replans: u8,
+    target_leg_at: Option<Duration>,
+    target_best_dist: Option<f32>,
     placed_breaks_logged: Vec<Cell>,
     explore_goal: Option<[f32; 3]>,
     explore_is_wood_site: bool,
@@ -867,6 +870,8 @@ impl Gear {
                     self.collect2.last_step_dist = None;
                     self.collect2.last_progress_at = Some(now);
                     self.collect2.replans = 0;
+                    self.collect2.target_leg_at = Some(now);
+                    self.collect2.target_best_dist = None;
                 }
                 None => {
                     if !self.collect2.scan_cache.is_empty() {
@@ -1139,6 +1144,51 @@ impl Gear {
                 }
             }
             .unwrap_or([target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5]);
+            let leg_dist = horizontal(feet, goal) + (feet[1] - goal[1]).abs();
+            if self.collect2.target_best_dist.is_none_or(|best| leg_dist + 0.6 < best) {
+                self.collect2.target_best_dist = Some(leg_dist);
+                self.collect2.target_leg_at = Some(now);
+            }
+            if self
+                .collect2
+                .target_leg_at
+                .is_some_and(|at| now.saturating_sub(at) > TARGET_LEG_TIMEOUT)
+            {
+                let stand_cell = self
+                    .collect2
+                    .stand_cache
+                    .filter(|(cached, _)| *cached == target)
+                    .map(|(_, stand)| cell_of(stand));
+                tracing::info!(
+                    ?target,
+                    ?goal,
+                    ?feet,
+                    "Collect2 target leg made no approach progress"
+                );
+                let stand_rejected = stand_cell.is_some_and(|cell| {
+                    self.collect2
+                        .stand_failed
+                        .iter()
+                        .any(|(c, _)| *c == cell)
+                });
+                if let Some(cell) = stand_cell.filter(|_| !stand_rejected) {
+                    self.collect2.stand_failed.push((cell, now + Duration::from_secs(180)));
+                    self.collect2.stand_cache = None;
+                } else {
+                    self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.leg_failed.push((target, now + Duration::from_secs(600)));
+                    self.collect2.target = None;
+                    self.collect2.stand_cache = None;
+                }
+                self.collect2.target_leg_at = None;
+                self.collect2.target_best_dist = None;
+                self.collect2.plan = None;
+                self.collect2.replans = 0;
+                self.pathfind.reset();
+                self.mine = None;
+                self.mine_exact = false;
+                return MenuOutcome::Active;
+            }
             match self.engine_travel(stream, collisions, player, feet, now, goal, 0.9) {
                 PlanRun::Running => MenuOutcome::Active,
                 // Arrived at the stand: the mining check above runs
