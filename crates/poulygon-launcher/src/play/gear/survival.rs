@@ -927,7 +927,15 @@ impl Gear {
                 progress_blocks: 0.,
                 blocked_reason: None,
                 blocker_cell: None,
-                no_seal_until: now,
+                no_seal_until: if !self.dark
+                    && !self.menu_state.threats.iter().any(|t| {
+                        t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+                    })
+                {
+                    now + Duration::from_secs(180)
+                } else {
+                    now
+                },
                 repath_at: now,
                 leg_key: String::new(),
                 leg_log_at: now,
@@ -1113,7 +1121,12 @@ impl Gear {
             let prev = self.get_safe.leg_last_feet.unwrap_or(feet);
             let moved = (feet[0] - prev[0]).hypot(feet[2] - prev[2]);
             self.get_safe.leg_last_feet = Some(feet);
-            self.get_safe.leg_progress_blocks += moved;
+            if moved > 0.05 {
+                self.get_safe.leg_progress_at = now;
+                self.get_safe.leg_progress_blocks = 0.;
+            } else {
+                self.get_safe.leg_progress_blocks += moved;
+            }
             if closer || (self.get_safe.leg_progress_blocks >= 2. && self.route_blocked_hint)
             {
                 self.events.push(json!({
@@ -1135,11 +1148,15 @@ impl Gear {
                 return true;
             }
             let elapsed = now.saturating_sub(self.get_safe.leg_started_at);
-            let stalled = now.saturating_sub(self.get_safe.leg_progress_at) >= Duration::from_secs(12)
+            let stalled = now.saturating_sub(self.get_safe.leg_progress_at) >= Duration::from_secs(8)
                 && self.get_safe.leg_progress_blocks < 0.5;
             let failed = (self.route_blocked_hint && elapsed >= Duration::from_secs(10)) || stalled;
             if failed {
                 let reason = if stalled { "leg_stalled" } else { "leg_no_route" };
+                self.get_safe.no_seal_until = now + Duration::from_secs(180);
+                self.hide = None;
+                self.hide_seal_since = None;
+                self.hide_seal_target = None;
                 self.events.push(json!({
                     "kind": "route_leg_failed", "leg_index": self.get_safe.leg_index,
                     "reason": reason, "cell": base, "position": feet,
@@ -1158,6 +1175,9 @@ impl Gear {
                 self.get_safe.leg_started_at = now;
                 self.get_safe.leg_progress_at = now;
                 self.clear_pathfind_flags();
+                if self.home_path_toward(stream, collisions, player, feet, home, now) {
+                    self.pursue(Objective::SecureShelter, "Get safe: costed dig or climb leg toward home");
+                }
                 return true;
             }
             if now >= self.get_safe.repath_at {
