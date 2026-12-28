@@ -1758,23 +1758,34 @@ impl Gear {
         };
         let mut gear = self;
         if gear.hide.is_some() && !gear.covered() {
-            set_state(gear, "seal_sides");
             gear.gather_fill_step(stream, collisions, player, feet, now);
             let fills = pocket_fill_count(player);
-            if fills >= 2 && gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
-                gear.events.push(json!({
-                    "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
-                    "reason": "natural_face_sealed", "fill_count": fills,
-                }));
-                tracing::info!(cell = ?base, fills, "Night pocket sealed");
-                return true;
-            }
-            if fills < 2 {
-                set_state(gear, "gather_fill");
-                if gear.pocket_mine_attempt(stream, collisions, player, feet, now) {
+            if fills >= 2 {
+                set_state(gear, "seal_sides");
+                if gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
+                    gear.events.push(json!({
+                        "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
+                        "reason": "natural_face_sealed", "fill_count": fills,
+                    }));
+                    tracing::info!(cell = ?base, fills, "Night pocket sealed");
                     return true;
                 }
-                gear.pursue(Objective::Escape, "Get safe: gathering fill for the pocket");
+            } else {
+                set_state(gear, "gather_fill");
+                if gear.pocket_mine_attempt(stream, collisions, player, feet, now)
+                    || now.saturating_sub(gear.pocket_log_at) < Duration::from_secs(5)
+                {
+                    return true;
+                }
+                gear.pocket_log_at = now;
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_gather_stalled", "cell": base,
+                    "position": feet, "fill_count": fills,
+                }));
+                tracing::info!(cell = ?base, fills, "No reachable natural fill for the pocket");
+                gear.hide = None;
+                gear.hide_seal_since = None;
+                gear.hide_seal_target = None;
                 return true;
             }
             if now.saturating_sub(gear.pocket_started_at) >= Duration::from_secs(25)
