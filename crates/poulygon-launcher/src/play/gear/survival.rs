@@ -928,6 +928,9 @@ impl Gear {
                 blocked_reason: None,
                 blocker_cell: None,
                 no_seal_until: now,
+                repath_at: now,
+                leg_key: String::new(),
+                leg_log_at: now,
                 last_feet: Some(feet),
             };
             self.events.push(json!({
@@ -939,6 +942,23 @@ impl Gear {
             self.get_safe.progress_blocks += (feet[0] - last[0]).hypot(feet[2] - last[2]);
         }
         self.get_safe.last_feet = Some(feet);
+        let close_hostile = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        });
+        let daylight_clear = !self.dark && !close_hostile;
+        if daylight_clear {
+            if self.get_safe.step == "hold" {
+                self.set_get_safe_step("walk_home", feet);
+            }
+            if self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home") {
+                self.events.push(json!({
+                    "kind": "get_safe_handoff", "choice": "go_home", "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Get safe handed the tick to go_home");
+                self.get_safe.active = false;
+                return false;
+            }
+        }
         let sky = stream
             .solved_light_at([feet[0], feet[1] + 1., feet[2]])
             .map(|(_, s)| s)
@@ -983,12 +1003,17 @@ impl Gear {
             self.pursue(Objective::Escape, "Get safe: seeking cover after unsealable pocket");
             return true;
         }
-        if now < self.get_safe.no_seal_until {
+        if daylight_clear || now < self.get_safe.no_seal_until {
             self.set_get_safe_step("walk_home", feet);
             if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
-                self.pathfind.start_go_home(home, now);
-                self.pursue(Objective::SecureShelter, "Get safe: leaving unsealable pocket");
-                return true;
+                let note = if now < self.get_safe.no_seal_until && !daylight_clear {
+                    "Get safe: leaving unsealable pocket"
+                } else {
+                    "Get safe: walking home on costed legs"
+                };
+                return self.get_safe_walk_home(
+                    stream, collisions, player, feet, home, base, now, note,
+                );
             }
         }
         if covered || self.hide.is_some() {
@@ -1018,25 +1043,97 @@ impl Gear {
             return true;
         }
         if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
-            if (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 6. {
-                self.events.push(json!({
-                    "kind": "get_safe_completed", "step": "walk_home", "position": feet,
-                }));
-                self.get_safe.active = false;
-                return false;
-            }
-            if self.route_blocked_hint
-                && now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(45)
-            {
-                self.get_safe_blocked("no_route_home", base, feet, now);
-                return false;
-            }
-            self.pathfind.start_go_home(home, now);
-            self.pursue(Objective::SecureShelter, "Get safe: walking home after cover");
-            return true;
+            return self.get_safe_walk_home(
+                stream,
+                collisions,
+                player,
+                feet,
+                home,
+                base,
+                now,
+                "Get safe: walking home after cover",
+            );
         }
         self.get_safe_blocked("no_home_anchor", base, feet, now);
         false
+    }
+
+    fn get_safe_walk_home(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        home: [f32; 3],
+        base: [i32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> bool {
+        use crate::play::observer::pathfind::home_reached;
+        if home_reached(feet, home) {
+            self.events.push(json!({
+                "kind": "get_safe_leg_arrival", "cell": base, "position": feet,
+            }));
+            self.events.push(json!({
+                "kind": "get_safe_completed", "step": "walk_home", "position": feet,
+            }));
+            tracing::info!(cell = ?base, "Get safe leg arrival confirmed at home");
+            self.get_safe.active = false;
+            return false;
+        }
+        let skeleton_risk = f32::from(
+            self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 20.
+            }),
+        );
+        let dx = home[0] - feet[0];
+        let dz = home[2] - feet[2];
+        let dist = dx.hypot(dz).max(0.001);
+        let span = (20. / dist).min(1.);
+        let waypoint = [feet[0] + dx * span, feet[1], feet[2] + dz * span];
+        if let Some(leg) = crate::play::observer::navigation::leg_cost(
+            |_, to| {
+                super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                    .map(|id| id == "minecraft:air")
+            },
+            feet,
+            waypoint,
+            skeleton_risk,
+        ) {
+            let key = format!("{}:{}", leg.kind, leg.cell[0] / 4);
+            if key != self.get_safe.leg_key
+                || now.saturating_sub(self.get_safe.leg_log_at) >= Duration::from_secs(15)
+            {
+                self.get_safe.leg_key = key;
+                self.get_safe.leg_log_at = now;
+                self.events.push(json!({
+                    "kind": "get_safe_route_leg",
+                    "kind_of_leg": leg.kind,
+                    "cell": leg.cell,
+                    "cost": leg.cost,
+                    "skeleton_risk": leg.skeleton_risk,
+                }));
+                tracing::info!(
+                    kind = leg.kind, cell = ?leg.cell, cost = leg.cost,
+                    "Get safe walk_home leg"
+                );
+            }
+        } else {
+            self.get_safe_blocked("leg_too_long", base, feet, now);
+            return false;
+        }
+        if self.route_blocked_hint
+            && now.saturating_sub(self.get_safe.leg_log_at) >= Duration::from_secs(12)
+        {
+            self.get_safe_blocked("no_route_home", base, feet, now);
+            return false;
+        }
+        if now >= self.get_safe.repath_at {
+            self.get_safe.repath_at = now + Duration::from_secs(3);
+            self.pathfind.start_go_home(home, now);
+        }
+        self.pursue(Objective::SecureShelter, note);
+        true
     }
 
     fn set_get_safe_step(&mut self, step: &'static str, feet: [f32; 3]) {

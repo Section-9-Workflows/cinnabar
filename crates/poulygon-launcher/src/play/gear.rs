@@ -97,6 +97,9 @@ pub(in crate::play) struct GetSafeTask {
     pub blocked_reason: Option<String>,
     pub blocker_cell: Option<[i32; 3]>,
     pub no_seal_until: Duration,
+    pub repath_at: Duration,
+    pub leg_key: String,
+    pub leg_log_at: Duration,
     pub last_feet: Option<[f32; 3]>,
 }
 
