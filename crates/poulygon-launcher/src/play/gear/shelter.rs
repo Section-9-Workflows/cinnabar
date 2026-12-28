@@ -943,6 +943,64 @@ impl Gear {
             "complete":known==required && clear==required && shell && has_door && open==Some(false)})
     }
 
+    pub(in crate::play::gear) fn home_shell_repair_if_due(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.repair.is_some()
+            || now < self.shell_repair_after
+            || !self.at_home(feet)
+            || super::repair::fill_material_shell(player).is_none()
+            || self.active_decision.as_ref().is_some_and(|active| {
+                matches!(
+                    active.choice.as_str(),
+                    "sleep_in_bed" | "rest" | "flee" | "fight"
+                )
+            })
+        {
+            return false;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if site.dimension != stream.current_dimension() || !site.loaded(stream, collisions) {
+            return false;
+        }
+        let holes = site.shell_holes(stream, collisions);
+        let mouth = site.mouth;
+        if holes.is_empty() {
+            return false;
+        }
+        if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
+            self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
+            self.shell_diag_attempt = self.shell_attempt_seq;
+            self.home_bed_diagnostic(
+                "home_shell_repair",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "mouth": mouth,
+                    "missing_count": holes.len(),
+                    "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
+                }),
+                "at_home_with_fill",
+                Some(feet),
+                now,
+            );
+        }
+        self.begin_shell_repair(holes, mouth, now);
+        let active = self.repair_active(stream, collisions, player, feet, now);
+        if active {
+            self.door_hands_off = true;
+        } else if self.repair.is_none() {
+            self.shell_repair_after = now + SHELL_REPAIR_SPACING;
+        }
+        active
+    }
+
     /// Patch a holed home shell if the player is at its approach with fill
     /// material and the retry spacing has elapsed. Returns true while a repair
     /// job owns the tick.

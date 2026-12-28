@@ -2106,6 +2106,7 @@ impl Gear {
             }
             self.gather_fill_step(stream, collisions, player, feet, now);
             self.respawn_fill_step(stream, collisions, player, feet, now);
+            self.home_shell_repair_if_due(stream, collisions, player, feet, now);
             if self.repair.is_none()
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_some()
