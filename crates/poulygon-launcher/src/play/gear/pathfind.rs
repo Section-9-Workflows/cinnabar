@@ -611,6 +611,23 @@ impl Gear {
                             }
                             return MenuOutcome::None;
                         }
+                        let near_home = horizontal(feet, site.center()) <= 20.;
+                        let stalling = self.route_blocked_hint
+                            || now.saturating_sub(active.started_at) >= Duration::from_secs(20);
+                        if near_home && stalling && horizontal(feet, approach_pos) > 2.5 {
+                            log_go_home_route(
+                                &self.go_home_route_log,
+                                &mut self.events,
+                                "doorstep_approach",
+                                now,
+                            );
+                            self.pathfind.start_go_to(approach_pos, 1.5, now);
+                            self.pursue(
+                                super::Objective::SecureShelter,
+                                "Walking to our home doorstep",
+                            );
+                            return MenuOutcome::Active;
+                        }
                         log_go_home_route(
                             &self.go_home_route_log,
                             &mut self.events,
