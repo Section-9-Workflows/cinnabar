@@ -1760,12 +1760,21 @@ impl Gear {
         if gear.hide.is_some() && !gear.covered() {
             set_state(gear, "seal_sides");
             gear.gather_fill_step(stream, collisions, player, feet, now);
-            if gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
+            let fills = pocket_fill_count(player);
+            if fills >= 2 && gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
                 gear.events.push(json!({
                     "kind": "get_safe_pocket_sealed", "cell": base, "position": feet,
-                    "reason": "natural_face_sealed",
+                    "reason": "natural_face_sealed", "fill_count": fills,
                 }));
-                tracing::info!(cell = ?base, "Night pocket sealed");
+                tracing::info!(cell = ?base, fills, "Night pocket sealed");
+                return true;
+            }
+            if fills < 2 {
+                set_state(gear, "gather_fill");
+                if gear.pocket_mine_attempt(stream, collisions, player, feet, now) {
+                    return true;
+                }
+                gear.pursue(Objective::Escape, "Get safe: gathering fill for the pocket");
                 return true;
             }
             if now.saturating_sub(gear.pocket_started_at) >= Duration::from_secs(25)
@@ -1775,7 +1784,7 @@ impl Gear {
                 gear.pocket_relocations = gear.pocket_relocations.saturating_add(1);
                 gear.events.push(json!({
                     "kind": "get_safe_pocket_relocate", "cell": base, "position": feet,
-                    "attempt": gear.pocket_relocations, "reason": "seal_no_fill",
+                    "attempt": gear.pocket_relocations, "reason": "seal_no_face",
                 }));
                 tracing::info!(cell = ?base, "Night pocket cannot be sealed here; relocating");
                 gear.hide = None;
@@ -1828,5 +1837,118 @@ impl Gear {
         }
         gear.pursue(Objective::Escape, "Get safe: seeking a natural face to seal");
         true
+    }
+}
+
+/// Count fill blocks the pocket seal accepts, counting grass_block as dirt
+/// for the gather decision (Bedrock breaks it while digging natural ground).
+fn pocket_fill_count(player: &PlayerState) -> u32 {
+    let mut count = 0;
+    for (_, id, n) in super::items(player) {
+        if matches!(
+            id,
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:cobblestone"
+                | "minecraft:cobbled_deepslate"
+                | "minecraft:granite"
+                | "minecraft:diorite"
+                | "minecraft:andesite"
+                | "minecraft:stone"
+                | "minecraft:gravel"
+                | "minecraft:sand"
+        ) && n > 0
+        {
+            count += n;
+        }
+    }
+    count
+}
+
+impl Gear {
+    /// Mine one natural block for pocket fill and hold the intent until the
+    /// server confirms the break, so its drop can be picked up.
+    fn pocket_mine_attempt(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if let Some(cell) = self.home_route_unstuck_target {
+            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(5) {
+                return true;
+            }
+            self.home_route_unstuck_target = None;
+            self.mine = None;
+            self.mine_exact = false;
+            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
+        }
+        if now < self.home_route_unstuck_cooldown {
+            return true;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let cells = [
+            [base[0] + 1, base[1], base[2]],
+            [base[0] - 1, base[1], base[2]],
+            [base[0], base[1], base[2] + 1],
+            [base[0], base[1], base[2] - 1],
+            [base[0], base[1] - 1, base[2]],
+        ];
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        for cell in cells {
+            let Some(block) = id(cell) else { continue };
+            if !matches!(
+                block,
+                "minecraft:dirt"
+                    | "minecraft:grass_block"
+                    | "minecraft:stone"
+                    | "minecraft:cobblestone"
+                    | "minecraft:gravel"
+                    | "minecraft:sand"
+            ) || self.dig_refusal.is_some()
+            {
+                continue;
+            }
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            let aim = sim::Vec3::new(
+                (cell[0] as f64) + 0.5,
+                (cell[1] as f64) + 0.5,
+                (cell[2] as f64) + 0.5,
+            );
+            let delta = aim - eye;
+            let dist = delta.length_squared().sqrt();
+            if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                continue;
+            }
+            if !world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.block_pos == cell)
+            {
+                continue;
+            }
+            self.clear_pathfind_flags();
+            super::close(player);
+            super::select_tool(player, "_pickaxe");
+            self.mine = Some(cell);
+            self.mine_exact = true;
+            self.home_route_unstuck_target = Some(cell);
+            self.home_route_unstuck_sent_at = now;
+            self.events.push(json!({
+                "kind": "get_safe_pocket_gather_fill", "cell": cell,
+                "block": block, "position": feet,
+            }));
+            tracing::info!(cell = ?cell, %block, "Gathering natural fill for the pocket");
+            return true;
+        }
+        false
     }
 }
