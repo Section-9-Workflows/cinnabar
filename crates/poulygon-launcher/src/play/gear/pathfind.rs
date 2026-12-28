@@ -1208,3 +1208,128 @@ fn nearest_dry_stand(
     }
     None
 }
+
+impl Gear {
+    /// Free a wedged player at its current feet before a route leg is replanned.
+    /// Digs natural blocks freely; places only a small bounded number of fill
+    /// blocks underfoot when nothing else works. Nothing is taken.
+    pub(in crate::play::gear) fn route_unstuck(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        place_limit: u32,
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let air = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tall_grass"
+                        | "minecraft:fern"
+                )
+            )
+        };
+        let own = self.own_structure_cells(stream.current_dimension());
+        let candidates = [
+            [base[0], base[1] + 2, base[2]],
+            [base[0] + 1, base[1], base[2]],
+            [base[0] - 1, base[1], base[2]],
+            [base[0], base[1], base[2] + 1],
+            [base[0], base[1], base[2] - 1],
+            [base[0], base[1] - 1, base[2]],
+        ];
+        for cell in candidates {
+            let Some(block) = id(cell) else { continue };
+            if !super::terrain::natural_solid(block)
+                || super::terrain::is_constructed(block)
+                || super::terrain::first_constructed(stream, collisions, cell, &own).is_some()
+                || !air([cell[0], cell[1] + 1, cell[2]])
+                || self.dig_refusal.is_some()
+            {
+                continue;
+            }
+            self.clear_pathfind_flags();
+            super::close(player);
+            super::select_tool(player, "_pickaxe");
+            self.mine = Some(cell);
+            self.mine_exact = true;
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_dig", "cell": cell,
+                "block": block, "position": feet,
+            }));
+            tracing::info!(cell = ?cell, %block, position = ?feet, "Unstuck digging a natural block");
+            self.pursue(super::Objective::SecureShelter, "Home route: unstuck dig");
+            return true;
+        }
+        if self.home_route_unstuck_places >= place_limit {
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_blocked", "reason": "place_limit",
+                "cell": base, "position": feet,
+            }));
+            return false;
+        }
+        let target = [base[0], base[1] - 1, base[2]];
+        let support = [base[0], base[1] - 2, base[2]];
+        let Some((slot, material)) = super::repair::fill_material(player) else {
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_blocked", "reason": "no_fill",
+                "cell": base, "position": feet,
+            }));
+            return false;
+        };
+        if !id(support).is_some_and(super::terrain::natural_solid) || !air(target) {
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_blocked", "reason": "no_support",
+                "cell": base, "position": feet,
+            }));
+            return false;
+        }
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let aim = super::terrain::face_center(support, 1);
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+        let delta = aim_vec - eye;
+        let dist = delta.length_squared().sqrt();
+        let visible = dist > 0.01
+            && dist <= f64::from(super::INTERACTION_DISTANCE)
+            && world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.block_pos == support && h.face == 1);
+        if !visible {
+            self.events.push(serde_json::json!({
+                "kind": "route_unstuck_blocked", "reason": "no_reference_face",
+                "cell": base, "position": feet,
+            }));
+            return false;
+        }
+        self.clear_pathfind_flags();
+        super::close(player);
+        super::equip(player, slot, stream.local_player_runtime_id());
+        self.use_block = Some((support, true));
+        self.use_face = Some(1);
+        self.home_route_unstuck_places = self.home_route_unstuck_places.saturating_add(1);
+        self.events.push(serde_json::json!({
+            "kind": "route_unstuck_place", "cell": target,
+            "block": material, "position": feet,
+            "placed": self.home_route_unstuck_places,
+        }));
+        tracing::info!(
+            cell = ?target, %material, position = ?feet,
+            placed = self.home_route_unstuck_places, "Unstuck placing fill underfoot"
+        );
+        self.pursue(super::Objective::SecureShelter, "Home route: unstuck step up");
+        true
+    }
+}
