@@ -1719,6 +1719,7 @@ impl Gear {
     ) -> bool {
         if !alive || !self.dark || self.in_closed_refuge || self.covered() {
             if self.pocket_origin.take().is_some() {
+                self.pocket_relocate_goal = None;
                 let reason = if !alive { "death" } else if !self.dark { "dawn" } else { "covered" };
                 self.events.push(json!({
                     "kind": "get_safe_pocket_release", "reason": reason,
@@ -1757,6 +1758,31 @@ impl Gear {
             }
         };
         let mut gear = self;
+        if let Some(goal) = gear.pocket_relocate_goal {
+            let arrived = (feet[0] - goal[0]).hypot(feet[2] - goal[2]) <= 2.5;
+            if arrived || now >= gear.pocket_relocate_until {
+                gear.events.push(json!({
+                    "kind": "get_safe_pocket_relocate_done", "reason": if arrived { "reached_face" } else { "fuse" },
+                    "cell": base, "position": feet, "goal": goal,
+                }));
+                tracing::info!(cell = ?base, arrived, "Night pocket relocation finished; sealing here");
+                gear.pocket_relocate_goal = None;
+                gear.hide = None;
+                gear.hide_seal_since = None;
+                gear.hide_seal_target = None;
+                gear.pocket_started_at = now;
+                gear.clear_pathfind_flags();
+            } else {
+                gear.hide = None;
+                gear.hide_seal_since = None;
+                gear.hide_seal_target = None;
+                gear.mine = None;
+                gear.mine_exact = false;
+                gear.pathfind.start_go_to(goal, 1.5, now);
+                gear.pursue(Objective::Escape, "Get safe: moving to a natural face to seal");
+                return true;
+            }
+        }
         if gear.hide.is_some() && !gear.covered() {
             set_state(gear, "seal_sides");
             gear.gather_fill_step(stream, collisions, player, feet, now);
@@ -1788,6 +1814,8 @@ impl Gear {
                 gear.hide = None;
                 gear.hide_seal_since = None;
                 gear.hide_seal_target = None;
+                gear.pocket_relocate_goal = Some(toward);
+                gear.pocket_relocate_until = now + Duration::from_secs(20);
                 gear.pathfind.start_go_to(toward, 1.5, now);
                 gear.pursue(Objective::Escape, "Get safe: moving to a natural face to seal");
                 return true;
