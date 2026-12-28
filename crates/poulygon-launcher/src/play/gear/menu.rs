@@ -1638,6 +1638,25 @@ pub(in crate::play) fn offer(
         kept.push(offer);
     }
     out = kept;
+    if gear.home_reachable_at_night(feet) && !gear.at_home(feet) {
+        out.retain(|offer| {
+            matches!(
+                offer["id"].as_str(),
+                Some("continue" | "go_home" | "eat" | "heal" | "fight")
+            )
+        });
+        if !out.iter().any(|o| o["id"] == "go_home")
+            && let Some(home) = gear.home_entrance().or_else(|| gear.home_center())
+        {
+            out.push(json!({
+                "id": "go_home",
+                "reason": "Sheltering inside our home at night",
+                "params": json!({}),
+                "goal": home,
+                "active_choice": false,
+            }));
+        }
+    }
     if !state.night
         && !state.storm
         && !gear.camp.bed_registered
@@ -1838,6 +1857,18 @@ impl Gear {
         let Some(active) = self.active_decision.clone() else {
             return MenuOutcome::None;
         };
+        if self.home_reachable_at_night(feet)
+            && !self.at_home(feet)
+            && !matches!(
+                active.choice.as_str(),
+                "go_home" | "place_bed" | "sleep_in_bed" | "continue" | "eat" | "heal" | "fight"
+            )
+            && let Some(home) = self.home_entrance().or_else(|| self.home_center())
+        {
+            self.pathfind.start_go_home(home, now);
+            self.pursue(Objective::SecureShelter, "Sheltering inside our home at night");
+            return MenuOutcome::Active;
+        }
         let state = self.menu_state.clone();
         let dark = state.night || state.storm;
         let dimension = stream.current_dimension();
