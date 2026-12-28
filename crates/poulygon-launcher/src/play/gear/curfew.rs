@@ -56,6 +56,12 @@ impl Gear {
             return false;
         }
         let choice = active.choice.as_str();
+        if self.daylight_wool_target(
+            &self.menu_state, choice, active.params.get("source").and_then(Value::as_str),
+            active.params.get("goal").and_then(position),
+        ) {
+            return false;
+        }
         // Death drops despawn within about five minutes. Keep the return trip
         // running through dusk and night while those items still lie there;
         // player safety is not a gate on fetching our own gear.
@@ -102,6 +108,11 @@ impl Gear {
         menu.retain(|offer| {
             let choice = offer["id"].as_str().unwrap_or_default();
             let explicit_goal = position(&offer["goal"]);
+            if self.daylight_wool_target(
+                state, choice, offer["params"]["source"].as_str(), explicit_goal,
+            ) {
+                return true;
+            }
             // Work stays within reach of our own home at all hours. By day
             // with no close hostile, material trips for wood or bed wool may
             // reach the nearest known source up to the wider material radius.

@@ -185,12 +185,11 @@ pub(super) fn sheep_matches_held_wool(player: &PlayerState, actor: &client_world
     best_count < 2 || sheep_id == best_id
 }
 
-/// 0 for a sheep likely to complete a bed: a colour held, or white, which is
-/// far the most common. 1 for any other colour.
+/// Prefer the colour closest to three. Break ties in favour of white.
 fn sheep_colour_rank(player: &PlayerState, actor: &client_world::ActorSnapshot) -> u8 {
     let wool = sheep_wool_id(actor);
-    let held = super::super::count(player, |id| id == wool) > 0;
-    u8::from(!held && wool != "minecraft:white_wool")
+    let held = super::super::count(player, |id| id == wool).min(3) as u8;
+    (3 - held) * 2 + u8::from(wool != "minecraft:white_wool")
 }
 
 pub(super) fn is_underground(home: Option<[f32; 3]>, feet: [f32; 3]) -> bool {
@@ -632,11 +631,8 @@ pub(super) fn pick_live_animal<'a>(
     let dy_limit = animal_vertical_limit(home, feet);
     let want_leather = super::super::outfit::needs_leather(player);
     let starving = health::critically_hungry(player);
-    // Sheep first for wool, cows first for leather unless food is urgent, then
-    // a standing cell, closer height and the nearest remaining animal. Skip
-    // animals hunt just marked unreachable so forage does not sit on the same
-    // blocked mob. A wool hunt ignores non-sheep, and ignores other colours
-    // once two of one colour are held.
+    // A sheep above the respawn cave can still be the closest one to home.
+    // Rank by colour before distance so a matching sheep wins over a nearer one.
     let mut best: Option<(u8, u8, f32, f32, &'a client_world::ActorSnapshot)> = None;
     for actor in stream.authority().remote_actors() {
         let roaming =
@@ -649,13 +645,12 @@ pub(super) fn pick_live_animal<'a>(
         }
         let hdist = horizontal(feet, actor.position);
         let dy = (actor.position[1] - feet[1]).abs();
-        if hdist > HUNT_SCAN_RADIUS || dy > dy_limit {
+        if !want_wool && (hdist > HUNT_SCAN_RADIUS || dy > dy_limit) {
             continue;
         }
         let kind = actor_kind_str(actor);
         if want_wool && (kind != "minecraft:sheep"
-            || !gear.within_day_home_radius(actor.position)
-            || !sheep_matches_held_wool(player, actor)) {
+            || !gear.wool_in_range(actor.position)) {
             continue;
         }
         let sheep_rank = if want_wool {

@@ -2144,7 +2144,13 @@ impl Gear {
                                 .and_then(|a| a.params.get("kind"))
                                 .and_then(serde_json::Value::as_str)
                                 == Some("bed_wool")));
-                if day_material {
+                if self.daylight_wool_target(
+                    &self.menu_state, choice,
+                    active.and_then(|a| a.params.get("source")).and_then(serde_json::Value::as_str),
+                    goal,
+                ) {
+                    false
+                } else if day_material {
                     self.outside_material_radius(feet, goal)
                 } else {
                     self.outside_day_home_radius(feet, goal)

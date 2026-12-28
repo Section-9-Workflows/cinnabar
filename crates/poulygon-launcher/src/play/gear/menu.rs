@@ -1580,6 +1580,7 @@ pub(in crate::play) fn offer(
             continue;
         }
         if gear.respawn_cave_until.is_some()
+            && !gear.daylight_wool_target(state, id, offer["params"]["source"].as_str(), goal)
             && !gear.camp.bed_registered
             && matches!(
                 id,

@@ -75,9 +75,9 @@ const SEARCHED_PLACES: usize = 256;
 const CROSSED_SPACING: f32 = 12.;
 /// How many separate sheep grounds to remember.
 const SHEEP_GROUNDS: usize = 8;
-/// Sheep wander, so a place that once had one is worth another look after this.
-/// At ten minutes the search left new ground to go back to the same empty hill.
-const SHEEP_RECHECK_SECONDS: u64 = 2400;
+/// Keep a checked sighting out of the next sweep, then allow another look
+/// within the same daylight window if no fresh sighting remains.
+const SHEEP_RECHECK_SECONDS: u64 = 60;
 /// How long searched ground counts as searched.
 const SEARCHED_SECONDS: u64 = 1500;
 
@@ -308,8 +308,9 @@ impl HuntState {
         self.sheep_seen
             .iter()
             .rev()
-            .find(|seen| gear.within_material_radius(seen.pos)
+            .filter(|seen| gear.wool_in_range(seen.pos)
                 && time.saturating_sub(seen.checked) >= SHEEP_RECHECK_SECONDS)
+            .min_by_key(|seen| seen.checked)
             .map(|seen| seen.pos)
     }
 
@@ -338,11 +339,6 @@ impl HuntState {
 
 fn is_wool(id: &str) -> bool {
     id == "minecraft:wool" || id.ends_with("_wool")
-}
-
-/// Drops worth a detour on a bed trip: hunt drops, and the planks a bed takes.
-fn is_bed_trip_drop(id: &str) -> bool {
-    is_hunt_drop(id) || super::planks(id)
 }
 
 /// Whether the straight walk from `feet` to `to` crosses open air more than
@@ -417,6 +413,22 @@ fn bed_wool_params(
 }
 
 impl Gear {
+    /// Home bounds a wool trip even when the player is returning from spawn.
+    pub(super) fn wool_in_range(&self, goal: [f32; 3]) -> bool {
+        self.distance_from_home(goal).is_none_or(|d| d <= HUNT_SCAN_RADIUS)
+    }
+
+    /// Only a known source gets the daylight exception. A grass search still
+    /// follows the ordinary trip rules.
+    pub(super) fn daylight_wool_target(
+        &self, state: &menu::MenuState, choice: &str, source: Option<&str>, goal: Option<[f32; 3]>,
+    ) -> bool {
+        !state.night && !state.storm && !self.camp.bed_registered
+            && choice == "hunt_animals"
+            && matches!(source, Some("sheep_in_sight" | "sheep_sighting" | "wool_drop"))
+            && goal.is_some_and(|p| self.wool_in_range(p))
+    }
+
     fn drop_pickup_stalled(
         &mut self,
         drop_pos: [f32; 3],
@@ -636,7 +648,7 @@ pub(super) fn offer_food_choices(
         &gear.rejected,
         now,
         if want_wool { is_wool } else { is_hunt_drop },
-    ).filter(|goal| !want_wool || gear.within_day_home_radius(*goal));
+    ).filter(|goal| !want_wool || gear.wool_in_range(*goal));
     // Below the natural regeneration threshold, commit to a whole food trip
     // even with no animal in view. Keep wool-hunt travel separate from
     // forage_food so full-hunger foraging does not advertise a wool waypoint
@@ -668,7 +680,7 @@ pub(super) fn offer_food_choices(
             return true;
         }
     }
-    if let Some(animal) = live_hunt {
+    if let Some(animal) = live_hunt.filter(|_| !want_wool || hunt_drop.is_none()) {
         let kind = actor_kind_str(animal);
         let reason = if kind == "minecraft:sheep" {
             "Wild sheep within range"
@@ -889,12 +901,12 @@ impl Gear {
     /// Whether a wool hunt would go for this sheep now. Logs each one it skips.
     pub(in crate::play::gear) fn sheep_wanted(
         &mut self,
-        player: &PlayerState,
+        _player: &PlayerState,
         actor: &client_world::ActorSnapshot,
         now: Duration,
     ) -> bool {
         let avoided = self.hunt.is_avoided(actor.runtime_id, now);
-        let wanted = !avoided && scan::sheep_matches_held_wool(player, actor);
+        let wanted = !avoided && self.wool_in_range(actor.position);
         if wanted {
             self.hunt.sheep_skipped.retain(|id| *id != actor.runtime_id);
         } else if !self.hunt.sheep_skipped.contains(&actor.runtime_id) {
@@ -1346,7 +1358,7 @@ impl Gear {
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
         let drop_pred: fn(&str) -> bool = if want_wool {
-            is_bed_trip_drop
+            is_wool
         } else if hunt_mode {
             is_hunt_drop
         } else {
@@ -1791,8 +1803,12 @@ impl Gear {
                     let hdist = horizontal(feet, actor.position);
                     let dy = (actor.position[1] - feet[1]).abs();
                     let still_allowed = still_roaming(stream, collisions, actor)
-                        && hdist <= HUNT_SCAN_RADIUS + 8.
-                        && dy <= animal_vertical_limit(home, feet) + 4.;
+                        && if want_wool {
+                            self.wool_in_range(actor.position)
+                        } else {
+                            hdist <= HUNT_SCAN_RADIUS + 8.
+                                && dy <= animal_vertical_limit(home, feet) + 4.
+                        };
                     if !still_allowed {
                         // Drop a target that left the hunt rules, but do not
                         // hide a still-loaded animal from the next scan.
