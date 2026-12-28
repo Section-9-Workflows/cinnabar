@@ -1420,6 +1420,7 @@ impl Gear {
         feet: [f32; 3],
         home: [f32; 3],
         now: Duration,
+        pocket_fill: bool,
     ) -> bool {
         let base = feet.map(|v| v.floor() as i32);
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
@@ -1520,20 +1521,38 @@ impl Gear {
                     .flatten()
                     .is_some_and(|h| h.block_pos == cell)
         };
-        let candidates = [
-            [base[0] + sx, base[1], base[2] + sz],
-            [base[0] + sx, base[1] + 1, base[2] + sz],
-            [base[0] + sx, base[1] + 2, base[2] + sz],
-            [base[0], base[1] + 2, base[2]],
-        ];
+        let candidates = if pocket_fill {
+            [
+                [base[0] + 1, base[1], base[2]],
+                [base[0] - 1, base[1], base[2]],
+                [base[0], base[1], base[2] + 1],
+                [base[0], base[1], base[2] - 1],
+            ]
+        } else {
+            [
+                [base[0] + sx, base[1], base[2] + sz],
+                [base[0] + sx, base[1] + 1, base[2] + sz],
+                [base[0] + sx, base[1] + 2, base[2] + sz],
+                [base[0], base[1] + 2, base[2]],
+            ]
+        };
         for cell in candidates {
-            if cell[1] < base[1]
-                || cell[0] == base[0]
-                    && cell[2] == base[2]
-                    && cell[1] <= base[1]
+            if (!pocket_fill && cell[1] < base[1])
+                || (pocket_fill
+                    && !matches!(
+                        id(cell),
+                        Some(
+                            "minecraft:dirt"
+                                | "minecraft:grass_block"
+                                | "minecraft:stone"
+                                | "minecraft:cobblestone"
+                                | "minecraft:gravel"
+                                | "minecraft:sand"
+                        )
+                    ))
                 || self.home_route_unstuck_failed_cells.contains(&cell)
                 || self.home_route_tunnel_failed_cells.contains(&cell)
-                || !air([cell[0], cell[1] + 1, cell[2]])
+                || (!pocket_fill && !air([cell[0], cell[1] + 1, cell[2]]))
             {
                 continue;
             }
@@ -1563,6 +1582,7 @@ impl Gear {
                 "kind": "route_tunnel_dig", "cell": cell,
                 "block": block, "position": feet,
                 "tries": self.home_route_tunnel_tries,
+                "pocket_fill": pocket_fill,
             }));
             tracing::info!(cell = ?cell, %block, position = ?feet, "Issued one tunnel dig toward home");
             self.pursue(super::Objective::SecureShelter, "Home route: digging a tunnel toward home");

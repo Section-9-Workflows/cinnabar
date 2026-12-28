@@ -1572,7 +1572,7 @@ impl Gear {
                             "cell": base, "position": feet, "goal": home,
                         }));
                         tracing::info!(cell = ?base, position = ?feet, "Tunneling from a stalled feet cell");
-                        self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                        self.route_tunnel_step(stream, collisions, player, feet, home, now, false);
                     }
                     self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
                     return true;
@@ -1629,7 +1629,7 @@ impl Gear {
             self.home_route_goal = Some(home);
             if now >= self.home_route_tunnel_cooldown {
                 self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
-                self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                self.route_tunnel_step(stream, collisions, player, feet, home, now, false);
             }
             self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
             return true;
@@ -1675,7 +1675,7 @@ impl Gear {
             self.home_route_unstuck_origin = Some(feet);
             self.home_route_unstuck_places = 0;
             self.home_route_goal = Some(home);
-            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            self.route_tunnel_step(stream, collisions, player, feet, home, now, false);
             self.pursue(Objective::SecureShelter, "Home route: tunnel or staircase leg");
             return true;
         };
@@ -1695,7 +1695,7 @@ impl Gear {
         self.home_route_status = "running";
         self.home_route_reason = None;
         if self.route_blocked_hint {
-            self.route_tunnel_step(stream, collisions, player, feet, home, now);
+            self.route_tunnel_step(stream, collisions, player, feet, home, now, false);
             self.pursue(Objective::SecureShelter, "Home route: tunnel or staircase leg");
             return true;
         }
@@ -1771,9 +1771,7 @@ impl Gear {
             }
             if fills < 2 {
                 set_state(gear, "gather_fill");
-                if gear.pocket_mine_attempt(stream, collisions, player, feet, now) {
-                    return true;
-                }
+                gear.route_tunnel_step(stream, collisions, player, feet, home, now, true);
                 gear.pursue(Objective::Escape, "Get safe: gathering fill for the pocket");
                 return true;
             }
@@ -1863,92 +1861,4 @@ fn pocket_fill_count(player: &PlayerState) -> u32 {
         }
     }
     count
-}
-
-impl Gear {
-    /// Mine one natural block for pocket fill and hold the intent until the
-    /// server confirms the break, so its drop can be picked up.
-    fn pocket_mine_attempt(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &Blocks,
-        player: &mut PlayerState,
-        feet: [f32; 3],
-        now: Duration,
-    ) -> bool {
-        if let Some(cell) = self.home_route_unstuck_target {
-            if now.saturating_sub(self.home_route_unstuck_sent_at) < Duration::from_secs(5) {
-                return true;
-            }
-            self.home_route_unstuck_target = None;
-            self.mine = None;
-            self.mine_exact = false;
-            self.home_route_unstuck_cooldown = now + Duration::from_secs(2);
-        }
-        if now < self.home_route_unstuck_cooldown {
-            return true;
-        }
-        let base = feet.map(|v| v.floor() as i32);
-        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
-        let cells = [
-            [base[0] + 1, base[1], base[2]],
-            [base[0] - 1, base[1], base[2]],
-            [base[0], base[1], base[2] + 1],
-            [base[0], base[1], base[2] - 1],
-            [base[0], base[1] - 1, base[2]],
-        ];
-        let world = sim::PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
-        for cell in cells {
-            let Some(block) = id(cell) else { continue };
-            if !matches!(
-                block,
-                "minecraft:dirt"
-                    | "minecraft:grass_block"
-                    | "minecraft:stone"
-                    | "minecraft:cobblestone"
-                    | "minecraft:gravel"
-                    | "minecraft:sand"
-            ) || self.dig_refusal.is_some()
-            {
-                continue;
-            }
-            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
-            let aim = sim::Vec3::new(
-                (cell[0] as f64) + 0.5,
-                (cell[1] as f64) + 0.5,
-                (cell[2] as f64) + 0.5,
-            );
-            let delta = aim - eye;
-            let dist = delta.length_squared().sqrt();
-            if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
-                continue;
-            }
-            if !world
-                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.block_pos == cell)
-            {
-                continue;
-            }
-            self.clear_pathfind_flags();
-            super::close(player);
-            super::select_tool(player, "_pickaxe");
-            self.mine = Some(cell);
-            self.mine_exact = true;
-            self.home_route_unstuck_target = Some(cell);
-            self.home_route_unstuck_sent_at = now;
-            self.events.push(json!({
-                "kind": "get_safe_pocket_gather_fill", "cell": cell,
-                "block": block, "position": feet,
-            }));
-            tracing::info!(cell = ?cell, %block, "Gathering natural fill for the pocket");
-            return true;
-        }
-        false
-    }
 }
