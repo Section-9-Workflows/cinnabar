@@ -1152,6 +1152,7 @@ pub(in crate::play) fn offer(
     if natural_near
         && gear.hide.is_none()
         && !at_home_doorstep
+        && !gear.home_reachable_at_night(feet)
         && gear.may_dig_in_at(feet, now)
         && gear.may_dig_in_by_day(feet, now, false)
     {
@@ -1979,6 +1980,13 @@ impl Gear {
                 }
             }
             "hide" => {
+                if self.home_reachable_at_night(feet)
+                    && let Some(home) = self.home_entrance().or_else(|| self.home_center())
+                {
+                    self.pathfind.start_go_home(home, now);
+                    self.pursue(Objective::SecureShelter, "Sheltering inside our home at night");
+                    return MenuOutcome::Active;
+                }
                 if self.dig_in(stream, collisions, player, feet, now, true, true, true) {
                     Ok("dig-in started")
                 } else if let Some(reason) = self.dig_refusal {

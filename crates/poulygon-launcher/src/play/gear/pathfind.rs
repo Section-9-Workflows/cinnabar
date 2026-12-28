@@ -858,7 +858,7 @@ impl Gear {
         }
     }
 
-    fn home_reachable_at_night(&self, feet: [f32; 3]) -> bool {
+    pub(in crate::play::gear) fn home_reachable_at_night(&self, feet: [f32; 3]) -> bool {
         self.dark
             && self.shelter.is_some()
             && self
