@@ -569,6 +569,8 @@ pub struct Gear {
     pub(super) spawn_death_zone: Option<[f32; 3]>,
     /// Since when the night dig-in has been holding without a legal cut.
     pub(super) hide_hold_since: Option<Duration>,
+    /// Last logged suppression of an outward door/bed mission at night or in danger.
+    pub(super) night_trip_suppress_log: std::cell::Cell<Option<Duration>>,
     /// Whether the distance-sized pre-dusk return window is open.
     pub(in crate::play) dusk_return_active: bool,
     /// Last logged go_home route source and time.
@@ -1530,6 +1532,36 @@ impl Gear {
         close(player);
         self.note(message);
     }
+    fn log_night_trip_suppression(
+        &mut self,
+        now: Duration,
+        feet: [f32; 3],
+        escaping: bool,
+        hostile_close: bool,
+    ) {
+        if self
+            .night_trip_suppress_log
+            .get()
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30))
+        {
+            return;
+        }
+        self.night_trip_suppress_log.set(Some(now));
+        let reason = if escaping {
+            "escaping"
+        } else if hostile_close {
+            "hostile_close"
+        } else {
+            "night"
+        };
+        self.events.push(serde_json::json!({
+            "kind": "night_trip_suppressed",
+            "reason": reason,
+            "position": feet,
+        }));
+        tracing::info!(reason, position = ?feet, "Suppressing outward door and bed wood trips");
+    }
+
     /// Decide once per tick whether shallow contact counts as walking. Both
     /// gear and the observer read `wading_shallow`, so neither can act a tick
     /// early. Wet ticks draw from a single 1 s budget; leaving the water keeps
@@ -2250,12 +2282,21 @@ impl Gear {
             return;
         }
         if alive {
-            self.auto_bed_wool_mission(stream, collisions, player, feet, now);
-            self.auto_bed_mission(player, feet, now);
-            self.home_door_mission(stream, collisions, player, feet, now);
-            self.home_wood_mission(player, feet, now);
-            if !self.dark && !self.camp.bed_registered && count(player, crate::play::gear::crafting::is_bed) > 0 {
-                self.log_bed_trip_priority(feet, now);
+            let hostile_close = self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+            });
+            if self.dark || escaping || hostile_close {
+                self.log_night_trip_suppression(now, feet, escaping, hostile_close);
+            } else {
+                self.auto_bed_wool_mission(stream, collisions, player, feet, now);
+                self.auto_bed_mission(player, feet, now);
+                self.home_door_mission(stream, collisions, player, feet, now);
+                self.home_wood_mission(player, feet, now);
+                if !self.camp.bed_registered
+                    && count(player, crate::play::gear::crafting::is_bed) > 0
+                {
+                    self.log_bed_trip_priority(feet, now);
+                }
             }
         }
         if alive
