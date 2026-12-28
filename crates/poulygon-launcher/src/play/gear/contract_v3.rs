@@ -551,6 +551,19 @@ impl Gear {
                 });
                 return (goal, task, "none");
             }
+            if self.get_safe.active {
+                let task = json!({
+                    "id": "get_safe",
+                    "task": "get_safe",
+                    "state": "running",
+                    "step": self.get_safe.step,
+                    "elapsed_seconds": now.saturating_sub(self.get_safe.started_at).as_secs_f64(),
+                    "progress": { "blocks_closer": self.get_safe.progress_blocks },
+                    "blocked_reason": self.get_safe.blocked_reason,
+                    "blocker_cell": self.get_safe.blocker_cell,
+                });
+                return (Value::Null, task, "none");
+            }
             return (Value::Null, Value::Null, "none");
         };
         let elapsed = now.saturating_sub(active.started_at).as_secs_f64();
@@ -576,13 +589,29 @@ impl Gear {
             "target": target,
             "reason": self.objective_reason,
         });
-        let task = json!({
+        let mut task = json!({
             "id": active.decision_id.as_deref().unwrap_or(active.choice.as_str()),
+            "task": active.choice.as_str(),
             "state": "running",
             "step": self.status,
             "elapsed_seconds": elapsed,
             "progress": progress,
+            "blocked_reason": active.failure_reason,
         });
+        if self.get_safe.active {
+            task["task"] = json!("get_safe");
+            task["step"] = json!(self.get_safe.step);
+            task["elapsed_seconds"] =
+                json!(now.saturating_sub(self.get_safe.started_at).as_secs_f64());
+            task["progress"] = json!({
+                "blocks_closer": self.get_safe.progress_blocks,
+                "server_acknowledged": progress["server_acknowledged"],
+            });
+            task["blocked_reason"] = json!(self.get_safe.blocked_reason);
+            if let Some(cell) = self.get_safe.blocker_cell {
+                task["blocker_cell"] = json!(cell);
+            }
+        }
         (goal, task, "hold_running_skill")
     }
 }

@@ -1811,7 +1811,7 @@ impl Gear {
         }
     }
 
-    fn note_unreachable_failure(&mut self, reason: &str, now: Duration) {
+    pub(super) fn note_unreachable_failure(&mut self, reason: &str, now: Duration) {
         if matches!(
             reason,
             "no_reachable_target" | "no_route" | "no_progress" | "pathfind_timeout"

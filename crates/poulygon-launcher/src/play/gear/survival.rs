@@ -892,3 +892,148 @@ pub(in crate::play) fn receipt(frame: &mut Value) {
         );
     }
 }
+
+impl Gear {
+    /// Single client owner for the night and respawn "get safe" task.
+    /// Returns true when the task owns the tick; `run_survival`, radius
+    /// finishes and the four automatic missions report into it instead.
+    pub(super) fn tick_get_safe(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive {
+            self.get_safe.active = false;
+            return false;
+        }
+        if !self.get_safe.active {
+            let should_start = (self.dark
+                && !self.camp.bed_registered
+                && !self.in_closed_refuge
+                && !self.covered())
+                || self.respawn_cave_until.is_some();
+            if !should_start {
+                return false;
+            }
+            self.get_safe = super::GetSafeTask {
+                active: true,
+                started_at: now,
+                step: "reach_cover",
+                progress_blocks: 0.,
+                blocked_reason: None,
+                blocker_cell: None,
+                last_feet: Some(feet),
+            };
+            self.events.push(json!({
+                "kind": "get_safe_started", "position": feet, "reason": "night_or_respawn",
+            }));
+        }
+        if let Some(last) = self.get_safe.last_feet {
+            self.get_safe.progress_blocks += (feet[0] - last[0]).hypot(feet[2] - last[2]);
+        }
+        self.get_safe.last_feet = Some(feet);
+        let sky = stream
+            .solved_light_at([feet[0], feet[1] + 1., feet[2]])
+            .map(|(_, s)| s)
+            .unwrap_or(0);
+        let covered = self.covered() && sky < 12;
+        if self.in_closed_refuge || covered {
+            let step = self.get_safe.step;
+            self.events.push(json!({
+                "kind": "get_safe_completed", "step": step, "position": feet,
+            }));
+            self.get_safe.active = false;
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let in_cave = self.spawn_death_zone.is_some_and(|z| {
+            (feet[0] - z[0]).hypot(feet[2] - z[2]) <= 20. && feet[1] <= z[1] + 6.
+        });
+        if sky < 12 && in_cave && !self.covered() {
+            self.get_safe.step = "reach_cover";
+            self.pathfind
+                .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
+            self.pursue(Objective::Escape, "Get safe: lifting out of the spawn cave");
+            return true;
+        }
+        if self.hide.is_some() && !self.covered() {
+            self.get_safe.step = "seal";
+            if self.seal_shaft(stream, collisions, player, feet, None, now, false) {
+                self.pursue(Objective::Escape, "Get safe: sealing the covered pocket");
+                return true;
+            }
+            if now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(90) {
+                self.get_safe_blocked("seal_no_fill", base, feet, now);
+                return false;
+            }
+            self.pursue(Objective::Escape, "Get safe: waiting to seal the pocket");
+            return true;
+        }
+        if covered || self.hide.is_some() {
+            if self.dark {
+                self.get_safe.step = "hold";
+                self.goal = None;
+                self.pursue(Objective::Escape, "Get safe: holding sealed cover until daylight");
+                return true;
+            }
+            self.get_safe.step = "walk_home";
+        } else if !self.dark && self.camp.bed_registered {
+            self.get_safe.step = "walk_home";
+        } else {
+            self.get_safe.step = "reach_cover";
+            let before = self.dig_refusal;
+            if self.dig_in(stream, collisions, player, feet, now, true, true, true) {
+                self.pursue(Objective::Escape, "Get safe: cutting a covered pocket");
+                return true;
+            }
+            if before.is_none()
+                && now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(45)
+            {
+                self.get_safe_blocked("no_cover_step", base, feet, now);
+                return false;
+            }
+            self.pursue(Objective::Escape, "Get safe: seeking natural cover");
+            return true;
+        }
+        if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
+            if (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 6. {
+                self.events.push(json!({
+                    "kind": "get_safe_completed", "step": "walk_home", "position": feet,
+                }));
+                self.get_safe.active = false;
+                return false;
+            }
+            if self.route_blocked_hint
+                && now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(45)
+            {
+                self.get_safe_blocked("no_route_home", base, feet, now);
+                return false;
+            }
+            self.pathfind.start_go_home(home, now);
+            self.pursue(Objective::SecureShelter, "Get safe: walking home after cover");
+            return true;
+        }
+        self.get_safe_blocked("no_home_anchor", base, feet, now);
+        false
+    }
+
+    fn get_safe_blocked(
+        &mut self,
+        reason: &str,
+        cell: [i32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        self.get_safe.blocked_reason = Some(reason.to_owned());
+        self.get_safe.blocker_cell = Some(cell);
+        self.events.push(json!({
+            "kind": "get_safe_blocked", "reason": reason, "cell": cell, "position": feet,
+        }));
+        self.note_unreachable_failure(reason, now);
+        self.get_safe.active = false;
+    }
+}
