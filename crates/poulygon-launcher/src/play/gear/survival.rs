@@ -1773,14 +1773,81 @@ impl Gear {
             {
                 gear.pocket_log_at = now;
                 gear.pocket_relocations = gear.pocket_relocations.saturating_add(1);
+                let angle = (gear.pocket_relocations as f32) * 1.2;
+                let toward = [
+                    origin[0] + angle.cos() * 8.,
+                    origin[1],
+                    origin[2] + angle.sin() * 8.,
+                ];
                 gear.events.push(json!({
                     "kind": "get_safe_pocket_relocate", "cell": base, "position": feet,
-                    "attempt": gear.pocket_relocations, "reason": "seal_no_fill",
+                    "goal": toward, "attempt": gear.pocket_relocations,
+                    "reason": "seal_no_fill",
                 }));
-                tracing::info!(cell = ?base, "Night pocket cannot be sealed here; relocating");
+                tracing::info!(cell = ?base, goal = ?toward, "Night pocket cannot be sealed here; moving to a natural face");
                 gear.hide = None;
                 gear.hide_seal_since = None;
                 gear.hide_seal_target = None;
+                gear.pathfind.start_go_to(toward, 1.5, now);
+                gear.pursue(Objective::Escape, "Get safe: moving to a natural face to seal");
+                return true;
+            }
+            if gear.home_route_unstuck_target.is_none()
+                && now >= gear.home_route_unstuck_cooldown
+            {
+                let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+                let candidates = [
+                    [base[0] + 1, base[1], base[2]],
+                    [base[0] - 1, base[1], base[2]],
+                    [base[0], base[1], base[2] + 1],
+                    [base[0], base[1], base[2] - 1],
+                ];
+                for cell in candidates {
+                    let Some(block) = id(cell) else { continue };
+                    if !super::terrain::natural_solid(block)
+                        || super::terrain::is_constructed(block)
+                        || gear.dig_refusal.is_some()
+                    {
+                        continue;
+                    }
+                    let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+                    let aim = sim::Vec3::new(
+                        (cell[0] as f64) + 0.5,
+                        (cell[1] as f64) + 0.5,
+                        (cell[2] as f64) + 0.5,
+                    );
+                    let delta = aim - eye;
+                    let dist = delta.length_squared().sqrt();
+                    let world = sim::PaletteWorld::for_movement(
+                        stream.collision_store(),
+                        collisions.registry(stream.network_id_mode()),
+                        stream.current_dimension(),
+                    );
+                    let visible = dist > 0.01
+                        && dist <= f64::from(super::INTERACTION_DISTANCE)
+                        && world
+                            .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|h| h.block_pos == cell);
+                    if !visible {
+                        continue;
+                    }
+                    gear.clear_pathfind_flags();
+                    super::close(player);
+                    super::select_tool(player, "_pickaxe");
+                    gear.mine = Some(cell);
+                    gear.mine_exact = true;
+                    gear.home_route_unstuck_target = Some(cell);
+                    gear.home_route_unstuck_sent_at = now;
+                    gear.home_route_unstuck_cooldown = now + Duration::from_secs(4);
+                    gear.events.push(json!({
+                        "kind": "get_safe_pocket_dig_fill", "cell": cell,
+                        "block": block, "position": feet,
+                    }));
+                    tracing::info!(cell = ?cell, %block, "Digging natural fill to seal the night pocket");
+                    break;
+                }
             }
             gear.pursue(Objective::Escape, "Get safe: sealing pocket sides");
             return true;
@@ -1792,10 +1859,13 @@ impl Gear {
             return true;
         }
         if gear.pocket_relocations >= 3 {
-            set_state(gear, "hold_in_place");
-            gear.goal = None;
-            gear.pursue(Objective::Escape, "Get safe: holding where we stand");
-            return true;
+            gear.events.push(json!({
+                "kind": "get_safe_pocket_failed", "reason": "no_sealable_face",
+                "cell": base, "position": feet, "attempts": gear.pocket_relocations,
+            }));
+            tracing::info!(cell = ?base, "No sealable pocket found; yielding to survival");
+            gear.pocket_origin = None;
+            return false;
         }
         set_state(gear, "dig_or_pillar");
         let before = gear.dig_refusal;
