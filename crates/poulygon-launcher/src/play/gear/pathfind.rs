@@ -18,21 +18,25 @@ fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[2] - b[2])
 }
 
-impl Gear {
-    fn log_go_home_route(&mut self, source: &str, now: Duration) {
-        let should_log = self.go_home_route_log.borrow().as_ref().is_none_or(|(prev, at)| {
-            prev != source || now.saturating_sub(*at) >= Duration::from_secs(30)
-        });
-        if should_log {
-            self.events.push(serde_json::json!({
-                "kind": "go_home_route",
-                "route_source": source,
-                "position": self.goal,
-            }));
-            *self.go_home_route_log.borrow_mut() = Some((source.to_owned(), now));
-        }
+fn log_go_home_route(
+    log: &std::cell::RefCell<Option<(String, Duration)>>,
+    events: &mut Vec<serde_json::Value>,
+    source: &str,
+    now: Duration,
+) {
+    let should_log = log.borrow().as_ref().is_none_or(|(prev, at)| {
+        prev != source || now.saturating_sub(*at) >= Duration::from_secs(30)
+    });
+    if should_log {
+        events.push(serde_json::json!({
+            "kind": "go_home_route",
+            "route_source": source,
+        }));
+        *log.borrow_mut() = Some((source.to_owned(), now));
     }
+}
 
+impl Gear {
     pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
         self.pathfind.refuge_shell = shell.clone();
         self.reflex.refuge_shell = shell;
@@ -359,7 +363,7 @@ impl Gear {
             self.mine = None;
             self.use_block = None;
             self.dig_out_to_surface(feet, now);
-            self.log_go_home_route("hide_cuts", now);
+            log_go_home_route(&self.go_home_route_log, &mut self.events, "hide_cuts", now);
             self.events.push(serde_json::json!({
                 "kind": "go_home_hide_exit",
                 "route_source": "hide_cuts",
@@ -533,11 +537,39 @@ impl Gear {
                         let floor = site.cell(-1, -1, 0);
                         let gap = loaded && site.established
                             && super::terrain::identifier(stream, collisions, floor) == Some("minecraft:air");
-                        // Stand one cell back to replace the missing floor. The
-                        // player cannot place a block through its own feet.
+                        let approach = site.cell(-1, 0, 0);
+                        let approach_pos = [
+                            approach[0] as f32 + 0.5,
+                            approach[1] as f32,
+                            approach[2] as f32 + 0.5,
+                        ];
+                        let closed_door = site.closed_door(stream, collisions);
+                        let mouth = site.mouth;
+                        if closed_door
+                            && !site.contains(feet)
+                            && horizontal(feet, approach_pos) <= 2.6
+                            && (feet[1] - approach_pos[1]).abs() <= 1.6
+                        {
+                            super::close(player);
+                            self.clear_pathfind_flags();
+                            self.door_hands_off = false;
+                            self.goal = Some(approach_pos);
+                            if now >= self.next_action {
+                                self.use_block = Some((mouth, false));
+                                self.note("Opening our home door to go home");
+                            }
+                            log_go_home_route(&self.go_home_route_log, &mut self.events, "home_door", now);
+                            self.pursue(
+                                super::Objective::SecureShelter,
+                                "Opening our home door to go home",
+                            );
+                            return MenuOutcome::Active;
+                        }
                         let goal = if gap {
                             let [x, y, z] = site.cell(-2, 0, 0);
                             [x as f32 + 0.5, y as f32, z as f32 + 0.5]
+                        } else if loaded {
+                            site.center()
                         } else {
                             landing
                         };
@@ -547,7 +579,8 @@ impl Gear {
                         let in_entry = horizontal(feet, landing) <= 1.4
                             && horizontal(feet, site.center()) < horizontal(landing, site.center())
                             && (feet[1] - landing[1]).abs() < 0.4;
-                        if site.contains(feet) || in_entry || at_step
+                        let reached = inside || (!loaded && at_step);
+                        if reached || in_entry
                             || self.repair.as_ref().is_some_and(|job| job.shell)
                         {
                             if gap && at_step && self.repair.is_none() {
@@ -559,7 +592,7 @@ impl Gear {
                                 self.begin_shell_repair(vec![floor], mouth, now);
                             }
                             self.clear_pathfind_flags();
-                            if (at_step || in_entry || inside)
+                            if reached
                                 && !self.shell_repair_due(stream, collisions, player, feet, now)
                             {
                                 self.goal = None;
@@ -571,8 +604,16 @@ impl Gear {
                             }
                             return MenuOutcome::None;
                         }
-                        self.log_go_home_route(
-                            if self.tunnel_out.is_some() { "surface_digout" } else { "surface_home" },
+                        log_go_home_route(
+                            &self.go_home_route_log,
+                            &mut self.events,
+                            if self.tunnel_out.is_some() {
+                                "surface_digout"
+                            } else if loaded && !closed_door {
+                                "open_wall_entry"
+                            } else {
+                                "surface_home"
+                            },
                             now,
                         );
                         self.pathfind.route_home(goal, false, now);
