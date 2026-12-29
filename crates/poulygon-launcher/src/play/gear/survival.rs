@@ -3774,6 +3774,23 @@ impl Gear {
                 "position": feet, "breaks": self.basin_escape_breaks,
             }));
             tracing::info!(reason, cell = ?base, "Basin escape blocked");
+            // Still stuck in the same pit with the route blocked: keep the
+            // escape as the one owner with a fresh break budget instead of
+            // deactivating into flee/home owners that fail the same way
+            // (flee no_escape_path thrash, then a Drowned kill at the pit
+            // bottom). A new origin lets the next breaks staircase out.
+            if self.route_blocked_hint {
+                self.events.push(json!({
+                    "kind": "escape_blocked_retry", "reason": reason, "cell": base,
+                    "position": feet,
+                }));
+                self.basin_escape_breaks.clear();
+                self.basin_escape_started_at = now;
+                self.basin_escape_origin = Some(feet);
+                self.mine = None;
+                self.mine_exact = false;
+                return true;
+            }
             self.basin_escape_active = false;
             return false;
         }
