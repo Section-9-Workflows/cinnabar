@@ -1367,10 +1367,16 @@ impl Gear {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
                     && t["kind"].as_str().unwrap_or_default().contains("creeper")
             });
+            let mob_attacking = self.hurt_at.is_some_and(|at| now.saturating_sub(at) <= Duration::from_secs(2))
+                && self.menu_state.threats.iter().any(|t| {
+                    t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
+                });
             let preempt_reason = if low_health {
                 Some("critical_health")
             } else if creeper_fuse {
                 Some("creeper_fuse")
+            } else if mob_attacking {
+                Some("mob_attacking")
             } else {
                 None
             };
@@ -1382,8 +1388,10 @@ impl Gear {
                     self.home_route_unstuck_target = None;
                 }
                 if self.home_route_interrupted_at.is_none() {
+                    let source = self.last_damage.as_ref().and_then(|(s, _)| s.clone());
                     self.events.push(json!({
-                        "kind": "go_home_preempted", "reason": reason, "position": feet,
+                        "kind": "go_home_preempted", "reason": reason,
+                        "source": source, "position": feet,
                         "cell": feet.map(|v| v.floor() as i32),
                     }));
                     tracing::info!(reason, position = ?feet, "go_home preempted");
@@ -1393,7 +1401,17 @@ impl Gear {
                 }
                 self.clear_pathfind_flags();
                 self.goal = None;
-                self.pursue(Objective::SecureShelter, "go_home preempted: holding still");
+                if self.combat_owner_kind.is_none() {
+                    let armed = super::count(player, super::sword) > 0;
+                    let kind = if creeper_fuse || !armed { "flee" } else { "fight" };
+                    self.combat_owner_kind = Some(kind);
+                    self.combat_owner_started_at = now;
+                    self.events.push(json!({
+                        "kind": "combat_owner_started", "owner": kind,
+                        "reason": "go_home_mob_attacking", "position": feet,
+                    }));
+                }
+                self.pursue(Objective::Escape, "go_home preempted: combat owner taking the tick");
                 return true;
             }
             if let Some(at) = self.home_route_interrupted_at {
@@ -2568,7 +2586,12 @@ impl Gear {
             }
             return false;
         }
+        let mob_attacking = self.hurt_at.is_some_and(|at| now.saturating_sub(at) <= Duration::from_secs(2))
+            && self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
+            });
         if self.home_route_active
+            && !mob_attacking
             && self.health_fraction.unwrap_or(1.) > 0.3
             && !self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
@@ -2580,6 +2603,9 @@ impl Gear {
                     "kind": "combat_owner_released", "reason": "go_home_owner",
                     "previous": kind, "position": feet,
                 }));
+                if self.home_route_active {
+                    self.home_route_interrupted_at = None;
+                }
             }
             return false;
         }
@@ -2594,6 +2620,13 @@ impl Gear {
                     "previous": kind, "position": feet,
                 }));
                 tracing::info!(previous = kind, "Combat owner released; hostile lost");
+                if self.home_route_active {
+                    self.home_route_interrupted_at = None;
+                    self.events.push(json!({
+                        "kind": "go_home_resumed", "reason": "combat_owner_released",
+                        "position": feet,
+                    }));
+                }
             }
             return false;
         };
