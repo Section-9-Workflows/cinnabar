@@ -1742,6 +1742,9 @@ impl Gear {
         if close_hostile {
             return false;
         }
+        if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
+            return true;
+        }
         let origin = *self.pocket_origin.get_or_insert(feet);
         if self.pocket_started_at == Duration::ZERO {
             self.pocket_started_at = now;
@@ -2031,5 +2034,245 @@ impl Gear {
             return true;
         }
         false
+    }
+}
+
+impl Gear {
+    /// Classic dig-down pocket: break the natural block under the feet, drop,
+    /// break the next one down, drop again, then place one fill block above the
+    /// head. The four sides are natural ground, so no side sealing is needed.
+    pub(super) fn tick_dig_down_pocket(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| id(p).is_some_and(super::terrain::natural_solid);
+        let own = self.own_structure_cells(stream.current_dimension());
+        let safe_natural = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:dirt"
+                        | "minecraft:grass_block"
+                        | "minecraft:stone"
+                        | "minecraft:cobblestone"
+                )
+            ) && super::terrain::first_constructed(stream, collisions, p, &own).is_none()
+                && !super::terrain::is_constructed(id(p).unwrap_or_default())
+        };
+        let under = [base[0], base[1] - 1, base[2]];
+        let below = [base[0], base[1] - 2, base[2]];
+        let floor = [base[0], base[1] - 3, base[2]];
+        let above_head = [base[0], base[1], base[2]];
+        let sides_closed = |y: i32| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(dx, dz)| {
+                solid([base[0] + dx, y, base[2] + dz])
+                    && super::terrain::first_constructed(
+                        stream,
+                        collisions,
+                        [base[0] + dx, y, base[2] + dz],
+                        &own,
+                    )
+                    .is_none()
+            })
+        };
+        if self.dig_pocket_step == 0 {
+            let eligible = safe_natural(under)
+                && safe_natural(below)
+                && id(floor).is_some_and(super::terrain::natural_solid)
+                && !matches!(
+                    id(above_head),
+                    Some(
+                        "minecraft:water"
+                            | "minecraft:flowing_water"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                            | "minecraft:gravel"
+                            | "minecraft:sand"
+                    )
+                )
+                && sides_closed(base[1])
+                && sides_closed(base[1] + 1)
+                && (feet[1] - base[1] as f32) <= 0.3;
+            if !eligible {
+                return false;
+            }
+            self.dig_pocket_step = 1;
+            self.dig_pocket_target = Some(under);
+            self.dig_pocket_started_at = now;
+            self.dig_pocket_sent_at = Duration::ZERO;
+            self.pocket_origin = Some(feet);
+            self.events.push(json!({
+                "kind": "dig_pocket_started", "cell": under, "position": feet,
+                "reason": "natural_ground_two_deep",
+            }));
+            tracing::info!(cell = ?under, "Dig-down pocket started");
+        }
+        if self.dig_pocket_step >= 6 || now.saturating_sub(self.dig_pocket_started_at) > Duration::from_secs(30) {
+            self.dig_pocket_step = 0;
+            self.dig_pocket_target = None;
+            return false;
+        }
+        let step = self.dig_pocket_step;
+        if step == 1 || step == 3 {
+            let target = self.dig_pocket_target.unwrap_or(under);
+            if self.dig_pocket_sent_at == Duration::ZERO {
+                if id(target).is_none_or(|b| b == "minecraft:air") {
+                    self.dig_pocket_step = if step == 1 { 2 } else { 4 };
+                    return true;
+                }
+                self.clear_pathfind_flags();
+                super::close(player);
+                super::select_tool(player, "_pickaxe");
+                self.mine = Some(target);
+                self.mine_exact = true;
+                self.dig_pocket_sent_at = now;
+                self.events.push(json!({
+                    "kind": "dig_pocket_break", "step": step,
+                    "cell": target, "block": id(target).unwrap_or("unknown"),
+                    "position": feet,
+                }));
+                tracing::info!(step, cell = ?target, "Dig-down pocket break");
+                return true;
+            }
+            let broke = id(target).is_none_or(|b| b == "minecraft:air");
+            let landed = feet[1] <= target[1] as f32 + 0.2;
+            if broke && landed {
+                self.dig_pocket_step = if step == 1 { 3 } else { 5 };
+                self.dig_pocket_target = if step == 1 {
+                    Some([base[0], base[1] - 2, base[2]])
+                } else {
+                    Some([base[0], base[1], base[2]])
+                };
+                self.dig_pocket_sent_at = Duration::ZERO;
+                return true;
+            }
+            if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(8) {
+                self.events.push(json!({
+                    "kind": "dig_pocket_aborted", "reason": "break_not_confirmed",
+                    "cell": target, "position": feet,
+                }));
+                self.dig_pocket_step = 0;
+                self.dig_pocket_target = None;
+                self.mine = None;
+                self.mine_exact = false;
+                return false;
+            }
+            return true;
+        }
+        if step == 2 || step == 4 {
+            let target = self.dig_pocket_target.unwrap_or(under);
+            let landed = feet[1] <= target[1] as f32 + 0.2;
+            if id(target).is_none_or(|b| b == "minecraft:air") && landed {
+                self.dig_pocket_step = if step == 2 { 3 } else { 5 };
+                self.dig_pocket_sent_at = Duration::ZERO;
+            } else if now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(20) {
+                self.dig_pocket_step = 0;
+                return false;
+            }
+            return true;
+        }
+        let roof = [base[0], base[1], base[2]];
+        if solid(roof)
+            && sides_closed(base[1] - 2)
+            && sides_closed(base[1] - 1)
+            && self.place_fill_inventory(player).is_some()
+        {
+            self.hide = Some((now, (base[1] - 2) as f32, (base[1] - 2) as f32));
+            self.hide_sealed = true;
+            self.hide_seal_target = Some(roof);
+            self.hide_seal_column = Some([base[0], base[2]]);
+            self.get_safe.active = false;
+            self.pocket_origin = None;
+            self.dig_pocket_step = 0;
+            self.dig_pocket_target = None;
+            self.events.push(json!({
+                "kind": "get_safe_pocket_sealed", "cell": roof, "position": feet,
+                "reason": "dig_down_two_deep",
+            }));
+            tracing::info!(cell = ?roof, "Dig-down pocket sealed with one roof block");
+            return true;
+        }
+        let (slot, material) = self.place_fill_inventory(player).unwrap_or((0, String::new()));
+        let support = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
+            .into_iter()
+            .map(|(dx, dy, dz)| [roof[0] + dx, roof[1] + dy, roof[2] + dz])
+            .find(|p| solid(*p));
+        let Some(support) = support else {
+            self.events.push(json!({
+                "kind": "dig_pocket_aborted", "reason": "no_roof_support",
+                "cell": roof, "position": feet,
+            }));
+            self.dig_pocket_step = 0;
+            return false;
+        };
+        let face = if support[1] == roof[1] - 1 {
+            1u8
+        } else if support[0] < roof[0] {
+            5u8
+        } else if support[0] > roof[0] {
+            4u8
+        } else if support[2] < roof[2] {
+            3u8
+        } else {
+            2u8
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let aim = super::terrain::face_center(support, face);
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+        let delta = aim_vec - eye;
+        let dist = delta.length_squared().sqrt();
+        let visible = dist > 0.01
+            && dist <= f64::from(super::INTERACTION_DISTANCE)
+            && world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.block_pos == support && h.face == face);
+        if !visible {
+            self.events.push(json!({
+                "kind": "dig_pocket_aborted", "reason": "no_roof_reference_face",
+                "cell": roof, "position": feet,
+            }));
+            self.dig_pocket_step = 0;
+            return false;
+        }
+        self.clear_pathfind_flags();
+        super::close(player);
+        super::equip(player, slot, stream.local_player_runtime_id());
+        self.use_block = Some((support, true));
+        self.use_face = Some(face);
+        self.events.push(json!({
+            "kind": "dig_pocket_place", "cell": roof,
+            "block": material, "position": feet,
+        }));
+        tracing::info!(cell = ?roof, %material, "Placing one roof block on the dig-down pocket");
+        true
+    }
+
+    fn place_fill_inventory(&self, player: &PlayerState) -> Option<(u8, String)> {
+        let (slot, id, n) = super::items(player).find(|(_, id, n)| {
+            *n > 0
+                && matches!(
+                    *id,
+                    "minecraft:dirt"
+                        | "minecraft:cobblestone"
+                        | "minecraft:cobbled_deepslate"
+                        | "minecraft:granite"
+                        | "minecraft:diorite"
+                        | "minecraft:andesite"
+                )
+        })?;
+        Some((slot, id.to_owned()))
     }
 }
