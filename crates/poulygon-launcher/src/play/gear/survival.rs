@@ -1350,21 +1350,6 @@ impl Gear {
         });
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
         let daylight_clear = !self.dark && !close_hostile && !low_health;
-        if self.dark && self.home_route_active {
-            if let Some(home) = self.home_center().or_else(|| self.home_entrance())
-                && (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.
-            {
-                self.events.push(json!({
-                    "kind": "home_route_released", "reason": "night_respawn_far_from_home",
-                    "position": feet,
-                }));
-                tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
-                self.home_route_active = false;
-                self.home_route_goal = None;
-                self.clear_pathfind_flags();
-                return false;
-            }
-        }
         if self.home_route_active {
             let creeper_fuse = self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.

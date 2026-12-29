@@ -1562,6 +1562,33 @@ impl Gear {
         });
     }
 
+    /// Keep go_home offered by day whenever home is known and we are away,
+    /// unless a named safety preemption applies.
+    pub(in crate::play) fn clear_stale_home_block(&mut self, feet: [f32; 3], now: Duration) {
+        if self.dark || self.home_center().is_none() || self.home_blocked.is_none() {
+            return;
+        }
+        if self
+            .home_center()
+            .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 16.)
+        {
+            return;
+        }
+        let safety = self.health_fraction.is_some_and(|h| h <= 0.25)
+            || self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
+            });
+        if safety {
+            return;
+        }
+        self.home_blocked = None;
+        self.events.push(serde_json::json!({
+            "kind": "go_home_offer_restored", "reason": "home_known_and_away",
+            "position": feet,
+        }));
+    }
+
     /// Intake a fresh drive decision once per tick, before any tick owner can
     /// return. The chosen action is recorded immediately so observations stay
     /// fresh even when the skill itself is never reached; every fresh,
@@ -2285,6 +2312,9 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if alive {
+            self.clear_stale_home_block(feet, now);
+        }
         if self.enabled
             && alive
             && self.tick_flee_owner(stream, collisions, player, feet, now, alive)
