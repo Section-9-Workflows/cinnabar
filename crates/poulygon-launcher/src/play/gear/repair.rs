@@ -237,8 +237,20 @@ impl Gear {
             fill_material(player)
         };
         let Some((slot, material)) = material_choice else {
+            // A shell job that runs dry gathers more fill instead of
+            // ending: ending here made the doorway owner restart it every
+            // tick, logging no_material many times per second while the
+            // holes stayed open. The job is restored before returning so
+            // gathering and placing stay one continuous job.
             if job.shell {
-                self.fill_gather_until = Some(now + Duration::from_secs(45));
+                if self.fill_gather_until.is_none() {
+                    self.fill_gather_until = Some(now + Duration::from_secs(45));
+                }
+                let gathering = self.gather_fill_step(stream, collisions, player, feet, now);
+                if gathering || fill_material_shell(player).is_some() {
+                    self.repair = Some(job);
+                    return true;
+                }
             }
             self.end_repair(&job, "no_material");
             return false;
