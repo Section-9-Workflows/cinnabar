@@ -2583,10 +2583,12 @@ impl Gear {
             approach[2] as f32 + 0.5,
         ];
         let feet_cell = feet.map(|v| v.floor() as i32);
+        // Standing in the vestibule or inside cell counts as inside even
+        // when the body still overlaps the doorway cells: that overlap used
+        // to flip the owner to its outside branch every other tick, so the
+        // door flapped open and shut and the player never stepped deep.
         let inside_now = feet_cell != mouth
-            && !super::repair::player_intersects_cell(feet, mouth)
-            && !super::repair::player_intersects_cell(feet, head)
-            && (contains_feet || feet_cell == vestibule);
+            && (contains_feet || feet_cell == vestibule || feet_cell == inside);
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
         let solid = |p: [i32; 3]| {
             id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
@@ -2724,7 +2726,7 @@ impl Gear {
                     || (feet[1] - inside_pos[1]).abs() > 1.0
                 {
                     self.pathfind.start_go_to(inside_pos, 0.8, now);
-                    let _ = self.tick_pathfind_drive(
+                    let outcome = self.tick_pathfind_drive(
                         stream,
                         collisions,
                         player,
@@ -2732,6 +2734,20 @@ impl Gear {
                         now,
                         "Stepping deep into room 0 to hold for the night",
                     );
+                    if matches!(
+                        outcome,
+                        crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                    ) {
+                        // The one-cell step deep has no planned route (the
+                        // inside column may not read as a stand): steer
+                        // straight at it instead of standing at the door.
+                        self.goal = Some(inside_pos);
+                        self.pathfind_close = true;
+                        self.events.push(json!({
+                            "kind": "home_deep_direct", "cell": inside,
+                            "position": feet,
+                        }));
+                    }
                     self.pursue(
                         Objective::SecureShelter,
                         "Stepping deep into room 0 to hold for the night",
