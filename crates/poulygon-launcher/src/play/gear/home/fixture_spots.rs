@@ -227,9 +227,24 @@ impl Gear {
         {
             return false;
         }
+        // Room 0 of a self-built shelter is two cells deep and one wide, so
+        // its back floor cell is always within one cell of the mouth and in
+        // the passage line. It is the only floor a chest can stand on there,
+        // so the doorway and passage checks below do not apply to it.
+        let room_back = self.shelter.as_ref().is_some_and(|site| {
+            let (depth, height, across) = site.local_coords(cell);
+            site.dimension == stream.current_dimension()
+                && depth >= 1
+                && height == 0
+                && across == 0
+                && site.cavity.contains(&cell)
+                && !site.cavity.contains(&site.cell(depth + 1, height, across))
+        });
         let doorway = self.home_entrance.map(cell_of);
         let mouth = self.shelter.as_ref().map(|site| site.mouth);
-        if [doorway, mouth].into_iter().flatten().any(|p| near(p, cell, 1)) {
+        if !room_back
+            && [doorway, mouth].into_iter().flatten().any(|p| near(p, cell, 1))
+        {
             return false;
         }
         // The cells around the bed are where the player stands to use it.
@@ -240,8 +255,11 @@ impl Gear {
         }) {
             return false;
         }
-        if RING.iter().any(|[dx, dz]| id([x + dx, y, z + dz]).is_some_and(door)) {
+        if !room_back && RING.iter().any(|[dx, dz]| id([x + dx, y, z + dz]).is_some_and(door)) {
             return false;
+        }
+        if room_back {
+            return true;
         }
         // Open cells around it that touch each other still connect once it is
         // full. Two separate groups mean that it stands in a passage.
