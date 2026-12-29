@@ -318,6 +318,28 @@ impl Gear {
                 horizontal_dist(feet, cell_center(*a))
                     .total_cmp(&horizontal_dist(feet, cell_center(*b)))
             })
+            .or_else(|| {
+                let home = self.craft_home_anchor(_menu_home)?;
+                if horizontal_dist(feet, home) > HOME_TABLE_APPROACH_DIST {
+                    return None;
+                }
+                self.camp
+                    .owned
+                    .iter()
+                    .filter(|(cell, kind)| {
+                        *kind == "minecraft:crafting_table"
+                            && !self.rejected.iter().any(|(c, until)| c == cell && *until > now)
+                            && terrain::identifier(stream, collisions, *cell)
+                                == Some("minecraft:crafting_table")
+                            && horizontal_dist(cell_center(*cell), home)
+                                <= HOME_TABLE_APPROACH_DIST
+                    })
+                    .map(|(cell, _)| *cell)
+                    .min_by(|a, b| {
+                        horizontal_dist(feet, cell_center(*a))
+                            .total_cmp(&horizontal_dist(feet, cell_center(*b)))
+                    })
+            })
     }
 
     /// Places a carried crafting table inside the adopted house when nearby, or
