@@ -910,32 +910,26 @@ impl Gear {
             self.get_safe.active = false;
             return false;
         }
-        // Night far from home, the pocket owns the tick (restored: R8/R9
-        // removed this release and the player ran 75 m through night mobs
-        // after every respawn). An active pocket episode is never displaced
-        // by a re-served home route; it releases at dawn.
-        if self.pocket_origin.is_some() && self.dark && alive {
-            // fall through to the pocket owner below
-        } else if self.home_route_active || self.home_route_interrupted_at.is_some() {
-            let far_from_home = self
-                .home_center()
-                .or_else(|| self.home_entrance())
-                .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.);
-            if !(self.dark && far_from_home && !self.in_closed_refuge) {
-                if self.get_safe.active {
-                    self.get_safe.active = false;
-                }
-                return false;
+        // Night far from home (or an active pocket / dawn exit), the pocket
+        // owns the tick. An active pocket episode is never displaced by a
+        // re-served home route; it releases at dawn after exiting to surface.
+        if self.night_pocket_due(feet) && alive {
+            if self.home_route_active || self.home_route_interrupted_at.is_some() {
+                self.events.push(json!({
+                    "kind": "home_route_released", "reason": "night_far_from_home",
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
+                self.home_route_active = false;
+                self.home_route_goal = None;
+                self.home_route_interrupted_at = None;
+                self.clear_pathfind_flags();
             }
-            self.events.push(json!({
-                "kind": "home_route_released", "reason": "night_far_from_home",
-                "position": feet,
-            }));
-            tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
-            self.home_route_active = false;
-            self.home_route_goal = None;
-            self.home_route_interrupted_at = None;
-            self.clear_pathfind_flags();
+        } else if self.home_route_active || self.home_route_interrupted_at.is_some() {
+            if self.get_safe.active {
+                self.get_safe.active = false;
+            }
+            return false;
         }
         if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
             return true;
@@ -1375,25 +1369,12 @@ impl Gear {
             self.home_route_goal = None;
             return false;
         }
-        let close_hostile = self.menu_state.threats.iter().any(|t| {
-            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
-        });
-        let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
-        let daylight_clear = !self.dark && !close_hostile && !low_health;
-        if self.home_route_active {
-            // Night far from home, the pocket owns the tick, not this route
-            // (restored release; it must live here because gear.rs runs the
-            // home route before get_safe, so a release inside get_safe never
-            // ran and the player trekked 87 blocks through night mobs on
-            // R43). A far player is never in a closed refuge, so this also
-            // covers the open-house case (no door or missing shell cells).
-            let far_from_home = self
-                .home_center()
-                .or_else(|| self.home_entrance())
-                .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.);
-            if (self.dark && far_from_home && !self.in_closed_refuge)
-                || (self.pocket_origin.is_some() && self.dark)
-            {
+        // Night far from home (or an active pocket / dawn exit), the pocket
+        // owns the tick, never the home route. Checking before both branches
+        // prevents the respawn_cave_until else-branch from re-starting
+        // home_route and wiping self.hide on every alternating tick.
+        if self.night_pocket_due(feet) {
+            if self.home_route_active || self.home_route_interrupted_at.is_some() {
                 self.events.push(json!({
                     "kind": "home_route_released", "reason": "night_far_from_home",
                     "position": feet,
@@ -1403,8 +1384,15 @@ impl Gear {
                 self.home_route_goal = None;
                 self.home_route_interrupted_at = None;
                 self.clear_pathfind_flags();
-                return false;
             }
+            return false;
+        }
+        let close_hostile = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        });
+        let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
+        let daylight_clear = !self.dark && !close_hostile && !low_health;
+        if self.home_route_active {
             let creeper_fuse = self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
                     && t["kind"].as_str().unwrap_or_default().contains("creeper")
@@ -1916,6 +1904,87 @@ impl Gear {
         ])
     }
 
+    /// Whether the player is more than 30 blocks horizontally from home.
+    pub(in crate::play) fn far_from_home(&self, feet: [f32; 3]) -> bool {
+        self.home_center()
+            .or_else(|| self.home_entrance())
+            .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.)
+    }
+
+    /// Whether the single persistent night-pocket owner holds the tick:
+    /// during deliberate dawn exit, or at night outside a closed refuge when
+    /// far from home or already in an active pocket episode.
+    pub(in crate::play) fn night_pocket_due(&self, feet: [f32; 3]) -> bool {
+        if self.dig_pocket_step == 7 {
+            return true;
+        }
+        self.dark
+            && !self.in_closed_refuge
+            && !self.doorway_plug_active
+            && (self.dig_pocket_step > 0
+                || self.pocket_origin.is_some()
+                || self.far_from_home(feet))
+    }
+
+    /// True while actively breaking, dropping, sealing, holding sealed, or
+    /// exiting a verified pocket so melee retaliation and basin-escape do not
+    /// steal aim or walk the player out of cover.
+    pub(in crate::play) fn pocket_busy(&self) -> bool {
+        self.dig_pocket_step >= 1
+    }
+
+    /// True once the pocket cavity is verified sealed on all six sides.
+    pub(in crate::play) fn pocket_holding_sealed(&self) -> bool {
+        self.dig_pocket_step == 6 && self.hide_sealed
+    }
+
+    fn reset_night_pocket_state(&mut self) {
+        self.dig_pocket_step = 0;
+        self.dig_pocket_target = None;
+        self.dig_pocket_goal = None;
+        self.dig_pocket_started_at = Duration::ZERO;
+        self.dig_pocket_sent_at = Duration::ZERO;
+        self.pocket_origin = None;
+        self.pocket_started_at = Duration::ZERO;
+        self.pocket_state = "";
+        self.pocket_relocations = 0;
+        self.get_safe.active = false;
+        self.clear_pathfind_flags();
+    }
+
+    /// Record an explicit emergency preemption of an unsealed night pocket
+    /// (such as a fusing creeper within 5 blocks) and hand off cleanly.
+    fn preempt_night_pocket(&mut self, reason: &str, feet: [f32; 3], _now: Duration) {
+        let step = self.dig_pocket_step;
+        let cell = feet.map(|v| v.floor() as i32);
+        self.events.push(json!({
+            "kind": "night_pocket_preempted",
+            "reason": reason,
+            "step": step,
+            "cell": cell,
+            "position": feet,
+        }));
+        self.menu_interventions.push(super::contract_v3::intervention_frame(
+            self.active_decision.as_ref(),
+            "night_pocket_preempted",
+            reason,
+            json!({ "step": step, "cell": cell, "position": feet }),
+        ));
+        tracing::info!(reason, step, position = ?feet, "Night pocket preempted by emergency");
+        eprintln!(
+            "Night pocket preempted reason={reason} step={step} pos={feet:?}"
+        );
+        self.mine = None;
+        self.mine_exact = false;
+        self.use_block = None;
+        self.use_face = None;
+        self.hide = None;
+        self.hide_sealed = false;
+        self.hide_roof = None;
+        self.hide_seal_target = None;
+        self.reset_night_pocket_state();
+    }
+
     pub(super) fn tick_night_pocket(
         &mut self,
         stream: &WorldStream,
@@ -1925,53 +1994,71 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
-        // Logged six-side verification the first time the pocket reads
-        // sealed in an episode.
-        if alive && self.dark && self.covered() && self.pocket_origin.is_some()
-            && self.pocket_state != "sealed_verified"
-        {
-            let base = feet.map(|v| v.floor() as i32);
-            let sides = [
-                [base[0] + 1, base[1], base[2]],
-                [base[0] - 1, base[1], base[2]],
-                [base[0], base[1] + 1, base[2]],
-                [base[0], base[1] - 1, base[2]],
-                [base[0], base[1], base[2] + 1],
-                [base[0], base[1], base[2] - 1],
-            ];
-            let solid = sides.map(|cell| {
-                super::terrain::identifier(stream, collisions, cell).is_some_and(|id| {
-                    !matches!(
-                        id,
-                        "minecraft:air"
-                            | "minecraft:cave_air"
-                            | "minecraft:void_air"
-                            | "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                    )
-                })
-            });
-            self.pocket_state = "sealed_verified";
-            self.events.push(json!({
-                "kind": "get_safe_pocket_sealed_verified", "cell": base,
-                "position": feet, "sides": sides, "solid": solid,
-                "all_solid": solid.iter().all(|s| *s),
-            }));
-            tracing::info!(cell = ?base, solid = ?solid, "Night pocket seal verified on six sides");
-        }
-        if !alive || !self.dark || self.in_closed_refuge || self.covered() {
-            if self.pocket_origin.take().is_some() {
-                let reason = if !alive { "death" } else if !self.dark { "dawn" } else { "covered" };
-                if reason != "covered" {
-                    self.pocket_state = "";
-                }
+        if !alive {
+            if self.pocket_origin.is_some()
+                || self.dig_pocket_step > 0
+                || self.dig_pocket_goal.is_some()
+            {
                 self.events.push(json!({
-                    "kind": "get_safe_pocket_release", "reason": reason,
+                    "kind": "get_safe_pocket_release", "reason": "death",
                     "position": feet, "state": self.pocket_state,
                 }));
-                tracing::info!(reason, position = ?feet, "Night pocket released");
+                tracing::info!(reason = "death", position = ?feet, "Night pocket released");
+            }
+            self.reset_night_pocket_state();
+            return false;
+        }
+        // Deliberate dawn exit runs to completion even after self.dark flips false.
+        if self.dig_pocket_step == 7 {
+            return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
+        }
+        if !self.dark {
+            let below_surface = self
+                .dig_pocket_target
+                .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
+            if self.dig_pocket_step == 6
+                || (matches!(self.dig_pocket_step, 1..=5) && below_surface)
+            {
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_release", "reason": "dawn",
+                    "position": feet, "state": "dawn_exit",
+                }));
+                tracing::info!(reason = "dawn", position = ?feet, "Night pocket dawn exit started");
+                eprintln!("Night pocket dawn exit started pos={feet:?}");
+                self.dig_pocket_step = 7;
+                self.dig_pocket_started_at = now;
+                self.dig_pocket_sent_at = Duration::ZERO;
+                self.hide = None;
+                self.hide_sealed = false;
+                self.hide_roof = None;
+                self.hide_seal_target = None;
+                self.pocket_state = "dawn_exit";
+                return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
+            }
+            if self.pocket_origin.is_some()
+                || self.dig_pocket_step > 0
+                || self.dig_pocket_goal.is_some()
+            {
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_release", "reason": "dawn",
+                    "position": feet, "state": self.pocket_state,
+                }));
+                tracing::info!(reason = "dawn", position = ?feet, "Night pocket released");
+                self.reset_night_pocket_state();
+            }
+            return false;
+        }
+        if self.in_closed_refuge {
+            if self.pocket_origin.is_some()
+                || self.dig_pocket_step > 0
+                || self.dig_pocket_goal.is_some()
+            {
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_release", "reason": "in_closed_refuge",
+                    "position": feet, "state": self.pocket_state,
+                }));
+                tracing::info!(reason = "in_closed_refuge", position = ?feet, "Night pocket released");
+                self.reset_night_pocket_state();
             }
             return false;
         }
@@ -1981,21 +2068,47 @@ impl Gear {
         if self.doorway_plug_active {
             return false;
         }
+        if !self.far_from_home(feet) && self.dig_pocket_step == 0 && self.pocket_origin.is_none() {
+            return false;
+        }
         if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
+            return true;
+        }
+        // Fallback if no eligible natural dig-down column exists within 24 blocks:
+        // keep the existing hide/seal fallback while holding the night pocket owner.
+        if alive && self.dark && self.covered() && self.pocket_origin.is_some()
+            && self.pocket_state != "sealed_verified"
+        {
+            let base = feet.map(|v| v.floor() as i32);
+            let (sides, solid, all_solid) = verify_cavity_six_sides(stream, collisions, base);
+            if all_solid {
+                self.pocket_state = "sealed_verified";
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_sealed_verified", "cell": base,
+                    "position": feet, "sides": sides, "solid": solid,
+                    "all_solid": true,
+                }));
+                tracing::info!(cell = ?base, solid = ?solid, "Night pocket seal verified on six sides");
+                eprintln!("Night pocket seal verified cell={base:?} solid={solid:?}");
+            }
+        }
+        if self.covered() {
+            self.goal = None;
+            self.mine = None;
+            self.use_block = None;
+            self.holding_now = true;
+            self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
+            self.note(super::escape::HIDING);
             return true;
         }
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
-        // A served hide is the brain's night order: a close hostile is the
-        // reason to dig now, not a reason to give the tick back (on R44
-        // this bail handed every tick to the failing dig-in and the flee
-        // reflex while the player stood in the open basin).
         let served_hide = self
             .active_decision
             .as_ref()
             .is_some_and(|active| active.choice == "hide");
-        if close_hostile && !served_hide {
+        if close_hostile && !served_hide && self.pocket_origin.is_none() {
             return false;
         }
         let origin = *self.pocket_origin.get_or_insert(feet);
@@ -2303,10 +2416,93 @@ impl Gear {
     }
 }
 
+/// Whether a block identifier is a solid barrier (non-air, non-fluid, non-plant)
+/// suitable as a pocket wall, floor, or roof.
+fn pocket_solid_id(id: &str) -> bool {
+    !matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:flowing_water"
+            | "minecraft:lava"
+            | "minecraft:flowing_lava"
+            | "minecraft:short_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:deadbush"
+            | "minecraft:snow_layer"
+            | "minecraft:vine"
+            | "minecraft:leaf_litter"
+            | "minecraft:torch"
+            | "minecraft:wall_torch"
+            | "minecraft:dandelion"
+            | "minecraft:poppy"
+    )
+}
+
+/// Verify all six sides enclosing the 1x2x1 player cavity at `base` (feet) and
+/// `base + [0, 1, 0]` (head): +X, -X, +Y (roof at y+2), -Y (floor at y-1),
+/// +Z, -Z (each horizontal wall checked at both feet and head height).
+fn verify_cavity_six_sides(
+    stream: &WorldStream,
+    collisions: &Blocks,
+    base: [i32; 3],
+) -> ([[i32; 3]; 6], [bool; 6], bool) {
+    let solid = |cell: [i32; 3]| {
+        super::terrain::identifier(stream, collisions, cell).is_some_and(pocket_solid_id)
+    };
+    let sides = [
+        [base[0] + 1, base[1], base[2]],
+        [base[0] - 1, base[1], base[2]],
+        [base[0], base[1] + 2, base[2]],
+        [base[0], base[1] - 1, base[2]],
+        [base[0], base[1], base[2] + 1],
+        [base[0], base[1], base[2] - 1],
+    ];
+    let ok = [
+        solid([base[0] + 1, base[1], base[2]]) && solid([base[0] + 1, base[1] + 1, base[2]]),
+        solid([base[0] - 1, base[1], base[2]]) && solid([base[0] - 1, base[1] + 1, base[2]]),
+        solid([base[0], base[1] + 2, base[2]]),
+        solid([base[0], base[1] - 1, base[2]]),
+        solid([base[0], base[1], base[2] + 1]) && solid([base[0], base[1] + 1, base[2] + 1]),
+        solid([base[0], base[1], base[2] - 1]) && solid([base[0], base[1] + 1, base[2] - 1]),
+    ];
+    let all_solid = ok.iter().all(|s| *s);
+    (sides, ok, all_solid)
+}
+
+fn static_fill_id(id: &str) -> &'static str {
+    match id {
+        "minecraft:dirt" => "minecraft:dirt",
+        "minecraft:coarse_dirt" => "minecraft:coarse_dirt",
+        "minecraft:rooted_dirt" => "minecraft:rooted_dirt",
+        "minecraft:podzol" => "minecraft:podzol",
+        "minecraft:mud" => "minecraft:mud",
+        "minecraft:cobblestone" => "minecraft:cobblestone",
+        "minecraft:cobbled_deepslate" => "minecraft:cobbled_deepslate",
+        "minecraft:granite" => "minecraft:granite",
+        "minecraft:diorite" => "minecraft:diorite",
+        "minecraft:andesite" => "minecraft:andesite",
+        "minecraft:tuff" => "minecraft:tuff",
+        "minecraft:netherrack" => "minecraft:netherrack",
+        _ => "minecraft:dirt",
+    }
+}
+
 impl Gear {
-    /// Classic dig-down pocket: break the natural block under the feet, drop,
-    /// break the next one down, drop again, then place one fill block above the
-    /// head. The four sides are natural ground, so no side sealing is needed.
+    /// Persistent dig-down pocket owner:
+    /// step 0: check standing column or walk to eligible natural ground;
+    /// step 1..3: break straight down (2 deep on a slope with side roof support,
+    ///            or 3 deep flush into flat ground), holding self.mine across
+    ///            ticks until server-confirmed air and landed Y;
+    /// step 4: brief pickup wait for server-confirmed fill item;
+    /// step 5: place one non-gravity roof block against a visible side wall and
+    ///         verify all six sides of the 1x2x1 cavity;
+    /// step 6: hold sealed inside the verified pocket until dawn;
+    /// step 7: deliberate dawn exit (break roof + climb natural staircase to surface).
     pub(super) fn tick_dig_down_pocket(
         &mut self,
         stream: &WorldStream,
@@ -2315,7 +2511,7 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
-        if (self.dark || self.dusk_near)
+        if self.dig_pocket_step != 7
             && (self.doorway_plug_active
                 || self.shelter.as_ref().is_some_and(|site| {
                     site.dimension == stream.current_dimension()
@@ -2325,9 +2521,7 @@ impl Gear {
                 }))
         {
             if self.dig_pocket_step != 0 {
-                self.dig_pocket_step = 0;
-                self.dig_pocket_goal = None;
-                self.dig_pocket_target = None;
+                self.reset_night_pocket_state();
             }
             return false;
         }
@@ -2337,272 +2531,706 @@ impl Gear {
         let no_other_build = |p: [i32; 3]| {
             super::terrain::first_constructed(stream, collisions, p, &own).is_none()
         };
-        let wall_solid = |p: [i32; 3]| {
-            id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
-                && no_other_build(p)
-        };
-        let diggable = |p: [i32; 3]| {
+        let standable_open = |p: [i32; 3]| {
             matches!(
                 id(p),
                 Some(
-                    "minecraft:dirt"
-                        | "minecraft:grass_block"
-                        | "minecraft:stone"
-                        | "minecraft:cobblestone"
-                        | "minecraft:deepslate"
-                        | "minecraft:granite"
-                        | "minecraft:diorite"
-                        | "minecraft:andesite"
+                    "minecraft:air"
+                        | "minecraft:cave_air"
+                        | "minecraft:short_grass"
+                        | "minecraft:tallgrass"
+                        | "minecraft:fern"
+                        | "minecraft:large_fern"
+                        | "minecraft:deadbush"
+                        | "minecraft:snow_layer"
+                        | "minecraft:leaf_litter"
+                        | "minecraft:dandelion"
+                        | "minecraft:poppy"
                 )
-            ) && no_other_build(p)
+            )
         };
-        let hazard = |p: [i32; 3]| {
+        let is_fluid = |p: [i32; 3]| {
             matches!(
                 id(p),
-                None | Some(
-                    "minecraft:air"
-                        | "minecraft:water"
+                Some(
+                    "minecraft:water"
                         | "minecraft:flowing_water"
                         | "minecraft:lava"
                         | "minecraft:flowing_lava"
                 )
             )
         };
+        let solid_block = |p: [i32; 3]| id(p).is_some_and(pocket_solid_id);
+        let soft_fill_ground = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:dirt"
+                        | "minecraft:grass_block"
+                        | "minecraft:coarse_dirt"
+                        | "minecraft:rooted_dirt"
+                        | "minecraft:podzol"
+                        | "minecraft:mud"
+                        | "minecraft:mycelium"
+                )
+            ) && no_other_build(p)
+        };
+        let hard_fill_ground = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                Some(
+                    "minecraft:stone"
+                        | "minecraft:cobblestone"
+                        | "minecraft:deepslate"
+                        | "minecraft:cobbled_deepslate"
+                        | "minecraft:granite"
+                        | "minecraft:diorite"
+                        | "minecraft:andesite"
+                        | "minecraft:tuff"
+                )
+            ) && no_other_build(p)
+        };
+        let has_pickaxe = super::count(player, |b| b.ends_with("_pickaxe")) > 0;
+        let diggable = |p: [i32; 3]| soft_fill_ground(p) || (has_pickaxe && hard_fill_ground(p));
         let sides_closed = |x: i32, y: i32, z: i32| {
             [(1, 0), (-1, 0), (0, 1), (0, -1)]
                 .into_iter()
-                .all(|(dx, dz)| wall_solid([x + dx, y, z + dz]))
+                .all(|(dx, dz)| solid_block([x + dx, y, z + dz]) && !is_fluid([x + dx, y, z + dz]))
         };
+        let has_roof_support = |x: i32, y: i32, z: i32| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(dx, dz)| solid_block([x + dx, y, z + dz]))
+        };
+        let fluid_around = |x: i32, y: i32, z: i32| {
+            is_fluid([x, y, z])
+                || is_fluid([x, y + 1, z])
+                || is_fluid([x, y + 2, z])
+                || [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                    is_fluid([x + dx, y, z + dz])
+                        || is_fluid([x + dx, y - 1, z + dz])
+                        || is_fluid([x + dx, y - 2, z + dz])
+                })
+        };
+        let eligible_column = |x: i32, y: i32, z: i32, allow_hard_third: bool| -> bool {
+            if !standable_open([x, y, z])
+                || !standable_open([x, y + 1, z])
+                || fluid_around(x, y, z)
+            {
+                return false;
+            }
+            if !diggable([x, y - 1, z]) || !diggable([x, y - 2, z]) {
+                return false;
+            }
+            if !sides_closed(x, y - 1, z) || !sides_closed(x, y - 2, z) {
+                return false;
+            }
+            // Mode B: 2-deep slope/wall pocket (roof at [x, y, z] has a solid horizontal support).
+            if solid_block([x, y - 3, z]) && has_roof_support(x, y, z) {
+                return true;
+            }
+            // Mode A: 3-deep flush pocket (roof at [x, y - 1, z] is surrounded on all 4 sides).
+            let third_ok = diggable([x, y - 3, z])
+                || (allow_hard_third && hard_fill_ground([x, y - 3, z]));
+            third_ok
+                && solid_block([x, y - 4, z])
+                && sides_closed(x, y - 3, z)
+                && ![(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .any(|(dx, dz)| is_fluid([x + dx, y - 3, z + dz]))
+        };
+
+        self.pocket_rejected_fill_cells.retain(|(_, until)| *until > now);
+        let mut rejected_cells: Vec<[i32; 3]> = self
+            .pocket_rejected_fill_cells
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+
+        // Ensure Contract v3 get_safe task state reflects our active night pocket owner.
+        if !self.get_safe.active {
+            self.get_safe.active = true;
+            self.get_safe.started_at = now;
+            self.get_safe.blocked_reason = None;
+            self.get_safe.blocker_cell = None;
+        }
+
+        // STEP 0: Check standing column or walk to nearest eligible natural ground.
         if self.dig_pocket_step == 0 {
             let under = [base[0], base[1] - 1, base[2]];
-            let below = [base[0], base[1] - 2, base[2]];
-            let floor = [base[0], base[1] - 3, base[2]];
-            let mut reason = None;
-            if hazard(under) || hazard(below) || hazard(floor) {
-                reason = Some("void_water_lava_under");
-            } else if !diggable(under) || !diggable(below) {
-                reason = Some("not_diggable_natural_ground");
-            } else if !sides_closed(base[0], base[1] - 2, base[2])
-                || !sides_closed(base[0], base[1] - 1, base[2])
-            {
-                reason = Some("open_or_other_build_side");
-            } else if hazard([base[0], base[1], base[2]]) {
-                reason = Some("hazard_above_head");
-            } else if (feet[1] - base[1] as f32) > 0.3 {
-                reason = Some("not_standing_on_ground");
-            }
-            if let Some(why) = reason {
-                if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(2) {
-                    self.dig_pocket_sent_at = now;
+            let on_ground = (feet[1] - base[1] as f32).abs() <= 0.3;
+            let standing_ok = on_ground
+                && !rejected_cells.contains(&under)
+                && (eligible_column(base[0], base[1], base[2], false)
+                    || eligible_column(base[0], base[1], base[2], true));
+            if !standing_ok {
+                let why = if !on_ground {
+                    "not_standing_on_ground"
+                } else if rejected_cells.contains(&under) {
+                    "recently_rejected"
+                } else if fluid_around(base[0], base[1], base[2]) {
+                    "fluid_adjacent"
+                } else if !standable_open(base) || !standable_open([base[0], base[1] + 1, base[2]]) {
+                    "blocked_standing_space"
+                } else if !diggable(under) || !diggable([base[0], base[1] - 2, base[2]]) {
+                    "not_diggable_natural_ground"
+                } else if !sides_closed(base[0], base[1] - 1, base[2])
+                    || !sides_closed(base[0], base[1] - 2, base[2])
+                {
+                    "open_or_other_build_side"
+                } else {
+                    "no_roof_support_or_floor"
+                };
+                if now.saturating_sub(self.pocket_log_at) >= Duration::from_secs(2) {
+                    self.pocket_log_at = now;
                     self.events.push(json!({
                         "kind": "dig_pocket_rejected", "reason": why,
                         "cell": under, "position": feet,
                     }));
                     tracing::info!(cell = ?under, reason = why, "Dig-down pocket cell rejected");
                 }
-                let candidate = (1i32..=16).find_map(|radius| {
-                    for dx in -radius..=radius {
-                        for dz in -radius..=radius {
-                            if dx.abs() != radius && dz.abs() != radius {
-                                continue;
-                            }
-                            let x = base[0] + dx;
-                            let z = base[2] + dz;
-                            let y = base[1];
-                            let cu = [x, y - 1, z];
-                            let cb = [x, y - 2, z];
-                            let cf = [x, y - 3, z];
-                            if !hazard(cu)
-                                && !hazard(cb)
-                                && !hazard(cf)
-                                && diggable(cu)
-                                && diggable(cb)
-                                && sides_closed(x, y - 2, z)
-                                && sides_closed(x, y - 1, z)
-                                && !hazard([x, y, z])
-                            {
-                                return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                // Check if our current walk goal timed out or became blocked.
+                if let Some(goal) = self.dig_pocket_goal {
+                    let gcell = [
+                        goal[0].floor() as i32,
+                        goal[1].floor() as i32 - 1,
+                        goal[2].floor() as i32,
+                    ];
+                    let walk_elapsed = now.saturating_sub(self.dig_pocket_started_at);
+                    let stalled = walk_elapsed >= Duration::from_secs(12)
+                        || (self.route_blocked_hint && walk_elapsed >= Duration::from_secs(4));
+                    if stalled || rejected_cells.contains(&gcell) {
+                        if !rejected_cells.contains(&gcell) {
+                            self.pocket_rejected_fill_cells
+                                .push((gcell, now + Duration::from_secs(60)));
+                            rejected_cells.push(gcell);
+                        }
+                        self.dig_pocket_goal = None;
+                        self.clear_pathfind_flags();
+                    }
+                }
+                let goal = if let Some(existing) = self.dig_pocket_goal {
+                    let gx = existing[0].floor() as i32;
+                    let gy = existing[1].floor() as i32;
+                    let gz = existing[2].floor() as i32;
+                    if eligible_column(gx, gy, gz, true) {
+                        Some(existing)
+                    } else {
+                        self.dig_pocket_goal = None;
+                        None
+                    }
+                } else {
+                    None
+                };
+                let goal = goal.or_else(|| {
+                    let dy_order = [0i32, 1, -1, 2, -2, 3, -3, 4, -4, 5, 6];
+                    for allow_hard_third in [false, true] {
+                        for radius in 1i32..=24 {
+                            for dx in -radius..=radius {
+                                for dz in -radius..=radius {
+                                    if dx.abs() != radius && dz.abs() != radius {
+                                        continue;
+                                    }
+                                    let x = base[0] + dx;
+                                    let z = base[2] + dz;
+                                    for &dy in &dy_order {
+                                        let y = base[1] + dy;
+                                        let cu = [x, y - 1, z];
+                                        if !rejected_cells.contains(&cu)
+                                            && eligible_column(x, y, z, allow_hard_third)
+                                        {
+                                            return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     None
                 });
-                if let Some(goal) = candidate {
+                if let Some(goal) = goal {
+                    self.set_get_safe_step("walk_to_ground", feet);
+                    self.pocket_origin.get_or_insert(feet);
+                    if self.pocket_started_at == Duration::ZERO {
+                        self.pocket_started_at = now;
+                    }
                     if self.dig_pocket_goal != Some(goal) {
                         self.dig_pocket_goal = Some(goal);
+                        self.dig_pocket_started_at = now;
                         self.events.push(json!({
                             "kind": "dig_pocket_walk_to_ground", "reason": why,
                             "cell": under, "goal": goal, "position": feet,
                         }));
                         tracing::info!(cell = ?under, goal = ?goal, "Walking to eligible dig-down ground");
+                        eprintln!("Dig-down pocket walk_to_ground goal={goal:?} from={feet:?}");
                     }
-                    self.pathfind.start_go_to(goal, 1.5, now);
-                    let _ = self.tick_pathfind_drive(
-                        stream,
-                        collisions,
-                        player,
-                        feet,
-                        now,
-                        "Walking to eligible dig-down ground",
-                    );
+                    let dist_horiz = (feet[0] - goal[0]).hypot(feet[2] - goal[2]);
+                    if dist_horiz <= 1.2 && (feet[1] - goal[1]).abs() <= 1.0 {
+                        self.pathfind_close = true;
+                        self.goal = Some(goal);
+                    } else {
+                        self.pathfind.start_go_to(goal, 0.8, now);
+                        let _ = self.tick_pathfind_drive(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            "Walking to eligible dig-down ground",
+                        );
+                    }
+                    self.pursue(Objective::Escape, "Get safe: walking to natural ground for night pocket");
                     return true;
                 }
                 return false;
             }
+            // Standing on eligible natural ground: commit anchor [cx, cy, cz]!
             self.dig_pocket_step = 1;
             self.dig_pocket_goal = None;
-            self.dig_pocket_target = Some(under);
+            self.dig_pocket_target = Some(base);
             self.dig_pocket_started_at = now;
             self.dig_pocket_sent_at = Duration::ZERO;
             self.pocket_origin = Some(feet);
+            self.pocket_started_at = now;
+            self.pocket_state = "dig_pocket";
+            self.set_get_safe_step("dig_pocket", feet);
+            self.clear_pathfind_flags();
             self.events.push(json!({
-                "kind": "dig_pocket_started", "cell": under, "position": feet,
-                "reason": "natural_ground_two_deep",
+                "kind": "dig_pocket_started", "cell": base, "under": under,
+                "position": feet, "reason": "natural_ground_verified",
             }));
-            tracing::info!(cell = ?under, "Dig-down pocket started");
+            tracing::info!(anchor = ?base, under = ?under, "Dig-down pocket started");
+            eprintln!("Dig-down pocket started anchor={base:?} under={under:?}");
         }
-        let step = self.dig_pocket_step;
-        let under = [base[0], base[1] - 1, base[2]];
-        let solid = |p: [i32; 3]| id(p).is_some_and(super::terrain::natural_solid);
-        if step == 1 || step == 3 {
-            let target = self.dig_pocket_target.unwrap_or(under);
-            if self.dig_pocket_sent_at == Duration::ZERO {
-                if id(target).is_none_or(|b| b == "minecraft:air") {
-                    self.dig_pocket_step = if step == 1 { 2 } else { 4 };
+
+        let anchor = self.dig_pocket_target.unwrap_or(base);
+        let [cx, cy, cz] = anchor;
+        let center_x = cx as f32 + 0.5;
+        let center_z = cz as f32 + 0.5;
+
+        // STEPS 1, 2, 3: Break straight down one block at a time and drop into it.
+        if matches!(self.dig_pocket_step, 1..=3) {
+            let depth = i32::from(self.dig_pocket_step);
+            let target = [cx, cy - depth, cz];
+            self.set_get_safe_step("dig_pocket", feet);
+            let horiz_err = (feet[0] - center_x).hypot(feet[2] - center_z);
+            let broken = standable_open(target);
+            if !broken {
+                if horiz_err > 0.40 {
+                    self.mine = None;
+                    self.mine_exact = false;
+                    self.pathfind_close = true;
+                    self.goal = Some([center_x, feet[1], center_z]);
+                    self.pursue(Objective::Escape, "Get safe: centering over night pocket column");
+                    return true;
+                }
+                if self.dig_pocket_sent_at == Duration::ZERO {
+                    self.dig_pocket_sent_at = now;
+                    self.events.push(json!({
+                        "kind": "dig_pocket_break", "step": self.dig_pocket_step,
+                        "cell": target, "block": id(target).unwrap_or("unknown"),
+                        "position": feet,
+                    }));
+                    tracing::info!(step = self.dig_pocket_step, cell = ?target, "Dig-down pocket break");
+                    eprintln!("Dig-down pocket break step={} cell={target:?} block={}", self.dig_pocket_step, id(target).unwrap_or("unknown"));
+                }
+                if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(12) {
+                    self.pocket_rejected_fill_cells
+                        .push((target, now + Duration::from_secs(120)));
+                    self.events.push(json!({
+                        "kind": "dig_pocket_aborted", "reason": "break_not_confirmed",
+                        "step": self.dig_pocket_step, "cell": target, "position": feet,
+                    }));
+                    tracing::info!(step = self.dig_pocket_step, cell = ?target, "Dig-down pocket break timed out");
+                    self.mine = None;
+                    self.mine_exact = false;
+                    if feet[1] < cy as f32 - 0.5 {
+                        self.dig_pocket_step = 7;
+                        self.dig_pocket_started_at = now;
+                    } else {
+                        self.dig_pocket_step = 0;
+                        self.dig_pocket_target = None;
+                    }
+                    self.dig_pocket_sent_at = Duration::ZERO;
                     return true;
                 }
                 self.clear_pathfind_flags();
+                self.goal = None;
                 super::close(player);
-                super::select_tool(player, "_pickaxe");
+                let tool = if soft_fill_ground(target) { "_shovel" } else { "_pickaxe" };
+                super::select_tool(player, tool);
                 self.mine = Some(target);
                 self.mine_exact = true;
-                self.dig_pocket_sent_at = now;
-                self.events.push(json!({
-                    "kind": "dig_pocket_break", "step": step,
-                    "cell": target, "block": id(target).unwrap_or("unknown"),
-                    "position": feet,
-                }));
-                tracing::info!(step, cell = ?target, "Dig-down pocket break");
+                self.pursue(Objective::Escape, "Get safe: digging night pocket");
                 return true;
             }
-            let broke = id(target).is_none_or(|b| b == "minecraft:air");
-            let landed = feet[1] <= target[1] as f32 + 0.2;
-            if broke && landed {
-                self.dig_pocket_step = if step == 1 { 3 } else { 5 };
-                self.dig_pocket_target = if step == 1 {
-                    Some([base[0], base[1] - 2, base[2]])
+            // Server confirmed target block is open air: record our cut and drop in.
+            self.remember_cut(target);
+            self.mine = None;
+            self.mine_exact = false;
+            let landed = feet[1] <= target[1] as f32 + 0.25 && horiz_err <= 0.45;
+            if !landed {
+                if self.dig_pocket_sent_at == Duration::ZERO {
+                    self.dig_pocket_sent_at = now;
+                }
+                if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(10) {
+                    self.dig_pocket_step = if feet[1] < cy as f32 - 0.5 { 7 } else { 0 };
+                    self.dig_pocket_sent_at = Duration::ZERO;
+                    return true;
+                }
+                self.pathfind_close = true;
+                self.goal = Some([center_x, target[1] as f32, center_z]);
+                self.pursue(Objective::Escape, "Get safe: dropping into night pocket");
+                return true;
+            }
+            // Landed cleanly at y = cy - depth!
+            self.dig_pocket_sent_at = Duration::ZERO;
+            if self.dig_pocket_step == 1 {
+                self.dig_pocket_step = 2;
+            } else if self.dig_pocket_step == 2 {
+                // If roof [cx, cy, cz] already has a solid horizontal support, 2 deep suffices;
+                // otherwise dig a 3rd block so roof [cx, cy - 1, cz] sits flush with the ground.
+                let two_deep_sealable =
+                    solid_block([cx, cy - 3, cz]) && has_roof_support(cx, cy, cz);
+                let can_dig_third = !two_deep_sealable
+                    && (diggable([cx, cy - 3, cz]) || hard_fill_ground([cx, cy - 3, cz]))
+                    && solid_block([cx, cy - 4, cz])
+                    && sides_closed(cx, cy - 3, cz);
+                if can_dig_third {
+                    self.dig_pocket_step = 3;
                 } else {
-                    Some([base[0], base[1], base[2]])
-                };
+                    self.dig_pocket_step = 4;
+                    self.dig_pocket_sent_at = now;
+                }
+            } else {
+                self.dig_pocket_step = 4;
+                self.dig_pocket_sent_at = now;
+            }
+            return true;
+        }
+
+        // STEP 4: Brief wait for server item pickup of the dug dirt before sealing.
+        if self.dig_pocket_step == 4 {
+            self.set_get_safe_step("seal_pocket", feet);
+            if self.place_fill_inventory(player).is_some() {
+                self.dig_pocket_step = 5;
+                self.dig_pocket_sent_at = Duration::ZERO;
+                self.dig_pocket_started_at = now;
+                return true;
+            }
+            if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(3) {
+                self.events.push(json!({
+                    "kind": "dig_pocket_aborted", "reason": "no_fill_after_dig",
+                    "cell": base, "position": feet,
+                }));
+                tracing::info!(cell = ?base, "No fill collected after dig-down; exiting pit");
+                self.dig_pocket_step = 7;
+                self.dig_pocket_started_at = now;
                 self.dig_pocket_sent_at = Duration::ZERO;
                 return true;
             }
-            if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(8) {
+            self.goal = None;
+            self.mine = None;
+            self.pursue(Objective::Escape, "Get safe: collecting dug fill for pocket roof");
+            return true;
+        }
+
+        // STEP 5: Place one non-gravity roof block at [base[0], base[1] + 2, base[2]]
+        // and verify all six sides of the 1x2x1 cavity.
+        if self.dig_pocket_step == 5 {
+            self.set_get_safe_step("seal_pocket", feet);
+            let roof = [base[0], base[1] + 2, base[2]];
+            if solid_block(roof) {
+                let (sides, solid_flags, all_solid) = verify_cavity_six_sides(stream, collisions, base);
+                self.remember_plug(stream.current_dimension(), roof);
+                let placed_id = static_fill_id(id(roof).unwrap_or("minecraft:dirt"));
+                self.last_placed_block = Some((roof, placed_id));
+                self.hide = Some((now, base[1] as f32, base[1] as f32));
+                self.hide_sealed = true;
+                self.hide_at_floor = true;
+                self.hide_roof = Some(roof);
+                self.hide_seal_target = Some(roof);
+                self.hide_seal_column = Some([base[0], base[2]]);
+                self.dig_pocket_step = 6;
+                self.dig_pocket_sent_at = Duration::ZERO;
+                self.pocket_state = "sealed_verified";
+                self.set_get_safe_step("hold_pocket", feet);
+                self.goal = None;
+                self.mine = None;
+                self.use_block = None;
+                self.use_face = None;
+                self.holding_now = true;
                 self.events.push(json!({
-                    "kind": "dig_pocket_aborted", "reason": "break_not_confirmed",
-                    "cell": target, "position": feet,
+                    "kind": "get_safe_pocket_sealed", "cell": roof, "position": feet,
+                    "reason": "dig_down_verified", "block": placed_id,
                 }));
-                self.dig_pocket_step = 0;
-                self.dig_pocket_target = None;
+                self.events.push(json!({
+                    "kind": "get_safe_pocket_sealed_verified", "cell": base,
+                    "roof": roof, "position": feet, "sides": sides,
+                    "solid": solid_flags, "all_solid": all_solid,
+                }));
+                tracing::info!(
+                    cell = ?base, roof = ?roof, solid = ?solid_flags, all_solid,
+                    "Dig-down pocket sealed and verified on six sides"
+                );
+                eprintln!(
+                    "Night pocket sealed_verified cell={base:?} roof={roof:?} all_solid={all_solid} solid={solid_flags:?}"
+                );
+                // Complete an active served hide decision so the brain receives
+                // server-confirmed success + placed_block immediately.
+                if let Some(mut done) = self.active_decision.take() {
+                    if done.choice == "hide" {
+                        done.succeeded = true;
+                        let record = self.decision_record(&done, "succeeded", None, player);
+                        self.menu_outcomes.push(record);
+                    } else {
+                        self.active_decision = Some(done);
+                    }
+                }
+                self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
+                self.note(super::escape::HIDING);
+                return true;
+            }
+            if now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(15) {
+                self.events.push(json!({
+                    "kind": "dig_pocket_aborted", "reason": "roof_place_timeout",
+                    "cell": roof, "position": feet,
+                }));
+                tracing::info!(cell = ?roof, "Dig-down pocket roof placement timed out");
+                self.dig_pocket_step = 7;
+                self.dig_pocket_started_at = now;
+                self.dig_pocket_sent_at = Duration::ZERO;
+                return true;
+            }
+            let Some((slot, material)) = self.place_fill_inventory(player) else {
+                self.events.push(json!({
+                    "kind": "dig_pocket_aborted", "reason": "no_fill_for_roof",
+                    "cell": roof, "position": feet,
+                }));
+                self.dig_pocket_step = 7;
+                self.dig_pocket_started_at = now;
+                return true;
+            };
+            self.clear_pathfind_flags();
+            self.goal = None;
+            self.mine = None;
+            self.mine_exact = false;
+            super::close(player);
+            if !super::equip(player, slot, stream.local_player_runtime_id()) {
+                self.pursue(Objective::Escape, "Get safe: equipping fill for pocket roof");
+                return true;
+            }
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            let chosen_support = [(1, 0, 4u8), (-1, 0, 5u8), (0, 1, 2u8), (0, -1, 3u8)]
+                .into_iter()
+                .find_map(|(dx, dz, face)| {
+                    let support = [roof[0] + dx, roof[1], roof[2] + dz];
+                    if !solid_block(support) {
+                        return None;
+                    }
+                    let aim = super::terrain::face_center(support, face);
+                    let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                    let delta = aim_vec - eye;
+                    let dist = delta.length_squared().sqrt();
+                    let visible = dist > 0.01
+                        && dist <= f64::from(super::INTERACTION_DISTANCE)
+                        && world
+                            .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|h| h.block_pos == support && h.face == face);
+                    visible.then_some((support, face))
+                });
+            let Some((support, face)) = chosen_support else {
+                self.events.push(json!({
+                    "kind": "dig_pocket_aborted", "reason": "no_roof_reference_face",
+                    "cell": roof, "position": feet,
+                }));
+                tracing::info!(cell = ?roof, "No visible roof reference face for pocket seal");
+                self.dig_pocket_step = 7;
+                self.dig_pocket_started_at = now;
+                return true;
+            };
+            if now >= self.next_action {
+                self.use_block = Some((support, true));
+                self.use_face = Some(face);
+                if self.dig_pocket_sent_at == Duration::ZERO
+                    || now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(2)
+                {
+                    self.dig_pocket_sent_at = now;
+                    self.events.push(json!({
+                        "kind": "dig_pocket_place", "cell": roof,
+                        "support": support, "face": face,
+                        "block": material, "position": feet,
+                    }));
+                    tracing::info!(cell = ?roof, support = ?support, face, %material, "Placing one roof block on the dig-down pocket");
+                    eprintln!("Dig-down pocket place roof={roof:?} support={support:?} face={face} block={material}");
+                }
+            }
+            self.pursue(Objective::Escape, "Get safe: sealing pocket roof");
+            return true;
+        }
+
+        // STEP 6: Hold sealed inside the verified 6-side pocket until dawn.
+        if self.dig_pocket_step == 6 {
+            let roof = [base[0], base[1] + 2, base[2]];
+            if !solid_block(roof) {
+                // Roof was broken or server rejected placement; re-seal immediately.
+                self.hide_sealed = false;
+                self.dig_pocket_step = 5;
+                self.dig_pocket_started_at = now;
+                self.dig_pocket_sent_at = Duration::ZERO;
+                return true;
+            }
+            // If the brain re-serves hide while we are already sealed, finish it cleanly.
+            if let Some(mut done) = self.active_decision.take() {
+                if done.choice == "hide" {
+                    done.succeeded = true;
+                    let record = self.decision_record(&done, "succeeded", None, player);
+                    self.menu_outcomes.push(record);
+                } else {
+                    self.active_decision = Some(done);
+                }
+            }
+            self.set_get_safe_step("hold_pocket", feet);
+            self.goal = None;
+            self.mine = None;
+            self.mine_exact = false;
+            self.use_block = None;
+            self.use_face = None;
+            self.holding_now = true;
+            self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
+            self.note(super::escape::HIDING);
+            return true;
+        }
+
+        // STEP 7: Deliberate exit at dawn — break roof and climb grounded staircase to surface.
+        if self.dig_pocket_step == 7 {
+            self.set_get_safe_step("dawn_exit", feet);
+            let at_surface = feet[1] >= cy as f32 - 0.25
+                && standable_open([base[0], base[1] + 1, base[2]])
+                && standable_open([base[0], base[1] + 2, base[2]]);
+            if at_surface {
+                self.events.push(json!({
+                    "kind": "dig_pocket_exited", "reason": "dawn",
+                    "position": feet, "surface_y": cy,
+                }));
+                self.events.push(json!({
+                    "kind": "get_safe_completed", "step": "dawn_exit", "position": feet,
+                }));
+                tracing::info!(position = ?feet, surface_y = cy, "Night pocket dawn exit completed");
+                eprintln!("Night pocket dawn exit completed pos={feet:?} surface_y={cy}");
+                self.hide = None;
+                self.hide_sealed = false;
+                self.hide_roof = None;
+                self.hide_seal_target = None;
+                self.reset_night_pocket_state();
+                return false;
+            }
+            if now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(35) {
+                self.events.push(json!({
+                    "kind": "dig_pocket_exit_aborted", "reason": "timeout_35s",
+                    "position": feet, "surface_y": cy,
+                }));
+                tracing::info!(position = ?feet, surface_y = cy, "Night pocket dawn exit timed out");
+                self.hide = None;
+                self.hide_sealed = false;
+                self.hide_roof = None;
+                self.hide_seal_target = None;
+                self.reset_night_pocket_state();
+                return false;
+            }
+            // Phase 7a: Break any block directly above our head first.
+            let overhead = [base[0], base[1] + 2, base[2]];
+            if !standable_open(overhead)
+                && (no_other_build(overhead)
+                    || super::escape::own_plug_reopen(
+                        stream,
+                        collisions,
+                        overhead,
+                        &self.own_plugs,
+                        stream.current_dimension(),
+                    ))
+            {
+                self.clear_pathfind_flags();
+                self.goal = None;
+                super::close(player);
+                let tool = if soft_fill_ground(overhead) { "_shovel" } else { "_pickaxe" };
+                super::select_tool(player, tool);
+                self.mine = Some(overhead);
+                self.mine_exact = true;
+                self.pursue(Objective::Escape, "Get safe: breaking pocket roof at dawn");
+                return true;
+            }
+            // Phase 7b: Cut and climb a 1-block natural staircase step by step back to cy.
+            let stair_cuttable = |p: [i32; 3]| {
+                standable_open(p)
+                    || (id(p).is_some_and(super::terrain::natural_solid)
+                        && no_other_build(p)
+                        && ![(1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)]
+                            .into_iter()
+                            .any(|(dx, dz)| is_fluid([p[0] + dx, p[1], p[2] + dz]))
+                        && !is_fluid([p[0], p[1] + 1, p[2]]))
+            };
+            let chosen_dir = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().find(|&(dx, dz)| {
+                let step_floor = [base[0] + dx, base[1], base[2] + dz];
+                let a1 = [base[0] + dx, base[1] + 1, base[2] + dz];
+                let a2 = [base[0] + dx, base[1] + 2, base[2] + dz];
+                solid_block(step_floor) && stair_cuttable(a1) && stair_cuttable(a2)
+            });
+            if let Some((dx, dz)) = chosen_dir {
+                let a2 = [base[0] + dx, base[1] + 2, base[2] + dz];
+                let a1 = [base[0] + dx, base[1] + 1, base[2] + dz];
+                if !standable_open(a2) {
+                    self.clear_pathfind_flags();
+                    self.goal = None;
+                    super::close(player);
+                    super::select_tool(player, if soft_fill_ground(a2) { "_shovel" } else { "_pickaxe" });
+                    self.mine = Some(a2);
+                    self.mine_exact = true;
+                    self.pursue(Objective::Escape, "Get safe: cutting dawn exit stair");
+                    return true;
+                }
+                if !standable_open(a1) {
+                    self.clear_pathfind_flags();
+                    self.goal = None;
+                    super::close(player);
+                    super::select_tool(player, if soft_fill_ground(a1) { "_shovel" } else { "_pickaxe" });
+                    self.mine = Some(a1);
+                    self.mine_exact = true;
+                    self.pursue(Objective::Escape, "Get safe: cutting dawn exit stair");
+                    return true;
+                }
                 self.mine = None;
                 self.mine_exact = false;
-                return false;
+                self.pathfind_close = true;
+                self.goal = Some([
+                    (base[0] + dx) as f32 + 0.5,
+                    (base[1] + 1) as f32,
+                    (base[2] + dz) as f32 + 0.5,
+                ]);
+                self.pursue(Objective::Escape, "Get safe: climbing out of night pocket at dawn");
+                return true;
             }
+            // Fallback: route to surface anchor+offset if no direct stair step matches.
+            self.pathfind.start_go_to([cx as f32 + 3.5, cy as f32, cz as f32 + 0.5], 1.5, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Get safe: exiting night pocket at dawn",
+            );
+            self.pursue(Objective::Escape, "Get safe: exiting night pocket at dawn");
             return true;
         }
-        if step == 2 || step == 4 {
-            let target = self.dig_pocket_target.unwrap_or(under);
-            let landed = feet[1] <= target[1] as f32 + 0.2;
-            if id(target).is_none_or(|b| b == "minecraft:air") && landed {
-                self.dig_pocket_step = if step == 2 { 3 } else { 5 };
-                self.dig_pocket_sent_at = Duration::ZERO;
-            } else if now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(20) {
-                self.dig_pocket_step = 0;
-                return false;
-            }
-            return true;
-        }
-        let roof = [base[0], base[1], base[2]];
-        if solid(roof)
-            && sides_closed(base[0], base[1] - 2, base[2])
-            && sides_closed(base[0], base[1] - 1, base[2])
-            && self.place_fill_inventory(player).is_some()
-        {
-            self.hide = Some((now, (base[1] - 2) as f32, (base[1] - 2) as f32));
-            self.hide_sealed = true;
-            self.hide_seal_target = Some(roof);
-            self.hide_seal_column = Some([base[0], base[2]]);
-            self.get_safe.active = false;
-            self.pocket_origin = None;
-            self.dig_pocket_step = 0;
-            self.dig_pocket_target = None;
-            self.events.push(json!({
-                "kind": "get_safe_pocket_sealed", "cell": roof, "position": feet,
-                "reason": "dig_down_two_deep",
-            }));
-            tracing::info!(cell = ?roof, "Dig-down pocket sealed with one roof block");
-            return true;
-        }
-        let (slot, material) = self.place_fill_inventory(player).unwrap_or((0, String::new()));
-        let support = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
-            .into_iter()
-            .map(|(dx, dy, dz)| [roof[0] + dx, roof[1] + dy, roof[2] + dz])
-            .find(|p| solid(*p));
-        let Some(support) = support else {
-            self.events.push(json!({
-                "kind": "dig_pocket_aborted", "reason": "no_roof_support",
-                "cell": roof, "position": feet,
-            }));
-            self.dig_pocket_step = 0;
-            return false;
-        };
-        let face = if support[1] == roof[1] - 1 {
-            1u8
-        } else if support[0] < roof[0] {
-            5u8
-        } else if support[0] > roof[0] {
-            4u8
-        } else if support[2] < roof[2] {
-            3u8
-        } else {
-            2u8
-        };
-        let world = sim::PaletteWorld::for_movement(
-            stream.collision_store(),
-            collisions.registry(stream.network_id_mode()),
-            stream.current_dimension(),
-        );
-        let aim = super::terrain::face_center(support, face);
-        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
-        let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
-        let delta = aim_vec - eye;
-        let dist = delta.length_squared().sqrt();
-        let visible = dist > 0.01
-            && dist <= f64::from(super::INTERACTION_DISTANCE)
-            && world
-                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.block_pos == support && h.face == face);
-        if !visible {
-            self.events.push(json!({
-                "kind": "dig_pocket_aborted", "reason": "no_roof_reference_face",
-                "cell": roof, "position": feet,
-            }));
-            self.dig_pocket_step = 0;
-            return false;
-        }
-        self.clear_pathfind_flags();
-        super::close(player);
-        super::equip(player, slot, stream.local_player_runtime_id());
-        self.use_block = Some((support, true));
-        self.use_face = Some(face);
-        self.events.push(json!({
-            "kind": "dig_pocket_place", "cell": roof,
-            "block": material, "position": feet,
-        }));
-        tracing::info!(cell = ?roof, %material, "Placing one roof block on the dig-down pocket");
-        true
+        false
     }
 
     fn place_fill_inventory(&self, player: &PlayerState) -> Option<(u8, String)> {
@@ -2615,11 +3243,17 @@ impl Gear {
             *n > 0
                 && matches!(
                     *id,
-                    "minecraft:cobblestone"
+                    "minecraft:coarse_dirt"
+                        | "minecraft:rooted_dirt"
+                        | "minecraft:podzol"
+                        | "minecraft:mud"
+                        | "minecraft:cobblestone"
                         | "minecraft:cobbled_deepslate"
                         | "minecraft:granite"
                         | "minecraft:diorite"
                         | "minecraft:andesite"
+                        | "minecraft:tuff"
+                        | "minecraft:netherrack"
                 )
         })?;
         Some((slot, id.to_owned()))
@@ -3240,6 +3874,20 @@ impl Gear {
             }
             return false;
         }
+        if self.pocket_holding_sealed() || self.dig_pocket_step == 7 {
+            self.combat_owner_kind = None;
+            return false;
+        }
+        if matches!(self.dig_pocket_step, 1..=5) {
+            let creeper_fuse = self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
+            });
+            if !creeper_fuse {
+                return false;
+            }
+            self.preempt_night_pocket("creeper_fuse", feet, now);
+        }
         let health = self.health_fraction.unwrap_or(1.);
         let close_threat = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
@@ -3403,9 +4051,20 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
-        if !alive || self.in_closed_refuge {
+        if !alive || self.in_closed_refuge || self.pocket_holding_sealed() || self.dig_pocket_step == 7 {
             self.flee_owner_active = false;
             return false;
+        }
+        if matches!(self.dig_pocket_step, 1..=5) {
+            let creeper_fuse = self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
+            });
+            if !creeper_fuse {
+                self.flee_owner_active = false;
+                return false;
+            }
+            self.preempt_night_pocket("creeper_fuse", feet, now);
         }
         let Some(active) = self.active_decision.as_ref() else {
             if self.flee_owner_active {
@@ -3600,7 +4259,7 @@ impl Gear {
     /// At night or with a hostile near, no Explorer, mining or manual movement
     /// may run between brain picks. Hold safely and log idle_hold with reason.
     pub(super) fn tick_idle_hold(&mut self, feet: [f32; 3], now: Duration, alive: bool) -> bool {
-        if !alive || self.active_decision.is_some() {
+        if !alive || self.active_decision.is_some() || self.night_pocket_due(feet) {
             return false;
         }
         let hostile_close = self.menu_state.threats.iter().any(|t| {
@@ -3735,6 +4394,12 @@ impl Gear {
         if !alive {
             self.basin_escape_active = false;
             self.basin_escape_placed_breaks = 0;
+            return false;
+        }
+        if self.pocket_busy() {
+            self.basin_stuck_feet = Some(feet);
+            self.basin_stuck_since = now;
+            self.basin_escape_active = false;
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);

@@ -289,6 +289,8 @@ impl Gear {
                 ))
             || self.basin_escape_active
             || self.doorway_plug_active
+            || self.dig_pocket_step > 0
+            || self.dig_pocket_goal.is_some()
             || self.in_closed_refuge
             || (self.home_route_active && self.home_route_interrupted_at.is_none())
             || self.flee_owner_active

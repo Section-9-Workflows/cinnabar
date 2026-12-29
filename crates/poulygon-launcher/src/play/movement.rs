@@ -322,7 +322,11 @@ impl Movement {
             .flatten();
         let weapon = Self::weapon_slot(stream, player);
         let defending = automatic && gear.active_decision.as_ref().is_some_and(|a| a.choice == "fight");
-        let assist = ((self.retaliation.enabled || defending) && playing && input.is_some() && !gear.sleeping())
+        let assist = ((self.retaliation.enabled || defending)
+            && playing
+            && input.is_some()
+            && !gear.sleeping()
+            && !gear.pocket_busy())
             .then(|| self.nearby_threat(stream, &world, player, elapsed, defending))
             .flatten()
             .filter(|(id, _)| {

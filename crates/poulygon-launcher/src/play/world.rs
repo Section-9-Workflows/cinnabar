@@ -1859,7 +1859,7 @@ impl Game {
             %choice, %status, reason = reason.unwrap_or("none"),
             items = %confirmed, "Skill outcome recorded"
         );
-        if matches!(choice, "fight" | "flee" | "unstuck" | "torch_placing" | "self_preservation") {
+        if matches!(choice, "fight" | "flee" | "hide" | "unstuck" | "torch_placing" | "self_preservation") {
             eprintln!("Survival outcome choice={choice} status={status} reason={}", reason.unwrap_or("none"));
         }
         self.last_skill_outcome = Some(summary);

@@ -1171,12 +1171,16 @@ pub(in crate::play) fn offer(
         (feet[0] - center[0]).hypot(feet[2] - center[2]) <= 9.
             && (feet[1] - center[1]).abs() <= 6.
     });
-    if natural_near
+    let far_night_unsealed = gear.dark
+        && !gear.in_closed_refuge
+        && !gear.covered()
+        && gear.far_from_home(feet);
+    if (natural_near || far_night_unsealed)
         && gear.hide.is_none()
         && !at_home_doorstep
         && !gear.home_reachable_at_night(feet)
-        && gear.may_dig_in_at(feet, now)
-        && gear.may_dig_in_by_day(feet, now, false)
+        && (far_night_unsealed
+            || (gear.may_dig_in_at(feet, now) && gear.may_dig_in_by_day(feet, now, false)))
     {
         add(
             "hide",

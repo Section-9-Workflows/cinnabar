@@ -52,7 +52,7 @@ const PLUG_MEMORY: usize = 512;
 impl Gear {
     /// Record a plug this player placed in `dimension`, so the structure guard
     /// treats it as its own block.
-    fn remember_plug(&mut self, dimension: i32, cell: [i32; 3]) {
+    pub(in super::super) fn remember_plug(&mut self, dimension: i32, cell: [i32; 3]) {
         self.own_plugs.retain(|(_, p)| *p != cell);
         if self.own_plugs.len() >= PLUG_MEMORY {
             self.own_plugs.remove(0);

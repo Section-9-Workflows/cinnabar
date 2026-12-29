@@ -285,7 +285,7 @@ pub(in crate::play) fn skill_terminal_frame(
             None => (Value::Null, Value::Null),
         };
         let placed = placed_block
-            .filter(|_| matches!(skill, "craft" | "place_bed" | "build_shelter"))
+            .filter(|_| matches!(skill, "craft" | "place_bed" | "build_shelter" | "hide"))
             .map(|(cell, id)| json!({ "cell": cell, "item": id }));
         json!({
             "kind": "skill_completed",

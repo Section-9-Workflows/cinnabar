@@ -28,6 +28,9 @@ impl Gear {
             || self.ledge_exit.is_some()
             || self.stepping_into_cover()
             || self.bed_stepping()
+            || (matches!(self.dig_pocket_step, 1..=3)
+                && self.mine.is_none()
+                && self.goal.is_some())
             || (self.pathfind_close && self.steering().dropping)
             || self.status == "Collect2: dropping"
     }
