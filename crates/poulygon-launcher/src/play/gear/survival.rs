@@ -279,10 +279,9 @@ impl Gear {
                         self.flee_refuge(stream, blocks, feet),
                     );
                 }
-                if creeper(stream, feet, false).is_some()
-                    || (d < 16.
-                        && t["kind"] == "minecraft:skeleton"
-                        && count(player, |id| id.ends_with("_sword") || id.ends_with("_axe")) > 0)
+                if count(player, |id| id.ends_with("_sword") || id.ends_with("_axe")) > 0
+                    && (creeper(stream, feet, false).is_some()
+                        || (d < 16. && t["kind"] == "minecraft:skeleton"))
                 {
                     add("fight", "Back off a creeper or close on an archer", None);
                 }
@@ -4198,7 +4197,14 @@ impl Gear {
             && self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
             });
+        let home_route_owned = self.dark
+            || self.dusk_near
+            || self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "go_home");
         if self.home_route_active
+            && home_route_owned
             && !mob_attacking
             && self.health_fraction.unwrap_or(1.) > 0.3
             && !self.menu_state.threats.iter().any(|t| {
@@ -4318,6 +4324,20 @@ impl Gear {
 }
 
 impl Gear {
+    fn clear_stale_flee_home_route(&mut self) {
+        if self.dark
+            || self.dusk_near
+            || self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "go_home")
+        {
+            return;
+        }
+        self.home_route_active = false;
+        self.home_route_goal = None;
+    }
+
     /// One persistent execution owner for a served flee choice. Moves away from
     /// the threat, preferring the home path when it leads away, and completes on
     /// a server-confirmed position outside threat range or line of sight.
@@ -4332,6 +4352,7 @@ impl Gear {
     ) -> bool {
         if !alive || self.in_closed_refuge || self.pocket_holding_sealed() || self.dig_pocket_step == 7 {
             self.flee_owner_active = false;
+            self.clear_stale_flee_home_route();
             return false;
         }
         if matches!(self.dig_pocket_step, 1..=5) {
@@ -4341,6 +4362,7 @@ impl Gear {
             });
             if !creeper_fuse {
                 self.flee_owner_active = false;
+                self.clear_stale_flee_home_route();
                 return false;
             }
             self.preempt_night_pocket("creeper_fuse", feet, now);
@@ -4361,6 +4383,7 @@ impl Gear {
         if active_flee.is_none() && !critical_flee {
             if self.flee_owner_active {
                 self.flee_owner_active = false;
+                self.clear_stale_flee_home_route();
             }
             return false;
         }
@@ -4429,6 +4452,7 @@ impl Gear {
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner completed");
             self.flee_owner_active = false;
+            self.clear_stale_flee_home_route();
             if let Some(mut done) = active_flee {
                 done.succeeded = true;
                 let record = self.decision_record(&done, "succeeded", None, player);
@@ -4461,6 +4485,7 @@ impl Gear {
             tracing::info!(reason, position = ?feet, "Flee owner blocked");
             self.flee_owner_blocked = Some(reason.to_owned());
             self.flee_owner_active = false;
+            self.clear_stale_flee_home_route();
             if let Some(active) = active_flee {
                 let record = self.decision_record(&active, "failed", Some(reason.to_owned()), player);
                 self.menu_outcomes.push(record);
