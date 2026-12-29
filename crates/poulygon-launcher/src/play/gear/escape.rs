@@ -288,6 +288,8 @@ impl Gear {
                         | super::strategy::Objective::StockFood
                 ))
             || self.basin_escape_active
+            || self.doorway_plug_active
+            || self.in_closed_refuge
             || (self.home_route_active && self.home_route_interrupted_at.is_none())
             || self.flee_owner_active
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))

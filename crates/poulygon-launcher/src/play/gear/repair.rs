@@ -20,6 +20,7 @@ pub(crate) struct Repair {
     pub cells: Vec<[i32; 3]>,
     pub anchor: [i32; 3],
     pub started: Duration,
+    pub last_tick: Duration,
     pub target_since: Duration,
     pub target_deadline: Option<Duration>,
     pub target: Option<[i32; 3]>,
@@ -54,6 +55,19 @@ const FILL_PRIORITY: &[&str] = &[
 /// Horizontal distance from a fill cell inside which a cell that takes no
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
+
+/// True when the player's collision box (plus a small margin for server sync)
+/// overlaps `cell`, so a block placed in `cell` would be rejected by the server.
+pub(super) fn player_intersects_cell(feet: [f32; 3], cell: [i32; 3]) -> bool {
+    const HALF: f32 = 0.35;
+    const HEIGHT: f32 = 1.85;
+    feet[0] + HALF > cell[0] as f32
+        && feet[0] - HALF < cell[0] as f32 + 1.0
+        && feet[2] + HALF > cell[2] as f32
+        && feet[2] - HALF < cell[2] as f32 + 1.0
+        && feet[1] + HEIGHT > cell[1] as f32
+        && feet[1] < cell[1] as f32 + 1.0
+}
 
 pub(super) fn fill_material_shell(player: &PlayerState) -> Option<(u8, String)> {
     let carried: Vec<(u8, &str)> = items(player)
@@ -102,6 +116,7 @@ impl Gear {
             cells,
             anchor,
             started: now,
+            last_tick: now,
             target_since: now,
             target_deadline: None,
             target: None,
@@ -130,6 +145,7 @@ impl Gear {
             cells,
             anchor: mouth,
             started: now,
+            last_tick: now,
             target_since: now,
             target_deadline: None,
             target: None,
@@ -202,6 +218,13 @@ impl Gear {
             self.end_repair(&job, "timeout");
             return false;
         }
+        if now.saturating_sub(job.last_tick) > Duration::from_secs(2) {
+            job.target_since = now;
+            if job.target.is_some() {
+                job.target_deadline = Some(now + Duration::from_secs(25));
+            }
+        }
+        job.last_tick = now;
         job.cells
             .retain(|c| terrain::identifier(stream, collisions, *c) == Some("minecraft:air"));
         if job.cells.is_empty() {
@@ -238,7 +261,7 @@ impl Gear {
         if job.target != Some(target) {
             job.target = Some(target);
             job.target_since = now;
-            job.target_deadline = Some(now + Duration::from_secs(12));
+            job.target_deadline = Some(now + Duration::from_secs(25));
             self.home_bed_diagnostic(
                 "shell_repair_target",
                 serde_json::Value::Null,
@@ -423,9 +446,11 @@ impl Gear {
         let stand_gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
         let stand_dy = (feet[1] - stand[1]).abs();
         let at_stance = stand_gap <= 0.35 && stand_dy <= 0.35;
-        if !at_stance && !face_visible(feet) {
+        let clips_body = player_intersects_cell(feet, target);
+        let can_place_here = (at_stance || face_visible(feet)) && !clips_body;
+        if !can_place_here {
             self.active_decision = None;
-            self.pathfind.start_go_to(stand, 0.3, now);
+            self.pathfind.start_go_to(stand, 0.25, now);
             let _ = self.tick_pathfind_drive(
                 stream,
                 collisions,
@@ -434,6 +459,10 @@ impl Gear {
                 now,
                 "Stepping into position to repair the excavation",
             );
+            if stand_gap <= 0.85 && stand_dy <= 0.5 {
+                self.goal = Some(stand);
+                self.pathfind_close = true;
+            }
             if self
                 .last_stance_diag
                 .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))
@@ -451,6 +480,7 @@ impl Gear {
                         "stand_gap": stand_gap,
                         "stand_dy": stand_dy,
                         "face_visible": face_visible(feet),
+                        "clips_body": clips_body,
                     }),
                     "walking_to_stance",
                     Some(feet),
@@ -458,7 +488,7 @@ impl Gear {
                 );
             }
         }
-        if !at_stance && !face_visible(feet) {
+        if !can_place_here {
             if job.shell && stand[1] > feet[1] + 0.5 {
                 if let Some(roof) = Self::roof_fill_plan(stream, collisions, target, feet, &full_solid)
                 {
@@ -554,6 +584,7 @@ impl Gear {
                 let stand_cell = stand.map(|v| v.floor() as i32);
                 if stand_cell == hole
                     || stand_cell == [hole[0], hole[1] + 1, hole[2]]
+                    || player_intersects_cell(stand, hole)
                     || stand[1] < hole[1] as f32 - 0.5
                 {
                     continue;

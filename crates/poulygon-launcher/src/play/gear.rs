@@ -2221,7 +2221,9 @@ impl Gear {
             if self.restore_home_at_day(stream, collisions, player, feet, now) {
                 return;
             }
-            if self.fill_gather_until.is_none()
+            if self.dark || self.dusk_near {
+                self.fill_gather_until = None;
+            } else if self.fill_gather_until.is_none()
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_none()
                 && self.repair.is_none()
@@ -2239,21 +2241,28 @@ impl Gear {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                 });
             if !daylight_respawn_route {
-                self.gather_fill_step(stream, collisions, player, feet, now);
+                if !self.dark && !self.dusk_near {
+                    self.gather_fill_step(stream, collisions, player, feet, now);
+                }
                 self.respawn_fill_step(stream, collisions, player, feet, now);
             }
-            self.home_shell_repair_if_due(stream, collisions, player, feet, now);
-            if self.repair.is_none()
-                && self.at_home(feet)
-                && repair::fill_material_shell(player).is_some()
-                && !self.active_decision.as_ref().is_some_and(|a| {
-                    matches!(
-                        a.choice.as_str(),
-                        "sleep_in_bed" | "rest" | "fight" | "flee" | "place_bed"
-                    )
-                })
-            {
-                self.shell_repair_due(stream, collisions, player, feet, now);
+            if !self.dark && !self.dusk_near {
+                if self.home_shell_repair_if_due(stream, collisions, player, feet, now) {
+                    return;
+                }
+                if self.repair.is_none()
+                    && self.at_home(feet)
+                    && repair::fill_material_shell(player).is_some()
+                    && !self.active_decision.as_ref().is_some_and(|a| {
+                        matches!(
+                            a.choice.as_str(),
+                            "sleep_in_bed" | "rest" | "fight" | "flee" | "place_bed"
+                        )
+                    })
+                    && self.shell_repair_due(stream, collisions, player, feet, now)
+                {
+                    return;
+                }
             }
             if self.at_home(feet)
                 && (self.dusk_near
@@ -2679,11 +2688,19 @@ impl Gear {
             .home_center()
             .map(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]))
             .unwrap_or(0.);
+        if self.respawn_cave_until.is_none() {
+            self.respawn_fill_until = None;
+        }
+        let gathering_trip = self.active_decision.as_ref().is_some_and(|a| {
+            matches!(a.choice.as_str(), "gather_wood" | "hunt_animals")
+        });
         if !self.dark
+            && self.respawn_cave_until.is_some()
+            && !gathering_trip
             && !self.at_home(feet)
             && home_dist > 30.
             && self.respawn_fill_until.is_none()
-            && repair::placeable_count(player) < 16
+            && repair::placeable_count(player) < 8
             && self
                 .last_respawn_fill_start
                 .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(120))

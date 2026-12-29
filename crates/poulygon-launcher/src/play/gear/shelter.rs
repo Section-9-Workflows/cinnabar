@@ -969,6 +969,8 @@ impl Gear {
         now: Duration,
     ) -> bool {
         if self.repair.is_some()
+            || self.dark
+            || self.dusk_near
             || now < self.shell_repair_after
             || !self.at_home(feet)
             || super::repair::fill_material_shell(player).is_none()
@@ -1603,18 +1605,7 @@ impl Gear {
         let room_clear = site.room_clear(stream, collisions);
         let mouth = site.mouth;
         let door_cell = site.cell(0, -1, 0);
-        let center = [
-            site.cell(1, 0, 0)[0] as f32 + 0.5,
-            site.cell(1, 0, 0)[1] as f32,
-            site.cell(1, 0, 0)[2] as f32 + 0.5,
-        ];
-        let inside = site.contains(feet);
         drop(site);
-        if !holes.is_empty() && !inside {
-            self.goal = Some(center);
-            self.note("Walking inside our home to patch the shell");
-            return true;
-        }
         if !holes.is_empty()
             && self
                 .last_restore_skip_at
