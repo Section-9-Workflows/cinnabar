@@ -3380,10 +3380,11 @@ impl Gear {
             .hypot(feet[2] - (mouth[2] as f32 + 0.5));
         let approach_dist = (feet[0] - approach_pos[0]).hypot(feet[2] - approach_pos[2]);
         // Only treat the player as staged for straight entry once standing on
-        // the front doorstep landing or inside the mouth itself: checking
-        // `home_dist <= 3.2` fired through the side wall and oscillated.
-        let staged_at_door = (approach_dist <= 1.35 || home_dist <= 1.15)
-            && (feet[1] - mouth[1] as f32).abs() <= 1.0;
+        // the front doorstep landing or inside the mouth itself at door floor
+        // level: wider thresholds fired mid-jump from one block off to the side
+        // and steered into the wall.
+        let staged_at_door = (approach_dist <= 0.65 || home_dist <= 0.65)
+            && (feet[1] - mouth[1] as f32).abs() <= 0.35;
         let has_door = self
             .shelter
             .as_ref()
@@ -3767,7 +3768,7 @@ impl Gear {
                 // deep inside cell from beside the shell found no walkable
                 // route and left the player walking the outside wall.
                 if !staged_at_door {
-                    self.pathfind.start_go_to(approach_pos, 0.8, now);
+                    self.pathfind.start_go_to(approach_pos, 0.5, now);
                     let outcome = self.tick_pathfind_drive(
                         stream,
                         collisions,
@@ -3900,7 +3901,7 @@ impl Gear {
             // Stage through the doorstep landing, as with the door entry:
             // targeting inside from beside the shell walks the outside wall.
             if !staged_at_door {
-                self.pathfind.start_go_to(approach_pos, 0.8, now);
+                self.pathfind.start_go_to(approach_pos, 0.5, now);
                 let outcome = self.tick_pathfind_drive(
                     stream,
                     collisions,
@@ -3936,6 +3937,40 @@ impl Gear {
                 self.pathfind_close = true;
             }
             self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
+            return true;
+        }
+        if self.place_fill_inventory(player).is_none() {
+            if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
+                || (feet[1] - inside_pos[1]).abs() > 1.0
+            {
+                self.pathfind.start_go_to(inside_pos, 0.8, now);
+                let outcome = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Stepping deep into room 0 to hold without plug fill",
+                );
+                if matches!(
+                    outcome,
+                    crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                ) {
+                    self.goal = Some(inside_pos);
+                    self.pathfind_close = true;
+                }
+                self.pursue(
+                    Objective::Escape,
+                    "Stepping deep into room 0 to hold without plug fill",
+                );
+                return true;
+            }
+            self.clear_pathfind_flags();
+            self.goal = None;
+            self.pursue(
+                Objective::Escape,
+                "Holding deep in room 0 (no fill to plug doorway)",
+            );
             return true;
         }
         if (feet[0] - (mouth[0] as f32 + 0.5)).hypot(feet[2] - (mouth[2] as f32 + 0.5)) > 3.5 {
