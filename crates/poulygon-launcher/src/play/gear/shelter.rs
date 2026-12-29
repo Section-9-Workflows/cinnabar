@@ -1101,19 +1101,43 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
-        if !self.enabled
-            || self.active_decision.is_some()
-            || self.home_adopted_now()
-            || count(player, door) > 0
-        {
+        let blocked = |gear: &mut Gear, reason: &'static str, now: Duration| {
+            if gear
+                .last_door_mission_at
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(60))
+            {
+                gear.last_door_mission_at = Some(now);
+                gear.home_bed_diagnostic(
+                    "door_craft_blocked",
+                    serde_json::Value::Null,
+                    serde_json::json!({"reason": reason}),
+                    reason,
+                    Some(feet),
+                    now,
+                );
+            }
+        };
+        if !self.enabled || self.home_adopted_now() {
+            return;
+        }
+        if count(player, door) > 0 {
+            blocked(self, "door_carried", now);
+            return;
+        }
+        if self.active_decision.is_some() {
+            blocked(self, "active_decision", now);
             return;
         }
         let Some(site) = self.shelter.as_ref() else {
+            blocked(self, "no_refuge", now);
             return;
         };
-        if site.dimension != stream.current_dimension()
-            || site.has_door(stream, collisions)
-        {
+        if site.dimension != stream.current_dimension() {
+            blocked(self, "wrong_dimension", now);
+            return;
+        }
+        if site.has_door(stream, collisions) {
+            blocked(self, "door_already_present", now);
             return;
         }
         let table = self
@@ -1121,6 +1145,7 @@ impl Gear {
             .is_some()
             || count(player, |id| id == "minecraft:crafting_table") > 0;
         if !table {
+            blocked(self, "no_crafting_table", now);
             return;
         }
         let mut boards: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
@@ -1138,6 +1163,7 @@ impl Gear {
         } else if let Some((id, _)) = logs.iter().find(|(_, n)| **n >= 2) {
             id.as_str()
         } else {
+            blocked(self, "need_six_planks_or_two_logs", now);
             return;
         };
         let mut params = std::collections::BTreeMap::new();
@@ -1164,6 +1190,7 @@ impl Gear {
             succeeded: false,
             failure_reason: None,
         });
+        self.last_door_mission_at = None;
         if self
             .last_door_mission_at
             .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(60))
