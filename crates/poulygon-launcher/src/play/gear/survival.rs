@@ -3051,16 +3051,24 @@ impl Gear {
                     && super::terrain::first_constructed(stream, collisions, **p, &own).is_none()
             })
             .count();
+        if let Some(prev) = self.basin_stuck_feet {
+            if (feet[0] - prev[0]).hypot(feet[2] - prev[2]) > 0.5
+                || (feet[1] - prev[1]).abs() > 0.5
+            {
+                self.basin_stuck_feet = Some(feet);
+                self.basin_stuck_since = now;
+            }
+        } else {
+            self.basin_stuck_feet = Some(feet);
+            self.basin_stuck_since = now;
+        }
         if !self.basin_escape_active {
-            let stuck = self.route_blocked_hint
-                && self
-                    .home_route_last_feet
-                    .is_some_and(|prev| (feet[0] - prev[0]).hypot(feet[2] - prev[2]) < 0.5)
-                && now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(6);
-            if !stuck || constructed_walls < 3 {
+            let stuck = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(4);
+            if !stuck || (constructed_walls < 1 && !self.route_blocked_hint) {
                 return false;
             }
             self.basin_escape_active = true;
+            self.basin_stuck_since = now;
             self.basin_escape_started_at = now;
             self.basin_escape_breaks.clear();
             self.basin_escape_origin = Some(feet);
@@ -3071,16 +3079,16 @@ impl Gear {
             tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
         }
         let origin = self.basin_escape_origin.unwrap_or(feet);
-        let exited = (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 2.5
-            || (feet[1] - origin[1]).abs() >= 2.5
-            || (!self.route_blocked_hint
-                && (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 1.5);
+        let exited = (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 2.0
+            || (feet[1] - origin[1]).abs() >= 2.0;
         if exited {
             self.events.push(json!({
                 "kind": "escape_exit_confirmed", "cell": base, "position": feet,
                 "breaks": self.basin_escape_breaks,
             }));
             tracing::info!(position = ?feet, "Basin escape confirmed at server position");
+            self.basin_stuck_feet = Some(feet);
+            self.basin_stuck_since = now;
             self.basin_escape_active = false;
             self.home_route_active = false;
             self.home_route_goal = None;

@@ -651,6 +651,8 @@ pub struct Gear {
     pub(in crate::play) basin_escape_started_at: Duration,
     pub(in crate::play) basin_escape_breaks: Vec<[i32; 3]>,
     pub(in crate::play) basin_escape_origin: Option<[f32; 3]>,
+    pub(in crate::play) basin_stuck_feet: Option<[f32; 3]>,
+    pub(in crate::play) basin_stuck_since: Duration,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
     pub(in crate::play) dig_pocket_started_at: Duration,
