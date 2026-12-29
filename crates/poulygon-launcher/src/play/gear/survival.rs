@@ -1050,7 +1050,8 @@ impl Gear {
                 self.pursue(Objective::Escape, "Get safe: sealing the covered pocket");
                 return true;
             }
-            if now >= self.get_safe.no_seal_until
+            if self.pocket_origin.is_none()
+                && now >= self.get_safe.no_seal_until
                 && now.saturating_sub(self.get_safe.started_at) >= Duration::from_secs(25)
             {
                 self.get_safe.no_seal_until = now + Duration::from_secs(60);
@@ -1757,10 +1758,19 @@ impl Gear {
             }
         };
         let mut gear = self;
+        let fills = pocket_fill_count(player);
+        if fills >= 2 && gear.hide.is_none() && !gear.covered() {
+            gear.dig_in(stream, collisions, player, feet, now, true, true, true);
+            gear.events.push(json!({
+                "kind": "get_safe_pocket_seal_attempt", "cell": base,
+                "position": feet, "fill_count": fills,
+                "reason": "established_hide_with_fill",
+            }));
+            tracing::info!(cell = ?base, fills, "Established a pocket hide with fill ready to seal");
+        }
         if gear.hide.is_some() && !gear.covered() {
-            gear.gather_fill_step(stream, collisions, player, feet, now);
-            let fills = pocket_fill_count(player);
             if fills >= 2 {
+                gear.gather_fill_step(stream, collisions, player, feet, now);
                 set_state(gear, "seal_sides");
                 if gear.seal_shaft(stream, collisions, player, feet, None, now, false) {
                     gear.events.push(json!({
