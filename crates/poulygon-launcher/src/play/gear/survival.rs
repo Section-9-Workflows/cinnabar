@@ -2758,9 +2758,11 @@ impl Gear {
             }
             if !inside_now {
                 if door_open == Some(false) {
-                    if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+                    if !cell_visible(mouth)
+                        || (home_dist > 3.2 && (feet[1] - mouth[1] as f32).abs() > 1.5)
+                    {
                         self.pathfind.start_go_to(approach_pos, 0.8, now);
-                        let _ = self.tick_pathfind_drive(
+                        let outcome = self.tick_pathfind_drive(
                             stream,
                             collisions,
                             player,
@@ -2768,6 +2770,21 @@ impl Gear {
                             now,
                             "Approaching closed home door to enter room 0",
                         );
+                        if matches!(
+                            outcome,
+                            crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                        ) {
+                            // No walkable route to the landing (the search
+                            // cannot pass the closed door and the ground
+                            // beside it needs digging): steer straight at
+                            // the landing instead of mining toward home.
+                            self.goal = Some(approach_pos);
+                            self.pathfind_close = true;
+                            self.events.push(json!({
+                                "kind": "home_door_approach_direct", "cell": mouth,
+                                "position": feet,
+                            }));
+                        }
                         self.pursue(
                             Objective::SecureShelter,
                             "Approaching closed home door to enter room 0",

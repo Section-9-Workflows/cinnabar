@@ -114,6 +114,18 @@ impl<'a> LiveWorld<'a> {
         self.blocks.runtime_id(cell)
     }
 
+    /// Whether a door in `cell` currently leaves its cell walkable, judged by
+    /// the door's own open state. `None` when the state cannot be read.
+    pub fn door_open(&self, cell: Cell) -> Option<bool> {
+        let id = self.runtime_id(cell)?;
+        let value: serde_json::Value =
+            serde_json::from_str(self.collisions.block_canonical_state(self.blocks.mode, id)?)
+                .ok()?;
+        let state = value.get("open_bit")?;
+        let state = state.get("value").unwrap_or(state);
+        state.as_bool().or_else(|| state.as_i64().map(|v| v != 0))
+    }
+
     pub fn loaded(&self, cell: Cell) -> bool {
         self.blocks.store.is_sub_chunk_loaded(world_key(
             self.blocks.dimension,

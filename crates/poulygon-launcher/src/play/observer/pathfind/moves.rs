@@ -200,6 +200,15 @@ fn body_open(world: &LiveWorld<'_>, cell: [i32; 3]) -> bool {
     if !world.loaded(cell) || world.lava_or_hazard(cell) {
         return false;
     }
+    // A door cell is walkable exactly when the door itself is open; treating
+    // every door as a wall left no route through a verified home door, so
+    // entry searches fell back to digging beside it.
+    if let Some(id) = world.identifier(cell)
+        && id.ends_with("_door")
+        && !id.ends_with("_trapdoor")
+    {
+        return world.door_open(cell).unwrap_or(false);
+    }
     match world.identifier(cell) {
         Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => true,
         Some(
