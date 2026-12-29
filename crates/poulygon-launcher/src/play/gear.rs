@@ -2213,7 +2213,12 @@ impl Gear {
         }
         // The same rule as for local work below. With dusk left out here, the
         // menu offered a night stay at dusk that ended as soon as it began.
-        self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
+        // Hold sealed pockets through after_dawn too so the player waits for
+        // full daylight instead of exiting at first light into unburned mobs.
+        self.dark = prefer_refuge
+            || self.dusk_near
+            || (self.after_dawn
+                && (self.in_closed_refuge || self.pocket_holding_sealed() || self.covered()));
         if alive {
             if self
                 .respawn_cave_until
@@ -2680,8 +2685,10 @@ impl Gear {
         // The last minutes of daylight count as night: a player still out
         // patching or fighting at nightfall met the night's first horde in
         // the open five times in an hour.
-        let prefer_refuge =
-            prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
+        let prefer_refuge = prefer_refuge
+            || self.dusk_near
+            || (self.after_dawn
+                && (self.in_closed_refuge || self.pocket_holding_sealed() || self.covered()));
         if !self.enabled {
             self.pursue(Objective::Manual, "Automatic equipment work is disabled");
             return;

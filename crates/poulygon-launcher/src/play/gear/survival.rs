@@ -1912,10 +1912,16 @@ impl Gear {
     }
 
     /// Whether the single persistent night-pocket owner holds the tick:
-    /// during deliberate dawn exit, or at night outside a closed refuge when
+    /// while holding a sealed pocket (step 6), climbing out at dawn (step 7),
+    /// or below the surface mid-dig, or at night outside a closed refuge when
     /// far from home or already in an active pocket episode.
     pub(in crate::play) fn night_pocket_due(&self, feet: [f32; 3]) -> bool {
-        if self.dig_pocket_step == 7 {
+        let below_surface = self
+            .dig_pocket_target
+            .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
+        if self.dig_pocket_step >= 6
+            || (matches!(self.dig_pocket_step, 1..=5) && below_surface)
+        {
             return true;
         }
         self.dark
@@ -2012,7 +2018,7 @@ impl Gear {
         if self.dig_pocket_step == 7 {
             return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
         }
-        if !self.dark {
+        if !self.dark && !(self.after_dawn && (self.pocket_holding_sealed() || self.covered())) {
             let below_surface = self
                 .dig_pocket_target
                 .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
@@ -2033,6 +2039,7 @@ impl Gear {
                 self.hide_roof = None;
                 self.hide_seal_target = None;
                 self.pocket_state = "dawn_exit";
+                self.note("Exiting night pocket at dawn");
                 return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
             }
             if self.pocket_origin.is_some()
@@ -3112,6 +3119,7 @@ impl Gear {
         // STEP 7: Deliberate exit at dawn — break roof and climb grounded staircase to surface.
         if self.dig_pocket_step == 7 {
             self.set_get_safe_step("dawn_exit", feet);
+            self.note("Exiting night pocket at dawn");
             let at_surface = feet[1] >= cy as f32 - 0.25
                 && standable_open([base[0], base[1] + 1, base[2]])
                 && standable_open([base[0], base[1] + 2, base[2]]);
@@ -3339,6 +3347,12 @@ impl Gear {
         };
         let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
             .hypot(feet[2] - (mouth[2] as f32 + 0.5));
+        let approach_dist = (feet[0] - approach_pos[0]).hypot(feet[2] - approach_pos[2]);
+        // Only treat the player as staged for straight entry once standing on
+        // the front doorstep landing or inside the mouth itself: checking
+        // `home_dist <= 3.2` fired through the side wall and oscillated.
+        let staged_at_door = (approach_dist <= 1.35 || home_dist <= 1.15)
+            && (feet[1] - mouth[1] as f32).abs() <= 1.0;
         let has_door = self
             .shelter
             .as_ref()
@@ -3611,7 +3625,7 @@ impl Gear {
                 // Stage through the doorstep landing first: targeting the
                 // deep inside cell from beside the shell found no walkable
                 // route and left the player walking the outside wall.
-                if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+                if !staged_at_door {
                     self.pathfind.start_go_to(approach_pos, 0.8, now);
                     let outcome = self.tick_pathfind_drive(
                         stream,
@@ -3647,8 +3661,8 @@ impl Gear {
                     now,
                     "Entering room 0 through our home door",
                 );
-                if home_dist <= 2.5 && (feet[1] - mouth[1] as f32).abs() <= 0.8 {
-                    self.goal = Some(inside_pos);
+                if home_dist <= 2.2 && (feet[1] - mouth[1] as f32).abs() <= 0.8 {
+                    self.goal = Some(vestibule_pos);
                     self.pathfind_close = true;
                 }
                 self.pursue(
@@ -3693,6 +3707,7 @@ impl Gear {
                     "position": feet, "reason": "doorway_solid",
                 }));
                 tracing::info!(cells = ?door_cells, position = ?feet, "Home doorway verified solid");
+                eprintln!("Home doorway plugged cells={door_cells:?} pos={feet:?}");
             }
             self.doorway_plug_active = false;
             self.goal = None;
@@ -3709,6 +3724,7 @@ impl Gear {
                 "kind": "home_doorway_plug_failed", "reason": "doorway_unreachable_45s",
                 "cell": mouth, "position": feet,
             }));
+            eprintln!("Home doorway plug failed reason=doorway_unreachable_45s mouth={mouth:?} pos={feet:?}");
             self.doorway_plug_active = false;
             return false;
         }
@@ -3742,7 +3758,7 @@ impl Gear {
             }
             // Stage through the doorstep landing, as with the door entry:
             // targeting inside from beside the shell walks the outside wall.
-            if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+            if !staged_at_door {
                 self.pathfind.start_go_to(approach_pos, 0.8, now);
                 let outcome = self.tick_pathfind_drive(
                     stream,
@@ -3774,6 +3790,10 @@ impl Gear {
                 now,
                 "Entering room 0 to plug the doorway",
             );
+            if home_dist <= 2.2 && (feet[1] - mouth[1] as f32).abs() <= 0.8 {
+                self.goal = Some(vestibule_pos);
+                self.pathfind_close = true;
+            }
             self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
             return true;
         }
@@ -4165,7 +4185,7 @@ impl Gear {
             let away_z = threat_pos.map_or(to_home_z, |p| feet[2] - p[2]);
             to_home_x * away_x + to_home_z * away_z > 0.
         });
-        if prefer_home {
+        if prefer_home && !self.night_pocket_due(feet) {
             if let Some(h) = home {
                 self.home_route_active = true;
                 self.home_route_goal = self.home_route_local_leg(feet, h);
