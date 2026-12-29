@@ -1446,9 +1446,10 @@ impl Gear {
         let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
-        let drop_pred: fn(&str) -> bool = if want_wool {
-            is_wool
-        } else if hunt_mode {
+        // A wool hunt also collects the meat its kills drop: a sheep kill
+        // that only fetches wool leaves the mutton on the ground, and the
+        // player can starve beside a successful wool trip.
+        let drop_pred: fn(&str) -> bool = if hunt_mode {
             is_hunt_drop
         } else {
             is_forage_drop
@@ -1712,6 +1713,11 @@ impl Gear {
             {
                 return step;
             }
+            tracing::info!(
+                wool_held = health::wool_of_one_colour(player),
+                position = ?feet,
+                "Hunt carried 3 wool home"
+            );
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.reset_hunt_pathfind();
@@ -1927,6 +1933,13 @@ impl Gear {
                     self.hunt.route_blocked_since = None;
                 }
                 Some(actor) if actor.life().dead => {
+                    tracing::info!(
+                        kind = %tracked.kind,
+                        actor = tracked.runtime_id,
+                        position = ?actor.position,
+                        wool_held = health::wool_of_one_colour(player),
+                        "Hunt kill confirmed, collecting drops"
+                    );
                     let pos = actor.position;
                     self.hunt.target = None;
                     self.hunt.approach_leg = None;
@@ -2058,6 +2071,14 @@ impl Gear {
                     pick_live_animal(stream, collisions, self, player, feet, home, now, want_wool)
             {
                 let hdist = horizontal(feet, animal.position);
+                tracing::info!(
+                    kind = actor_kind_str(animal),
+                    actor = animal.runtime_id,
+                    distance = hdist,
+                    want_wool,
+                    wool_held = health::wool_of_one_colour(player),
+                    "Hunt target acquired"
+                );
                 self.hunt.note_wild(animal.runtime_id);
                 self.hunt.target = Some(TrackedPrey {
                     runtime_id: animal.runtime_id,
@@ -2398,9 +2419,10 @@ impl Gear {
                     }
                 }
             }
-            if active.params.get("kind").and_then(Value::as_str) == Some("bed_wool") {
-                return FoodChoiceStep::Failed("no_local_sheep_or_unsearched_ground");
-            }
+            // No sheep ground and no grass goal only means the loaded
+            // ground is searched, not that no sheep exists: fall through
+            // to the explore walk below instead of ending the wool hunt
+            // on the spot it started.
         }
 
         if !want_wool {
