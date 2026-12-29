@@ -238,10 +238,51 @@ impl Gear {
         };
         let Some((slot, material)) = material_choice else {
             if job.shell {
-                self.fill_gather_until = Some(now + Duration::from_secs(120));
+                self.fill_gather_until = Some(now + Duration::from_secs(45));
             }
             self.end_repair(&job, "no_material");
             return false;
+        };
+        let full_solid = |p: [i32; 3]| {
+            terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                (terrain::natural_solid(id)
+                    || terrain::shelter_shell_solid(id)
+                    || matches!(
+                        id,
+                        "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
+                    ))
+                    && !matches!(
+                        id,
+                        "minecraft:air"
+                            | "minecraft:water"
+                            | "minecraft:flowing_water"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                            | "minecraft:short_grass"
+                            | "minecraft:tallgrass"
+                            | "minecraft:fern"
+                            | "minecraft:snow_layer"
+                            | "minecraft:vine"
+                            | "minecraft:leaf_litter"
+                    )
+                    && !id.contains("flower")
+                    && !id.contains("torch")
+                    && !id.ends_with("_carpet")
+                    && !id.ends_with("_slab")
+                    && !super::door(id)
+            })
+        };
+        let has_support = |c: [i32; 3]| {
+            [
+                [c[0], c[1] - 1, c[2]],
+                [c[0] + 1, c[1], c[2]],
+                [c[0] - 1, c[1], c[2]],
+                [c[0], c[1], c[2] + 1],
+                [c[0], c[1], c[2] - 1],
+                [c[0], c[1] + 1, c[2]],
+            ]
+            .into_iter()
+            .any(full_solid)
         };
         let feet_cell = feet.map(|v| v.floor() as i32);
         let target = job
@@ -249,9 +290,12 @@ impl Gear {
             .iter()
             .filter(|c| **c != feet_cell && **c != [feet_cell[0], feet_cell[1] + 1, feet_cell[2]])
             .min_by_key(|c| {
-                (c[0] - job.anchor[0]).abs()
-                    + (c[1] - job.anchor[1]).abs()
-                    + (c[2] - job.anchor[2]).abs()
+                (
+                    !has_support(**c),
+                    (c[0] - job.anchor[0]).abs()
+                        + (c[1] - job.anchor[1]).abs()
+                        + (c[2] - job.anchor[2]).abs(),
+                )
             })
             .copied();
         let Some(target) = target else {
@@ -283,35 +327,6 @@ impl Gear {
             return true;
         }
         let below = [target[0], target[1] - 1, target[2]];
-        let full_solid = |p: [i32; 3]| {
-            terrain::identifier(stream, collisions, p).is_some_and(|id| {
-                (terrain::natural_solid(id)
-                    || terrain::shelter_shell_solid(id)
-                    || matches!(
-                        id,
-                        "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
-                    ))
-                    && !matches!(
-                        id,
-                        "minecraft:air"
-                            | "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                            | "minecraft:short_grass"
-                            | "minecraft:tallgrass"
-                            | "minecraft:fern"
-                            | "minecraft:snow_layer"
-                            | "minecraft:vine"
-                            | "minecraft:leaf_litter"
-                    )
-                    && !id.contains("flower")
-                    && !id.contains("torch")
-                    && !id.ends_with("_carpet")
-                    && !id.ends_with("_slab")
-                    && !super::door(id)
-            })
-        };
         // Keep the chosen face and stance for this target until the target
         // or its support changes; the stance search is too costly to repeat.
         let stale = job.plan.as_ref().is_none_or(|(t, support, _, _)| {
@@ -621,7 +636,7 @@ impl Gear {
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
-    ) {
+    ) -> bool {
         if self.fill_gather_until.is_some_and(|until| now >= until) {
             self.fill_gather_until = None;
         }
@@ -629,28 +644,48 @@ impl Gear {
             || fill_material_shell(player).is_some()
             || self.repair.is_some()
         {
-            return;
+            return false;
         }
         let Some(home) = self.menu_state.home else {
-            return;
+            return false;
         };
         let Some((cell, id)) =
             self.natural_fill_cell(stream, collisions, player, feet, 10, 16., Some(home), now)
         else {
-            return;
+            return false;
         };
         let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-        self.goal = Some(center);
-        self.mine = Some(cell);
-        self.mine_exact = true;
-        super::select_tool(
-            player,
-            if id == "minecraft:stone" {
-                "_pickaxe"
-            } else {
-                "_shovel"
-            },
-        );
+        let eye = [feet[0], feet[1] + 1.62, feet[2]];
+        let dist = ((center[0] - eye[0]).powi(2)
+            + (center[1] + 0.5 - eye[1]).powi(2)
+            + (center[2] - eye[2]).powi(2))
+        .sqrt();
+        if dist > 4.0 {
+            self.mine = None;
+            self.mine_exact = false;
+            self.pathfind.start_go_to(center, 2.5, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Walking to natural ground beside home for shell repair",
+            );
+        } else {
+            self.clear_pathfind_flags();
+            self.goal = None;
+            self.mine = Some(cell);
+            self.mine_exact = true;
+            super::select_tool(
+                player,
+                if id == "minecraft:stone" {
+                    "_pickaxe"
+                } else {
+                    "_shovel"
+                },
+            );
+        }
         self.pursue(Objective::SecureShelter, "Gathering natural fill for our home shell");
         self.note("Digging natural ground beside home for shell repair");
         if self
@@ -667,6 +702,7 @@ impl Gear {
                 now,
             );
         }
+        true
     }
 
     fn natural_fill_cell(

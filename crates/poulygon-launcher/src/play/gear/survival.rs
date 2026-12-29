@@ -1453,7 +1453,6 @@ impl Gear {
                 && horiz_home <= 16.
                 && self.shelter.as_ref().is_some_and(|site| {
                     site.dimension == stream.current_dimension()
-                        && !site.has_door(stream, collisions)
                 });
             if home_reached(feet, home) || doorway_plug_owner {
                 return false;
@@ -1522,7 +1521,6 @@ impl Gear {
             && (feet[1] - home[1]).abs() <= 6.
             && self.shelter.as_ref().is_some_and(|site| {
                 site.dimension == stream.current_dimension()
-                    && !site.has_door(stream, collisions)
             });
         if home_reached(feet, home) || roof_handoff {
             self.events.push(json!({
@@ -2229,7 +2227,6 @@ impl Gear {
             && (self.doorway_plug_active
                 || self.shelter.as_ref().is_some_and(|site| {
                     site.dimension == stream.current_dimension()
-                        && !site.has_door(stream, collisions)
                         && (feet[0] - (site.mouth[0] as f32 + 0.5))
                             .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                             <= 25.
@@ -2600,6 +2597,10 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|site| site.has_door(stream, collisions));
+        let door_open = self
+            .shelter
+            .as_ref()
+            .and_then(|site| site.door_open(stream, collisions));
         let door_cells = [mouth, head];
         let cell_visible = |cell: [i32; 3]| -> bool {
             let world = sim::PaletteWorld::for_movement(
@@ -2623,6 +2624,18 @@ impl Gear {
             })
         };
         if !self.dark && !self.dusk_near {
+            if has_door && inside_now && door_open == Some(false) && home_dist <= 8. {
+                self.doorway_plug_active = true;
+                self.clear_pathfind_flags();
+                self.pathfind.reset();
+                self.goal = None;
+                if now >= self.next_action {
+                    self.use_block = Some((mouth, false));
+                    self.use_face = None;
+                }
+                self.pursue(Objective::SecureShelter, "Opening our home door at daylight");
+                return true;
+            }
             if !self.home_adopted_now()
                 && !has_door
                 && home_dist <= 25.
@@ -2663,9 +2676,119 @@ impl Gear {
             self.doorway_plug_active = false;
             return false;
         }
-        if home_dist > 25. || has_door {
+        if home_dist > 25. {
             self.doorway_plug_active = false;
             return false;
+        }
+        if has_door {
+            if inside_now && door_open == Some(false) {
+                if self.doorway_plug_active {
+                    self.events.push(json!({
+                        "kind": "home_doorway_plugged", "cells": door_cells,
+                        "position": feet, "reason": "door_closed",
+                    }));
+                    tracing::info!(cells = ?door_cells, position = ?feet, "Home door verified closed from inside");
+                }
+                self.doorway_plug_active = false;
+                if self.camp.bed_registered {
+                    return false;
+                }
+                self.goal = None;
+                self.pursue(Objective::Escape, "Holding inside our closed home");
+                return true;
+            }
+            if !self.doorway_plug_active {
+                self.doorway_plug_active = true;
+                self.doorway_plug_started_at = now;
+            }
+            if !inside_now
+                && now.saturating_sub(self.doorway_plug_started_at) >= Duration::from_secs(45)
+            {
+                self.events.push(json!({
+                    "kind": "home_doorway_plug_failed", "reason": "door_unreachable_45s",
+                    "cell": mouth, "position": feet,
+                }));
+                self.doorway_plug_active = false;
+                return false;
+            }
+            if !inside_now {
+                if door_open == Some(false) {
+                    if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+                        self.pathfind.start_go_to(approach_pos, 0.8, now);
+                        let _ = self.tick_pathfind_drive(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            "Approaching closed home door to enter room 0",
+                        );
+                        self.pursue(
+                            Objective::SecureShelter,
+                            "Approaching closed home door to enter room 0",
+                        );
+                        return true;
+                    }
+                    self.clear_pathfind_flags();
+                    self.pathfind.reset();
+                    self.goal = None;
+                    if now >= self.next_action {
+                        self.use_block = Some((mouth, false));
+                        self.use_face = None;
+                    }
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Opening our home door to enter room 0",
+                    );
+                    return true;
+                }
+                self.pathfind.start_go_to(inside_pos, 0.8, now);
+                let _ = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Entering room 0 through our home door",
+                );
+                if home_dist <= 2.5 && (feet[1] - mouth[1] as f32).abs() <= 0.8 {
+                    self.goal = Some(inside_pos);
+                    self.pathfind_close = true;
+                }
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Entering room 0 through our home door",
+                );
+                return true;
+            }
+            if home_dist > 3.5 {
+                self.pathfind.start_go_to(vestibule_pos, 0.8, now);
+                let _ = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Stepping to vestibule to close our home door",
+                );
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Stepping to vestibule to close our home door",
+                );
+                return true;
+            }
+            self.clear_pathfind_flags();
+            self.pathfind.reset();
+            self.goal = None;
+            if now >= self.next_action {
+                self.use_block = Some((mouth, false));
+                self.use_face = None;
+            }
+            self.pursue(
+                Objective::SecureShelter,
+                "Closing our home door from inside",
+            );
+            return true;
         }
         if door_cells.iter().all(|&cell| solid(cell)) && inside_now {
             if self.doorway_plug_active {

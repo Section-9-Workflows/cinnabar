@@ -2233,7 +2233,7 @@ impl Gear {
                         && !s.shell_holes(stream, collisions).is_empty()
                 })
             {
-                self.fill_gather_until = Some(now + Duration::from_secs(120));
+                self.fill_gather_until = Some(now + Duration::from_secs(45));
             }
             let daylight_respawn_route = !self.dark
                 && self.respawn_cave_until.is_some()
@@ -2241,8 +2241,11 @@ impl Gear {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                 });
             if !daylight_respawn_route {
-                if !self.dark && !self.dusk_near {
-                    self.gather_fill_step(stream, collisions, player, feet, now);
+                if !self.dark
+                    && !self.dusk_near
+                    && self.gather_fill_step(stream, collisions, player, feet, now)
+                {
+                    return;
                 }
                 self.respawn_fill_step(stream, collisions, player, feet, now);
             }
@@ -2355,8 +2358,22 @@ impl Gear {
         {
             return;
         }
+        let close_creeper = self.menu_state.threats.iter().any(|t| {
+            t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                && t["distance"].as_f64().unwrap_or(f64::MAX) <= 6.
+        });
+        let enter_home_now = (self.dark || self.dusk_near)
+            && !close_creeper
+            && self.shelter.as_ref().is_some_and(|site| {
+                site.dimension == stream.current_dimension()
+                    && site.room_clear(stream, collisions)
+                    && (feet[0] - (site.mouth[0] as f32 + 0.5))
+                        .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
+                        <= 12.
+            });
         if self.enabled
             && alive
+            && !enter_home_now
             && self.tick_flee_owner(stream, collisions, player, feet, now, alive)
         {
             return;
@@ -2372,7 +2389,6 @@ impl Gear {
             && !self.shelter.as_ref().is_some_and(|site| {
                 (self.dark || self.dusk_near)
                     && site.dimension == stream.current_dimension()
-                    && !site.has_door(stream, collisions)
                     && (feet[0] - (site.mouth[0] as f32 + 0.5))
                         .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                         <= 25.
