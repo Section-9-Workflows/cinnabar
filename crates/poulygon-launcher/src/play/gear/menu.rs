@@ -587,6 +587,7 @@ pub(in crate::play) fn observe_state(
     time_of_day: Option<f32>,
     in_combat: bool,
     shelter_closed: bool,
+    recent_attacker: Option<&str>,
 ) -> MenuState {
     let observe_started = Instant::now();
     let actors_started = Instant::now();
@@ -607,11 +608,32 @@ pub(in crate::play) fn observe_state(
         let is_player = matches!(actor.kind, protocol::ActorKind::Player { .. })
             || actor.player_game_mode.is_some();
         if is_player {
+            // A player who damaged us in the last seconds is a close
+            // hostile for the survival masks, exactly like a mob: they go
+            // on the threat list so flee, hide and the emergency owner
+            // react. Ordinary players are only ever listed as nearby.
+            let attacker = recent_attacker
+                .is_some_and(|name| actor_name(actor).as_deref() == Some(name));
             if dist <= PLAYER_RADIUS {
                 nearby_players.push(json!({
                     "name": actor_name(actor),
                     "distance": dist,
                     "position": actor.position,
+                    "hostile": attacker,
+                }));
+            }
+            if attacker && dist <= THREAT_RADIUS {
+                tracing::debug!(
+                    name = actor_name(actor),
+                    distance = dist,
+                    "Player attacker treated as close hostile"
+                );
+                threats.push(json!({
+                    "kind": "player",
+                    "distance": dist,
+                    "position": actor.position,
+                    "health_fraction": actor_health(actor),
+                    "runtime_id": actor.runtime_id,
                 }));
             }
             continue;

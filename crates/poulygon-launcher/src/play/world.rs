@@ -749,6 +749,14 @@ pub fn run(
                         time_of_day,
                         game.observer.in_melee,
                         game.gear.in_closed_refuge,
+                        game.movement
+                            .retaliation
+                            .last_damage()
+                            .filter(|damage| {
+                                started.elapsed().saturating_sub(damage.at)
+                                    <= Duration::from_secs(15)
+                            })
+                            .and_then(|damage| damage.source.as_deref()),
                     );
                     observe_state_ms = observe_state_started.elapsed().as_secs_f64() * 1000.;
                     state.home = game
