@@ -1101,6 +1101,9 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
+        if !self.at_home(feet) {
+            return;
+        }
         let blocked = |gear: &mut Gear, reason: &'static str, now: Duration| {
             if gear
                 .last_door_mission_at
