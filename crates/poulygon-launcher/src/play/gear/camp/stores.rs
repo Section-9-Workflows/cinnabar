@@ -144,8 +144,8 @@ impl Gear {
             && bed_wool_key.is_some()
             && (super::super::count(player, super::super::planks) + stored_planks) >= 3;
         if day_craft_ready
+            && self.at_home(feet)
             && !self.camp.bed_registered
-            && self.active_decision.is_none()
             && self.repair.is_none()
         {
             if let Some(key) = &bed_wool_key {
@@ -195,7 +195,46 @@ impl Gear {
                     }
                 }
             }
-            self.auto_bed_mission(player, feet, now);
+            let safety = self.active_decision.as_ref().is_some_and(|active| {
+                matches!(
+                    active.choice.as_str(),
+                    "sleep_in_bed" | "rest" | "flee" | "fight" | "place_bed"
+                )
+            });
+            if safety {
+                self.home_bed_diagnostic(
+                    "bed_craft_blocked",
+                    serde_json::Value::Null,
+                    serde_json::json!({"reason": "active_safety_decision"}),
+                    "active_safety_decision",
+                    Some(feet),
+                    now,
+                );
+            } else {
+                let preempted = self
+                    .active_decision
+                    .as_ref()
+                    .map(|active| active.choice.clone());
+                self.active_decision = None;
+                self.auto_bed_mission(player, feet, now);
+                if let Some(preempted) = preempted {
+                    self.home_bed_diagnostic(
+                        "bed_craft_preempt",
+                        serde_json::Value::Null,
+                        serde_json::json!({"from": preempted, "wool": bed_wool_key}),
+                        "bed_materials_ready",
+                        Some(feet),
+                        now,
+                    );
+                }
+                if self
+                    .active_decision
+                    .as_ref()
+                    .is_some_and(|a| a.choice == "craft")
+                {
+                    return true;
+                }
+            }
         } else if !self.dark && !self.camp.bed_registered {
             let reason = if bed_wool_key.is_none() {
                 "need_three_wool_of_one_colour"
