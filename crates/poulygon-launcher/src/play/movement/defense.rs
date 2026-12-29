@@ -193,13 +193,44 @@ impl super::Movement {
                         log_fill_stage(stream, collisions, cell, "destroy_target", "matches_chosen_cell");
                     }
                     Some(t) => {
-                        log_fill_stage(stream, collisions, cell, "destroy_target", "aim_hits_other_cell");
-                        tracing::info!(chosen = ?cell, actual = ?t.position, "Pocket fill aim hit another cell");
+                        let actual_block = crate::play::gear::terrain::identifier(stream, collisions, t.position)
+                            .unwrap_or("unknown");
+                        let natural_fill = matches!(
+                            actual_block,
+                            "minecraft:dirt"
+                                | "minecraft:grass_block"
+                                | "minecraft:stone"
+                                | "minecraft:cobblestone"
+                                | "minecraft:gravel"
+                                | "minecraft:sand"
+                        );
+                        if natural_fill {
+                            log_fill_stage(stream, collisions, t.position, "destroy_target", "retargeted_to_aim_cell");
+                            tracing::info!(chosen = ?cell, actual = ?t.position, block = actual_block, "Pocket fill break retargeted to the aim cell");
+                        } else {
+                            log_fill_stage(stream, collisions, cell, "destroy_target", "aim_hits_other_cell");
+                            tracing::info!(chosen = ?cell, actual = ?t.position, "Pocket fill aim hit another cell");
+                        }
                     }
                     None => log_fill_stage(stream, collisions, cell, "destroy_target", "none"),
                 }
             }
-            destroyed.filter(|target| exact_block.is_none_or(|position| target.position == position))
+            destroyed.filter(|target| {
+                exact_block.is_none_or(|position| {
+                    target.position == position
+                        || matches!(
+                            crate::play::gear::terrain::identifier(stream, collisions, target.position),
+                            Some(
+                                "minecraft:dirt"
+                                    | "minecraft:grass_block"
+                                    | "minecraft:stone"
+                                    | "minecraft:cobblestone"
+                                    | "minecraft:gravel"
+                                    | "minecraft:sand"
+                            )
+                        )
+                })
+            })
         } else {
             if let Some(cell) = exact_block {
                 log_fill_stage(stream, collisions, cell, "crosshair", "not_block");
