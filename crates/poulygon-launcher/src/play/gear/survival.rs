@@ -3432,8 +3432,35 @@ impl Gear {
             let dx = feet[0] - p[0];
             let dz = feet[2] - p[2];
             let len = dx.hypot(dz).max(0.01);
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
             for dist in [16., 10., 6.] {
                 let candidate = [feet[0] + dx / len * dist, feet[1], feet[2] + dz / len * dist];
+                // Never flee over a drop deeper than a safe fall (about 3
+                // blocks) unless water is below: a flee at the basin rim
+                // took an 11-block drop and killed the player.
+                let cell = candidate.map(|v| v.floor() as i32);
+                let safe_landing = crate::play::observer::navigation::standing(
+                    &world,
+                    candidate[0],
+                    candidate[2],
+                    candidate[1],
+                )
+                .is_some()
+                    || (0..=12).any(|down| {
+                        super::terrain::identifier(
+                            stream,
+                            collisions,
+                            [cell[0], cell[1] - down, cell[2]],
+                        )
+                        .is_some_and(|id| id == "minecraft:water" || id == "minecraft:flowing_water")
+                    });
+                if !safe_landing {
+                    continue;
+                }
                 if crate::play::observer::navigation::leg_cost(
                     |_, to| {
                         super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
