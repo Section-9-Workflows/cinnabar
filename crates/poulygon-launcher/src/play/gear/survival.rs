@@ -3660,7 +3660,14 @@ impl Gear {
         }
         if !self.basin_escape_active {
             let stuck = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(4);
-            if !stuck || !self.route_blocked_hint {
+            // A home route whose legs cycle without progress (tunnel leg
+            // from stall, no movement for 12 s) is blocked in practice even
+            // when the observer does not flag the route blocked; the basin
+            // escape must engage for that stall too, not only for a flagged
+            // route. It never engaged at the respawn basin on R39/R40.
+            let leg_stalled = self.home_route_active
+                && now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(12);
+            if !stuck || (!self.route_blocked_hint && !leg_stalled) {
                 return false;
             }
             self.basin_escape_active = true;
