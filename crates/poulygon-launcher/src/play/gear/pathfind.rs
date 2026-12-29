@@ -935,6 +935,67 @@ impl Gear {
         }
     }
 
+    /// Advance `self.pathfind` for one tick and copy its steering, mining,
+    /// and block-placement outputs onto `self` so `drive.rs` executes them.
+    pub(super) fn tick_pathfind_drive(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> SkillOutcome {
+        let mut drive = SkillDrive {
+            now,
+            goal: None,
+            mine: None,
+            mine_exact: false,
+            use_block: None,
+            use_face: None,
+            need_scaffold: false,
+            note,
+        };
+        let outcome = self
+            .pathfind
+            .tick(stream, collisions, player, feet, now, &mut drive);
+        if self.fighting_armed {
+            drive.keep_weapon();
+        }
+        self.pathfind_natural_cut = self.pathfind.natural_cut;
+        self.pathfind_placed_cut = self.pathfind.placed_cut;
+        self.pathfind_pillar = self.pathfind.pillar;
+        self.goal = drive.goal;
+        self.pathfind_close = drive.goal.is_some();
+        if let Some(mine) = drive.mine {
+            self.mine = Some(mine);
+            self.mine_exact = drive.mine_exact;
+            if let Some(id) = super::terrain::identifier(stream, collisions, mine) {
+                if let Some(suffix) = tool_suffix_for(id) {
+                    super::select_tool(player, suffix);
+                }
+            }
+        } else {
+            self.mine = None;
+            self.mine_exact = false;
+        }
+        if drive.need_scaffold {
+            let slot = super::items(player)
+                .find(|(_, id, n)| *n > 0 && scaffold_item(id))
+                .map(|(slot, _, _)| slot);
+            if let Some(slot) = slot {
+                super::equip(player, slot, stream.local_player_runtime_id());
+            }
+        }
+        self.use_block = drive.use_block;
+        self.use_face = drive.use_face;
+        self.note(drive.note);
+        if matches!(outcome, SkillOutcome::Failed { .. }) {
+            self.pathfind.reset();
+        }
+        outcome
+    }
+
     pub(in crate::play::gear) fn home_reachable_at_night(&self, feet: [f32; 3]) -> bool {
         self.dark
             && self.shelter.is_some()

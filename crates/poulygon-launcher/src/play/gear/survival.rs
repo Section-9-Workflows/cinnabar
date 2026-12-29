@@ -1037,6 +1037,14 @@ impl Gear {
             self.set_get_safe_step("reach_cover", feet);
             self.pathfind
                 .start_go_to([feet[0], feet[1] + 18., feet[2]], 1.5, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Get safe: lifting out of the spawn cave",
+            );
             self.pursue(Objective::Escape, "Get safe: lifting out of the spawn cave");
             return true;
         }
@@ -1242,6 +1250,7 @@ impl Gear {
                 self.get_safe.repath_at = now + Duration::from_secs(3);
                 self.pathfind.start_go_to(goal, 1.5, now);
             }
+            let _ = self.tick_pathfind_drive(stream, collisions, player, feet, now, note);
             self.pursue(Objective::SecureShelter, note);
             return true;
         }
@@ -1453,6 +1462,10 @@ impl Gear {
                 "kind": "get_safe_takeback", "reason": takeback_reason, "position": feet,
             }));
             tracing::info!(reason = takeback_reason, position = ?feet, "Get safe took the tick");
+            self.hide = None;
+            self.hide_sealed = false;
+            self.hide_seal_since = None;
+            self.hide_seal_target = None;
             self.home_route_active = true;
             self.home_route_goal = None;
             self.home_route_started_at = now;
@@ -1491,6 +1504,12 @@ impl Gear {
             self.home_route_active = false;
             return false;
         };
+        if self.hide.is_some() {
+            self.hide = None;
+            self.hide_sealed = false;
+            self.hide_seal_since = None;
+            self.hide_seal_target = None;
+        }
         if home_reached(feet, home) {
             self.events.push(json!({
                 "kind": "home_route_arrived", "position": feet,
@@ -1567,13 +1586,14 @@ impl Gear {
                 self.home_route_goal = self.home_route_local_leg(feet, home);
                 self.home_route_leg_started_at = now;
                 self.home_route_progress_at = now;
+                self.pathfind.reset();
                 self.clear_pathfind_flags();
+                let prev_unstuck_origin = self.home_route_unstuck_origin;
                 self.home_route_unstuck_active = true;
                 self.home_route_unstuck_since = now;
                 self.home_route_unstuck_origin = Some(feet);
                 self.home_route_unstuck_places = 0;
-                let same_feet = self
-                    .home_route_unstuck_origin
+                let same_feet = prev_unstuck_origin
                     .is_some_and(|origin| origin.map(|v| v.floor() as i32) == base);
                 if same_feet {
                     self.home_route_goal = self.home_route_local_leg(feet, home);
@@ -1582,13 +1602,24 @@ impl Gear {
                         return true;
                     }
                     if now >= self.home_route_tunnel_cooldown {
-                        self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
                         self.events.push(json!({
                             "kind": "route_tunnel_from_stall", "reason": "unstuck_failed_same_feet",
                             "cell": base, "position": feet, "goal": home,
                         }));
                         tracing::info!(cell = ?base, position = ?feet, "Tunneling from a stalled feet cell");
-                        self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                        let dug = self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                        if !dug {
+                            self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
+                        }
+                    }
+                    if self.home_route_stall_streak >= 3 {
+                        if !self.home_route_failed_cells.contains(&goal_cell) {
+                            self.home_route_failed_cells.push(goal_cell);
+                        }
+                        let sign = if self.home_route_leg_index % 2 == 0 { 1. } else { -1. };
+                        self.home_route_heading_offset += sign * 0.6;
+                        self.home_route_goal = None;
+                        self.home_route_unstuck_active = false;
                     }
                     self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
                     return true;
@@ -1614,9 +1645,53 @@ impl Gear {
                 );
                 return true;
             }
-            if now >= self.home_route_repath_at {
-                self.home_route_repath_at = now + Duration::from_secs(3);
+            if self.home_route_unstuck_target.is_some() {
+                if self.route_tunnel_step(stream, collisions, player, feet, home, now) {
+                    self.pursue(Objective::SecureShelter, "Home route: tunneling toward home");
+                    return true;
+                }
+            }
+            if self.home_path_attempt.is_some()
+                && self.home_path_toward(stream, collisions, player, feet, goal, now)
+            {
+                self.pursue(Objective::SecureShelter, "go_home: digging or bridging a step");
+                return true;
+            }
+            let use_go_home = feet[1] + 3.0 < home[1] || self.home_route_stall_streak > 0;
+            if use_go_home {
+                self.pathfind.start_go_home(home, now);
+            } else {
                 self.pathfind.start_go_to(goal, 1.5, now);
+            }
+            match self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Home route: following costed leg",
+            ) {
+                crate::play::observer::pathfind::SkillOutcome::Active => {}
+                crate::play::observer::pathfind::SkillOutcome::Succeeded { .. } => {
+                    self.home_route_goal = None;
+                    self.home_route_stall_streak = 0;
+                }
+                crate::play::observer::pathfind::SkillOutcome::Failed { reason } => {
+                    let goal_cell = goal.map(|v| v.floor() as i32);
+                    if !self.home_route_failed_cells.contains(&goal_cell) {
+                        self.home_route_failed_cells.push(goal_cell);
+                    }
+                    self.home_route_stall_streak = self.home_route_stall_streak.saturating_add(1);
+                    let sign = if self.home_route_leg_index % 2 == 0 { 1. } else { -1. };
+                    self.home_route_heading_offset += sign * 0.6;
+                    self.home_route_goal = None;
+                    self.events.push(json!({
+                        "kind": "home_route_leg_failed", "reason": reason,
+                        "stall_streak": self.home_route_stall_streak,
+                        "cell": base, "position": feet, "goal": goal,
+                    }));
+                    tracing::info!(%reason, cell = ?base, "Home route pathfind leg failed; replanning");
+                }
             }
             self.pursue(Objective::SecureShelter, "Home route: following costed leg");
             return true;
@@ -1644,8 +1719,10 @@ impl Gear {
             }
             self.home_route_goal = self.home_route_local_leg(feet, home);
             if now >= self.home_route_tunnel_cooldown {
-                self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
-                self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                let dug = self.route_tunnel_step(stream, collisions, player, feet, home, now);
+                if !dug {
+                    self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
+                }
             }
             self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
             return true;
@@ -2882,7 +2959,17 @@ impl Gear {
         if let Some(goal) = best {
             self.clear_pathfind_flags();
             self.pathfind.start_go_to(goal, 1.5, now);
-            self.goal = Some(goal);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Flee owner: moving away from the threat",
+            );
+            if self.goal.is_none() && self.mine.is_none() {
+                self.goal = Some(goal);
+            }
             self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
             return true;
         }
