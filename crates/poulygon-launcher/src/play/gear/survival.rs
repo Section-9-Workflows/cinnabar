@@ -3078,6 +3078,27 @@ impl Gear {
             }));
             tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
         }
+        if now.saturating_sub(self.basin_stuck_log_at) >= Duration::from_secs(2) {
+            self.basin_stuck_log_at = now;
+            self.events.push(json!({
+                "kind": "basin_stuck_check", "position": feet, "cell": base,
+                "constructed_walls": constructed_walls,
+                "route_blocked_hint": self.route_blocked_hint,
+                "stuck_seconds": now.saturating_sub(self.basin_stuck_since).as_secs_f64(),
+                "mine": self.mine,
+                "breaks": self.basin_escape_breaks,
+            }));
+            tracing::info!(
+                position = ?feet, constructed_walls, route_blocked = self.route_blocked_hint,
+                stuck_s = now.saturating_sub(self.basin_stuck_since).as_secs_f64(),
+                mine = ?self.mine, "Basin stuck check"
+            );
+        }
+        if now.saturating_sub(self.basin_step_at) >= Duration::from_secs(3) {
+            self.basin_step_at = now;
+            self.pathfind
+                .start_go_to([feet[0] - 3., feet[1], feet[2] - 1.], 1.5, now);
+        }
         let origin = self.basin_escape_origin.unwrap_or(feet);
         let exited = (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 2.0
             || (feet[1] - origin[1]).abs() >= 2.0;
@@ -3098,10 +3119,12 @@ impl Gear {
             self.clear_pathfind_flags();
             return false;
         }
-        if now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(30)
-            || self.basin_escape_breaks.len() >= 4
+        if now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(16)
+            || self.basin_escape_breaks.len() >= 2
         {
-            let reason = if constructed_walls > 0 {
+            let reason = if self.basin_escape_breaks.len() >= 2 {
+                "stale_world_no_progress"
+            } else if constructed_walls > 0 {
                 "placed_build_protected"
             } else {
                 "basin_no_natural_exit"
@@ -3186,9 +3209,9 @@ impl Gear {
         };
         let natural = natural.is_some();
         if !natural {
-            if self.basin_escape_breaks.len() >= 3 {
+            if self.basin_escape_breaks.len() >= 2 {
                 self.events.push(json!({
-                    "kind": "escape_blocked", "reason": "break_limit_3",
+                    "kind": "escape_blocked", "reason": "stale_world_no_progress",
                     "cell": cell, "position": feet, "breaks": self.basin_escape_breaks,
                 }));
                 self.basin_escape_active = false;
