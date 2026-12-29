@@ -2715,6 +2715,35 @@ impl Gear {
             self.doorway_plug_active = false;
             return false;
         }
+        // Inside with a holed shell (door or no door): patch the holes
+        // from inside before holding. Holding in an open ruin while mobs
+        // walk through the missing wall is how the R30 player died deep
+        // in room 0 with the shell 22 cells short.
+        if inside_now && (self.dark || self.dusk_near) {
+            let holes = self.shelter.as_ref().map_or_else(Vec::new, |site| {
+                site.shell_holes(stream, collisions)
+            });
+            if !holes.is_empty()
+                && self.repair.is_none()
+                && super::repair::fill_material_shell(player).is_some()
+            {
+                self.events.push(json!({
+                    "kind": "home_shell_repair_inside", "cells": holes,
+                    "position": feet,
+                }));
+                tracing::info!(cells = ?holes, "Repairing home shell from inside before holding");
+                self.begin_shell_repair(holes, mouth, now);
+            }
+            if self.repair.as_ref().is_some_and(|job| job.shell)
+                && self.repair_active(stream, collisions, player, feet, now)
+            {
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Repairing our home shell from inside",
+                );
+                return true;
+            }
+        }
         if has_door {
             if inside_now && door_open == Some(false) {
                 if self.doorway_plug_active {
