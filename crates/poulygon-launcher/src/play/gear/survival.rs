@@ -1381,6 +1381,30 @@ impl Gear {
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
         let daylight_clear = !self.dark && !close_hostile && !low_health;
         if self.home_route_active {
+            // Night far from home, the pocket owns the tick, not this route
+            // (restored release; it must live here because gear.rs runs the
+            // home route before get_safe, so a release inside get_safe never
+            // ran and the player trekked 87 blocks through night mobs on
+            // R43). A far player is never in a closed refuge, so this also
+            // covers the open-house case (no door or missing shell cells).
+            let far_from_home = self
+                .home_center()
+                .or_else(|| self.home_entrance())
+                .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.);
+            if (self.dark && far_from_home && !self.in_closed_refuge)
+                || (self.pocket_origin.is_some() && self.dark)
+            {
+                self.events.push(json!({
+                    "kind": "home_route_released", "reason": "night_far_from_home",
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
+                self.home_route_active = false;
+                self.home_route_goal = None;
+                self.home_route_interrupted_at = None;
+                self.clear_pathfind_flags();
+                return false;
+            }
             let creeper_fuse = self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
                     && t["kind"].as_str().unwrap_or_default().contains("creeper")
