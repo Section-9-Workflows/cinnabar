@@ -173,6 +173,8 @@ pub(super) struct HuntState {
     /// Whether the bed's wool was already carried when this choice began. Such a
     /// hunt is for food, so the wool does not end it.
     began_with_wool: Option<bool>,
+    /// A wool bank trip handed to the owned go_home route task: (started, distance, wool).
+    pub(super) wool_bank: Option<(Duration, f32, u32)>,
 }
 
 impl HuntState {
@@ -1452,6 +1454,57 @@ impl Gear {
             is_forage_drop
         };
         let gained = gained_matching(&inv, &active.before_inventory, gain_pred);
+        let wool_gained = gained_matching(&inv, &active.before_inventory, is_wool);
+        let carried_wool: u32 = inv
+            .iter()
+            .filter(|(id, _)| is_wool(id))
+            .map(|(_, n)| *n)
+            .sum();
+        if hunt_mode
+            && !self.dark
+            && !self.camp.bed_registered
+            && wool_gained
+            && carried_wool > 0
+            && health::wool_of_one_colour(player) < 3
+            && let Some(home) = self
+                .home_entrance()
+                .or_else(|| self.craft_home_anchor(self.menu_state.home))
+        {
+            let distance = horizontal(feet, home);
+            self.hunt.wool_bank = Some((now, distance, carried_wool));
+            self.active_decision = Some(menu::ActiveDecision {
+                choice: "go_home".to_owned(),
+                params: std::collections::BTreeMap::new(),
+                decision_id: None,
+                answered_observation_seq: None,
+                started_epoch: crate::play::progress::stamp() as f64,
+                started_at: now,
+                timeout: menu::timeout_for("go_home", &std::collections::BTreeMap::new(), &self.menu_state, feet, player),
+                started_feet: feet,
+                before_health: self.health_fraction,
+                before_hunger: player.facts.hunger().map(|h| {
+                    f32::from(h.current()) / f32::from(h.maximum()).max(1.0)
+                }),
+                before_inventory: menu::inventory_snapshot(player),
+                before_monument_placed: self.camp.monument_placements.len(),
+                pinned_target: None,
+                started_emitted: false,
+                succeeded: false,
+                failure_reason: None,
+            });
+            self.reset_hunt_pathfind();
+            self.pursue(Objective::SecureShelter, "Banking bed wool at home");
+            self.note("Hunting: banking wool at home before the next sheep");
+            self.home_bed_diagnostic(
+                "wool_bank_trip",
+                serde_json::Value::Null,
+                serde_json::json!({"distance": distance, "wool": carried_wool, "result": "started"}),
+                "wool_gained",
+                Some(feet),
+                now,
+            );
+            return FoodChoiceStep::Active;
+        }
         // A food gain must be eaten before the choice ends: with hunger
         // falling to starvation the brain's next choice may never be "eat".
         // Consuming the carried food here is the server-confirmed hunger

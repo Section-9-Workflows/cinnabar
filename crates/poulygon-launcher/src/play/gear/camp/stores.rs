@@ -100,7 +100,22 @@ impl Gear {
                 serde_json::json!({"kind":"stored_supplies_observed","position":p,"items":stored}),
             );
             self.jobs.confirmed();
-            self.camp.stored = stored;
+            self.camp.stored = stored.clone();
+        }
+        if let Some((started, distance, wool)) = self.hunt.wool_bank.take() {
+            self.home_bed_diagnostic(
+                "wool_bank_trip",
+                serde_json::Value::Null,
+                serde_json::json!({
+                    "distance": distance,
+                    "wool": wool,
+                    "result": "arrived",
+                    "elapsed": now.saturating_sub(started).as_secs_f64(),
+                }),
+                "arrived",
+                Some(feet),
+                now,
+            );
         }
         self.camp.storage_verified = Some(super::super::super::progress::stamp());
         let mut wool_counts: std::collections::BTreeMap<(String, u32), u32> =
@@ -181,6 +196,54 @@ impl Gear {
                 }
             }
             self.auto_bed_mission(player, feet, now);
+        }
+        if !self.dark
+            && super::super::count(player, super::super::door) == 0
+            && self.active_decision.is_none()
+            && self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| !site.has_door(stream, collisions))
+        {
+            let mut carried_boards: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            for (_, id, n) in items(player) {
+                if super::super::planks(id) {
+                    *carried_boards.entry(id.to_owned()).or_default() += n;
+                }
+            }
+            let door_plank = carried_boards
+                .keys()
+                .chain(stored.keys())
+                .find(|id| {
+                    super::super::planks(id)
+                        && carried_boards.get(*id).copied().unwrap_or(0)
+                            + stored.get(*id).copied().unwrap_or(0)
+                            >= 6
+                })
+                .cloned();
+            if let Some(id) = door_plank {
+                let have = carried_boards.get(&id).copied().unwrap_or(0);
+                if have < 6
+                    && let Some((slot, _, count, _)) =
+                        stacks.iter().find(|(_, stack_id, _, _)| stack_id == &id).cloned()
+                {
+                    let amount = (6 - have).min(u32::from(count)) as u16;
+                    if let Some(dest) = (0..protocol::PLAYER_INVENTORY_SLOTS)
+                        .find(|s| player.inventory.ledger().backing_stack(*s).is_none())
+                    {
+                        self.transfer(
+                            player,
+                            InventoryTarget::Storage(slot),
+                            InventoryTarget::Player(dest),
+                            amount,
+                            now,
+                        );
+                        return true;
+                    }
+                }
+                self.home_door_mission(stream, collisions, player, feet, now);
+            }
         }
         let main_wool = wool_counts.values().copied().max().unwrap_or(0);
         let reserve = |id: &str| -> u32 {
