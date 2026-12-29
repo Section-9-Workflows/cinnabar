@@ -43,6 +43,38 @@ impl Objective {
 
 impl super::Gear {
     pub(super) fn pursue(&mut self, objective: Objective, reason: &'static str) {
+        // Every owner change that displaces a recorded job is logged with
+        // the displaced action and its task id; nothing takes the tick
+        // silently. Emergency objectives preempt the same way, with their
+        // reason recorded as the preemption cause.
+        if self.objective != objective
+            && let Some(job) = self.jobs.active.as_ref().filter(|job| {
+                job.state != "interrupted"
+                    && job.objective != objective.id()
+                    && job.objective != self.objective.id()
+            })
+        {
+            let (displaced, task_id, job_reason) = (
+                job.objective.clone(),
+                format!("{}@{}", job.objective, job.started),
+                job.reason.clone(),
+            );
+            self.events.push(serde_json::json!({
+                "kind": "action_preempted",
+                "reason": reason,
+                "preempting_objective": objective.id(),
+                "displaced_action": displaced,
+                "displaced_reason": job_reason,
+                "task_id": task_id,
+            }));
+            tracing::info!(
+                displaced_action = %displaced,
+                task_id = %task_id,
+                preempting = objective.id(),
+                reason,
+                "Action preempted by another tick owner"
+            );
+        }
         self.jobs.select(objective, reason);
         if self.objective != objective || self.objective_reason != reason {
             self.events
