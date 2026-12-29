@@ -1558,7 +1558,9 @@ impl Gear {
                 self.home_route_status = "failed";
                 self.home_route_reason = Some(reason.to_owned());
                 self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
-                self.home_route_goal = None;
+                self.home_route_goal = self.home_route_local_leg(feet, home);
+                self.home_route_leg_started_at = now;
+                self.home_route_progress_at = now;
                 self.clear_pathfind_flags();
                 self.home_route_unstuck_active = true;
                 self.home_route_unstuck_since = now;
@@ -1568,7 +1570,7 @@ impl Gear {
                     .home_route_unstuck_origin
                     .is_some_and(|origin| origin.map(|v| v.floor() as i32) == base);
                 if same_feet {
-                    self.home_route_goal = Some(home);
+                    self.home_route_goal = self.home_route_local_leg(feet, home);
                     if now >= self.home_route_tunnel_cooldown {
                         self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
                         self.events.push(json!({
@@ -1630,7 +1632,7 @@ impl Gear {
             if self.route_unstuck(stream, collisions, player, feet, now, 3) {
                 return true;
             }
-            self.home_route_goal = Some(home);
+            self.home_route_goal = self.home_route_local_leg(feet, home);
             if now >= self.home_route_tunnel_cooldown {
                 self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
                 self.route_tunnel_step(stream, collisions, player, feet, home, now);
@@ -1678,7 +1680,7 @@ impl Gear {
             self.home_route_unstuck_since = now;
             self.home_route_unstuck_origin = Some(feet);
             self.home_route_unstuck_places = 0;
-            self.home_route_goal = Some(home);
+            self.home_route_goal = self.home_route_local_leg(feet, home);
             self.route_tunnel_step(stream, collisions, player, feet, home, now);
             self.pursue(Objective::SecureShelter, "Home route: tunnel or staircase leg");
             return true;
@@ -1712,6 +1714,28 @@ impl Gear {
 impl Gear {
     /// Seal a pocket where the player stands after a night respawn far from
     /// home, hold until dawn, then hand back to the home route.
+    /// Next leg goal, capped at 20 blocks toward home and rotated away from
+    /// cells previously rejected for this route. Never returns the far anchor.
+    fn home_route_local_leg(&self, feet: [f32; 3], home: [f32; 3]) -> Option<[f32; 3]> {
+        let dx = home[0] - feet[0];
+        let dz = home[2] - feet[2];
+        let dist = dx.hypot(dz);
+        let base_angle = dz.atan2(dx);
+        let span = 20f32.min(dist.max(1.));
+        for attempt in 0..8 {
+            let angle = base_angle + self.home_route_heading_offset
+                + (attempt as f32) * 0.6 * if attempt % 2 == 0 { 1. } else { -1. };
+            let candidate = [feet[0] + angle.cos() * span, feet[1], feet[2] + angle.sin() * span];
+            if !self
+                .home_route_failed_cells
+                .contains(&candidate.map(|v| v.floor() as i32))
+            {
+                return Some(candidate);
+            }
+        }
+        Some([feet[0] + dx / dist.max(1.) * span, feet[1], feet[2] + dz / dist.max(1.) * span])
+    }
+
     pub(super) fn tick_night_pocket(
         &mut self,
         stream: &WorldStream,
