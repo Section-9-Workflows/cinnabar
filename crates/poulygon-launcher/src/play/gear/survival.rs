@@ -1759,6 +1759,9 @@ impl Gear {
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             return false;
         };
+        if self.doorway_plug_active {
+            return false;
+        }
         if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
             return true;
         }
@@ -2072,6 +2075,23 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        if (self.dark || self.dusk_near)
+            && (self.doorway_plug_active
+                || self.shelter.as_ref().is_some_and(|site| {
+                    site.dimension == stream.current_dimension()
+                        && !site.has_door(stream, collisions)
+                        && (feet[0] - (site.mouth[0] as f32 + 0.5))
+                            .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
+                            <= 25.
+                }))
+        {
+            if self.dig_pocket_step != 0 {
+                self.dig_pocket_step = 0;
+                self.dig_pocket_goal = None;
+                self.dig_pocket_target = None;
+            }
+            return false;
+        }
         let base = feet.map(|v| v.floor() as i32);
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
         let own = self.own_structure_cells(stream.current_dimension());
@@ -2415,7 +2435,7 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|site| site.has_door(stream, collisions));
-        if home_dist > 20. || has_door {
+        if home_dist > 25. || has_door {
             self.doorway_plug_active = false;
             return false;
         }
