@@ -234,9 +234,11 @@ impl Gear {
 
     /// Whether the brain's current choice is to flee.
     pub(in crate::play) fn brain_flee(&self) -> bool {
-        self.active_decision
-            .as_ref()
-            .is_some_and(|active| active.choice == "flee")
+        self.flee_owner_active
+            || self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "flee")
     }
 
     /// Whether the brain's own flee choice has a route under the feet.

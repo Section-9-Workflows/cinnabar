@@ -3341,19 +3341,52 @@ impl Gear {
             vestibule[1] as f32,
             vestibule[2] as f32 + 0.5,
         ];
-        // The deep hold target is the farthest floor cell of room 0, not
-        // the first inside cell: the player used to hover on the vestibule
-        // boundary within arrival distance of the nearer target.
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| {
+            id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
+        };
+        let standable = |cell: [i32; 3]| -> bool {
+            !solid(cell)
+                && !solid([cell[0], cell[1] + 1, cell[2]])
+                && solid([cell[0], cell[1] - 1, cell[2]])
+        };
+        // The deep hold target is the farthest reachable standable floor cell
+        // of room 0, not an unreachable cached cavity cell: targeting a cell
+        // behind an interior block made pathfind backtrack out through mouth.
         let deep_cell = self.shelter.as_ref().map_or(inside, |site| {
-            site.cavity
+            let mut queue = std::collections::VecDeque::new();
+            let mut visited = std::collections::HashSet::new();
+            if standable(vestibule) && visited.insert(vestibule) {
+                queue.push_back(vestibule);
+            } else if standable(inside) && visited.insert(inside) {
+                queue.push_back(inside);
+            }
+            let floor_cavity: std::collections::HashSet<[i32; 3]> = site
+                .cavity
                 .iter()
                 .copied()
                 .filter(|cell| cell[1] == mouth[1])
-                .max_by_key(|cell| {
-                    let (depth, _, across) = site.local_coords(*cell);
-                    (depth, -across.abs())
-                })
-                .unwrap_or(inside)
+                .collect();
+            let mut best: Option<[i32; 3]> = None;
+            let mut best_key: (i32, i32) = (i32::MIN, i32::MIN);
+            while let Some(cur) = queue.pop_front() {
+                let (depth, _, across) = site.local_coords(cur);
+                let key = (depth, -across.abs());
+                if key > best_key {
+                    best_key = key;
+                    best = Some(cur);
+                }
+                for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                    let next = [cur[0] + dx, cur[1], cur[2] + dz];
+                    if (next == inside || floor_cavity.contains(&next))
+                        && standable(next)
+                        && visited.insert(next)
+                    {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            best.unwrap_or(vestibule)
         });
         let inside_pos = [
             deep_cell[0] as f32 + 0.5,
@@ -3372,10 +3405,6 @@ impl Gear {
         // door flapped open and shut and the player never stepped deep.
         let inside_now = feet_cell != mouth
             && (contains_feet || feet_cell == vestibule || feet_cell == inside);
-        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
-        let solid = |p: [i32; 3]| {
-            id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
-        };
         let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
             .hypot(feet[2] - (mouth[2] as f32 + 0.5));
         let approach_dist = (feet[0] - approach_pos[0]).hypot(feet[2] - approach_pos[2]);
@@ -3698,6 +3727,8 @@ impl Gear {
                     );
                     return true;
                 }
+                self.clear_pathfind_flags();
+                self.pathfind.reset();
                 self.goal = None;
                 self.pursue(Objective::Escape, "Holding inside our closed home");
                 return true;
@@ -3852,6 +3883,8 @@ impl Gear {
                 eprintln!("Home doorway plugged cells={door_cells:?} pos={feet:?}");
             }
             self.doorway_plug_active = false;
+            self.clear_pathfind_flags();
+            self.pathfind.reset();
             self.goal = None;
             self.pursue(Objective::Escape, "Holding inside the plugged home doorway");
             return true;
@@ -3940,6 +3973,7 @@ impl Gear {
             return true;
         }
         if self.place_fill_inventory(player).is_none() {
+            self.doorway_plug_active = false;
             if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
                 || (feet[1] - inside_pos[1]).abs() > 1.0
             {
@@ -3966,6 +4000,7 @@ impl Gear {
                 return true;
             }
             self.clear_pathfind_flags();
+            self.pathfind.reset();
             self.goal = None;
             self.pursue(
                 Objective::Escape,
@@ -4262,21 +4297,33 @@ impl Gear {
             }
             self.preempt_night_pocket("creeper_fuse", feet, now);
         }
-        let Some(active) = self.active_decision.as_ref() else {
-            if self.flee_owner_active {
-                self.flee_owner_active = false;
-            }
-            return false;
-        };
-        if active.choice != "flee" {
+        let active_flee = self
+            .active_decision
+            .as_ref()
+            .filter(|active| active.choice == "flee")
+            .cloned();
+        let health = self.health_fraction.unwrap_or(1.);
+        let critical_flee = active_flee.is_none()
+            && health <= 0.3
+            && self
+                .menu_state
+                .threats
+                .iter()
+                .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.);
+        if active_flee.is_none() && !critical_flee {
             if self.flee_owner_active {
                 self.flee_owner_active = false;
             }
             return false;
         }
-        let active = active.clone();
-        let started_at = active.started_at;
-        let elapsed = now.saturating_sub(started_at);
+        let started_at = active_flee
+            .as_ref()
+            .map_or(self.flee_owner_started_at, |a| a.started_at);
+        let elapsed = if self.flee_owner_active || active_flee.is_some() {
+            now.saturating_sub(started_at)
+        } else {
+            Duration::ZERO
+        };
         let threat_pos = self.menu_state.threats.iter().min_by(|a, b| {
             a["distance"].as_f64().unwrap_or(f64::MAX)
                 .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
@@ -4296,7 +4343,18 @@ impl Gear {
             t["kind"].as_str().unwrap_or("").to_owned(),
         )).unwrap_or((f64::MAX, String::new()));
         let threat_kind = threat_kind.as_str();
-        let ranged = threat_kind.contains("skeleton") || threat_kind.contains("stray");
+        let ranged = threat_kind.contains("skeleton")
+            || threat_kind.contains("stray")
+            || threat_kind.contains("pillager");
+        if critical_flee && now.saturating_sub(self.critical_health_log_at) >= Duration::from_secs(2) {
+            self.critical_health_log_at = now;
+            self.events.push(json!({
+                "kind": "critical_health", "reason": "flee_owner_escape",
+                "health": health, "position": feet,
+                "cell": feet.map(|v| v.floor() as i32),
+            }));
+            tracing::info!(health, position = ?feet, "Critical health driving flee owner");
+        }
         if !self.flee_owner_active {
             self.flee_owner_active = true;
             self.flee_owner_started_at = now;
@@ -4323,16 +4381,23 @@ impl Gear {
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner completed");
             self.flee_owner_active = false;
-            let mut done = active.clone();
-            done.succeeded = true;
-            let record = self.decision_record(&done, "succeeded", None, player);
-            self.menu_outcomes.push(record);
-            self.active_decision = None;
+            if let Some(mut done) = active_flee {
+                done.succeeded = true;
+                let record = self.decision_record(&done, "succeeded", None, player);
+                self.menu_outcomes.push(record);
+                self.active_decision = None;
+            }
             return false;
         }
         let blocked_reason = if elapsed >= Duration::from_secs(20) && moved_away < 1. {
             Some("cornered")
-        } else if ranged && threat_dist <= 12. && self.hide.is_none() && !self.in_closed_refuge {
+        } else if ranged
+            && threat_dist <= 12.
+            && self.hide.is_none()
+            && !self.in_closed_refuge
+            && self.route_blocked_hint
+            && elapsed >= Duration::from_secs(10)
+        {
             Some("ranged_threat")
         } else if self.route_blocked_hint && elapsed >= Duration::from_secs(12) {
             Some("no_escape_path")
@@ -4348,9 +4413,11 @@ impl Gear {
             tracing::info!(reason, position = ?feet, "Flee owner blocked");
             self.flee_owner_blocked = Some(reason.to_owned());
             self.flee_owner_active = false;
-            let record = self.decision_record(&active, "failed", Some(reason.to_owned()), player);
-            self.menu_outcomes.push(record);
-            self.active_decision = None;
+            if let Some(active) = active_flee {
+                let record = self.decision_record(&active, "failed", Some(reason.to_owned()), player);
+                self.menu_outcomes.push(record);
+                self.active_decision = None;
+            }
             return false;
         }
         let home = self.home_center().or_else(|| self.home_entrance());
@@ -4379,48 +4446,54 @@ impl Gear {
             let dx = feet[0] - p[0];
             let dz = feet[2] - p[2];
             let len = dx.hypot(dz).max(0.01);
+            let (ux, uz) = (dx / len, dz / len);
             let world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            for dist in [16., 10., 6.] {
-                let candidate = [feet[0] + dx / len * dist, feet[1], feet[2] + dz / len * dist];
-                // Never flee over a drop deeper than a safe fall (about 3
-                // blocks) unless water is below: a flee at the basin rim
-                // took an 11-block drop and killed the player.
-                let cell = candidate.map(|v| v.floor() as i32);
-                let safe_landing = crate::play::observer::navigation::standing(
-                    &world,
-                    candidate[0],
-                    candidate[2],
-                    candidate[1],
-                )
-                .is_some()
-                    || (0..=12).any(|down| {
-                        super::terrain::identifier(
-                            stream,
-                            collisions,
-                            [cell[0], cell[1] - down, cell[2]],
-                        )
-                        .is_some_and(|id| id == "minecraft:water" || id == "minecraft:flowing_water")
-                    });
-                if !safe_landing {
-                    continue;
-                }
-                if crate::play::observer::navigation::leg_cost(
-                    |_, to| {
-                        super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
-                            .map(|id| id == "minecraft:air")
-                    },
-                    feet,
-                    candidate,
-                    0.,
-                )
-                .is_some()
-                {
-                    best = Some(candidate);
-                    break;
+            'escape_dir: for angle in [0.0_f32, 0.785, -0.785, 1.571, -1.571] {
+                let (sin_a, cos_a) = angle.sin_cos();
+                let dir_x = ux * cos_a - uz * sin_a;
+                let dir_z = ux * sin_a + uz * cos_a;
+                for dist in [16., 10., 6.] {
+                    let candidate = [feet[0] + dir_x * dist, feet[1], feet[2] + dir_z * dist];
+                    // Never flee over a drop deeper than a safe fall (about 3
+                    // blocks) unless water is below: a flee at the basin rim
+                    // took an 11-block drop and killed the player.
+                    let cell = candidate.map(|v| v.floor() as i32);
+                    let safe_landing = crate::play::observer::navigation::standing(
+                        &world,
+                        candidate[0],
+                        candidate[2],
+                        candidate[1],
+                    )
+                    .is_some()
+                        || (0..=12).any(|down| {
+                            super::terrain::identifier(
+                                stream,
+                                collisions,
+                                [cell[0], cell[1] - down, cell[2]],
+                            )
+                            .is_some_and(|id| id == "minecraft:water" || id == "minecraft:flowing_water")
+                        });
+                    if !safe_landing {
+                        continue;
+                    }
+                    if crate::play::observer::navigation::leg_cost(
+                        |_, to| {
+                            super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                                .map(|id| id == "minecraft:air")
+                        },
+                        feet,
+                        candidate,
+                        0.,
+                    )
+                    .is_some()
+                    {
+                        best = Some(candidate);
+                        break 'escape_dir;
+                    }
                 }
             }
         }
@@ -4446,9 +4519,11 @@ impl Gear {
             "cell": base, "position": feet, "threat_distance": threat_dist,
         }));
         self.flee_owner_active = false;
-        let record = self.decision_record(&active, "failed", Some("no_escape_path".to_owned()), player);
-        self.menu_outcomes.push(record);
-        self.active_decision = None;
+        if let Some(active) = active_flee {
+            let record = self.decision_record(&active, "failed", Some("no_escape_path".to_owned()), player);
+            self.menu_outcomes.push(record);
+            self.active_decision = None;
+        }
         false
     }
 

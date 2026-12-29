@@ -1003,21 +1003,26 @@ impl Gear {
         now: Duration,
     ) -> bool {
         if !self.enabled
-            || !self.hide_sealed
             || self.goal.is_some()
             || self.mine.is_some()
             || self.use_block.is_some()
-            || !self
+        {
+            return false;
+        }
+        let holding_home = self.in_closed_refuge
+            || self.objective_reason == "Holding deep in room 0 (no fill to plug doorway)";
+        let holding_shaft = self.hide_sealed
+            && self
                 .hide
                 .is_some_and(|(started, _, _)| now.saturating_sub(started) < COVER_HOLD_LIMIT)
-            || !Self::sides_closed(stream, collisions, feet.map(|v| v.floor() as i32))
-            || ![self.hide_seal_target, self.hide_roof].iter().all(|cell| {
+            && Self::sides_closed(stream, collisions, feet.map(|v| v.floor() as i32))
+            && [self.hide_seal_target, self.hide_roof].iter().all(|cell| {
                 cell.is_some_and(|cell| {
                     terrain::identifier(stream, collisions, cell)
                         .is_some_and(|id| id != "minecraft:air")
                 })
-            })
-        {
+            });
+        if !holding_home && !holding_shaft {
             return false;
         }
         // A mob or another player that reached the shaft itself must be
