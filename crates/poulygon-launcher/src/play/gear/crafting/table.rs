@@ -464,8 +464,23 @@ impl Gear {
                 return Ok(false);
             }
             close(player);
-            self.goal = Some(stand);
-            self.craft_state.stepping_to_stand = close_to_stand;
+            if super::super::drive::one_step_away(feet, stand) {
+                self.clear_pathfind_flags();
+                self.goal = Some(stand);
+                self.craft_state.stepping_to_stand = close_to_stand;
+            } else if !self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                stand,
+                super::super::drive::STEP_RADIUS,
+                now,
+                "Pathfind: walking to place crafting table",
+            ) {
+                self.goal = Some(stand);
+                self.craft_state.stepping_to_stand = close_to_stand;
+            }
             self.note("Stepping into position to place crafting table");
             return Ok(false);
         }
@@ -575,73 +590,88 @@ impl Gear {
     ) -> Option<([i32; 3], [i32; 3], [f32; 3])> {
         let base_cell = feet.map(|v| v.floor() as i32);
         let shelter_mouth = self.shelter.as_ref().map(|s| s.mouth);
+        let shelter_vestibule = self.shelter.as_ref().map(|s| s.cell(0, 0, 0));
         let mut best: Option<((u8, i32), [i32; 3], [i32; 3], [f32; 3])> = None;
 
+        let mut candidates: Vec<[i32; 3]> = Vec::new();
+        if nearby_home.is_some()
+            && let Some(site) = self
+                .shelter
+                .as_ref()
+                .filter(|s| s.dimension == stream.current_dimension() && !s.cavity.is_empty())
+        {
+            candidates.extend(site.cavity.iter().copied());
+        }
         for dy in -1_i32..=1 {
             for dx in -6_i32..=6 {
                 for dz in -6_i32..=6 {
-                    let dest = [base_cell[0] + dx, base_cell[1] + dy, base_cell[2] + dz];
-                    if shelter_mouth == Some(dest) {
-                        continue;
-                    }
-                    let near_door = (-1..=1).any(|ox| {
-                        (-1..=1).any(|oz| {
-                            terrain::identifier(
-                                stream,
-                                collisions,
-                                [dest[0] + ox, dest[1], dest[2] + oz],
-                            )
-                            .is_some_and(door)
-                        })
-                    });
-                    if near_door {
-                        continue;
-                    }
-                    let ground = [dest[0], dest[1] - 1, dest[2]];
-                    if !self.table_spot_still_valid(stream, collisions, dest, ground, now) {
-                        continue;
-                    }
-                    let stand = if !overlaps_player(feet, dest)
-                        && Self::sees_top(stream, collisions, ground, feet).0
-                    {
-                        feet
-                    } else if let Some(s) = terrain::stand_beside(stream, collisions, dest, feet) {
-                        s
-                    } else {
-                        continue;
-                    };
-                    let in_cavity = self
-                        .shelter
-                        .as_ref()
-                        .is_some_and(|s| s.cavity.contains(&dest));
-                    let walls = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                        .into_iter()
-                        .filter(|&(wx, wz)| {
-                            terrain::identifier(
-                                stream,
-                                collisions,
-                                [dest[0] + wx, dest[1], dest[2] + wz],
-                            )
-                            .is_some_and(terrain::is_constructed)
-                        })
-                        .count();
-                    let tier = if dy == 0 && (in_cavity || (nearby_home.is_some() && walls >= 1)) {
-                        0
-                    } else if dy == 0 {
-                        1
-                    } else {
-                        2
-                    };
-                    let feet_d = horizontal_dist(feet, stand);
-                    let dest_d = horizontal_dist(feet, cell_center(dest));
-                    let score = (
-                        tier,
-                        (feet_d * 10.) as i32 + (dest_d * 4.) as i32 + dy.abs() * 40,
-                    );
-                    if best.is_none_or(|(b, _, _, _)| score < b) {
-                        best = Some((score, dest, ground, stand));
-                    }
+                    candidates.push([base_cell[0] + dx, base_cell[1] + dy, base_cell[2] + dz]);
                 }
+            }
+        }
+        for dest in candidates {
+            if shelter_mouth == Some(dest) || shelter_vestibule == Some(dest) {
+                continue;
+            }
+            let dy = dest[1] - base_cell[1];
+            let near_door = (-1..=1).any(|ox| {
+                (-1..=1).any(|oz| {
+                    terrain::identifier(
+                        stream,
+                        collisions,
+                        [dest[0] + ox, dest[1], dest[2] + oz],
+                    )
+                    .is_some_and(door)
+                })
+            });
+            if near_door {
+                continue;
+            }
+            let ground = [dest[0], dest[1] - 1, dest[2]];
+            if !self.table_spot_still_valid(stream, collisions, dest, ground, now) {
+                continue;
+            }
+            let stand = if !overlaps_player(feet, dest)
+                && Self::sees_top(stream, collisions, ground, feet).0
+            {
+                feet
+            } else if let Some(s) = terrain::stand_beside(stream, collisions, dest, feet) {
+                s
+            } else {
+                continue;
+            };
+            let in_cavity = self
+                .shelter
+                .as_ref()
+                .is_some_and(|s| s.cavity.contains(&dest));
+            let walls = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .filter(|&(wx, wz)| {
+                    terrain::identifier(
+                        stream,
+                        collisions,
+                        [dest[0] + wx, dest[1], dest[2] + wz],
+                    )
+                    .is_some_and(terrain::is_constructed)
+                })
+                .count();
+            let tier = if in_cavity {
+                0
+            } else if dy == 0 && nearby_home.is_some() && walls >= 1 {
+                1
+            } else if dy == 0 {
+                2
+            } else {
+                3
+            };
+            let feet_d = horizontal_dist(feet, stand);
+            let dest_d = horizontal_dist(feet, cell_center(dest));
+            let score = (
+                tier,
+                (feet_d * 10.) as i32 + (dest_d * 4.) as i32 + dy.abs() * 40,
+            );
+            if best.is_none_or(|(b, _, _, _)| score < b) {
+                best = Some((score, dest, ground, stand));
             }
         }
         best.map(|(_, dest, ground, stand)| (dest, ground, stand))

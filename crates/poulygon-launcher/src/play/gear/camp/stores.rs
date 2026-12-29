@@ -149,9 +149,15 @@ impl Gear {
             .chain(stored_wool.keys())
             .find(|key| combined_wool(key) >= 3)
             .cloned();
+        let has_table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || super::super::count(player, |id| id == "minecraft:crafting_table") > 0;
+        let bed_planks_needed = if has_table { 3 } else { 7 };
         let day_craft_ready = !stash_for_night
             && bed_wool_key.is_some()
-            && (super::super::count(player, super::super::planks) + stored_planks) >= 3;
+            && (super::super::count(player, super::super::planks) + stored_planks)
+                >= bed_planks_needed;
         if day_craft_ready
             && self.at_home(feet)
             && !self.camp.bed_registered
@@ -181,7 +187,7 @@ impl Gear {
                     }
                 }
             }
-            if super::super::count(player, super::super::planks) < 3 {
+            if super::super::count(player, super::super::planks) < bed_planks_needed {
                 if let Some((slot, id, count, _)) =
                     stacks
                         .iter()
@@ -189,7 +195,7 @@ impl Gear {
                         .cloned()
                 {
                     let have = super::super::count(player, super::super::planks);
-                    let amount = (3 - have).min(u32::from(count)) as u16;
+                    let amount = (bed_planks_needed - have).min(u32::from(count)) as u16;
                     if let Some(dest) = (0..protocol::PLAYER_INVENTORY_SLOTS)
                         .find(|s| player.inventory.ledger().backing_stack(*s).is_none())
                     {
@@ -225,7 +231,7 @@ impl Gear {
                     .as_ref()
                     .map(|active| active.choice.clone());
                 self.active_decision = None;
-                self.auto_bed_mission(player, feet, now);
+                self.auto_bed_mission(stream, collisions, player, feet, now);
                 if let Some(preempted) = preempted {
                     self.home_bed_diagnostic(
                         "bed_craft_preempt",

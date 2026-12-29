@@ -246,12 +246,13 @@ impl Gear {
 
     pub(in crate::play::gear) fn auto_bed_mission(
         &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
     ) {
-        if self.active_decision.is_some()
-            || self.camp.bed_registered
+        if self.camp.bed_registered
             || self.camp.bed_cell().is_some()
             || self
                 .last_bed_mission_at
@@ -259,38 +260,49 @@ impl Gear {
         {
             return;
         }
+        if let Some(active) = self.active_decision.as_ref()
+            && matches!(
+                active.choice.as_str(),
+                "sleep_in_bed" | "rest" | "flee" | "fight" | "place_bed" | "craft"
+            )
+        {
+            return;
+        }
         let has_bed = count(player, is_bed) > 0;
         let wool = super::super::health::wool_of_one_colour(player);
         let planks = count(player, super::super::planks);
         let boards = planks + count(player, super::super::log) * 4;
+        let has_table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let needed_planks = if has_table { 3 } else { 7 };
         let (choice, params, reason) = if has_bed {
             let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
                 return;
             };
-            let inside_room = self.in_closed_refuge
-                || self
-                    .shelter
-                    .as_ref()
-                    .is_some_and(|site| site.contains(feet));
             if !self.at_home(feet)
-                || !inside_room
                 || horizontal_dist(feet, home) > HOME_BED_DIST
                 || (feet[1] - home[1]).abs() > HOME_BED_DY
             {
                 return;
             }
             ("place_bed", std::collections::BTreeMap::new(), "carried bed at home")
-        } else if wool >= 3 && planks >= 3 {
+        } else if wool >= 3 && planks >= needed_planks {
             let mut params = std::collections::BTreeMap::new();
             params.insert("item".to_owned(), json!("minecraft:bed"));
             ("craft", params, "wool and planks ready")
-        } else if wool >= 3 && boards >= 3 {
+        } else if wool >= 3 && boards >= needed_planks {
             let mut params = std::collections::BTreeMap::new();
             params.insert("item".to_owned(), json!("minecraft:planks"));
             ("craft", params, "wool and a log ready for bed planks")
         } else {
             return;
         };
+        let preempted = self
+            .active_decision
+            .as_ref()
+            .map(|active| active.choice.clone());
         let timeout =
             super::super::menu::timeout_for(choice, &params, &self.menu_state, feet, player);
         self.last_bed_mission_at = Some(now);
@@ -314,6 +326,16 @@ impl Gear {
             succeeded: false,
             failure_reason: None,
         });
+        if let Some(from) = preempted {
+            self.home_bed_diagnostic(
+                "bed_craft_preempt",
+                serde_json::Value::Null,
+                json!({"from": from, "choice": choice, "wool": wool, "planks": planks, "source": "inventory"}),
+                "bed_materials_ready",
+                Some(feet),
+                now,
+            );
+        }
         self.home_bed_diagnostic(
             "bed_mission_started",
             serde_json::Value::Null,

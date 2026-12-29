@@ -124,14 +124,17 @@ impl Gear {
                     || (choice == "hunt_animals"
                         && offer["params"]["kind"] == "bed_wool"));
             if (is_trip(choice) || choice == "follow_route")
-                && (self.outside_day_home_radius(feet, explicit_goal)
-                    || explicit_goal.is_some_and(|goal| {
-                        if day_material {
-                            !self.within_material_radius(goal)
-                        } else {
-                            !self.within_day_home_radius(goal)
-                        }
-                    }))
+                && (if day_material {
+                    self.outside_material_radius(feet, explicit_goal)
+                } else {
+                    self.outside_day_home_radius(feet, explicit_goal)
+                } || explicit_goal.is_some_and(|goal| {
+                    if day_material {
+                        !self.within_material_radius(goal)
+                    } else {
+                        !self.within_day_home_radius(goal)
+                    }
+                }))
             {
                 return false;
             }

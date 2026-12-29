@@ -1466,6 +1466,7 @@ impl Gear {
             && wool_gained
             && carried_wool > 0
             && health::wool_of_one_colour(player) < 3
+            && self.owned_block_inside_home(stream, collisions, "minecraft:chest")
             && let Some(home) = self
                 .home_entrance()
                 .or_else(|| self.craft_home_anchor(self.menu_state.home))
@@ -1512,6 +1513,11 @@ impl Gear {
         // During a wool hunt that still needs more wool, do not clear target
         // or pathfind state on every tick after the first sheep's drops.
         if !more_wool_needed && edible_count(&inv) < edible_count(&active.before_inventory) {
+            if hunt_mode && !began_with_wool && health::wool_of_one_colour(player) >= 3 {
+                if let Some(step) = self.carry_wool_home(stream, collisions, player, feet, now) {
+                    return step;
+                }
+            }
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
@@ -1579,6 +1585,11 @@ impl Gear {
                             return FoodChoiceStep::Active;
                         }
                     }
+                }
+            }
+            if hunt_mode && !began_with_wool && health::wool_of_one_colour(player) >= 3 {
+                if let Some(step) = self.carry_wool_home(stream, collisions, player, feet, now) {
+                    return step;
                 }
             }
             self.hunt.kill_site = None;

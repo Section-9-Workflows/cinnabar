@@ -294,9 +294,9 @@ impl Gear {
                 "room 0 missing".to_owned()
             },
             if has_table {
-                "owned crafting table".to_owned()
+                "owned crafting table inside home".to_owned()
             } else {
-                "no owned table".to_owned()
+                "no crafting table inside home".to_owned()
             },
             if bed_bound {
                 "bed registered".to_owned()
@@ -306,9 +306,9 @@ impl Gear {
                 "bed not registered".to_owned()
             },
             if has_chest {
-                "owned chest".to_owned()
+                "owned chest inside home".to_owned()
             } else {
-                "no owned chest".to_owned()
+                "no chest inside home".to_owned()
             },
         ];
         let values = [
@@ -468,15 +468,9 @@ impl Gear {
         // Chapter 2: Sanctuary & Bed Anchor (5 milestones).
         let room0_ready = (self.camp.rooms >= 1 || adopted_home)
             && self.shelter.as_ref().is_some_and(|s| !s.cavity.is_empty());
-        let owned_block_present = |expected: &str| {
-            self.camp.owned.iter().any(|(cell, id)| {
-                id == expected
-                    && super::terrain::identifier(stream, collisions, *cell)
-                        .is_none_or(|actual| actual == expected)
-            })
-        };
-        let has_table = owned_block_present("minecraft:crafting_table");
-        let has_chest = owned_block_present("minecraft:chest");
+        let has_table =
+            self.owned_block_inside_home(stream, collisions, "minecraft:crafting_table");
+        let has_chest = self.owned_block_inside_home(stream, collisions, "minecraft:chest");
         let bed_bound = self.camp.bed_registered;
         let home_done = usize::from(home_refuge_ok)
             + usize::from(room0_ready)

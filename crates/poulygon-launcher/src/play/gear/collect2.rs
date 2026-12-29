@@ -1051,6 +1051,11 @@ impl Gear {
                 Some((cached, stand)) if cached == target => {
                     cell_of(feet) == cell_of(stand)
                         || (horizontal(feet, stand) <= 1.2 && (feet[1] - stand[1]).abs() <= 1.)
+                        || (horizontal(
+                            feet,
+                            [target[0] as f32 + 0.5, target[1] as f32, target[2] as f32 + 0.5],
+                        ) <= 3.0
+                            && (feet[1] - target[1] as f32).abs() <= 1.5)
                 }
                 _ => true,
             };
@@ -1116,7 +1121,7 @@ impl Gear {
                 self.pathfind_natural_cut = true;
                 select_tool(player, "_axe");
                 if let Some((cached, stand)) = self.collect2.stand_cache {
-                    if cached == target {
+                    if cached == target && (feet[1] - stand[1]).abs() <= 1. {
                         self.goal = Some(stand);
                     }
                 }

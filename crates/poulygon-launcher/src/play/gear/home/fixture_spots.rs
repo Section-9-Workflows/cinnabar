@@ -60,6 +60,63 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> FixtureSpots {
+        if !self.home_adopted_now() {
+            let Some(site) = self.shelter.as_ref().filter(|s| {
+                s.dimension == stream.current_dimension()
+                    && !s.cavity.is_empty()
+                    && self.at_home(feet)
+            }) else {
+                return FixtureSpots::default();
+            };
+            let table = self.known_crafting_table(stream, collisions, feet, None, now);
+            let mouth = site.mouth;
+            let vestibule = site.cell(0, 0, 0);
+            let cavity = site.cavity.clone();
+            let mut wall: Option<(f32, FixtureSpot)> = None;
+            let mut beside: Option<(f32, FixtureSpot)> = None;
+            for cell in cavity {
+                if cell == mouth
+                    || cell == vestibule
+                    || !self.fixture_fits(stream, collisions, cell, now)
+                    || self.touches_storage(stream, collisions, cell)
+                {
+                    continue;
+                }
+                let solid_walls = SIDES
+                    .iter()
+                    .filter(|([dx, dz], _)| {
+                        let low = [cell[0] + dx, cell[1], cell[2] + dz];
+                        let high = [cell[0] + dx, cell[1] + 1, cell[2] + dz];
+                        support(stream, collisions, low)
+                            && [low, high].into_iter().all(|p| {
+                                terrain::identifier(stream, collisions, p).is_some_and(|id| {
+                                    terrain::is_constructed(id) || terrain::natural_solid(id)
+                                })
+                            })
+                    })
+                    .count();
+                let Some(spot) = spot_at(stream, collisions, cell, feet) else {
+                    continue;
+                };
+                let mouth_dist = horizontal_dist(cell_center(cell), cell_center(mouth));
+                let wall_cost = -2. * solid_walls as f32 - mouth_dist * 0.5;
+                if solid_walls > 0 && wall.is_none_or(|(least, _)| wall_cost < least) {
+                    wall = Some((wall_cost, spot));
+                }
+                if let Some(table) = table
+                    && near(table, cell, TABLE_REACH)
+                {
+                    let cost = horizontal_dist(cell_center(cell), cell_center(table));
+                    if beside.is_none_or(|(least, _)| cost < least) {
+                        beside = Some((cost, spot));
+                    }
+                }
+            }
+            return FixtureSpots {
+                against_wall: wall.map(|(_, s)| s),
+                beside_table: beside.map(|(_, s)| s),
+            };
+        }
         let Some(home) = self
             .home_center()
             .filter(|_| self.home_adopted_now() && self.at_home(feet))
@@ -142,9 +199,18 @@ impl Gear {
         let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
         let [x, y, z] = cell;
         let ground = [x, y - 1, z];
+        let in_shelter_cavity = self
+            .shelter
+            .as_ref()
+            .is_some_and(|s| s.dimension == stream.current_dimension() && s.cavity.contains(&cell));
+        let ground_ok = if in_shelter_cavity {
+            id(ground).is_some_and(|b| terrain::is_constructed(b) || terrain::natural_solid(b))
+        } else {
+            constructed_id(id(ground))
+        };
         // A chest does not open under a solid block.
         if !air_id(id([x, y + 1, z]))
-            || !constructed_id(id(ground))
+            || !ground_ok
             || id(ground).is_none_or(is_interactive_ground)
             || self.own_home_wall(stream, collisions, ground)
             || self.rejected.iter().any(|(p, until)| *p == cell && *until > now)

@@ -2214,7 +2214,9 @@ impl Gear {
             {
                 self.respawn_cave_until = None;
             }
-            self.restore_home_at_day(stream, collisions, player, feet, now);
+            if self.restore_home_at_day(stream, collisions, player, feet, now) {
+                return;
+            }
             if self.fill_gather_until.is_none()
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_none()
@@ -2473,8 +2475,9 @@ impl Gear {
                 self.log_night_trip_suppression(now, feet, escaping, hostile_close);
             } else {
                 self.auto_bed_wool_mission(stream, collisions, player, feet, now);
-                self.auto_bed_mission(player, feet, now);
+                self.auto_bed_mission(stream, collisions, player, feet, now);
                 self.home_door_mission(stream, collisions, player, feet, now);
+                self.home_chest_mission(stream, collisions, player, feet, now);
                 self.home_wood_mission(stream, collisions, player, feet, now);
                 if !self.camp.bed_registered
                     && count(player, crate::play::gear::crafting::is_bed) > 0

@@ -33,18 +33,17 @@ enum FixtureTarget {
 }
 
 impl Gear {
-    /// Whether the player still needs a storage chest of its own at home.
-    pub(super) fn needs_home_chest(
+    /// Whether the player still needs a storage chest of its own inside home.
+    pub(in crate::play::gear) fn needs_home_chest(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
     ) -> bool {
-        self.home_adopted_now()
-            && self.camp.bed_registered
-            && !self.camp.owned.iter().any(|(cell, kind)| {
-                kind == CHEST
-                    && terrain::identifier(stream, collisions, *cell).is_none_or(|id| id == CHEST)
-            })
+        let has_home = self.home_adopted_now()
+            || self.shelter.as_ref().is_some_and(|s| {
+                s.dimension == stream.current_dimension() && !s.cavity.is_empty()
+            });
+        has_home && !self.owned_block_inside_home(stream, collisions, CHEST)
     }
 
     /// Whether the player still needs a furnace of its own at home.

@@ -1222,6 +1222,139 @@ impl Gear {
         );
     }
 
+    /// True when `cell` lies inside our home's interior (room cavity/vestibule
+    /// for a self-built shelter, or within the adopted house footprint).
+    pub(in crate::play::gear) fn cell_inside_home(&self, cell: [i32; 3], dimension: i32) -> bool {
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if site.dimension != dimension {
+            return false;
+        }
+        if !site.cavity.is_empty() {
+            let center = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32,
+                cell[2] as f32 + 0.5,
+            ];
+            return site.contains(center);
+        }
+        if self.home_adopted_now() {
+            let c = site.center();
+            return (cell[0] as f32 + 0.5 - c[0]).hypot(cell[2] as f32 + 0.5 - c[2]) <= 12.5
+                && (cell[1] as f32 - c[1]).abs() <= 4.0;
+        }
+        false
+    }
+
+    /// True when an owned `expected` block is present inside the home.
+    pub(in crate::play::gear) fn owned_block_inside_home(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        expected: &str,
+    ) -> bool {
+        let dim = stream.current_dimension();
+        self.camp.owned.iter().any(|(cell, id)| {
+            id == expected
+                && self.cell_inside_home(*cell, dim)
+                && terrain::identifier(stream, collisions, *cell)
+                    .is_none_or(|actual| actual == expected)
+        })
+    }
+
+    pub(in crate::play::gear) fn home_chest_mission(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if !self.enabled || self.dark || !self.at_home(feet) {
+            return;
+        }
+        if !self.needs_home_chest(stream, collisions) {
+            return;
+        }
+        if self.active_decision.as_ref().is_some_and(|active| {
+            matches!(
+                active.choice.as_str(),
+                "craft" | "sleep_in_bed" | "rest" | "flee" | "fight" | "place_bed"
+            )
+        }) {
+            return;
+        }
+        let carrying_chest = count(player, |id| id == "minecraft:chest") > 0;
+        let has_door = self.home_adopted_now()
+            || self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.has_door(stream, collisions));
+        if !carrying_chest && !has_door {
+            return;
+        }
+        let table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let board_total = count(player, planks);
+        let log_total = count(player, |id| super::crafting::is_log(id));
+        let choice = if carrying_chest {
+            "place_chest"
+        } else if !table {
+            if board_total >= 4 {
+                "minecraft:crafting_table"
+            } else if log_total >= 1 {
+                "minecraft:planks"
+            } else {
+                return;
+            }
+        } else if board_total >= 8 {
+            "minecraft:chest"
+        } else if log_total >= 1 {
+            "minecraft:planks"
+        } else {
+            return;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), serde_json::json!(choice));
+        let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        let preempted = self
+            .active_decision
+            .as_ref()
+            .map(|active| active.choice.clone());
+        self.active_decision = Some(ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: None,
+            answered_observation_seq: None,
+            started_epoch: crate::play::progress::stamp() as f64,
+            started_at: now,
+            timeout,
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.0)),
+            before_inventory: inventory_snapshot(player),
+            before_monument_placed: self.camp.monument_placements.len(),
+            pinned_target: None,
+            started_emitted: false,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.home_bed_diagnostic(
+            "home_chest_mission",
+            serde_json::Value::Null,
+            serde_json::json!({"choice": choice, "boards": board_total, "preempted": preempted}),
+            "room0_chest_ready",
+            Some(feet),
+            now,
+        );
+    }
+
     pub(in crate::play::gear) fn home_wood_mission(
         &mut self,
         stream: &WorldStream,
@@ -1241,11 +1374,26 @@ impl Gear {
         {
             return;
         }
+        let has_door = self.home_adopted_now()
+            || self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.has_door(stream, collisions));
+        let needs_chest = self.needs_home_chest(stream, collisions)
+            && count(player, |id| id == "minecraft:chest") == 0;
         let has_table = self
             .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
             .is_some()
             || count(player, |id| id == "minecraft:crafting_table") > 0;
-        let needed_boards = if has_table { 6 } else { 10 };
+        let needed_boards = if !has_door {
+            if has_table { 6 } else { 10 }
+        } else if needs_chest {
+            if has_table { 8 } else { 12 }
+        } else if !self.camp.bed_registered {
+            if has_table { 3 } else { 7 }
+        } else {
+            return;
+        };
         let boards = count(player, planks);
         let logs = count(player, |id| super::crafting::is_log(id));
         let choice = if boards >= needed_boards {
@@ -1356,25 +1504,30 @@ impl Gear {
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
-    ) {
+    ) -> bool {
         if !self.enabled
+            || self.dark
+            || self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+            })
             || self.active_decision.as_ref().is_some_and(|active| {
                 matches!(active.choice.as_str(), "sleep_in_bed" | "rest" | "flee" | "fight")
             })
         {
-            return;
+            return false;
         }
         let Some(site) = self.shelter.as_ref() else {
-            return;
+            return false;
         };
         if self.repair.as_ref().is_some_and(|job| job.shell) {
             let active = self.repair_active(stream, collisions, player, feet, now);
             if active {
                 self.door_hands_off = true;
+                return true;
             } else if self.repair.is_none() {
                 self.shell_repair_after = now + SHELL_REPAIR_SPACING;
             }
-            return;
+            return false;
         }
         let approach = site.cell(-2, 0, 0);
         let approach = [
@@ -1385,12 +1538,13 @@ impl Gear {
         let at_approach = (feet[0] - approach[0]).hypot(feet[2] - approach[2])
             <= SHELL_REPAIR_REACH
             && (feet[1] - approach[1]).abs() <= 2.5;
+        let carrying_door = count(player, door) > 0;
         if self.home_adopted_now()
             || site.dimension != stream.current_dimension()
             || !site.loaded(stream, collisions)
-            || (!site.contains(feet) && !at_approach)
+            || (!site.contains(feet) && !at_approach && !(carrying_door && self.at_home(feet)))
         {
-            return;
+            return false;
         }
         let holes = site.shell_holes(stream, collisions);
         let has_door = site.has_door(stream, collisions);
@@ -1407,7 +1561,7 @@ impl Gear {
         if !holes.is_empty() && !inside {
             self.goal = Some(center);
             self.note("Walking inside our home to patch the shell");
-            return;
+            return true;
         }
         if !holes.is_empty()
             && self
@@ -1466,19 +1620,45 @@ impl Gear {
             if self.repair_active(stream, collisions, player, feet, now) {
                 self.door_hands_off = true;
                 self.note("Restoring the home shell by day");
+                return true;
             } else if self.repair.is_none() {
                 self.shell_repair_after = now + SHELL_REPAIR_SPACING;
             }
-            return;
+            return false;
         }
         if !has_door && room_clear {
             let Some(slot) = items(player).find(|(_, id, _)| door(id)).map(|(s, _, _)| s)
             else {
-                return;
+                self.shelter_torch_step(stream, collisions, player, feet, now);
+                self.harden_shell_step(stream, collisions, player, feet, now);
+                return false;
             };
+            let door_pos = [
+                door_cell[0] as f32 + 0.5,
+                door_cell[1] as f32 + 1.0,
+                door_cell[2] as f32 + 0.5,
+            ];
+            let door_dist = (feet[0] - door_pos[0]).hypot(feet[2] - door_pos[2]);
+            let door_dy = (feet[1] - door_pos[1]).abs();
+            let on_mouth = feet[0].floor() as i32 == mouth[0] && feet[2].floor() as i32 == mouth[2];
+            if door_dist > 3.5 || door_dy > 1.5 || on_mouth {
+                self.pathfind.start_go_to(approach, 1.2, now);
+                let _ = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Walking to the doorway to place our home door",
+                );
+                self.note("Walking to the doorway to place our home door");
+                return true;
+            }
             if equip(player, slot, stream.local_player_runtime_id()) {
                 super::close(player);
+                self.goal = None;
                 self.use_block = Some((door_cell, true));
+                self.use_face = Some(1);
                 self.home_bed_diagnostic(
                     "home_door_replaced",
                     serde_json::Value::Null,
@@ -1489,9 +1669,11 @@ impl Gear {
                 );
                 self.note("Replacing our home door by day");
             }
+            return true;
         }
         self.shelter_torch_step(stream, collisions, player, feet, now);
         self.harden_shell_step(stream, collisions, player, feet, now);
+        false
     }
 
     fn shelter_torch_step(

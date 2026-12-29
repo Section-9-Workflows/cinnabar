@@ -1043,6 +1043,33 @@ impl Gear {
         }
     }
 
+    /// The next step towards a home chest: planks, a table, placing it, then the chest.
+    fn next_chest_step(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> CraftStep<'static> {
+        if count(player, |id| id == "minecraft:chest") > 0 {
+            return CraftStep::PlaceChest;
+        }
+        let boards = count(player, planks);
+        let table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some();
+        if !table && count(player, |id| id == "minecraft:crafting_table") > 0 {
+            CraftStep::PlaceCraftingTable
+        } else if boards < if table { CHEST_BOARDS } else { 4 } {
+            CraftStep::Planks
+        } else if table {
+            CraftStep::Chest
+        } else {
+            CraftStep::CraftingTable
+        }
+    }
+
     /// Preparation step needed before a defensive armor or shield recipe can run
     /// when no crafting table is already in reach, using a carried or newly made table.
     fn defense_craft_prep(
@@ -1234,6 +1261,21 @@ impl Gear {
                                     .is_some())
                             && step_recipe_ready(player, next, allow_drop)
                     }
+                    CraftStep::Chest => {
+                        let next = self.next_chest_step(stream, collisions, player, feet, now);
+                        has_materials(player, next)
+                            && (!next.needs_workbench()
+                                || self
+                                    .known_crafting_table(
+                                        stream,
+                                        collisions,
+                                        feet,
+                                        self.menu_state.home,
+                                        now,
+                                    )
+                                    .is_some())
+                            && step_recipe_ready(player, next, allow_drop)
+                    }
                     CraftStep::Armor(_) => {
                         has_materials(player, step)
                             && step_recipe_ready(player, step, allow_drop)
@@ -1332,6 +1374,11 @@ impl Gear {
                 CraftStep::Door => {
                     let step = self.next_door_step(stream, collisions, player, feet, now);
                     self.craft_state.for_prep = step != CraftStep::Door;
+                    step.item_id().to_owned()
+                }
+                CraftStep::Chest => {
+                    let step = self.next_chest_step(stream, collisions, player, feet, now);
+                    self.craft_state.for_prep = step != CraftStep::Chest;
                     step.item_id().to_owned()
                 }
                 CraftStep::Tool("minecraft:stone_pickaxe")
