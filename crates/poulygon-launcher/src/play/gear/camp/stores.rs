@@ -33,12 +33,7 @@ impl Gear {
                 doors += count;
             }
         }
-        let main_wool = wool_counts.values().copied().max().unwrap_or(0);
-        let total_wool: u32 = wool_counts.values().copied().sum();
-        (main_wool >= 3 && total_wool > 3)
-            || doors > 2
-            || planks > 32
-            || logs > 32
+        wool_counts.values().copied().sum::<u32>() > 0 || planks > 8 || doors > 2 || logs > 32
     }
 
     pub(in crate::play::gear) fn manage_stores(
@@ -46,7 +41,7 @@ impl Gear {
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &mut PlayerState,
-        _feet: [f32; 3],
+        feet: [f32; 3],
         now: Duration,
     ) -> bool {
         let Some(p) = self
@@ -83,12 +78,20 @@ impl Gear {
         };
         let mut stored = BTreeMap::new();
         let mut stacks = Vec::new();
+        let mut stored_wool: BTreeMap<(String, u32), u32> = BTreeMap::new();
+        let mut stored_planks = 0;
         for slot in 0..n {
             if let Some(stack) = ledger.storage_stack(slot as u16) {
                 if let Some(item) = ledger.negotiated_item_entry(stack.network_id) {
-                    *stored.entry(item.identifier.to_string()).or_insert(0) +=
-                        u32::from(stack.count);
-                    stacks.push((slot as u16, item.identifier.to_string(), stack.count));
+                    let id = item.identifier.to_string();
+                    *stored.entry(id.clone()).or_insert(0) += u32::from(stack.count);
+                    if id.ends_with("_wool") || id == "minecraft:wool" {
+                        *stored_wool.entry((id.clone(), stack.metadata)).or_default() +=
+                            u32::from(stack.count);
+                    } else if super::super::planks(&id) {
+                        stored_planks += u32::from(stack.count);
+                    }
+                    stacks.push((slot as u16, id, stack.count, stack.metadata as u32));
                 }
             }
         }
@@ -100,11 +103,84 @@ impl Gear {
             self.camp.stored = stored;
         }
         self.camp.storage_verified = Some(super::super::super::progress::stamp());
-        let mut wool_counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-        for (_, id, n) in items(player) {
+        let mut wool_counts: std::collections::BTreeMap<(String, u32), u32> =
+            std::collections::BTreeMap::new();
+        for (slot, id, count) in items(player) {
             if id.ends_with("_wool") || id == "minecraft:wool" {
-                *wool_counts.entry(id.to_owned()).or_default() += n;
+                let meta = player
+                    .inventory
+                    .ledger()
+                    .backing_stack(slot)
+                    .map(|s| s.metadata as u32)
+                    .unwrap_or(0);
+                *wool_counts.entry((id.to_owned(), meta)).or_default() += count;
             }
+        }
+        let combined_wool = |key: &(String, u32)| {
+            wool_counts.get(key).copied().unwrap_or(0)
+                + stored_wool.get(key).copied().unwrap_or(0)
+        };
+        let bed_wool_key = wool_counts
+            .keys()
+            .chain(stored_wool.keys())
+            .find(|key| combined_wool(key) >= 3)
+            .cloned();
+        let day_craft_ready = !stash_for_night
+            && bed_wool_key.is_some()
+            && (super::super::count(player, super::super::planks) + stored_planks) >= 3;
+        if day_craft_ready
+            && !self.camp.bed_registered
+            && self.active_decision.is_none()
+            && self.repair.is_none()
+        {
+            if let Some(key) = &bed_wool_key {
+                let have_wool = wool_counts.get(key).copied().unwrap_or(0);
+                if have_wool < 3
+                    && let Some((slot, _, count, meta)) =
+                        stacks
+                            .iter()
+                            .find(|(_, id, _, meta)| *meta == key.1 && id == &key.0)
+                            .cloned()
+                {
+                    let amount = (3 - have_wool).min(u32::from(count)) as u16;
+                    if let Some(dest) = (0..protocol::PLAYER_INVENTORY_SLOTS)
+                        .find(|s| player.inventory.ledger().backing_stack(*s).is_none())
+                    {
+                        self.transfer(
+                            player,
+                            InventoryTarget::Storage(slot),
+                            InventoryTarget::Player(dest),
+                            amount,
+                            now,
+                        );
+                        return true;
+                    }
+                }
+            }
+            if super::super::count(player, super::super::planks) < 3 {
+                if let Some((slot, id, count, _)) =
+                    stacks
+                        .iter()
+                        .find(|(_, id, _, _)| super::super::planks(id))
+                        .cloned()
+                {
+                    let have = super::super::count(player, super::super::planks);
+                    let amount = (3 - have).min(u32::from(count)) as u16;
+                    if let Some(dest) = (0..protocol::PLAYER_INVENTORY_SLOTS)
+                        .find(|s| player.inventory.ledger().backing_stack(*s).is_none())
+                    {
+                        self.transfer(
+                            player,
+                            InventoryTarget::Storage(slot),
+                            InventoryTarget::Player(dest),
+                            amount,
+                            now,
+                        );
+                        return true;
+                    }
+                }
+            }
+            self.auto_bed_mission(player, feet, now);
         }
         let main_wool = wool_counts.values().copied().max().unwrap_or(0);
         let reserve = |id: &str| -> u32 {
@@ -116,12 +192,19 @@ impl Gear {
                     || id == "minecraft:bed")
             {
                 0
-            } else if id.ends_with("_wool") {
-                if wool_counts.get(id).copied().unwrap_or(0) >= main_wool {
+            } else if !stash_for_night && (id.ends_with("_wool") || id == "minecraft:wool") {
+                if day_craft_ready
+                    && bed_wool_key.as_ref().is_some_and(|(key_id, _)| key_id == id)
+                    && main_wool >= 3
+                {
                     3
                 } else {
                     0
                 }
+            } else if !stash_for_night && super::super::planks(id) {
+                8
+            } else if id.ends_with("_wool") {
+                0
             } else if id == "minecraft:bed" {
                 if self.bed_stash_until.is_some_and(|until| now < until) {
                     0
@@ -182,7 +265,7 @@ impl Gear {
             .map(|(s, id, n)| (s, id.to_owned(), n))
             .collect();
         // Withdraw essential supplies before starting another excursion.
-        for (slot, id, n) in stacks {
+        for (slot, id, n, _) in stacks {
             let have = super::super::count(player, |name| name == id);
             let want = reserve(&id);
             if have >= want {
