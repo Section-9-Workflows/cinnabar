@@ -22,7 +22,7 @@ const HOME_STRUCTURE_CELLS: usize = 12;
 /// Daylight travel radius around our own home, in horizontal blocks.
 pub(super) const DAY_HOME_RADIUS: f32 = 40.;
 /// Daylight material-trip radius for wood and bed wool, in horizontal blocks.
-pub(super) const MATERIAL_TRIP_RADIUS: f32 = 80.;
+pub(super) const MATERIAL_TRIP_RADIUS: f32 = 90.;
 /// How long a revoked area is kept out of the trip's candidate set.
 const REVOKED_MEMORY: Duration = Duration::from_secs(300);
 
