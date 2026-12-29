@@ -7,7 +7,7 @@ impl Shelter {
     /// Cells of the shell that `intact_shell` requires solid but that are
     /// open air now: the only cells a patch may fill. Anything else in the
     /// shell, including another player's blocks, is left alone.
-    pub(super) fn shell_holes(
+    pub(in crate::play::gear) fn shell_holes(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,

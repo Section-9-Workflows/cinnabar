@@ -2224,9 +2224,12 @@ impl Gear {
             if self.fill_gather_until.is_none()
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_none()
-                && self.shelter.is_some()
                 && self.repair.is_none()
-                && !self.home_refuge_state(stream, collisions, now).0
+                && self.shelter.as_ref().is_some_and(|s| {
+                    s.dimension == stream.current_dimension()
+                        && s.loaded(stream, collisions)
+                        && !s.shell_holes(stream, collisions).is_empty()
+                })
             {
                 self.fill_gather_until = Some(now + Duration::from_secs(120));
             }

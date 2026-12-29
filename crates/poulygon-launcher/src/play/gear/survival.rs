@@ -2503,12 +2503,16 @@ impl Gear {
     }
 
     fn place_fill_inventory(&self, player: &PlayerState) -> Option<(u8, String)> {
-        let (slot, id, n) = super::items(player).find(|(_, id, n)| {
+        if let Some((slot, id, _)) =
+            super::items(player).find(|(_, id, n)| *n > 0 && *id == "minecraft:dirt")
+        {
+            return Some((slot, id.to_owned()));
+        }
+        let (slot, id, _) = super::items(player).find(|(_, id, n)| {
             *n > 0
                 && matches!(
                     *id,
-                    "minecraft:dirt"
-                        | "minecraft:cobblestone"
+                    "minecraft:cobblestone"
                         | "minecraft:cobbled_deepslate"
                         | "minecraft:granite"
                         | "minecraft:diorite"
@@ -2580,6 +2584,27 @@ impl Gear {
             .as_ref()
             .is_some_and(|site| site.has_door(stream, collisions));
         let door_cells = [mouth, head];
+        let cell_visible = |cell: [i32; 3]| -> bool {
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            (0..6u8).any(|face| {
+                let aim = super::terrain::face_center(cell, face);
+                let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = aim_vec - eye;
+                let dist = delta.length_squared().sqrt();
+                dist > 0.01
+                    && dist <= f64::from(super::INTERACTION_DISTANCE)
+                    && world
+                        .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|h| h.block_pos == cell)
+            })
+        };
         if !self.dark && !self.dusk_near {
             if !self.home_adopted_now()
                 && !has_door
@@ -2588,12 +2613,9 @@ impl Gear {
                     .into_iter()
                     .find(|&c| self.own_home_mouth_plug(stream, collisions, c))
             {
-                let dist = (feet[0] - (cell[0] as f32 + 0.5))
-                    .hypot(feet[2] - (cell[2] as f32 + 0.5));
-                let dy = (feet[1] - cell[1] as f32).abs();
-                if dist > 3.8 || dy > 2.2 {
+                if !cell_visible(cell) {
                     let stand = if inside_now { vestibule_pos } else { approach_pos };
-                    self.pathfind.start_go_to(stand, 1.2, now);
+                    self.pathfind.start_go_to(stand, 0.9, now);
                     let _ = self.tick_pathfind_drive(
                         stream,
                         collisions,
@@ -2659,10 +2681,7 @@ impl Gear {
                     .into_iter()
                     .find(|&c| self.own_home_mouth_plug(stream, collisions, c))
             {
-                let dist = (feet[0] - (cell[0] as f32 + 0.5))
-                    .hypot(feet[2] - (cell[2] as f32 + 0.5));
-                let dy = (feet[1] - cell[1] as f32).abs();
-                if dist <= 3.8 && dy <= 2.2 {
+                if cell_visible(cell) {
                     self.clear_pathfind_flags();
                     super::close(player);
                     super::select_tool(player, "_pickaxe");
@@ -2672,7 +2691,7 @@ impl Gear {
                     self.pursue(Objective::Escape, "Opening plugged home doorway to enter room 0");
                     return true;
                 }
-                self.pathfind.start_go_to(approach_pos, 1.2, now);
+                self.pathfind.start_go_to(approach_pos, 0.9, now);
                 let _ = self.tick_pathfind_drive(
                     stream,
                     collisions,
