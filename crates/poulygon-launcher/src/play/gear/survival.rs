@@ -3484,6 +3484,116 @@ impl Gear {
                 return true;
             }
         }
+        // If the doorstep floor block directly outside `mouth` was blown out
+        // into a pit, fill it with one carried block before staging entry so
+        // the player can step up onto `approach_pos` at `mouth[1]`.
+        let approach_floor = [approach[0], approach[1] - 1, approach[2]];
+        if !inside_now
+            && !solid(approach_floor)
+            && id(approach_floor) == Some("minecraft:air")
+            && approach_dist <= 4.5
+            && let Some((slot, material)) = self.place_fill_inventory(player)
+        {
+            let player_head = [feet_cell[0], feet_cell[1] + 1, feet_cell[2]];
+            if feet_cell == approach_floor || player_head == approach_floor {
+                let stand = self.shelter.as_ref().and_then(|site| {
+                    [site.cell(-1, 0, 1), site.cell(-1, 0, -1), site.cell(-2, 0, 0)]
+                        .into_iter()
+                        .find_map(|c| {
+                            if !solid(c) && solid([c[0], c[1] - 1, c[2]]) {
+                                Some([c[0] as f32 + 0.5, c[1] as f32, c[2] as f32 + 0.5])
+                            } else if !solid([c[0], c[1] - 1, c[2]])
+                                && !solid(c)
+                                && solid([c[0], c[1] - 2, c[2]])
+                            {
+                                Some([c[0] as f32 + 0.5, (c[1] - 1) as f32, c[2] as f32 + 0.5])
+                            } else {
+                                None
+                            }
+                        })
+                });
+                if let Some(target) = stand {
+                    self.clear_pathfind_flags();
+                    self.pathfind.reset();
+                    self.goal = Some(target);
+                    self.pathfind_close = true;
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Stepping aside to fill missing home doorstep floor",
+                    );
+                    return true;
+                }
+            } else {
+                let world = sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                );
+                let eye = sim::Vec3::new(
+                    feet[0].into(),
+                    f64::from(feet[1]) + 1.62,
+                    feet[2].into(),
+                );
+                let supports = [
+                    ([approach_floor[0], approach_floor[1] - 1, approach_floor[2]], 1u8),
+                    ([approach_floor[0] - 1, approach_floor[1], approach_floor[2]], 5u8),
+                    ([approach_floor[0] + 1, approach_floor[1], approach_floor[2]], 4u8),
+                    ([approach_floor[0], approach_floor[1], approach_floor[2] - 1], 3u8),
+                    ([approach_floor[0], approach_floor[1], approach_floor[2] + 1], 2u8),
+                ];
+                for (support, face) in supports {
+                    if !solid(support) {
+                        continue;
+                    }
+                    let aim = super::terrain::face_center(support, face);
+                    let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                    let delta = aim_vec - eye;
+                    let dist = delta.length_squared().sqrt();
+                    if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                        continue;
+                    }
+                    if !world
+                        .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|h| h.block_pos == support && h.face == face)
+                    {
+                        continue;
+                    }
+                    self.clear_pathfind_flags();
+                    self.pathfind.reset();
+                    self.goal = None;
+                    if !super::equip(player, slot, stream.local_player_runtime_id()) {
+                        self.pursue(
+                            Objective::SecureShelter,
+                            "Equipping fill to bridge home doorstep",
+                        );
+                        return true;
+                    }
+                    if now >= self.next_action {
+                        self.use_block = Some((support, true));
+                        self.use_face = Some(face);
+                        self.events.push(json!({
+                            "kind": "home_doorstep_fill", "cell": approach_floor,
+                            "support": support, "face": face,
+                            "block": material, "position": feet,
+                        }));
+                        tracing::info!(
+                            cell = ?approach_floor, support = ?support, face, %material,
+                            "Filling missing home doorstep floor"
+                        );
+                        eprintln!(
+                            "Home doorstep fill cell={approach_floor:?} support={support:?} face={face} block={material}"
+                        );
+                    }
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Filling missing home doorstep floor",
+                    );
+                    return true;
+                }
+            }
+        }
         if has_door {
             if inside_now && door_open == Some(false) {
                 if self.doorway_plug_active {
