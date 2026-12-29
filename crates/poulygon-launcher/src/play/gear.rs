@@ -647,6 +647,10 @@ pub struct Gear {
     pub(in crate::play) flee_owner_blocked: Option<String>,
     pub(in crate::play) idle_hold_log_at: Duration,
     pub(in crate::play) critical_health_log_at: Duration,
+    pub(in crate::play) basin_escape_active: bool,
+    pub(in crate::play) basin_escape_started_at: Duration,
+    pub(in crate::play) basin_escape_breaks: Vec<[i32; 3]>,
+    pub(in crate::play) basin_escape_origin: Option<[f32; 3]>,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
     pub(in crate::play) dig_pocket_started_at: Duration,
@@ -2314,6 +2318,12 @@ impl Gear {
         self.take_brain_decision(stream, feet, now, alive, tick);
         if alive {
             self.clear_stale_home_block(feet, now);
+        }
+        if self.enabled
+            && alive
+            && self.tick_basin_escape(stream, collisions, player, feet, now, alive)
+        {
+            return;
         }
         if self.enabled
             && alive

@@ -3016,3 +3016,190 @@ impl Gear {
         false
     }
 }
+
+impl Gear {
+    /// Get out of a player-built stone-brick basin where every route search
+    /// fails. Dig natural blocks first; break the fewest placed blocks only
+    /// when they are the sole way out, logging every break before sending it.
+    /// Ends on a server-confirmed exit position or a named blocker.
+    pub(super) fn tick_basin_escape(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive {
+            self.basin_escape_active = false;
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let own = self.own_structure_cells(stream.current_dimension());
+        let near_surrounds = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .flat_map(|(dx, dz)| {
+                [0, 1, 2].map(|dy| [base[0] + dx, base[1] + dy, base[2] + dz])
+            })
+            .collect::<Vec<_>>();
+        let constructed_walls = near_surrounds
+            .iter()
+            .filter(|p| {
+                id(**p).is_some_and(super::terrain::is_constructed)
+                    && super::terrain::first_constructed(stream, collisions, **p, &own).is_none()
+            })
+            .count();
+        if !self.basin_escape_active {
+            let stuck = self.route_blocked_hint
+                && self
+                    .home_route_last_feet
+                    .is_some_and(|prev| (feet[0] - prev[0]).hypot(feet[2] - prev[2]) < 0.5)
+                && now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(6);
+            if !stuck || constructed_walls < 3 {
+                return false;
+            }
+            self.basin_escape_active = true;
+            self.basin_escape_started_at = now;
+            self.basin_escape_breaks.clear();
+            self.basin_escape_origin = Some(feet);
+            self.events.push(json!({
+                "kind": "basin_escape_started", "cell": base, "position": feet,
+                "constructed_walls": constructed_walls,
+            }));
+            tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
+        }
+        let origin = self.basin_escape_origin.unwrap_or(feet);
+        let exited = (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 2.5
+            || (feet[1] - origin[1]).abs() >= 2.5
+            || (!self.route_blocked_hint
+                && (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 1.5);
+        if exited {
+            self.events.push(json!({
+                "kind": "escape_exit_confirmed", "cell": base, "position": feet,
+                "breaks": self.basin_escape_breaks,
+            }));
+            tracing::info!(position = ?feet, "Basin escape confirmed at server position");
+            self.basin_escape_active = false;
+            self.home_route_active = false;
+            self.home_route_goal = None;
+            self.home_route_interrupted_at = None;
+            self.home_route_progress_at = now;
+            self.route_blocked_hint = false;
+            self.clear_pathfind_flags();
+            return false;
+        }
+        if now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(30)
+            || self.basin_escape_breaks.len() >= 4
+        {
+            let reason = if constructed_walls > 0 {
+                "placed_build_protected"
+            } else {
+                "basin_no_natural_exit"
+            };
+            self.events.push(json!({
+                "kind": "escape_blocked", "reason": reason, "cell": base,
+                "position": feet, "breaks": self.basin_escape_breaks,
+            }));
+            tracing::info!(reason, cell = ?base, "Basin escape blocked");
+            self.basin_escape_active = false;
+            return false;
+        }
+        if self.mine.is_some() && self.mine_exact {
+            if id(self.mine.unwrap()).is_some_and(|b| b != "minecraft:air") {
+                return true;
+            }
+            self.mine = None;
+            self.mine_exact = false;
+        }
+        let home = self.home_center().or_else(|| self.home_entrance());
+        let toward = home.map_or([1, 0], |h| {
+            let dx = h[0] - feet[0];
+            let dz = h[2] - feet[2];
+            if dx.abs() >= dz.abs() {
+                [dx.signum() as i32, 0]
+            } else {
+                [0, dz.signum() as i32]
+            }
+        });
+        let mut ordered = vec![
+            [base[0] + toward[0], base[1], base[2] + toward[1]],
+            [base[0] + toward[0], base[1] + 1, base[2] + toward[1]],
+            [base[0], base[1] + 2, base[2]],
+            [base[0] + 1, base[1], base[2]],
+            [base[0] - 1, base[1], base[2]],
+            [base[0], base[1], base[2] + 1],
+            [base[0], base[1], base[2] - 1],
+        ];
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [0, 1] {
+                let p = [base[0] + dx, base[1] + dy, base[2] + dz];
+                if !ordered.contains(&p) {
+                    ordered.push(p);
+                }
+            }
+        }
+        let mut natural = None;
+        let mut placed = None;
+        for &cell in &ordered {
+            let Some(block) = id(cell) else { continue };
+            if block == "minecraft:air" || block == "minecraft:water" || block == "minecraft:flowing_water" {
+                continue;
+            }
+            if !super::terrain::natural_solid(block)
+                || super::terrain::first_constructed(stream, collisions, cell, &own).is_some()
+            {
+                continue;
+            }
+            natural = Some((cell, block));
+            break;
+        }
+        if natural.is_none() {
+            for &cell in &ordered {
+                let Some(block) = id(cell) else { continue };
+                if !super::terrain::is_constructed(block)
+                    || super::terrain::first_constructed(stream, collisions, cell, &own).is_none()
+                    || self.basin_escape_breaks.contains(&cell)
+                {
+                    continue;
+                }
+                placed = Some((cell, block));
+                break;
+            }
+        }
+        let Some((cell, block)) = natural.or(placed) else {
+            self.events.push(json!({
+                "kind": "escape_blocked", "reason": "no_breakable_wall",
+                "cell": base, "position": feet,
+            }));
+            self.basin_escape_active = false;
+            return false;
+        };
+        let natural = natural.is_some();
+        if !natural {
+            if self.basin_escape_breaks.len() >= 3 {
+                self.events.push(json!({
+                    "kind": "escape_blocked", "reason": "break_limit_3",
+                    "cell": cell, "position": feet, "breaks": self.basin_escape_breaks,
+                }));
+                self.basin_escape_active = false;
+                return false;
+            }
+            self.basin_escape_breaks.push(cell);
+        }
+        self.clear_pathfind_flags();
+        super::close(player);
+        super::select_tool(player, "_pickaxe");
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        self.events.push(json!({
+            "kind": if natural { "escape_dig_natural" } else { "escape_break" },
+            "cell": cell, "block": block, "position": feet,
+            "breaks": self.basin_escape_breaks,
+        }));
+        tracing::info!(cell = ?cell, %block, natural, "Basin escape break sent");
+        self.pursue(Objective::Escape, "Digging out of the player-built basin");
+        true
+    }
+}
