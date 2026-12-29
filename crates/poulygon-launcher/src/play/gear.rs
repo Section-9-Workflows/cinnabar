@@ -637,6 +637,10 @@ pub struct Gear {
     pub(in crate::play) dig_pocket_target: Option<[i32; 3]>,
     pub(in crate::play) dig_pocket_goal: Option<[f32; 3]>,
     pub(in crate::play) doorway_plugs: Vec<[i32; 3]>,
+    pub(in crate::play) combat_owner_kind: Option<&'static str>,
+    pub(in crate::play) combat_owner_started_at: Duration,
+    pub(in crate::play) combat_owner_last_preempt: Duration,
+    pub(in crate::play) combat_owner_reason: Option<String>,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
     pub(in crate::play) dig_pocket_started_at: Duration,
@@ -2274,6 +2278,21 @@ impl Gear {
             self.end_distant_hide(feet, now);
         }
         self.take_brain_decision(stream, feet, now, alive, tick);
+        if self.enabled
+            && alive
+            && !self.doorway_plug_active
+            && self.tick_combat_owner(player, feet, now, alive)
+            && !self.shelter.as_ref().is_some_and(|site| {
+                (self.dark || self.dusk_near)
+                    && site.dimension == stream.current_dimension()
+                    && !site.has_door(stream, collisions)
+                    && (feet[0] - (site.mouth[0] as f32 + 0.5))
+                        .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
+                        <= 25.
+            })
+        {
+            return;
+        }
         if self.enabled
             && alive
             && self.tick_home_route(stream, collisions, player, feet, now, alive)

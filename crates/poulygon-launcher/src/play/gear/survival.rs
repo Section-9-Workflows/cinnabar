@@ -2532,3 +2532,114 @@ impl Gear {
         false
     }
 }
+
+impl Gear {
+    /// One persistent execution owner for fight and flee. Switches kind only
+    /// on a named preemption and logs each switch with cell and position.
+    pub(super) fn tick_combat_owner(
+        &mut self,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive {
+            if self.combat_owner_kind.take().is_some() {
+                self.events.push(json!({
+                    "kind": "combat_owner_released", "reason": "death", "position": feet,
+                }));
+            }
+            return false;
+        }
+        let hostile = self.menu_state.threats.iter().find_map(|t| {
+            let dist = t["distance"].as_f64().unwrap_or(f64::MAX);
+            (dist <= 16.).then_some((dist, t))
+        });
+        let Some((dist, threat)) = hostile else {
+            if let Some(kind) = self.combat_owner_kind.take() {
+                self.events.push(json!({
+                    "kind": "combat_owner_released", "reason": "hostile_lost",
+                    "previous": kind, "position": feet,
+                }));
+                tracing::info!(previous = kind, "Combat owner released; hostile lost");
+            }
+            return false;
+        };
+        let served = self
+            .active_decision
+            .as_ref()
+            .map(|a| a.choice.as_str())
+            .unwrap_or_default();
+        let health = self.health_fraction.unwrap_or(1.);
+        let creeper = threat["kind"].as_str().unwrap_or_default().contains("creeper")
+            && dist <= 5.;
+        let Some(mut kind) = self.combat_owner_kind else {
+            let start = if served == "flee" {
+                Some("flee")
+            } else if served == "fight" {
+                Some("fight")
+            } else if creeper {
+                Some("flee")
+            } else {
+                None
+            };
+            let Some(kind) = start else { return false };
+            self.combat_owner_kind = Some(kind);
+            self.combat_owner_started_at = now;
+            self.combat_owner_last_preempt = now;
+            self.events.push(json!({
+                "kind": "combat_owner_started", "owner": kind,
+                "reason": if served == kind { "brain_pick" } else { "close_hostile" },
+                "position": feet, "hostile_distance": dist,
+            }));
+            tracing::info!(owner = kind, position = ?feet, "Combat owner started");
+            self.pursue(
+                Objective::Escape,
+                if kind == "flee" { "Get safe: fleeing under one combat owner" } else { "Get safe: fighting under one combat owner" },
+            );
+            return true;
+        };
+        let mut reason = None;
+        let mut next = kind;
+        if creeper && kind == "fight" {
+            next = "flee";
+            reason = Some("creeper_fuse");
+        } else if health <= 0.3 && kind == "fight" {
+            next = "flee";
+            reason = Some("critical_health");
+        } else if served == "flee" && kind == "fight" {
+            next = "flee";
+            reason = Some("brain_flee_pick");
+        } else if served == "fight" && kind == "flee" && health > 0.6 && !creeper {
+            next = "fight";
+            reason = Some("brain_fight_pick_healthy");
+        }
+        if let Some(why) = reason {
+            if now.saturating_sub(self.combat_owner_last_preempt) >= Duration::from_secs(2) {
+                self.combat_owner_kind = Some(next);
+                self.combat_owner_started_at = now;
+                self.combat_owner_last_preempt = now;
+                self.combat_owner_reason = Some(why.to_owned());
+                self.events.push(json!({
+                    "kind": "combat_preemption", "from": kind, "to": next,
+                    "reason": why, "position": feet, "hostile_distance": dist,
+                    "health": health,
+                }));
+                tracing::info!(from = kind, to = next, reason = why, "Combat owner preempted");
+            }
+            kind = next;
+        } else if now.saturating_sub(self.combat_owner_started_at) >= Duration::from_secs(25) {
+            self.combat_owner_kind = None;
+            self.events.push(json!({
+                "kind": "combat_owner_released", "reason": "timeout_25s",
+                "previous": kind, "position": feet,
+            }));
+            return false;
+        }
+        self.pursue(
+            Objective::Escape,
+            if kind == "flee" { "Get safe: fleeing under one combat owner" } else { "Get safe: fighting under one combat owner" },
+        );
+        true
+    }
+}
