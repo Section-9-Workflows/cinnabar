@@ -635,6 +635,7 @@ pub struct Gear {
     pub(in crate::play) pocket_rejected_fill_cells: Vec<([i32; 3], Duration)>,
     pub(in crate::play) dig_pocket_step: u8,
     pub(in crate::play) dig_pocket_target: Option<[i32; 3]>,
+    pub(in crate::play) dig_pocket_goal: Option<[f32; 3]>,
     pub(in crate::play) dig_pocket_started_at: Duration,
     pub(in crate::play) dig_pocket_sent_at: Duration,
     pub(in crate::play) pocket_log_at: Duration,

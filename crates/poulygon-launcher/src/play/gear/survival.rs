@@ -2051,9 +2051,15 @@ impl Gear {
     ) -> bool {
         let base = feet.map(|v| v.floor() as i32);
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
-        let solid = |p: [i32; 3]| id(p).is_some_and(super::terrain::natural_solid);
         let own = self.own_structure_cells(stream.current_dimension());
-        let safe_natural = |p: [i32; 3]| {
+        let no_other_build = |p: [i32; 3]| {
+            super::terrain::first_constructed(stream, collisions, p, &own).is_none()
+        };
+        let wall_solid = |p: [i32; 3]| {
+            id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
+                && no_other_build(p)
+        };
+        let diggable = |p: [i32; 3]| {
             matches!(
                 id(p),
                 Some(
@@ -2061,48 +2067,100 @@ impl Gear {
                         | "minecraft:grass_block"
                         | "minecraft:stone"
                         | "minecraft:cobblestone"
+                        | "minecraft:deepslate"
+                        | "minecraft:granite"
+                        | "minecraft:diorite"
+                        | "minecraft:andesite"
                 )
-            ) && super::terrain::first_constructed(stream, collisions, p, &own).is_none()
-                && !super::terrain::is_constructed(id(p).unwrap_or_default())
+            ) && no_other_build(p)
         };
-        let under = [base[0], base[1] - 1, base[2]];
-        let below = [base[0], base[1] - 2, base[2]];
-        let floor = [base[0], base[1] - 3, base[2]];
-        let above_head = [base[0], base[1], base[2]];
-        let sides_closed = |y: i32| {
-            [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(dx, dz)| {
-                solid([base[0] + dx, y, base[2] + dz])
-                    && super::terrain::first_constructed(
-                        stream,
-                        collisions,
-                        [base[0] + dx, y, base[2] + dz],
-                        &own,
-                    )
-                    .is_none()
-            })
+        let hazard = |p: [i32; 3]| {
+            matches!(
+                id(p),
+                None | Some(
+                    "minecraft:air"
+                        | "minecraft:water"
+                        | "minecraft:flowing_water"
+                        | "minecraft:lava"
+                        | "minecraft:flowing_lava"
+                )
+            )
+        };
+        let sides_closed = |x: i32, y: i32, z: i32| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .all(|(dx, dz)| wall_solid([x + dx, y, z + dz]))
         };
         if self.dig_pocket_step == 0 {
-            let eligible = safe_natural(under)
-                && safe_natural(below)
-                && id(floor).is_some_and(super::terrain::natural_solid)
-                && !matches!(
-                    id(above_head),
-                    Some(
-                        "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                            | "minecraft:gravel"
-                            | "minecraft:sand"
-                    )
-                )
-                && sides_closed(base[1])
-                && sides_closed(base[1] + 1)
-                && (feet[1] - base[1] as f32) <= 0.3;
-            if !eligible {
+            let under = [base[0], base[1] - 1, base[2]];
+            let below = [base[0], base[1] - 2, base[2]];
+            let floor = [base[0], base[1] - 3, base[2]];
+            let mut reason = None;
+            if hazard(under) || hazard(below) || hazard(floor) {
+                reason = Some("void_water_lava_under");
+            } else if !diggable(under) || !diggable(below) {
+                reason = Some("not_diggable_natural_ground");
+            } else if !sides_closed(base[0], base[1] - 2, base[2])
+                || !sides_closed(base[0], base[1] - 1, base[2])
+            {
+                reason = Some("open_or_other_build_side");
+            } else if hazard([base[0], base[1], base[2]]) {
+                reason = Some("hazard_above_head");
+            } else if (feet[1] - base[1] as f32) > 0.3 {
+                reason = Some("not_standing_on_ground");
+            }
+            if let Some(why) = reason {
+                if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(2) {
+                    self.dig_pocket_sent_at = now;
+                    self.events.push(json!({
+                        "kind": "dig_pocket_rejected", "reason": why,
+                        "cell": under, "position": feet,
+                    }));
+                    tracing::info!(cell = ?under, reason = why, "Dig-down pocket cell rejected");
+                }
+                let candidate = (1i32..=16).find_map(|radius| {
+                    for dx in -radius..=radius {
+                        for dz in -radius..=radius {
+                            if dx.abs() != radius && dz.abs() != radius {
+                                continue;
+                            }
+                            let x = base[0] + dx;
+                            let z = base[2] + dz;
+                            let y = base[1];
+                            let cu = [x, y - 1, z];
+                            let cb = [x, y - 2, z];
+                            let cf = [x, y - 3, z];
+                            if !hazard(cu)
+                                && !hazard(cb)
+                                && !hazard(cf)
+                                && diggable(cu)
+                                && diggable(cb)
+                                && sides_closed(x, y - 2, z)
+                                && sides_closed(x, y - 1, z)
+                                && !hazard([x, y, z])
+                            {
+                                return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(goal) = candidate {
+                    if self.dig_pocket_goal != Some(goal) {
+                        self.dig_pocket_goal = Some(goal);
+                        self.events.push(json!({
+                            "kind": "dig_pocket_walk_to_ground", "reason": why,
+                            "cell": under, "goal": goal, "position": feet,
+                        }));
+                        tracing::info!(cell = ?under, goal = ?goal, "Walking to eligible dig-down ground");
+                        self.pathfind.start_go_to(goal, 1.5, now);
+                    }
+                    return true;
+                }
                 return false;
             }
             self.dig_pocket_step = 1;
+            self.dig_pocket_goal = None;
             self.dig_pocket_target = Some(under);
             self.dig_pocket_started_at = now;
             self.dig_pocket_sent_at = Duration::ZERO;
@@ -2113,12 +2171,9 @@ impl Gear {
             }));
             tracing::info!(cell = ?under, "Dig-down pocket started");
         }
-        if self.dig_pocket_step >= 6 || now.saturating_sub(self.dig_pocket_started_at) > Duration::from_secs(30) {
-            self.dig_pocket_step = 0;
-            self.dig_pocket_target = None;
-            return false;
-        }
         let step = self.dig_pocket_step;
+        let under = [base[0], base[1] - 1, base[2]];
+        let solid = |p: [i32; 3]| id(p).is_some_and(super::terrain::natural_solid);
         if step == 1 || step == 3 {
             let target = self.dig_pocket_target.unwrap_or(under);
             if self.dig_pocket_sent_at == Duration::ZERO {
@@ -2179,8 +2234,8 @@ impl Gear {
         }
         let roof = [base[0], base[1], base[2]];
         if solid(roof)
-            && sides_closed(base[1] - 2)
-            && sides_closed(base[1] - 1)
+            && sides_closed(base[0], base[1] - 2, base[2])
+            && sides_closed(base[0], base[1] - 1, base[2])
             && self.place_fill_inventory(player).is_some()
         {
             self.hide = Some((now, (base[1] - 2) as f32, (base[1] - 2) as f32));
