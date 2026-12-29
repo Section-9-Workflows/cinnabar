@@ -42,6 +42,7 @@ pub(super) struct Survival {
     light_scan: Duration,
     dark_floor: bool,
     doorway: Option<([i32; 3], Duration)>,
+    yielded_to_retreat: bool,
 }
 
 /// Horizontal distance for movement progress.
@@ -598,6 +599,7 @@ impl Gear {
         grounded: bool,
         attack_after: Duration,
         now: Duration,
+        retreat_path: bool,
         input: &mut crate::play::input::Input,
     ) {
         let choice = self
@@ -694,27 +696,52 @@ impl Gear {
             } else {
                 s.step
             };
-            input.look = [0.; 2];
-            input.attack = Default::default();
-            input.interact = false;
-            input.buttons = Default::default();
-            input.movement = [0.; 2];
-            input.sneak = Default::default();
-            input.jump = Default::default();
-            if let Some([x, y, z]) = goal {
-                let heading = (feet[0] - x).atan2(z - feet[2]) - rotation[1].to_radians();
-                let (sin, cos) = heading.sin_cos();
-                input.movement = [sin, cos];
-                input.buttons.forward = cos > 0.1;
-                input.buttons.backward = cos < -0.1;
-                input.buttons.left = sin < -0.1;
-                input.buttons.right = sin > 0.1;
-                input.jump.held = y > feet[1] + 0.3 || (choice == "unstuck" && grounded);
-                input.sprint.held = cos > 0.8;
+            if goal.is_none() && retreat_path {
+                // Keep Observer's retreat path steering intact when the 1-block
+                // backstep/step has no candidate cell, instead of zeroing inputs
+                // and freezing the player in place.
+                if !s.yielded_to_retreat {
+                    s.yielded_to_retreat = true;
+                    tracing::info!(
+                        choice,
+                        ?reason,
+                        ?feet,
+                        "Survival input yielded to observer retreat path"
+                    );
+                }
+                input.attack = Default::default();
+                input.interact = false;
+                if matches!(danger, Some("submerged" | "lava")) {
+                    input.jump.held = true;
+                    if grounded {
+                        input.jump.pressed = true;
+                    }
+                }
+            } else {
+                s.yielded_to_retreat = false;
+                input.look = [0.; 2];
+                input.attack = Default::default();
+                input.interact = false;
+                input.buttons = Default::default();
+                input.movement = [0.; 2];
+                input.sneak = Default::default();
+                input.jump = Default::default();
+                if let Some([x, y, z]) = goal {
+                    let heading = (feet[0] - x).atan2(z - feet[2]) - rotation[1].to_radians();
+                    let (sin, cos) = heading.sin_cos();
+                    input.movement = [sin, cos];
+                    input.buttons.forward = cos > 0.1;
+                    input.buttons.backward = cos < -0.1;
+                    input.buttons.left = sin < -0.1;
+                    input.buttons.right = sin > 0.1;
+                    input.jump.held = y > feet[1] + 0.3 || (choice == "unstuck" && grounded);
+                    input.sprint.held = cos > 0.8;
+                }
+                input.jump.held |= matches!(danger, Some("submerged" | "lava"));
+                input.jump.pressed = input.jump.held && grounded;
             }
-            input.jump.held |= matches!(danger, Some("submerged" | "lava"));
-            input.jump.pressed = input.jump.held && grounded;
         } else if choice == "fight" {
+            s.yielded_to_retreat = false;
             let shield = outfit::worn_outfit_map(player)
                 .get("offhand")
                 .is_some_and(|id| id == "minecraft:shield");
@@ -742,7 +769,10 @@ impl Gear {
                 s.last_jump = now;
             }
         } else if choice == "flee" && moving && !self.hide_sealed && self.hide.is_none() {
+            s.yielded_to_retreat = false;
             input.sprint.held = true;
+        } else {
+            s.yielded_to_retreat = false;
         }
     }
 }

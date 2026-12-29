@@ -1285,9 +1285,20 @@ pub fn run(
                 && let Some(input) = &mut game.input
                 && let Some(feet) = game.movement.feet()
             {
+                let retreat_path = game.observer.escaping
+                    && !game.observer.engaging
+                    && !game.observer.navigation_route_empty();
                 game.gear.survival_input(
-                    &game.stream, &resources.collisions, &game.player, feet, game.rotation,
-                    game.movement.on_ground(), game.movement.attack_after, started.elapsed(), input,
+                    &game.stream,
+                    &resources.collisions,
+                    &game.player,
+                    feet,
+                    game.rotation,
+                    game.movement.on_ground(),
+                    game.movement.attack_after,
+                    started.elapsed(),
+                    retreat_path,
+                    input,
                 );
             }
             game.receipt_for_reflex(started.elapsed(), alive);
