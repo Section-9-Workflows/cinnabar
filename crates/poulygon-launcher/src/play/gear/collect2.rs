@@ -26,6 +26,9 @@ use search::{
 type Cell = [i32; 3];
 
 const SCAN_RADIUS: i32 = 48;
+/// Prefer wild trunks within this horizontal distance of home before wandering
+/// farther out within the material radius.
+const PREFERRED_HOME_WOOD_RADIUS: f32 = 30.0;
 const SKILL_TIMEOUT: Duration = Duration::from_secs(80);
 const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
 const TARGET_LEG_TIMEOUT: Duration = Duration::from_secs(16);
@@ -44,7 +47,7 @@ struct LiveLogCache {
     origin_cell: Cell,
     exhausted_count: usize,
     next_radius: i32,
-    scan_best: Option<(Cell, [f32; 3], f32)>,
+    scan_best: Option<(Cell, [f32; 3], bool, f32)>,
     result: Option<(Cell, [f32; 3])>,
 }
 
@@ -76,6 +79,8 @@ pub(super) struct Collector {
     step_log_at: Option<Duration>,
     mining_since: Option<Duration>,
     mining_target: Option<Cell>,
+    mining_stand_retries: u8,
+    last_occluder: Option<Cell>,
     search_at: Option<Duration>,
     replans: u8,
     target_leg_at: Option<Duration>,
@@ -125,7 +130,7 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
     let base = cell_of(feet);
     let dimension = view.stream.current_dimension();
     let mut own: Option<Vec<Cell>> = None;
-    let mut out: Vec<(Cell, f32)> = Vec::new();
+    let mut out: Vec<(Cell, bool, f32)> = Vec::new();
     let started = Instant::now();
     let mut checked_cols: u32 = 0;
     // Near rings first, walking only the perimeter of each ring so a scan cut
@@ -148,6 +153,10 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
         if below.is_some_and(log) || !solid_support(below) {
             return;
         }
+        let pos = [wx as f32 + 0.5, cell[1] as f32, wz as f32 + 0.5];
+        if !gear.within_material_radius(pos) {
+            return;
+        }
         if tried.iter().any(|(c, until)| *c == cell && *until > now) {
             return;
         }
@@ -158,7 +167,13 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
             return;
         }
         let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
-        out.push((cell, d));
+        let home_dist = gear.distance_from_home(pos);
+        let outside_preferred = home_dist.is_some_and(|hd| hd > PREFERRED_HOME_WOOD_RADIUS);
+        let score = match home_dist {
+            Some(hd) if outside_preferred => d + hd * 0.5,
+            _ => d,
+        };
+        out.push((cell, outside_preferred, score));
     };
     scan_column(base[0], base[2]);
     'rings: for radius in 1..=SCAN_RADIUS {
@@ -185,17 +200,17 @@ fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, D
     finish_logs(out)
 }
 
-fn finish_logs(mut logs: Vec<(Cell, f32)>) -> Vec<Cell> {
-    logs.sort_by(|a, b| a.1.total_cmp(&b.1));
-    logs.into_iter().map(|(c, _)| c).collect()
+fn finish_logs(mut logs: Vec<(Cell, bool, f32)>) -> Vec<Cell> {
+    logs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+    logs.into_iter().map(|(c, _, _)| c).collect()
 }
 
 /// Best ground stand near `target_log` from which it is in mine reach.
-/// Level, cardinal stands come first: from a diagonal or lower stand
-/// the aim ray to the log centre crosses the log above it, and the
-/// drive then walks up without ever swinging.
+/// Stands outside `minecraft:vine` come first so the player stays grounded
+/// (`on_ground = true`, avoiding the 5x airborne climb mining penalty); then
+/// level, cardinal stands come first.
 fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3], failed: &[Cell]) -> Option<[f32; 3]> {
-    let mut best: Option<([f32; 3], (bool, f32, f32))> = None;
+    let mut best: Option<([f32; 3], (bool, bool, f32, f32))> = None;
     for dx in -2..=2 {
         for dz in -2..=2 {
             if dx == 0 && dz == 0 {
@@ -211,19 +226,101 @@ fn best_stand(view: &View<'_>, target_log: Cell, feet: [f32; 3], failed: &[Cell]
                 continue;
             }
             let cell = cell_of(stand);
+            let in_vine = view.id(cell) == Some("minecraft:vine")
+                || view.id([cell[0], cell[1] + 1, cell[2]]) == Some("minecraft:vine");
             let cardinal = (cell[0] - target_log[0]).abs() + (cell[2] - target_log[2]).abs() == 1;
             let level = (stand[1] - target_log[1] as f32).abs();
-            let key = (!cardinal, level, horizontal(feet, stand));
+            let key = (in_vine, !cardinal, level, horizontal(feet, stand));
             if best.is_none_or(|(_, old)| {
-                key.0 != old.0 && !key.0
-                    || key.0 == old.0 && (key.1.total_cmp(&old.1) == std::cmp::Ordering::Less
-                        || key.1 == old.1 && key.2 < old.2)
+                key.0
+                    .cmp(&old.0)
+                    .then_with(|| key.1.cmp(&old.1))
+                    .then_with(|| key.2.total_cmp(&old.2))
+                    .then_with(|| key.3.total_cmp(&old.3))
+                    .is_lt()
             }) {
                 best = Some((stand, key));
             }
         }
     }
     best.map(|(s, _)| s)
+}
+
+/// Natural foliage or soft surface cover that may sit between the player's eye
+/// and a wild trunk. Never matches any constructed block.
+fn clearable_trunk_occluder(id: &str) -> bool {
+    id.ends_with("_leaves")
+        || search::non_solid_foliage(id)
+        || matches!(
+            id,
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:coarse_dirt"
+                | "minecraft:podzol"
+                | "minecraft:rooted_dirt"
+                | "minecraft:sand"
+                | "minecraft:red_sand"
+                | "minecraft:gravel"
+                | "minecraft:snow"
+        )
+}
+
+/// Pick the exact cell to swing at while standing in reach of `target`.
+/// When the centre ray hits wild vines, leaves or ground cover (or another
+/// wild log on the same trunk), return that cell first so `drive.rs` and
+/// `defense.rs` (`mine_exact`) break the occluder instead of stalling on
+/// `aim_hits_other_cell`.
+fn resolve_trunk_mine_cell(
+    view: &View<'_>,
+    target: Cell,
+    feet: [f32; 3],
+    own: &[Cell],
+) -> (Cell, bool) {
+    let eye = [feet[0], feet[1] + 1.62, feet[2]];
+    let reach = super::INTERACTION_DISTANCE;
+    let center_hit = view.ray_hit(eye, view.block_center(target), reach);
+    if center_hit == Some(target) {
+        return (target, true);
+    }
+    let wild_ok = |cell: Cell| {
+        view.id(cell).is_some_and(|id| !terrain::is_constructed(id))
+            && !terrain::constructed_near(view.stream, view.collisions, cell, 3)
+            && !terrain::threatens_structure(view.stream, view.collisions, cell, own)
+    };
+    let drive_can_aim = |cell: Cell| {
+        view.ray_hit(eye, view.block_center(cell), reach) == Some(cell)
+            || (0..6)
+                .any(|face| view.ray_hit(eye, terrain::face_center(cell, face), reach) == Some(cell))
+    };
+    if let Some(hit) = center_hit
+        && hit != target
+        && in_mine_reach(feet, hit)
+        && wild_ok(hit)
+        && drive_can_aim(hit)
+        && let Some(id) = view.id(hit)
+    {
+        if id.ends_with("_leaves") || search::non_solid_foliage(id) {
+            return (hit, false);
+        }
+        if log(id) {
+            return (hit, true);
+        }
+    }
+    if (0..6)
+        .any(|face| view.ray_hit(eye, terrain::face_center(target, face), reach) == Some(target))
+    {
+        return (target, true);
+    }
+    if let Some(hit) = center_hit
+        && hit != target
+        && in_mine_reach(feet, hit)
+        && wild_ok(hit)
+        && drive_can_aim(hit)
+        && view.id(hit).is_some_and(clearable_trunk_occluder)
+    {
+        return (hit, false);
+    }
+    (target, true)
 }
 
 fn enclosed(view: &View<'_>, feet: [f32; 3]) -> bool {
@@ -406,50 +503,64 @@ impl Gear {
         let started = Instant::now();
         let mut checked_cols: u32 = 0;
 
-        let mut check_column = |wx: i32, wz: i32, best: &mut Option<(Cell, [f32; 3], f32)>| {
-            let cx = wx as f32 + 0.5;
-            let cz = wz as f32 + 0.5;
-            let d = (cx - origin_feet[0]).hypot(cz - origin_feet[2]);
-            if best.is_some_and(|(_, _, best_d)| d >= best_d) {
-                return;
-            }
-            if !self.within_material_radius([cx, origin_feet[1], cz]) {
-                return;
-            }
-            let Some(cell) = terrain::first_in_column_uncached(
-                stream,
-                collisions,
-                wx,
-                wz,
-                base[1] - 16,
-                base[1] + 24,
-                log,
-            ) else {
-                return;
+        let mut check_column =
+            |wx: i32, wz: i32, best: &mut Option<(Cell, [f32; 3], bool, f32)>| {
+                let cx = wx as f32 + 0.5;
+                let cz = wz as f32 + 0.5;
+                let d = (cx - origin_feet[0]).hypot(cz - origin_feet[2]);
+                let probe_pos = [cx, origin_feet[1], cz];
+                if !self.within_material_radius(probe_pos) {
+                    return;
+                }
+                let home_dist = self.distance_from_home(probe_pos);
+                let outside_preferred = home_dist.is_some_and(|hd| hd > PREFERRED_HOME_WOOD_RADIUS);
+                let score = match home_dist {
+                    Some(hd) if outside_preferred => d + hd * 0.5,
+                    _ => d,
+                };
+                if best.is_some_and(|(_, _, best_out, best_score)| {
+                    outside_preferred
+                        .cmp(&best_out)
+                        .then_with(|| score.total_cmp(&best_score))
+                        .is_ge()
+                }) {
+                    return;
+                }
+                let Some(cell) = terrain::first_in_column_uncached(
+                    stream,
+                    collisions,
+                    wx,
+                    wz,
+                    base[1] - 16,
+                    base[1] + 24,
+                    log,
+                ) else {
+                    return;
+                };
+                let below =
+                    terrain::identifier_uncached(stream, collisions, [wx, cell[1] - 1, wz]);
+                if below.is_some_and(log) || !solid_support(below) {
+                    return;
+                }
+                let pos = [cx, cell[1] as f32, cz];
+                if self.is_wood_site_exhausted(dimension, pos, now) {
+                    return;
+                }
+                let own_cells = own.get_or_insert_with(|| self.own_structure_cells(dimension));
+                if terrain::constructed_near(stream, collisions, cell, 3)
+                    || terrain::threatens_structure(stream, collisions, cell, own_cells)
+                {
+                    return;
+                }
+                *best = Some((cell, pos, outside_preferred, score));
             };
-            let below = terrain::identifier_uncached(stream, collisions, [wx, cell[1] - 1, wz]);
-            if below.is_some_and(log) || !solid_support(below) {
-                return;
-            }
-            let pos = [cx, cell[1] as f32, cz];
-            if self.is_wood_site_exhausted(dimension, pos, now) {
-                return;
-            }
-            let own_cells = own.get_or_insert_with(|| self.own_structure_cells(dimension));
-            if terrain::constructed_near(stream, collisions, cell, 3)
-                || terrain::threatens_structure(stream, collisions, cell, own_cells)
-            {
-                return;
-            }
-            *best = Some((cell, pos, d));
-        };
 
         let mut timed_out = false;
         while cache.next_radius <= SCAN_RADIUS {
             let radius = cache.next_radius;
             if cache
                 .scan_best
-                .is_some_and(|(_, _, best_d)| radius as f32 > best_d + 1.0)
+                .is_some_and(|(_, _, outside, best_score)| !outside && radius as f32 > best_score + 1.0)
             {
                 cache.next_radius = SCAN_RADIUS + 1;
                 break;
@@ -486,8 +597,8 @@ impl Gear {
 
         if cache.next_radius > SCAN_RADIUS {
             cache.at = now;
-            cache.result = cache.scan_best.map(|(cell, pos, _)| (cell, pos));
-        } else if let Some((cell, pos, _)) = cache.scan_best {
+            cache.result = cache.scan_best.map(|(cell, pos, _, _)| (cell, pos));
+        } else if let Some((cell, pos, _, _)) = cache.scan_best {
             cache.result = Some((cell, pos));
         }
 
@@ -870,6 +981,8 @@ impl Gear {
                     self.collect2.last_step_dist = None;
                     self.collect2.last_progress_at = Some(now);
                     self.collect2.replans = 0;
+                    self.collect2.mining_stand_retries = 0;
+                    self.collect2.last_occluder = None;
                     self.collect2.target_leg_at = Some(now);
                     self.collect2.target_best_dist = None;
                 }
@@ -1018,6 +1131,7 @@ impl Gear {
                         }
                         match explore_stand(
                             &view,
+                            self,
                             feet,
                             &self.collect2.explore_failed,
                             &self.collect2.explored,
@@ -1043,6 +1157,40 @@ impl Gear {
 
         // Mine when the trunk is in reach; otherwise walk the route.
         if let Some(target) = self.collect2.target {
+            if !view.id(target).is_some_and(log) {
+                self.collect2.target = None;
+                self.collect2.stand_cache = None;
+                self.collect2.plan = None;
+                self.collect2.mining_stand_retries = 0;
+                self.collect2.last_occluder = None;
+                return MenuOutcome::Active;
+            }
+            // Refresh the chosen stand if it was cleared after a failed
+            // mining attempt, so ruling out a stand actually moves to another
+            // side of the trunk instead of re-mining from the failed spot.
+            if !matches!(self.collect2.stand_cache, Some((cached, _)) if cached == target) {
+                let failed_stands: Vec<Cell> = self
+                    .collect2
+                    .stand_failed
+                    .iter()
+                    .filter(|(_, until)| *until > now)
+                    .map(|(c, _)| *c)
+                    .collect();
+                if let Some(stand) = best_stand(&view, target, feet, &failed_stands) {
+                    self.collect2.stand_cache = Some((target, stand));
+                } else {
+                    tracing::info!(?target, "Collect2 has no remaining valid stand; ruling the trunk out");
+                    self.collect2.tried.push((target, now + Duration::from_secs(180)));
+                    self.collect2.target = None;
+                    self.collect2.stand_cache = None;
+                    self.collect2.mining_stand_retries = 0;
+                    self.collect2.last_occluder = None;
+                    self.collect2.plan = None;
+                    self.mine = None;
+                    self.mine_exact = false;
+                    return MenuOutcome::Active;
+                }
+            }
             // Mine only from the chosen stand. In-reach alone also
             // fires from a ledge below the trunk (at [-121, 69, 22]
             // the player swung from y 65, the drive walk-up walked
@@ -1057,17 +1205,14 @@ impl Gear {
                         ) <= 3.0
                             && (feet[1] - target[1] as f32).abs() <= 1.5)
                 }
-                _ => true,
+                _ => false,
             };
-            if view.id(target).is_some_and(log)
-                && in_mine_reach(feet, target)
-                && at_stand
-                && !self
-                    .collect2
-                    .stand_failed
-                    .iter()
-                    .any(|(c, until)| *c == cell_of(feet) && *until > now)
-            {
+            let feet_failed = self
+                .collect2
+                .stand_failed
+                .iter()
+                .any(|(c, until)| *c == cell_of(feet) && *until > now);
+            if in_mine_reach(feet, target) && at_stand && !feet_failed {
                 // A swing that never lands mines forever: from the
                 // water-edge stand at [-53.5, 64, -5.5] the player
                 // mined one log for two minutes with no break. The
@@ -1081,26 +1226,39 @@ impl Gear {
                     self.collect2.mining_since = Some(now);
                 }
                 if self.collect2.mining_since.is_some_and(|s| now.saturating_sub(s) > Duration::from_secs(20)) {
-                    // First failure rules out this stand, not the
-                    // trunk: from [-53.5, 64, -5.5] the aim ray crosses
-                    // the log above the target, but another side of
-                    // the same trunk may aim clean. Only a second
-                    // stand failing rules the trunk out.
+                    // First failure rules out both the cached stand and the
+                    // current feet cell, not the trunk: another side of the
+                    // same trunk may aim clean. Only a second stand failing
+                    // rules the trunk out.
                     let stand_cell = self
                         .collect2
                         .stand_cache
                         .filter(|(cached, _)| *cached == target)
                         .map(|(_, stand)| cell_of(stand));
-                    if let Some(cell) = stand_cell
-                        && !self.collect2.stand_failed.iter().any(|(c, _)| *c == cell)
-                    {
-                        tracing::info!(?target, ?cell, "Collect2 mining made no break in 20s; ruling the stand out");
-                        self.collect2.stand_failed.push((cell, now + Duration::from_secs(180)));
+                    let feet_cell = cell_of(feet);
+                    if self.collect2.mining_stand_retries == 0 {
+                        tracing::info!(
+                            ?target,
+                            stand = ?stand_cell,
+                            ?feet_cell,
+                            "Collect2 mining made no break in 20s; ruling the stand out"
+                        );
+                        if let Some(cell) = stand_cell
+                            && !self.collect2.stand_failed.iter().any(|(c, until)| *c == cell && *until > now)
+                        {
+                            self.collect2.stand_failed.push((cell, now + Duration::from_secs(180)));
+                        }
+                        if !self.collect2.stand_failed.iter().any(|(c, until)| *c == feet_cell && *until > now) {
+                            self.collect2.stand_failed.push((feet_cell, now + Duration::from_secs(180)));
+                        }
+                        self.collect2.mining_stand_retries += 1;
                         self.collect2.stand_cache = None;
                         self.collect2.mined = None;
                         self.collect2.mining_since = None;
                         self.collect2.mining_target = None;
+                        self.collect2.last_occluder = None;
                         self.collect2.plan = None;
+                        self.pathfind.reset();
                         self.mine = None;
                         self.mine_exact = false;
                         return MenuOutcome::Active;
@@ -1108,31 +1266,45 @@ impl Gear {
                     tracing::info!(?target, "Collect2 mining made no break in 20s; ruling the trunk out");
                     self.collect2.tried.push((target, now + Duration::from_secs(180)));
                     self.collect2.target = None;
+                    self.collect2.stand_cache = None;
                     self.collect2.mined = None;
                     self.collect2.mining_since = None;
                     self.collect2.mining_target = None;
+                    self.collect2.mining_stand_retries = 0;
+                    self.collect2.last_occluder = None;
                     self.collect2.plan = None;
                     self.mine = None;
                     self.mine_exact = false;
                     return MenuOutcome::Active;
                 }
-                self.mine = Some(target);
+                let (mine_cell, is_log) = resolve_trunk_mine_cell(&view, target, feet, &own);
+                self.mine = Some(mine_cell);
                 self.mine_exact = true;
                 self.pathfind_natural_cut = true;
-                select_tool(player, "_axe");
                 if let Some((cached, stand)) = self.collect2.stand_cache {
                     if cached == target && (feet[1] - stand[1]).abs() <= 1. {
                         self.goal = Some(stand);
                     }
                 }
-                self.collect2.mined = Some(target);
-                self.note("Collect2: mining a log");
-                tracing::info!(?target, "Collect2 mining a grounded log");
-                return MenuOutcome::Active;
-            }
-            if !view.id(target).is_some_and(log) {
-                self.collect2.target = None;
-                self.collect2.plan = None;
+                if is_log {
+                    select_tool(player, "_axe");
+                    self.collect2.mined = Some(mine_cell);
+                    self.collect2.last_occluder = None;
+                    self.note("Collect2: mining a log");
+                    tracing::info!(?target, mine = ?mine_cell, "Collect2 mining a grounded log");
+                } else {
+                    self.collect2.mined = None;
+                    if self.collect2.last_occluder != Some(mine_cell) {
+                        self.collect2.last_occluder = Some(mine_cell);
+                        tracing::info!(
+                            ?target,
+                            occluder = ?mine_cell,
+                            block = view.id(mine_cell).unwrap_or("unknown"),
+                            "Collect2 clearing wild occluder on trunk"
+                        );
+                    }
+                    self.note("Collect2: clearing wild foliage on trunk");
+                }
                 return MenuOutcome::Active;
             }
             let goal = match self.collect2.stand_cache {
@@ -1936,6 +2108,7 @@ const EXPLORED_RADIUS: f32 = 8.;
 /// scanned, or a longer one when every short leg is spent.
 fn explore_stand(
     view: &View<'_>,
+    gear: &Gear,
     feet: [f32; 3],
     failed: &[(Cell, Duration)],
     explored: &[([f32; 3], Duration)],
@@ -1952,6 +2125,9 @@ fn explore_stand(
             let Some(stand) = ground_stand(view, base[0] + dx * scale, base[2] + dz * scale, base[1] + 8) else {
                 continue;
             };
+            if !gear.within_material_radius(stand) {
+                continue;
+            }
             if failed.iter().any(|(c, until)| *c == cell_of(stand) && *until > now) {
                 continue;
             }
@@ -1968,7 +2144,8 @@ fn explore_stand(
             if terrain::constructed_near(view.stream, view.collisions, cell_of(stand), 3) {
                 continue;
             }
-            let score = stand[1] + horizontal(feet, stand) * 0.05;
+            let home_penalty = gear.distance_from_home(stand).unwrap_or(0.) * 0.25;
+            let score = stand[1] + horizontal(feet, stand) * 0.05 - home_penalty;
             if best.is_none_or(|(_, s)| score > s) {
                 best = Some((stand, score));
             }

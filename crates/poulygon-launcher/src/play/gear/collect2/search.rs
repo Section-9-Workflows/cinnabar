@@ -99,6 +99,86 @@ impl View<'_> {
             Some("minecraft:lava" | "minecraft:flowing_lava" | "minecraft:fire" | "minecraft:cobweb")
         )
     }
+    pub(super) fn ray_hit(
+        &self,
+        origin: [f32; 3],
+        target_point: [f32; 3],
+        max_distance: f32,
+    ) -> Option<Cell> {
+        let to = [
+            f64::from(target_point[0] - origin[0]),
+            f64::from(target_point[1] - origin[1]),
+            f64::from(target_point[2] - origin[2]),
+        ];
+        let length = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+        if !length.is_finite() || length < 0.01 {
+            return None;
+        }
+        self.palette
+            .block_interaction_ray_current(
+                sim::Vec3::new(
+                    f64::from(origin[0]),
+                    f64::from(origin[1]),
+                    f64::from(origin[2]),
+                ),
+                sim::Vec3::new(to[0] / length, to[1] / length, to[2] / length),
+                f64::from(max_distance),
+            )
+            .ok()
+            .flatten()
+            .map(|hit| hit.block_pos)
+    }
+    pub(super) fn block_center(&self, cell: Cell) -> [f32; 3] {
+        terrain::block_center(&self.palette, cell)
+    }
+}
+
+/// Natural non-solid plants and surface foliage that neither support standing
+/// nor physically block walking through a cell, even when they intercept the
+/// interaction raycast (notably `minecraft:vine` draped on wild trunks).
+pub(super) fn non_solid_foliage(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:vine"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:short_dry_grass"
+            | "minecraft:tall_dry_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:snow_layer"
+            | "minecraft:deadbush"
+            | "minecraft:bush"
+            | "minecraft:firefly_bush"
+            | "minecraft:wildflowers"
+            | "minecraft:leaf_litter"
+            | "minecraft:pink_petals"
+            | "minecraft:pale_hanging_moss"
+            | "minecraft:glow_lichen"
+            | "minecraft:moss_carpet"
+            | "minecraft:brown_mushroom"
+            | "minecraft:red_mushroom"
+            | "minecraft:dandelion"
+            | "minecraft:poppy"
+            | "minecraft:blue_orchid"
+            | "minecraft:allium"
+            | "minecraft:azure_bluet"
+            | "minecraft:oxeye_daisy"
+            | "minecraft:cornflower"
+            | "minecraft:lily_of_the_valley"
+            | "minecraft:sunflower"
+            | "minecraft:lilac"
+            | "minecraft:rose_bush"
+            | "minecraft:peony"
+            | "minecraft:double_plant"
+            | "minecraft:yellow_flower"
+            | "minecraft:red_flower"
+            | "minecraft:sweet_berry_bush"
+    ) || id.ends_with("_tulip")
+        || id.ends_with("_sapling")
+        || id.ends_with("_vines")
+        || id.ends_with("_flowers")
 }
 
 /// Body cells the player can walk through without breaking anything.
@@ -106,19 +186,7 @@ pub(super) fn passable(id: Option<&str>) -> bool {
     match id {
         None => false,
         Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => true,
-        Some(s) => {
-            s.ends_with("_leaves")
-                || matches!(
-                    s,
-                    "minecraft:short_grass"
-                        | "minecraft:tall_grass"
-                        | "minecraft:tallgrass"
-                        | "minecraft:fern"
-                        | "minecraft:large_fern"
-                        | "minecraft:snow_layer"
-                        | "minecraft:deadbush"
-                )
-        }
+        Some(s) => s.ends_with("_leaves") || non_solid_foliage(s),
     }
 }
 
