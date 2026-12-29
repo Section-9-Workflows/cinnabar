@@ -910,11 +910,32 @@ impl Gear {
             self.get_safe.active = false;
             return false;
         }
-        if self.home_route_active || self.home_route_interrupted_at.is_some() {
-            if self.get_safe.active {
-                self.get_safe.active = false;
+        // Night far from home, the pocket owns the tick (restored: R8/R9
+        // removed this release and the player ran 75 m through night mobs
+        // after every respawn). An active pocket episode is never displaced
+        // by a re-served home route; it releases at dawn.
+        if self.pocket_origin.is_some() && self.dark && alive {
+            // fall through to the pocket owner below
+        } else if self.home_route_active || self.home_route_interrupted_at.is_some() {
+            let far_from_home = self
+                .home_center()
+                .or_else(|| self.home_entrance())
+                .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.);
+            if !(self.dark && far_from_home && !self.in_closed_refuge) {
+                if self.get_safe.active {
+                    self.get_safe.active = false;
+                }
+                return false;
             }
-            return false;
+            self.events.push(json!({
+                "kind": "home_route_released", "reason": "night_far_from_home",
+                "position": feet,
+            }));
+            tracing::info!(position = ?feet, "Home route yielded to the night pocket owner");
+            self.home_route_active = false;
+            self.home_route_goal = None;
+            self.home_route_interrupted_at = None;
+            self.clear_pathfind_flags();
         }
         if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
             return true;
@@ -1880,9 +1901,48 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
+        // Logged six-side verification the first time the pocket reads
+        // sealed in an episode.
+        if alive && self.dark && self.covered() && self.pocket_origin.is_some()
+            && self.pocket_state != "sealed_verified"
+        {
+            let base = feet.map(|v| v.floor() as i32);
+            let sides = [
+                [base[0] + 1, base[1], base[2]],
+                [base[0] - 1, base[1], base[2]],
+                [base[0], base[1] + 1, base[2]],
+                [base[0], base[1] - 1, base[2]],
+                [base[0], base[1], base[2] + 1],
+                [base[0], base[1], base[2] - 1],
+            ];
+            let solid = sides.map(|cell| {
+                super::terrain::identifier(stream, collisions, cell).is_some_and(|id| {
+                    !matches!(
+                        id,
+                        "minecraft:air"
+                            | "minecraft:cave_air"
+                            | "minecraft:void_air"
+                            | "minecraft:water"
+                            | "minecraft:flowing_water"
+                            | "minecraft:lava"
+                            | "minecraft:flowing_lava"
+                    )
+                })
+            });
+            self.pocket_state = "sealed_verified";
+            self.events.push(json!({
+                "kind": "get_safe_pocket_sealed_verified", "cell": base,
+                "position": feet, "sides": sides, "solid": solid,
+                "all_solid": solid.iter().all(|s| *s),
+            }));
+            tracing::info!(cell = ?base, solid = ?solid, "Night pocket seal verified on six sides");
+        }
         if !alive || !self.dark || self.in_closed_refuge || self.covered() {
             if self.pocket_origin.take().is_some() {
                 let reason = if !alive { "death" } else if !self.dark { "dawn" } else { "covered" };
+                if reason != "covered" {
+                    self.pocket_state = "";
+                }
                 self.events.push(json!({
                     "kind": "get_safe_pocket_release", "reason": reason,
                     "position": feet, "state": self.pocket_state,
