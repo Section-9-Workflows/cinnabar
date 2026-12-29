@@ -62,7 +62,7 @@ pub(super) struct BedState {
     /// UI FIFO sequence at the latest bed click so only fresh server refusals match.
     notice_seq_at_click: u64,
     /// Rate limit for withholding/refusal diagnostics so logs stay readable.
-    last_refusal_log: Option<(&'static str, Duration)>,
+    pub(super) last_refusal_log: Option<(&'static str, Duration)>,
 }
 
 /// Whether `at` is near enough to both halves for the server to allow sleep.
