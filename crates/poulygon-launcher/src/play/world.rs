@@ -304,6 +304,7 @@ pub fn run(
             }
             timings.mark("ingress");
             game.stream.poll(game.position, 2);
+            game.stream.service_urgent_work();
             if let Some(error) = game.stream.take_fatal_error() {
                 return Err(error.into());
             }

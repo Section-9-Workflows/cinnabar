@@ -3062,22 +3062,6 @@ impl Gear {
             self.basin_stuck_feet = Some(feet);
             self.basin_stuck_since = now;
         }
-        if !self.basin_escape_active {
-            let stuck = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(4);
-            if !stuck || (constructed_walls < 1 && !self.route_blocked_hint) {
-                return false;
-            }
-            self.basin_escape_active = true;
-            self.basin_stuck_since = now;
-            self.basin_escape_started_at = now;
-            self.basin_escape_breaks.clear();
-            self.basin_escape_origin = Some(feet);
-            self.events.push(json!({
-                "kind": "basin_escape_started", "cell": base, "position": feet,
-                "constructed_walls": constructed_walls,
-            }));
-            tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
-        }
         if now.saturating_sub(self.basin_stuck_log_at) >= Duration::from_secs(2) {
             self.basin_stuck_log_at = now;
             self.events.push(json!({
@@ -3093,6 +3077,22 @@ impl Gear {
                 stuck_s = now.saturating_sub(self.basin_stuck_since).as_secs_f64(),
                 mine = ?self.mine, "Basin stuck check"
             );
+        }
+        if !self.basin_escape_active {
+            let stuck = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(4);
+            if !stuck || (constructed_walls < 1 && !self.route_blocked_hint) {
+                return false;
+            }
+            self.basin_escape_active = true;
+            self.basin_stuck_since = now;
+            self.basin_escape_started_at = now;
+            self.basin_escape_breaks.clear();
+            self.basin_escape_origin = Some(feet);
+            self.events.push(json!({
+                "kind": "basin_escape_started", "cell": base, "position": feet,
+                "constructed_walls": constructed_walls,
+            }));
+            tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
         }
         if now.saturating_sub(self.basin_step_at) >= Duration::from_secs(3) {
             self.basin_step_at = now;
