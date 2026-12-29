@@ -916,6 +916,9 @@ impl Gear {
             }
             return false;
         }
+        if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
+            return true;
+        }
         if self.tick_night_pocket(stream, collisions, player, feet, now, alive) {
             return true;
         }
@@ -1732,10 +1735,6 @@ impl Gear {
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             return false;
         };
-        let far = (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.;
-        if !far && !self.respawn_cave_until.is_some() {
-            return false;
-        }
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
@@ -2329,5 +2328,163 @@ impl Gear {
                 )
         })?;
         Some((slot, id.to_owned()))
+    }
+}
+
+impl Gear {
+    /// At dusk or night near a doorless home, enter room 0 and plug the open
+    /// doorway cells from inside with our own fill; at daylight break only
+    /// those plug blocks so the player can leave.
+    pub(super) fn tick_home_doorway_plug(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive {
+            self.doorway_plug_active = false;
+            return false;
+        }
+        let Some((dimension, mouth, inside)) = self
+            .shelter
+            .as_ref()
+            .map(|site| (site.dimension, site.mouth, site.cell(0, 0, 0)))
+        else {
+            return false;
+        };
+        if dimension != stream.current_dimension() {
+            return false;
+        }
+        let head = [mouth[0], mouth[1] + 1, mouth[2]];
+        let inside_pos = [inside[0] as f32 + 0.5, inside[1] as f32, inside[2] as f32 + 0.5];
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| {
+            id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
+        };
+        if !self.dark && !self.dusk_near {
+            if !self.doorway_plugs.is_empty() {
+                let cell = self.doorway_plugs[0];
+                if id(cell).is_some_and(super::terrain::is_constructed) {
+                    self.clear_pathfind_flags();
+                    super::close(player);
+                    super::select_tool(player, "_pickaxe");
+                    self.mine = Some(cell);
+                    self.mine_exact = true;
+                    self.events.push(json!({
+                        "kind": "home_doorway_unplug", "cell": cell, "position": feet,
+                    }));
+                    tracing::info!(cell = ?cell, "Breaking our doorway plug at daylight");
+                    return true;
+                }
+                self.doorway_plugs.remove(0);
+                return true;
+            }
+            self.doorway_plug_active = false;
+            return false;
+        }
+        let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
+            .hypot(feet[2] - (mouth[2] as f32 + 0.5));
+        let has_door = self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| site.has_door(stream, collisions));
+        if home_dist > 20. || has_door {
+            self.doorway_plug_active = false;
+            return false;
+        }
+        let door_cells = [mouth, head];
+        if door_cells.iter().all(|&cell| solid(cell)) {
+            self.events.push(json!({
+                "kind": "home_doorway_plugged", "cells": door_cells,
+                "position": feet, "reason": "doorway_solid",
+            }));
+            tracing::info!(cells = ?door_cells, "Home doorway verified solid");
+            self.doorway_plug_active = false;
+            self.goal = None;
+            self.pursue(Objective::Escape, "Holding inside the plugged home doorway");
+            return true;
+        }
+        if !self.doorway_plug_active {
+            self.doorway_plug_active = true;
+            self.doorway_plug_started_at = now;
+        }
+        if now.saturating_sub(self.doorway_plug_started_at) >= Duration::from_secs(30) {
+            self.events.push(json!({
+                "kind": "home_doorway_plug_failed", "reason": "doorway_unreachable_30s",
+                "cell": mouth, "position": feet,
+            }));
+            self.doorway_plug_active = false;
+            return false;
+        }
+        let inside_now = (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) <= 1.5
+            && (feet[1] - inside_pos[1]).abs() <= 1.5;
+        if !inside_now {
+            self.pathfind.start_go_to(inside_pos, 1.5, now);
+            self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
+            return true;
+        }
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        for cell in door_cells {
+            if solid(cell) {
+                continue;
+            }
+            let Some((slot, material)) = self.place_fill_inventory(player) else {
+                return false;
+            };
+            let supports = [
+                ([cell[0], cell[1] - 1, cell[2]], 1u8),
+                ([cell[0] - 1, cell[1], cell[2]], 5u8),
+                ([cell[0] + 1, cell[1], cell[2]], 4u8),
+                ([cell[0], cell[1], cell[2] - 1], 3u8),
+                ([cell[0], cell[1], cell[2] + 1], 2u8),
+            ];
+            for (support, face) in supports {
+                if !solid(support) || id(cell).is_some_and(|b| b != "minecraft:air") {
+                    continue;
+                }
+                let aim = super::terrain::face_center(support, face);
+                let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                let delta = aim_vec - eye;
+                let dist = delta.length_squared().sqrt();
+                if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                    continue;
+                }
+                if !world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == support && h.face == face)
+                {
+                    continue;
+                }
+                self.clear_pathfind_flags();
+                super::close(player);
+                super::equip(player, slot, stream.local_player_runtime_id());
+                self.use_block = Some((support, true));
+                self.use_face = Some(face);
+                if !self.doorway_plugs.contains(&cell) {
+                    self.doorway_plugs.push(cell);
+                }
+                self.events.push(json!({
+                    "kind": "home_doorway_place", "cell": cell,
+                    "block": material, "position": feet,
+                }));
+                tracing::info!(cell = ?cell, %material, "Placing our doorway plug from inside");
+                return true;
+            }
+            self.events.push(json!({
+                "kind": "home_doorway_place_failed", "reason": "no_reference_face",
+                "cell": cell, "position": feet,
+            }));
+        }
+        false
     }
 }
