@@ -1332,7 +1332,7 @@ impl Gear {
         });
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
         let daylight_clear = !self.dark && !close_hostile && !low_health;
-        if self.dark && self.home_route_active && self.respawn_cave_until.is_some() {
+        if self.dark && self.home_route_active {
             if let Some(home) = self.home_center().or_else(|| self.home_entrance())
                 && (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.
             {
@@ -1735,14 +1735,14 @@ impl Gear {
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             return false;
         };
+        if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
+            return true;
+        }
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
         if close_hostile {
             return false;
-        }
-        if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
-            return true;
         }
         let origin = *self.pocket_origin.get_or_insert(feet);
         if self.pocket_started_at == Duration::ZERO {
