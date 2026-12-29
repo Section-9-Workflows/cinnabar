@@ -2723,10 +2723,10 @@ impl Gear {
             let holes = self.shelter.as_ref().map_or_else(Vec::new, |site| {
                 site.shell_holes(stream, collisions)
             });
-            if !holes.is_empty()
-                && self.repair.is_none()
-                && super::repair::fill_material_shell(player).is_some()
-            {
+            if !holes.is_empty() && self.repair.is_none() {
+                // Start even with no fill in hand: the repair job gathers
+                // dirt itself. Requiring carried fill first meant the job
+                // only ever restarted after a respawn with one block.
                 self.events.push(json!({
                     "kind": "home_shell_repair_inside", "cells": holes,
                     "position": feet,
