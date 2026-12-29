@@ -1708,6 +1708,11 @@ impl Game {
             )
             && !(choice == "go_home"
                 && (self.gear.menu_state.night || self.gear.menu_state.storm))
+            // A bed-wool hunt is the other half of the same bed the wood
+            // trip feeds: without wool the gathered planks cannot become
+            // a bed, so a served wool hunt may take over a fresh wood trip.
+            && !(choice == "hunt_animals"
+                && params.get("kind").and_then(|v| v.as_str()) == Some("bed_wool"))
         {
             return;
         }
@@ -1718,6 +1723,19 @@ impl Game {
             .is_some_and(|active| active.choice == choice)
         {
             return;
+        }
+        if choice == "hunt_animals"
+            && self
+                .gear
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == "gather_wood")
+        {
+            tracing::info!(
+                position = ?feet,
+                wool_held = super::gear::health::wool_of_one_colour(&self.player),
+                "Bed wool hunt supersedes a wood trip"
+            );
         }
         if let Some(prev) = self.gear.active_decision.take()
             && prev.decision_id != decision_id
