@@ -3667,7 +3667,16 @@ impl Gear {
             // route. It never engaged at the respawn basin on R39/R40.
             let leg_stalled = self.home_route_active
                 && now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(12);
-            if !stuck || (!self.route_blocked_hint && !leg_stalled) {
+            // Owner-agnostic truth: no net displacement (basin_stuck_since
+            // resets on any 0.5-block move) for 20 s while some movement
+            // owner holds the tick means the player is stuck, whatever the
+            // owner reports. The Gathering owner at the respawn basin
+            // reported metres travelled from attempted plan steps while the
+            // server position never changed, so neither the route-blocked
+            // flag nor the home-route leg stall ever fired.
+            let no_real_progress =
+                now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(20);
+            if !stuck || (!self.route_blocked_hint && !leg_stalled && !no_real_progress) {
                 return false;
             }
             self.basin_escape_active = true;
