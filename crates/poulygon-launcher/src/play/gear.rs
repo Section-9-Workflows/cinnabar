@@ -650,6 +650,9 @@ pub struct Gear {
     pub(in crate::play) basin_escape_active: bool,
     pub(in crate::play) basin_escape_started_at: Duration,
     pub(in crate::play) basin_escape_breaks: Vec<[i32; 3]>,
+    /// Placed (non-natural) blocks broken in the current stuck episode;
+    /// hard-capped per episode and never reset by a retry round.
+    pub(in crate::play) basin_escape_placed_breaks: usize,
     pub(in crate::play) basin_escape_origin: Option<[f32; 3]>,
     pub(in crate::play) basin_escape_target: Option<[i32; 3]>,
     pub(in crate::play) basin_stuck_feet: Option<[f32; 3]>,

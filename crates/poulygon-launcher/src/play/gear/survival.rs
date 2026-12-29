@@ -3615,6 +3615,7 @@ impl Gear {
     ) -> bool {
         if !alive {
             self.basin_escape_active = false;
+            self.basin_escape_placed_breaks = 0;
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
@@ -3666,6 +3667,7 @@ impl Gear {
             self.basin_stuck_since = now;
             self.basin_escape_started_at = now;
             self.basin_escape_breaks.clear();
+            self.basin_escape_placed_breaks = 0;
             self.basin_escape_origin = Some(feet);
             self.basin_escape_target = None;
             self.mine = None;
@@ -3690,6 +3692,7 @@ impl Gear {
             self.basin_stuck_since = now;
             self.basin_escape_active = false;
             self.basin_escape_target = None;
+            self.basin_escape_placed_breaks = 0;
             self.home_route_active = false;
             self.home_route_goal = None;
             self.home_route_interrupted_at = None;
@@ -3847,11 +3850,25 @@ impl Gear {
                 break;
             }
         }
-        let Some((cell, block)) = natural.or(placed) else {
+        // Placed blocks have a hard per-episode cap (the owner's builds
+        // rule): natural blocks keep the renewable retry budget, but once
+        // 6 placed blocks are broken in one stuck episode the escape stops
+        // breaking and names the blocker instead.
+        const PLACED_BREAK_CAP: usize = 6;
+        let placed_capped = placed.is_some() && self.basin_escape_placed_breaks >= PLACED_BREAK_CAP;
+        let chosen = if placed_capped { natural } else { natural.or(placed) };
+        let Some((cell, block)) = chosen else {
+            let reason = if placed_capped {
+                "placed_break_cap_6"
+            } else {
+                "no_breakable_wall"
+            };
             self.events.push(json!({
-                "kind": "escape_blocked", "reason": "no_breakable_wall",
+                "kind": "escape_blocked", "reason": reason,
                 "cell": base, "position": feet,
+                "placed_breaks": self.basin_escape_placed_breaks,
             }));
+            tracing::info!(reason, cell = ?base, "Basin escape blocked");
             self.basin_escape_active = false;
             return false;
         };
@@ -3866,6 +3883,7 @@ impl Gear {
                 return false;
             }
             self.basin_escape_breaks.push(cell);
+            self.basin_escape_placed_breaks += 1;
         }
         self.clear_pathfind_flags();
         super::close(player);
@@ -3879,8 +3897,9 @@ impl Gear {
                 "kind": if natural { "escape_dig_natural" } else { "escape_break" },
                 "cell": cell, "block": block, "position": feet,
                 "breaks": self.basin_escape_breaks,
+                "placed_breaks": self.basin_escape_placed_breaks,
             }));
-            tracing::info!(cell = ?cell, %block, natural, "Basin escape break sent");
+            tracing::info!(cell = ?cell, %block, natural, placed_breaks = self.basin_escape_placed_breaks, "Basin escape break sent");
         }
         self.pursue(Objective::Escape, "Digging out of the player-built basin");
         true
