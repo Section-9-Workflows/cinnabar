@@ -1082,6 +1082,9 @@ impl Gear {
         if covered || self.hide.is_some() {
             if self.dark {
                 self.set_get_safe_step("hold", feet);
+                if self.shaft_hold_ranged_threat(stream, collisions, player, feet, now) {
+                    return true;
+                }
                 self.goal = None;
                 self.pursue(Objective::Escape, "Get safe: holding sealed cover until daylight");
                 return true;
@@ -1898,6 +1901,9 @@ impl Gear {
         }
         if gear.covered() {
             set_state(gear, "hold");
+            if gear.shaft_hold_ranged_threat(stream, collisions, player, feet, now) {
+                return true;
+            }
             gear.goal = None;
             gear.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
             return true;
@@ -2586,6 +2592,33 @@ impl Gear {
             }
             return false;
         }
+        let health = self.health_fraction.unwrap_or(1.);
+        let close_threat = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        });
+        if health <= 0.3 && close_threat {
+            if now.saturating_sub(self.critical_health_log_at) >= Duration::from_secs(2) {
+                self.critical_health_log_at = now;
+                self.events.push(json!({
+                    "kind": "critical_health", "reason": "combat_owner_flee",
+                    "health": health, "position": feet,
+                    "cell": feet.map(|v| v.floor() as i32),
+                }));
+                tracing::info!(health, position = ?feet, "Critical health reached combat owner");
+                if self.combat_owner_kind != Some("flee") {
+                    let from = self.combat_owner_kind.unwrap_or("none");
+                    self.combat_owner_kind = Some("flee");
+                    self.combat_owner_started_at = now;
+                    self.combat_owner_reason = Some("critical_health".to_owned());
+                    self.events.push(json!({
+                        "kind": "combat_preemption", "from": from, "to": "flee",
+                        "reason": "critical_health", "health": health, "position": feet,
+                    }));
+                }
+            }
+            self.pursue(Objective::Escape, "Get safe: critical health flee");
+            return true;
+        }
         let mob_attacking = self.hurt_at.is_some_and(|at| now.saturating_sub(at) <= Duration::from_secs(2))
             && self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
@@ -2706,5 +2739,295 @@ impl Gear {
             if kind == "flee" { "Get safe: fleeing under one combat owner" } else { "Get safe: fighting under one combat owner" },
         );
         true
+    }
+}
+
+impl Gear {
+    /// One persistent execution owner for a served flee choice. Moves away from
+    /// the threat, preferring the home path when it leads away, and completes on
+    /// a server-confirmed position outside threat range or line of sight.
+    pub(super) fn tick_flee_owner(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        alive: bool,
+    ) -> bool {
+        if !alive {
+            self.flee_owner_active = false;
+            return false;
+        }
+        let Some(active) = self.active_decision.as_ref() else {
+            if self.flee_owner_active {
+                self.flee_owner_active = false;
+            }
+            return false;
+        };
+        if active.choice != "flee" {
+            if self.flee_owner_active {
+                self.flee_owner_active = false;
+            }
+            return false;
+        }
+        let active = active.clone();
+        let started_at = active.started_at;
+        let elapsed = now.saturating_sub(started_at);
+        let threat_pos = self.menu_state.threats.iter().min_by(|a, b| {
+            a["distance"].as_f64().unwrap_or(f64::MAX)
+                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
+        }).and_then(|t| {
+            let pos = t["position"].as_array()?;
+            Some([
+                pos.first()?.as_f64()? as f32,
+                pos.get(1)?.as_f64()? as f32,
+                pos.get(2)?.as_f64()? as f32,
+            ])
+        });
+        let (threat_dist, threat_kind) = self.menu_state.threats.iter().min_by(|a, b| {
+            a["distance"].as_f64().unwrap_or(f64::MAX)
+                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
+        }).map(|t| (
+            t["distance"].as_f64().unwrap_or(f64::MAX),
+            t["kind"].as_str().unwrap_or("").to_owned(),
+        )).unwrap_or((f64::MAX, String::new()));
+        let threat_kind = threat_kind.as_str();
+        let ranged = threat_kind.contains("skeleton") || threat_kind.contains("stray");
+        if !self.flee_owner_active {
+            self.flee_owner_active = true;
+            self.flee_owner_started_at = now;
+            self.flee_owner_last_feet = Some(feet);
+            self.flee_owner_blocked = None;
+            self.events.push(json!({
+                "kind": "flee_owner_started", "position": feet,
+                "threat_distance": threat_dist, "threat": threat_kind,
+            }));
+            tracing::info!(position = ?feet, threat_dist, "Flee owner started");
+        }
+        let prev = self.flee_owner_last_feet.unwrap_or(feet);
+        self.flee_owner_last_feet = Some(feet);
+        let moved_away = threat_pos.map(|p| {
+            let before = (prev[0] - p[0]).hypot(prev[2] - p[2]);
+            let after = (feet[0] - p[0]).hypot(feet[2] - p[2]);
+            after - before
+        }).unwrap_or(0.);
+        if threat_dist > 16. {
+            self.events.push(json!({
+                "kind": "flee_owner_completed", "reason": "threat_out_of_range",
+                "position": feet, "threat_distance": threat_dist,
+                "server_confirmed": player.inventory.ledger().pending_request_count() == 0,
+            }));
+            tracing::info!(position = ?feet, threat_dist, "Flee owner completed");
+            self.flee_owner_active = false;
+            let mut done = active.clone();
+            done.succeeded = true;
+            let record = self.decision_record(&done, "succeeded", None, player);
+            self.menu_outcomes.push(record);
+            self.active_decision = None;
+            return false;
+        }
+        let blocked_reason = if elapsed >= Duration::from_secs(20) && moved_away < 1. {
+            Some("cornered")
+        } else if ranged && threat_dist <= 12. && self.hide.is_none() && !self.in_closed_refuge {
+            Some("ranged_threat")
+        } else if self.route_blocked_hint && elapsed >= Duration::from_secs(12) {
+            Some("no_escape_path")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked_reason {
+            self.events.push(json!({
+                "kind": "flee_owner_blocked", "reason": reason,
+                "position": feet, "threat_distance": threat_dist,
+                "elapsed_seconds": elapsed.as_secs_f64(),
+            }));
+            tracing::info!(reason, position = ?feet, "Flee owner blocked");
+            self.flee_owner_blocked = Some(reason.to_owned());
+            self.flee_owner_active = false;
+            let record = self.decision_record(&active, "failed", Some(reason.to_owned()), player);
+            self.menu_outcomes.push(record);
+            self.active_decision = None;
+            return false;
+        }
+        let home = self.home_center().or_else(|| self.home_entrance());
+        let prefer_home = home.is_some_and(|h| {
+            let to_home_x = h[0] - feet[0];
+            let to_home_z = h[2] - feet[2];
+            let away_x = threat_pos.map_or(to_home_x, |p| feet[0] - p[0]);
+            let away_z = threat_pos.map_or(to_home_z, |p| feet[2] - p[2]);
+            to_home_x * away_x + to_home_z * away_z > 0.
+        });
+        if prefer_home {
+            if let Some(h) = home {
+                self.home_route_active = true;
+                self.home_route_goal = self.home_route_local_leg(feet, h);
+                self.home_route_leg_started_at = now;
+                self.home_route_progress_at = now;
+                if self.tick_home_route(stream, collisions, player, feet, now, alive) {
+                    self.pursue(Objective::Escape, "Flee owner: taking the home path away from the threat");
+                    return true;
+                }
+            }
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let mut best: Option<[f32; 3]> = None;
+        if let Some(p) = threat_pos {
+            let dx = feet[0] - p[0];
+            let dz = feet[2] - p[2];
+            let len = dx.hypot(dz).max(0.01);
+            for dist in [16., 10., 6.] {
+                let candidate = [feet[0] + dx / len * dist, feet[1], feet[2] + dz / len * dist];
+                if crate::play::observer::navigation::leg_cost(
+                    |_, to| {
+                        super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
+                            .map(|id| id == "minecraft:air")
+                    },
+                    feet,
+                    candidate,
+                    0.,
+                )
+                .is_some()
+                {
+                    best = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if let Some(goal) = best {
+            self.clear_pathfind_flags();
+            self.pathfind.start_go_to(goal, 1.5, now);
+            self.goal = Some(goal);
+            self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
+            return true;
+        }
+        self.events.push(json!({
+            "kind": "flee_owner_blocked", "reason": "no_escape_path",
+            "cell": base, "position": feet, "threat_distance": threat_dist,
+        }));
+        self.flee_owner_active = false;
+        let record = self.decision_record(&active, "failed", Some("no_escape_path".to_owned()), player);
+        self.menu_outcomes.push(record);
+        self.active_decision = None;
+        false
+    }
+
+    /// At night or with a hostile near, no Explorer, mining or manual movement
+    /// may run between brain picks. Hold safely and log idle_hold with reason.
+    pub(super) fn tick_idle_hold(&mut self, feet: [f32; 3], now: Duration, alive: bool) -> bool {
+        if !alive || self.active_decision.is_some() {
+            return false;
+        }
+        let hostile_close = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        });
+        if !self.dark && !hostile_close {
+            return false;
+        }
+        self.clear_pathfind_flags();
+        self.goal = None;
+        self.mine = None;
+        self.mine_exact = false;
+        self.use_block = None;
+        self.use_face = None;
+        let reason = if hostile_close { "hostile_close_no_action" } else { "night_no_action" };
+        if now.saturating_sub(self.idle_hold_log_at) >= Duration::from_secs(2) {
+            self.idle_hold_log_at = now;
+            self.events.push(json!({
+                "kind": "idle_hold", "reason": reason, "position": feet,
+            }));
+            tracing::info!(reason, position = ?feet, "Holding safely between brain picks");
+        }
+        self.enabled = false;
+        true
+    }
+}
+
+impl Gear {
+    /// A shaft hold must not leave a skeleton a clear shot. Cover an open
+    /// head-height face with our own fill, or release the hold so the flee
+    /// owner can break line of sight, and log the reason.
+    fn shaft_hold_ranged_threat(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let arrow_damage = self.hurt_at.is_some_and(|at| now.saturating_sub(at) <= Duration::from_secs(4))
+            && self.last_damage.as_ref().is_some_and(|(src, _)| {
+                src.as_deref()
+                    .is_some_and(|s| s.contains("arrow") || s.contains("Skeleton"))
+            });
+        let ranged = self.menu_state.threats.iter().filter_map(|t| {
+            let dist = t["distance"].as_f64().unwrap_or(f64::MAX);
+            let kind = t["kind"].as_str().unwrap_or_default();
+            (dist <= 20. && (kind.contains("skeleton") || kind.contains("stray"))).then_some(dist)
+        }).fold(f64::INFINITY, f64::min);
+        let ranged = (ranged < f64::INFINITY).then_some(ranged);
+        if !arrow_damage && ranged.is_none() {
+            return false;
+        }
+        if now.saturating_sub(self.idle_hold_log_at) < Duration::from_secs(2) {
+            return false;
+        }
+        self.idle_hold_log_at = now;
+        let base = feet.map(|v| v.floor() as i32);
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b));
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let cell = [base[0] + dx, base[1] + 1, base[2] + dz];
+            let support = [cell[0], cell[1] - 1, cell[2]];
+            let face = if dx > 0 { 4u8 } else if dx < 0 { 5u8 } else if dz > 0 { 2u8 } else { 3u8 };
+            if id(cell) != Some("minecraft:air") || !solid(support) {
+                continue;
+            }
+            let Some((slot, material)) = self.place_fill_inventory(player) else {
+                break;
+            };
+            let world = sim::PaletteWorld::for_movement(
+                stream.collision_store(),
+                collisions.registry(stream.network_id_mode()),
+                stream.current_dimension(),
+            );
+            let aim = super::terrain::face_center(support, face);
+            let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+            let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+            let delta = aim_vec - eye;
+            let dist = delta.length_squared().sqrt();
+            if dist <= 0.01 || dist > f64::from(super::INTERACTION_DISTANCE) {
+                continue;
+            }
+            if !world
+                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.block_pos == support && h.face == face)
+            {
+                continue;
+            }
+            self.clear_pathfind_flags();
+            super::close(player);
+            super::equip(player, slot, stream.local_player_runtime_id());
+            self.use_block = Some((support, true));
+            self.use_face = Some(face);
+            self.events.push(json!({
+                "kind": "shaft_hold_ranged_threat", "reason": "covered_opening",
+                "cell": cell, "block": material, "position": feet,
+                "ranged_distance": ranged, "arrow_damage": arrow_damage,
+            }));
+            tracing::info!(cell = ?cell, %material, "Covering a shaft opening against a ranged mob");
+            return true;
+        }
+        self.events.push(json!({
+            "kind": "shaft_hold_ranged_threat", "reason": "line_of_sight_open_no_fill",
+            "cell": base, "position": feet,
+            "ranged_distance": ranged, "arrow_damage": arrow_damage,
+        }));
+        tracing::info!(position = ?feet, "Shaft hold has no fill to cover the opening");
+        self.hide = None;
+        self.hide_sealed = false;
+        false
     }
 }

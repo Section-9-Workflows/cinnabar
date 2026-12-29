@@ -641,6 +641,12 @@ pub struct Gear {
     pub(in crate::play) combat_owner_started_at: Duration,
     pub(in crate::play) combat_owner_last_preempt: Duration,
     pub(in crate::play) combat_owner_reason: Option<String>,
+    pub(in crate::play) flee_owner_active: bool,
+    pub(in crate::play) flee_owner_started_at: Duration,
+    pub(in crate::play) flee_owner_last_feet: Option<[f32; 3]>,
+    pub(in crate::play) flee_owner_blocked: Option<String>,
+    pub(in crate::play) idle_hold_log_at: Duration,
+    pub(in crate::play) critical_health_log_at: Duration,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
     pub(in crate::play) dig_pocket_started_at: Duration,
@@ -1577,6 +1583,7 @@ impl Gear {
             return;
         }
         let goal = self.brain_directive_goal(&id, stream, feet);
+        self.enabled = true;
         self.brain_directive = Some((id.clone(), goal, seq, decision_id));
         self.record_brain_execution(&id, now, tick);
     }
@@ -2280,7 +2287,17 @@ impl Gear {
         self.take_brain_decision(stream, feet, now, alive, tick);
         if self.enabled
             && alive
-            && !self.doorway_plug_active
+            && self.tick_flee_owner(stream, collisions, player, feet, now, alive)
+        {
+            return;
+        }
+        if self.enabled
+            && self.tick_idle_hold(feet, now, alive)
+        {
+            return;
+        }
+        if self.enabled
+            && alive
             && self.tick_combat_owner(player, feet, now, alive)
             && !self.shelter.as_ref().is_some_and(|site| {
                 (self.dark || self.dusk_near)
