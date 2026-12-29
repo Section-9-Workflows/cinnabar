@@ -1530,7 +1530,12 @@ pub(in crate::play) fn offer(
     if gear.dark || curfew_now {
         out.retain(|offer| offer["id"] != "follow_route");
     }
-    gear.drop_late_trips(&mut out, feet, state);
+    gear.drop_late_trips(
+        &mut out,
+        feet,
+        state,
+        super::count(player, super::health::edible_food) == 0,
+    );
     let home_unready = !gear.camp.bed_registered || !has_pickaxe;
     let mut kept = Vec::with_capacity(out.len());
     for offer in out {
@@ -1600,7 +1605,15 @@ pub(in crate::play) fn offer(
         {
             continue;
         }
+        // Storm starvation exception, mirroring the critical-food-by-day
+        // shape: at hunger 0.3 or below with nothing edible carried, a food
+        // hunt stays on the menu through a storm instead of waiting it out.
+        let storm_food_hunt = state.storm
+            && id == "hunt_animals"
+            && super::count(player, super::health::edible_food) == 0
+            && state.hunger.is_some_and(|h| h <= 0.3);
         if dark
+            && !storm_food_hunt
             && matches!(
                 id,
                 "build_shelter"

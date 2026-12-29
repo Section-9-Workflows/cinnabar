@@ -285,9 +285,15 @@ pub(super) fn best_edible_food(
             })
     };
     if let Some(wanted) = preferred_item {
+        // At starvation hunger the emergency item the brain named is eaten
+        // even when its item-use profile does not classify as Eat: rotten
+        // flesh carried at hunger 0.20 was served eat repeatedly and never
+        // eaten because the profile check filtered it out.
+        let emergency_named = h <= 0.6 && health::emergency_food(wanted);
         if (health::safe_food(wanted) || health::emergency_food(wanted))
-            && let Some((slot, id, _)) =
-                items(player).find(|(slot, id, _)| *id == wanted && usable_profile(*slot))
+            && let Some((slot, id, _)) = items(player).find(|(slot, id, _)| {
+                *id == wanted && (usable_profile(*slot) || emergency_named)
+            })
         {
             return Some((slot, id.to_owned()));
         }
@@ -316,7 +322,20 @@ pub(super) fn best_edible_food(
     };
     pick(health::safe_food).or_else(|| {
         (h <= 0.6 || hp <= 0.5)
-            .then(|| pick(health::emergency_food))
+            .then(|| {
+                pick(health::emergency_food).or_else(|| {
+                    // Same starvation bypass as the named-item path: at
+                    // hunger 0.6 or below, carried emergency food is eaten
+                    // even if its profile does not classify as Eat.
+                    (h <= 0.6)
+                        .then(|| {
+                            items(player)
+                                .find(|(_, id, _)| health::emergency_food(id))
+                                .map(|(slot, id, _)| (slot, id.to_owned()))
+                        })
+                        .flatten()
+                })
+            })
             .flatten()
     })
 }

@@ -62,6 +62,14 @@ impl Gear {
         ) {
             return false;
         }
+        // Storm starvation hunt, admitted by the menu at hunger 0.3 or
+        // below with nothing edible carried: do not end it as a late trip.
+        if self.menu_state.storm
+            && choice == "hunt_animals"
+            && self.menu_state.hunger.is_some_and(|h| h <= 0.3)
+        {
+            return false;
+        }
         // Death drops despawn within about five minutes. Keep the return trip
         // running through dusk and night while those items still lie there;
         // player safety is not a gate on fetching our own gear.
@@ -92,6 +100,7 @@ impl Gear {
         menu: &mut Vec<Value>,
         feet: [f32; 3],
         state: &super::menu::MenuState,
+        no_edible_carried: bool,
     ) {
         let way_home = menu
             .iter()
@@ -150,6 +159,18 @@ impl Gear {
             if starving
                 && !self.dark
                 && matches!(choice, "hunt_animals" | "forage_food" | "collect_drops")
+            {
+                return true;
+            }
+            // Storm starvation: a storm counts as dark for trips, so a
+            // food hunt stayed off the menu through whole storms while
+            // hunger fell. At this hunger, with nothing edible carried,
+            // admit the food hunt the same way the daylight critical-food
+            // exception admits it by day.
+            if state.storm
+                && choice == "hunt_animals"
+                && no_edible_carried
+                && state.hunger.is_some_and(|h| h <= 0.3)
             {
                 return true;
             }
