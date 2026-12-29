@@ -2693,6 +2693,51 @@ impl Gear {
                 if self.camp.bed_registered {
                     return false;
                 }
+                // Patch any shell holes from inside before holding for the
+                // night: a mob that is already inside, or that drops through
+                // a top gap, makes the closed door irrelevant.
+                let holes = self.shelter.as_ref().map_or_else(Vec::new, |site| {
+                    site.shell_holes(stream, collisions)
+                });
+                if !holes.is_empty()
+                    && self.repair.is_none()
+                    && super::repair::fill_material_shell(player).is_some()
+                {
+                    self.events.push(json!({
+                        "kind": "home_shell_repair_inside", "cells": holes,
+                        "position": feet,
+                    }));
+                    tracing::info!(cells = ?holes, "Repairing home shell from inside after closing the door");
+                    self.begin_shell_repair(holes, mouth, now);
+                }
+                if self.repair.as_ref().is_some_and(|job| job.shell)
+                    && self.repair_active(stream, collisions, player, feet, now)
+                {
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Repairing our home shell from inside",
+                    );
+                    return true;
+                }
+                // Hold deep in room 0, not at the vestibule by the door.
+                if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
+                    || (feet[1] - inside_pos[1]).abs() > 1.0
+                {
+                    self.pathfind.start_go_to(inside_pos, 0.8, now);
+                    let _ = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Stepping deep into room 0 to hold for the night",
+                    );
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Stepping deep into room 0 to hold for the night",
+                    );
+                    return true;
+                }
                 self.goal = None;
                 self.pursue(Objective::Escape, "Holding inside our closed home");
                 return true;
