@@ -1247,10 +1247,10 @@ pub(in crate::play) fn offer(
         );
     }
     let local_tree_goal = state.nearest.get("trees").copied();
-    let live_log_goal = if local_tree_goal.is_none() && !dark {
-        gear.nearest_grounded_log(stream, collisions, feet, now)
-    } else {
+    let live_log_goal = if dark {
         None
+    } else {
+        gear.nearest_grounded_log(stream, collisions, feet, now)
     };
     let remembered_tree_goal = if local_tree_goal.is_none() && live_log_goal.is_none() {
         gear.remembered_tree(dimension, feet, super::super::progress::stamp())
@@ -1269,12 +1269,16 @@ pub(in crate::play) fn offer(
     } else {
         None
     };
-    let tree_goal = local_tree_goal
-        .or(live_log_goal)
+    // A canopy log seen in the local scan is not a harvestable trunk base.
+    // Offer the executor the grounded log it can actually mine when one is
+    // known, so the served goal and the collect2 target agree.
+    let tree_goal = live_log_goal
+        .or(local_tree_goal)
         .or(remembered_tree_goal)
         .or(far_tree_goal);
-    let known_tree =
-        local_tree_goal.is_none() && (remembered_tree_goal.is_some() || far_tree_goal.is_some());
+    let known_tree = live_log_goal.is_some()
+        || (local_tree_goal.is_none()
+            && (remembered_tree_goal.is_some() || far_tree_goal.is_some()));
     let has_local_wild_tree = !state.tree_cells.is_empty() || local_tree_goal.is_some();
     // Wool for a bed without the wood to finish it. Three planks make the bed;
     // four more make a table when none is close enough to use.

@@ -37,8 +37,26 @@ const TARGET_LEG_TIMEOUT: Duration = Duration::from_secs(16);
 const LIVE_LOG_CACHE_TTL: Duration = Duration::from_secs(3);
 /// Per-tick slice budget when refreshing `nearest_grounded_log` across rings.
 const LIVE_LOG_OFFER_BUDGET: Duration = Duration::from_millis(4);
-/// Frame budget for active `collect2` trunk scans.
-const GROUNDED_SCAN_BUDGET: Duration = Duration::from_millis(12);
+/// Frame budget for one slice of a `collect2` trunk scan. The scan resumes on
+/// the next tick so a full 48-block ring sweep finishes without a long frame.
+const GROUNDED_SCAN_BUDGET: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+struct GroundedScan {
+    origin: Cell,
+    origin_feet: [f32; 3],
+    dimension: i32,
+    own: Vec<Cell>,
+    next_radius: i32,
+    next_column: i32,
+    found: Vec<(Cell, bool, f32)>,
+    no_log: u32,
+    unsupported: u32,
+    outside_radius: u32,
+    tried: u32,
+    near_build: u32,
+    checked_cols: u32,
+}
 
 struct LiveLogCache {
     at: Duration,
@@ -72,6 +90,7 @@ pub(super) struct Collector {
     tried: Vec<(Cell, Duration)>,
     scan_cache: Vec<Cell>,
     scan_at: Option<Duration>,
+    grounded_scan: GroundedScan,
     stand_cache: Option<(Cell, [f32; 3])>,
     stand_failed: Vec<(Cell, Duration)>,
     leg_failed: Vec<(Cell, Duration)>,
@@ -124,80 +143,116 @@ impl Collector {
     }
 }
 
-/// A wild trunk base: lowest log of its column, on solid ground, away
-/// from any player build. Canopy logs over air never qualify.
-fn grounded_logs(view: &View<'_>, gear: &Gear, feet: [f32; 3], tried: &[(Cell, Duration)], now: Duration) -> Vec<Cell> {
-    let base = cell_of(feet);
-    let dimension = view.stream.current_dimension();
-    let mut own: Option<Vec<Cell>> = None;
-    let mut out: Vec<(Cell, bool, f32)> = Vec::new();
+/// Scan one slice of the rings around `scan.origin_feet` for wild trunk bases:
+/// lowest log of its column, on solid ground, away from any player build.
+/// Canopy logs over air never qualify. The caller keeps `scan` across ticks so
+/// the 48-block sweep completes without a long autonomy frame.
+fn grounded_logs_slice(
+    view: &View<'_>,
+    gear: &Gear,
+    tried: &[(Cell, Duration)],
+    now: Duration,
+    scan: &mut GroundedScan,
+) -> bool {
+    let base = scan.origin;
     let started = Instant::now();
-    let mut checked_cols: u32 = 0;
-    // Near rings first, walking only the perimeter of each ring so a scan cut
-    // short by its frame budget still returns the closest trunks. Read columns
-    // straight from sub-chunks so scanning 48-block rings never evicts the
-    // local `TerrainCache`.
-    let mut scan_column = |wx: i32, wz: i32| {
-        let Some(cell) = terrain::first_in_column_uncached(
-            view.stream,
-            view.collisions,
-            wx,
-            wz,
-            base[1] - 16,
-            base[1] + 24,
-            log,
-        ) else {
-            return;
-        };
-        let below = terrain::identifier_uncached(view.stream, view.collisions, [wx, cell[1] - 1, wz]);
-        if below.is_some_and(log) || !solid_support(below) {
-            return;
-        }
-        let pos = [wx as f32 + 0.5, cell[1] as f32, wz as f32 + 0.5];
-        if !gear.within_material_radius(pos) {
-            return;
-        }
-        if tried.iter().any(|(c, until)| *c == cell && *until > now) {
-            return;
-        }
-        let own_cells = own.get_or_insert_with(|| gear.own_structure_cells(dimension));
-        if terrain::constructed_near(view.stream, view.collisions, cell, 3)
-            || terrain::threatens_structure(view.stream, view.collisions, cell, own_cells)
-        {
-            return;
-        }
-        let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
-        let home_dist = gear.distance_from_home(pos);
-        let outside_preferred = home_dist.is_some_and(|hd| hd > PREFERRED_HOME_WOOD_RADIUS);
-        let score = match home_dist {
-            Some(hd) if outside_preferred => d + hd * 0.5,
-            _ => d,
-        };
-        out.push((cell, outside_preferred, score));
-    };
-    scan_column(base[0], base[2]);
-    'rings: for radius in 1..=SCAN_RADIUS {
+    if scan.next_radius == 0 {
+        scan.dimension = view.stream.current_dimension();
+        scan.own = gear.own_structure_cells(scan.dimension);
+        scan_column(view, gear, tried, now, scan, base[0], base[2]);
+        scan.next_radius = 1;
+        scan.next_column = 0;
+    }
+    while scan.next_radius <= SCAN_RADIUS {
         if started.elapsed() >= GROUNDED_SCAN_BUDGET {
             break;
         }
-        for dx in -radius..=radius {
-            scan_column(base[0] + dx, base[2] - radius);
-            scan_column(base[0] + dx, base[2] + radius);
-            checked_cols += 2;
-            if checked_cols & 15 == 0 && started.elapsed() >= GROUNDED_SCAN_BUDGET {
-                break 'rings;
+        let radius = scan.next_radius;
+        let perimeter = 8 * radius;
+        while scan.next_column < perimeter {
+            let (dx, dz) = ring_offset(radius, scan.next_column);
+            scan_column(view, gear, tried, now, scan, base[0] + dx, base[2] + dz);
+            scan.next_column += 1;
+            if started.elapsed() >= GROUNDED_SCAN_BUDGET {
+                break;
             }
         }
-        for dz in (-radius + 1)..radius {
-            scan_column(base[0] - radius, base[2] + dz);
-            scan_column(base[0] + radius, base[2] + dz);
-            checked_cols += 2;
-            if checked_cols & 15 == 0 && started.elapsed() >= GROUNDED_SCAN_BUDGET {
-                break 'rings;
-            }
+        if scan.next_column < perimeter {
+            break;
         }
+        scan.next_radius = radius + 1;
+        scan.next_column = 0;
     }
-    finish_logs(out)
+    scan.next_radius > SCAN_RADIUS
+}
+
+/// One cell on the perimeter of the square ring at `radius`, near sides first.
+fn ring_offset(radius: i32, column: i32) -> (i32, i32) {
+    let wide = 2 * radius + 1;
+    let narrow = 2 * radius - 1;
+    if column < wide {
+        (column - radius, -radius)
+    } else if column < 2 * wide {
+        (column - wide - radius, radius)
+    } else if column < 2 * wide + narrow {
+        (-radius, column - 2 * wide - radius + 1)
+    } else {
+        (radius, column - 2 * wide - narrow - radius + 1)
+    }
+}
+
+fn scan_column(
+    view: &View<'_>,
+    gear: &Gear,
+    tried: &[(Cell, Duration)],
+    now: Duration,
+    scan: &mut GroundedScan,
+    wx: i32,
+    wz: i32,
+) {
+    scan.checked_cols += 1;
+    let base = scan.origin;
+    let Some(cell) = terrain::first_in_column_uncached(
+        view.stream,
+        view.collisions,
+        wx,
+        wz,
+        base[1] - 16,
+        base[1] + 24,
+        log,
+    ) else {
+        scan.no_log += 1;
+        return;
+    };
+    let below = terrain::identifier_uncached(view.stream, view.collisions, [wx, cell[1] - 1, wz]);
+    if below.is_some_and(log) || !solid_support(below) {
+        scan.unsupported += 1;
+        return;
+    }
+    let pos = [wx as f32 + 0.5, cell[1] as f32, wz as f32 + 0.5];
+    if !gear.within_material_radius(pos) {
+        scan.outside_radius += 1;
+        return;
+    }
+    if tried.iter().any(|(c, until)| *c == cell && *until > now) {
+        scan.tried += 1;
+        return;
+    }
+    if terrain::constructed_near(view.stream, view.collisions, cell, 3)
+        || terrain::threatens_structure(view.stream, view.collisions, cell, &scan.own)
+    {
+        scan.near_build += 1;
+        return;
+    }
+    let feet = scan.origin_feet;
+    let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
+    let home_dist = gear.distance_from_home(pos);
+    let outside_preferred = home_dist.is_some_and(|hd| hd > PREFERRED_HOME_WOOD_RADIUS);
+    let score = match home_dist {
+        Some(hd) if outside_preferred => d + hd * 0.5,
+        _ => d,
+    };
+    scan.found.push((cell, outside_preferred, score));
 }
 
 fn finish_logs(mut logs: Vec<(Cell, bool, f32)>) -> Vec<Cell> {
@@ -895,12 +950,42 @@ impl Gear {
         // pricing six in one tick held autonomy frames at seconds.
         if self.collect2.target.is_none() {
             self.collect2.tried.retain(|(_, until)| *until > now);
-            if self.collect2.scan_cache.is_empty()
-                && self.collect2.scan_at.is_none_or(|at| now.saturating_sub(at) > Duration::from_secs(5))
-            {
-                self.collect2.scan_cache = grounded_logs(&view, self, feet, &self.collect2.tried, now);
-                self.collect2.scan_at = Some(now);
-                tracing::info!(count = self.collect2.scan_cache.len(), "Collect2 grounded trunk scan");
+            if self.collect2.scan_cache.is_empty() {
+                let mut state = std::mem::take(&mut self.collect2.grounded_scan);
+                if state.next_radius == 0
+                    || state.origin != cell_of(feet)
+                    || state.dimension != view.stream.current_dimension()
+                {
+                    state = GroundedScan {
+                        origin: cell_of(feet),
+                        origin_feet: feet,
+                        dimension: view.stream.current_dimension(),
+                        ..Default::default()
+                    };
+                }
+                let done = grounded_logs_slice(
+                    &view,
+                    self,
+                    &self.collect2.tried,
+                    now,
+                    &mut state,
+                );
+                if done {
+                    tracing::info!(
+                        count = state.found.len(),
+                        columns = state.checked_cols,
+                        no_log = state.no_log,
+                        unsupported = state.unsupported,
+                        outside_radius = state.outside_radius,
+                        tried = state.tried,
+                        near_build = state.near_build,
+                        "Collect2 grounded trunk scan finished"
+                    );
+                    self.collect2.scan_cache = finish_logs(std::mem::take(&mut state.found));
+                    self.collect2.scan_at = Some(now);
+                    state.next_radius = 0;
+                }
+                self.collect2.grounded_scan = state;
             }
             // Travel runs on the pathfind engine now, so target choice
             // no longer waits for collect2's own search to reach the
@@ -1023,8 +1108,14 @@ impl Gear {
                             .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(5))
                         {
                             self.collect2.far_scan_at = Some(now);
-                            let found =
-                                grounded_logs(&view, self, feet, &self.collect2.tried, now);
+                            let mut state = GroundedScan {
+                                origin: cell_of(feet),
+                                origin_feet: feet,
+                                dimension: view.stream.current_dimension(),
+                                ..Default::default()
+                            };
+                            grounded_logs_slice(&view, self, &self.collect2.tried, now, &mut state);
+                            let found = finish_logs(std::mem::take(&mut state.found));
                             if !found.is_empty() {
                                 tracing::info!(
                                     count = found.len(),
@@ -1076,8 +1167,14 @@ impl Gear {
                             }
                         };
                         if arrived {
-                            let found =
-                                grounded_logs(&view, self, feet, &self.collect2.tried, now);
+                            let mut state = GroundedScan {
+                                origin: cell_of(feet),
+                                origin_feet: feet,
+                                dimension,
+                                ..Default::default()
+                            };
+                            grounded_logs_slice(&view, self, &self.collect2.tried, now, &mut state);
+                            let found = finish_logs(std::mem::take(&mut state.found));
                             self.collect2.explore_goal = None;
                             self.collect2.explore_leg_at = None;
                             let was_wood_site = self.collect2.explore_is_wood_site;
