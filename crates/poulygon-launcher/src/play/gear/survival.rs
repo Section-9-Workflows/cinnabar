@@ -2697,6 +2697,9 @@ impl Gear {
                     tracing::info!(cell = ?under, reason = why, "Dig-down pocket cell rejected");
                 }
                 // Check if our current walk goal timed out or became blocked.
+                // Use real movement progress (`basin_stuck_since`) so climbing
+                // 20-30 blocks out of the spawn basin to natural ground is not
+                // falsely aborted while actively moving.
                 if let Some(goal) = self.dig_pocket_goal {
                     let gcell = [
                         goal[0].floor() as i32,
@@ -2704,7 +2707,9 @@ impl Gear {
                         goal[2].floor() as i32,
                     ];
                     let walk_elapsed = now.saturating_sub(self.dig_pocket_started_at);
-                    let stalled = walk_elapsed >= Duration::from_secs(12)
+                    let no_move = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(8);
+                    let stalled = (walk_elapsed >= Duration::from_secs(8) && no_move)
+                        || walk_elapsed >= Duration::from_secs(35)
                         || (self.route_blocked_hint && walk_elapsed >= Duration::from_secs(4));
                     if stalled || rejected_cells.contains(&gcell) {
                         if !rejected_cells.contains(&gcell) {
@@ -2741,6 +2746,32 @@ impl Gear {
                                     let x = base[0] + dx;
                                     let z = base[2] + dz;
                                     for &dy in &dy_order {
+                                        let y = base[1] + dy;
+                                        let cu = [x, y - 1, z];
+                                        if !rejected_cells.contains(&cu)
+                                            && eligible_column(x, y, z, allow_hard_third)
+                                        {
+                                            return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Secondary upward rim scan when deep inside a constructed
+                    // basin (e.g. y=46..52) whose natural rim sits +7..+22
+                    // blocks above: keeps us in the dig-down pocket owner
+                    // instead of falling into legacy seal_shaft on built floors.
+                    for allow_hard_third in [false, true] {
+                        for radius in 1i32..=32 {
+                            for dx in -radius..=radius {
+                                for dz in -radius..=radius {
+                                    if dx.abs() != radius && dz.abs() != radius {
+                                        continue;
+                                    }
+                                    let x = base[0] + dx;
+                                    let z = base[2] + dz;
+                                    for dy in 7i32..=22 {
                                         let y = base[1] + dy;
                                         let cu = [x, y - 1, z];
                                         if !rejected_cells.contains(&cu)
