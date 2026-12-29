@@ -2416,8 +2416,15 @@ impl Gear {
         {
             // A served eat decision must still reach its executor while the
             // sealed pocket owns the tick. Otherwise every re-served eat
-            // expires at its 60 s timeout with the food still carried.
-            if let Some(active) = self.active_decision.clone()
+            // expires at its 60 s timeout with the food still carried. Only
+            // dispatch once the hold is sealed and no dig, use or walk goal
+            // is active, so equipping food cannot replace a dig tool mid-dig
+            // or reset a walk_to_ground path.
+            if (self.pocket_holding_sealed() || self.in_closed_refuge || self.covered())
+                && self.goal.is_none()
+                && self.mine.is_none()
+                && self.use_block.is_none()
+                && let Some(active) = self.active_decision.clone()
                 && active.choice == "eat"
             {
                 match self.execute_food_choice(
