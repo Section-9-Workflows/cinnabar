@@ -196,6 +196,34 @@ impl Gear {
                 }
             }
             self.auto_bed_mission(player, feet, now);
+        } else if !self.dark && !self.camp.bed_registered {
+            let reason = if bed_wool_key.is_none() {
+                "need_three_wool_of_one_colour"
+            } else if super::super::count(player, super::super::planks) + stored_planks < 3 {
+                "need_three_planks"
+            } else if self.active_decision.is_some() {
+                "active_decision"
+            } else if self.repair.is_some() {
+                "repair_in_progress"
+            } else {
+                "waiting_for_daylight_craft"
+            };
+            if self
+                .bed_state
+                .last_refusal_log
+                .as_ref()
+                .is_none_or(|(last, at)| *last != reason || now.saturating_sub(*at) >= Duration::from_secs(60))
+            {
+                self.bed_state.last_refusal_log = Some((reason, now));
+                self.home_bed_diagnostic(
+                    "bed_craft_blocked",
+                    serde_json::Value::Null,
+                    serde_json::json!({"reason": reason, "stored_planks": stored_planks}),
+                    reason,
+                    Some(feet),
+                    now,
+                );
+            }
         }
         if !self.dark
             && super::super::count(player, super::super::door) == 0
