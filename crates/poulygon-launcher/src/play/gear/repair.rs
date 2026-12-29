@@ -688,6 +688,19 @@ impl Gear {
         }
         self.pursue(Objective::SecureShelter, "Gathering natural fill for our home shell");
         self.note("Digging natural ground beside home for shell repair");
+        // A cell that stays unbroken after ten seconds of mining (its face
+        // is occluded or out of true reach) would be re-picked forever and
+        // the repair would starve: reject it and move to the next cell.
+        if self
+            .last_fill_dig
+            .is_some_and(|(c, at)| c == cell && now.saturating_sub(at) >= Duration::from_secs(10))
+        {
+            self.rejected.push((cell, now + Duration::from_secs(180)));
+            self.last_fill_dig = None;
+            self.mine = None;
+            self.mine_exact = false;
+            return true;
+        }
         if self
             .last_fill_dig
             .is_none_or(|(c, at)| c != cell || now.saturating_sub(at) >= Duration::from_secs(10))
