@@ -33,7 +33,7 @@ impl Gear {
                 doors += count;
             }
         }
-        wool_counts.values().copied().sum::<u32>() > 0 || planks > 8 || doors > 2 || logs > 32
+        wool_counts.values().copied().sum::<u32>() > 0 || planks >= 6 || doors > 2 || logs > 32
     }
 
     pub(in crate::play::gear) fn manage_stores(
@@ -226,8 +226,8 @@ impl Gear {
             }
         }
         if !self.dark
+            && self.at_home(feet)
             && super::super::count(player, super::super::door) == 0
-            && self.active_decision.is_none()
             && self
                 .shelter
                 .as_ref()
@@ -271,6 +271,13 @@ impl Gear {
                     }
                 }
                 self.home_door_mission(stream, collisions, player, feet, now);
+                if self
+                    .active_decision
+                    .as_ref()
+                    .is_some_and(|a| a.choice == "craft")
+                {
+                    return true;
+                }
             }
         }
         let main_wool = wool_counts.values().copied().max().unwrap_or(0);

@@ -1124,7 +1124,12 @@ impl Gear {
             blocked(self, "door_carried", now);
             return;
         }
-        if self.active_decision.is_some() {
+        if let Some(active) = self.active_decision.as_ref()
+            && matches!(
+                active.choice.as_str(),
+                "sleep_in_bed" | "rest" | "flee" | "fight" | "place_bed"
+            )
+        {
             blocked(self, "active_decision", now);
             return;
         }
@@ -1169,6 +1174,10 @@ impl Gear {
         let mut params = std::collections::BTreeMap::new();
         params.insert("item".to_owned(), serde_json::json!(choice));
         let timeout = timeout_for("craft", &params, &self.menu_state, feet, player);
+        let preempted = self
+            .active_decision
+            .as_ref()
+            .map(|active| active.choice.clone());
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,
@@ -1190,21 +1199,15 @@ impl Gear {
             succeeded: false,
             failure_reason: None,
         });
-        self.last_door_mission_at = None;
-        if self
-            .last_door_mission_at
-            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(60))
-        {
-            self.last_door_mission_at = Some(now);
-            self.home_bed_diagnostic(
-                "home_door_mission",
-                serde_json::Value::Null,
-                serde_json::json!({"choice": choice, "boards": board_total}),
-                "door_materials_ready",
-                Some(feet),
-                now,
-            );
-        }
+        self.last_door_mission_at = Some(now);
+        self.home_bed_diagnostic(
+            "home_door_mission",
+            serde_json::Value::Null,
+            serde_json::json!({"choice": choice, "boards": board_total, "preempted": preempted}),
+            "door_materials_ready",
+            Some(feet),
+            now,
+        );
     }
 
     pub(in crate::play::gear) fn home_wood_mission(
