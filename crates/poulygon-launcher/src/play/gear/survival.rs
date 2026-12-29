@@ -3014,6 +3014,31 @@ impl Gear {
                 self.pursue(Objective::Escape, "Approaching plugged home doorway to reopen it");
                 return true;
             }
+            // Stage through the doorstep landing, as with the door entry:
+            // targeting inside from beside the shell walks the outside wall.
+            if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+                self.pathfind.start_go_to(approach_pos, 0.8, now);
+                let outcome = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Approaching home door landing to plug the doorway",
+                );
+                if matches!(
+                    outcome,
+                    crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                ) {
+                    self.goal = Some(approach_pos);
+                    self.pathfind_close = true;
+                }
+                self.pursue(
+                    Objective::Escape,
+                    "Approaching home door landing to plug the doorway",
+                );
+                return true;
+            }
             self.pathfind.start_go_to(inside_pos, 0.8, now);
             let _ = self.tick_pathfind_drive(
                 stream,
