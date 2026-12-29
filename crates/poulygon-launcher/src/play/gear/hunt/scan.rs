@@ -513,7 +513,7 @@ fn fresh_ground_goal(
                 .fold(96., f32::min);
             (clear, place)
         })
-        .filter(|(clear, place)| *clear >= 10. && (!local || gear.within_day_home_radius(*place)))
+        .filter(|(clear, place)| *clear >= 10. && (!local || gear.within_material_radius(*place)))
         .collect();
     places.sort_by(|a, b| b.0.total_cmp(&a.0));
     let base_y = feet[1].floor() as i32;
@@ -606,12 +606,15 @@ pub(super) fn wool_travel_goal(
     if let Some((at, cell, found)) = gear.hunt.wool_scan.get()
         && now.saturating_sub(at) < Duration::from_secs(3)
         && (cell[0] - base[0]).abs() + (cell[2] - base[2]).abs() <= 12
-        && found.is_none_or(|goal| gear.within_day_home_radius(goal))
+        && found.is_none_or(|goal| gear.within_material_radius(goal))
     {
         return found;
     }
+    // Bed wool is a material trip (the brain boosts it like gather_wood),
+    // so the grass sweep uses the material radius, not the 40-block day
+    // radius: sheep ground beyond 40 blocks from home was never searched.
     let found = open_grass_goal(stream, collisions, gear, feet, now)
-        .filter(|goal| gear.within_day_home_radius(*goal))
+        .filter(|goal| gear.within_material_radius(*goal))
         .or_else(|| fresh_ground_goal(stream, collisions, gear, feet, now, true));
     gear.hunt.wool_scan.set(Some((now, base, found)));
     found

@@ -175,6 +175,8 @@ pub(super) struct HuntState {
     began_with_wool: Option<bool>,
     /// A wool bank trip handed to the owned go_home route task: (started, distance, wool).
     pub(super) wool_bank: Option<(Duration, f32, u32)>,
+    /// This decision already logged its no-target search diagnostic.
+    search_logged: bool,
 }
 
 impl HuntState {
@@ -2325,7 +2327,7 @@ impl Gear {
                 }
                 let held = self.hunt.sweep_goal.filter(|g| {
                     let cell = g.map(|v| v.floor() as i32);
-                    self.within_day_home_radius(*g) && !self
+                    self.within_material_radius(*g) && !self
                         .rejected
                         .iter()
                         .any(|(pt, until)| *until > now && *pt == cell)
@@ -2423,6 +2425,19 @@ impl Gear {
             // ground is searched, not that no sheep exists: fall through
             // to the explore walk below instead of ending the wool hunt
             // on the spot it started.
+            if !self.hunt.search_logged {
+                self.hunt.search_logged = true;
+                tracing::info!(
+                    position = ?feet,
+                    home_distance = self.distance_from_home(feet),
+                    sheep_seen = self.hunt.sheep_seen.len(),
+                    searched = self.hunt.searched.len(),
+                    loaded_sheep = loaded_sheep_present(stream, collisions, player, feet, home),
+                    loaded_food_animal = loaded_food_animal_present(stream, collisions, feet, home),
+                    wool_held = health::wool_of_one_colour(player),
+                    "Hunt search diagnostic: no sheep acquired, exploring"
+                );
+            }
         }
 
         if !want_wool {
