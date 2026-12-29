@@ -1091,6 +1091,21 @@ impl Gear {
             self.set_get_safe_step("walk_home", feet);
         } else {
             self.set_get_safe_step("reach_cover", feet);
+            if self
+                .get_safe
+                .last_feet
+                .is_some_and(|prev| prev[1] - feet[1] > 1.5)
+            {
+                self.events.push(json!({
+                    "kind": "get_safe_fall_hold", "reason": "falling_stop_dig_in",
+                    "drop": self.get_safe.last_feet.unwrap_or(feet)[1] - feet[1],
+                    "position": feet, "cell": base,
+                }));
+                self.clear_pathfind_flags();
+                self.mine = None;
+                self.mine_exact = false;
+                return true;
+            }
             let before = self.dig_refusal;
             if self.dig_in(stream, collisions, player, feet, now, true, true, true) {
                 self.pursue(Objective::Escape, "Get safe: cutting a covered pocket");
@@ -1347,37 +1362,19 @@ impl Gear {
                 return false;
             }
         }
-        if self.home_route_active && daylight_clear {
-            let brain_choice = self
-                .active_decision
-                .as_ref()
-                .map(|a| a.choice.as_str())
-                .unwrap_or_default();
-            let progressed = now.saturating_sub(self.home_route_progress_at) < Duration::from_secs(12);
-            if brain_choice != "go_home" || !progressed {
-                let reason = if brain_choice != "go_home" {
-                    format!("daylight_executor_{}", if brain_choice.is_empty() { "none" } else { brain_choice })
-                } else {
-                    "daylight_no_progress".to_owned()
-                };
-                self.events.push(json!({
-                    "kind": "get_safe_handoff", "reason": reason,
-                    "choice": brain_choice, "position": feet,
-                }));
-                tracing::info!(reason, choice = brain_choice, position = ?feet, "Get safe released the daytime tick");
-                self.home_route_active = false;
-                self.home_route_goal = None;
-                self.home_route_interrupted_at = None;
-                self.home_route_unstuck_active = false;
-                self.mine = None;
-                self.mine_exact = false;
-                self.get_safe.active = false;
-                return false;
-            }
-        }
         if self.home_route_active {
-            if close_hostile || low_health {
-                let reason = if low_health { "low_health" } else { "close_hostile" };
+            let creeper_fuse = self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
+            });
+            let preempt_reason = if low_health {
+                Some("critical_health")
+            } else if creeper_fuse {
+                Some("creeper_fuse")
+            } else {
+                None
+            };
+            if let Some(reason) = preempt_reason {
                 if self.home_route_unstuck_active {
                     self.home_route_unstuck_active = false;
                     self.mine = None;
@@ -1386,16 +1383,18 @@ impl Gear {
                 }
                 if self.home_route_interrupted_at.is_none() {
                     self.events.push(json!({
-                        "kind": "home_route_interrupted", "reason": reason, "position": feet,
+                        "kind": "go_home_preempted", "reason": reason, "position": feet,
                         "cell": feet.map(|v| v.floor() as i32),
                     }));
-                    tracing::info!(reason, position = ?feet, "Home route interrupted");
+                    tracing::info!(reason, position = ?feet, "go_home preempted");
                     self.home_route_interrupted_at = Some(now);
-                    self.home_route_status = "failed";
+                    self.home_route_status = "blocked";
                     self.home_route_reason = Some(reason.to_owned());
                 }
                 self.clear_pathfind_flags();
-                return false;
+                self.goal = None;
+                self.pursue(Objective::SecureShelter, "go_home preempted: holding still");
+                return true;
             }
             if let Some(at) = self.home_route_interrupted_at {
                 if now.saturating_sub(at) < Duration::from_secs(5) {
@@ -1426,11 +1425,8 @@ impl Gear {
                 self.home_route_leg_started_at = now;
             }
         } else {
-            let wants_home = !self.dark
-                && !close_hostile
-                && !low_health
-                && (self.respawn_cave_until.is_some()
-                    || self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home"));
+            let wants_home = self.respawn_cave_until.is_some()
+                || self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home");
             if !wants_home {
                 return false;
             }
@@ -1477,9 +1473,13 @@ impl Gear {
             self.home_route_leg_started_at = now;
             self.home_route_repath_at = now;
             self.events.push(json!({
+                "kind": "go_home_started", "position": feet, "goal": home,
+                "reason": takeback_reason,
+            }));
+            self.events.push(json!({
                 "kind": "home_route_started", "position": feet, "goal": home,
             }));
-            tracing::info!(position = ?feet, goal = ?home, "Home route started");
+            tracing::info!(position = ?feet, goal = ?home, "go_home started");
         }
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             self.home_route_active = false;
@@ -1539,9 +1539,9 @@ impl Gear {
                 self.clear_pathfind_flags();
                 return true;
             }
-            let stalled = now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(8);
+            let stalled = now.saturating_sub(self.home_route_progress_at) >= Duration::from_secs(12);
             let failed = stalled || (self.route_blocked_hint
-                && now.saturating_sub(self.home_route_leg_started_at) >= Duration::from_secs(10));
+                && now.saturating_sub(self.home_route_leg_started_at) >= Duration::from_secs(12));
             if failed {
                 let reason = if stalled { "leg_stalled" } else { "leg_no_route" };
                 let goal_cell = goal.map(|v| v.floor() as i32);
@@ -1571,6 +1571,10 @@ impl Gear {
                     .is_some_and(|origin| origin.map(|v| v.floor() as i32) == base);
                 if same_feet {
                     self.home_route_goal = self.home_route_local_leg(feet, home);
+                    if self.home_path_toward(stream, collisions, player, feet, goal, now) {
+                        self.pursue(Objective::SecureShelter, "go_home: digging or bridging a step");
+                        return true;
+                    }
                     if now >= self.home_route_tunnel_cooldown {
                         self.home_route_tunnel_cooldown = now + Duration::from_secs(5);
                         self.events.push(json!({
@@ -1669,6 +1673,10 @@ impl Gear {
         }
         let Some((waypoint, leg)) = planned else {
             self.events.push(json!({
+                "kind": "go_home_blocked", "reason": "all_headings_blocked",
+                "cell": base, "position": feet, "goal": home,
+            }));
+            self.events.push(json!({
                 "kind": "home_route_leg_failed", "reason": "all_headings_blocked",
                 "cell": base, "position": feet, "goal": home,
             }));
@@ -1722,10 +1730,15 @@ impl Gear {
         let dist = dx.hypot(dz);
         let base_angle = dz.atan2(dx);
         let span = 20f32.min(dist.max(1.));
+        let rise = ((home[1] - feet[1]) * (span / dist.max(1.))).clamp(-2., 3.);
         for attempt in 0..8 {
             let angle = base_angle + self.home_route_heading_offset
                 + (attempt as f32) * 0.6 * if attempt % 2 == 0 { 1. } else { -1. };
-            let candidate = [feet[0] + angle.cos() * span, feet[1], feet[2] + angle.sin() * span];
+            let candidate = [
+                feet[0] + angle.cos() * span,
+                feet[1] + rise,
+                feet[2] + angle.sin() * span,
+            ];
             if !self
                 .home_route_failed_cells
                 .contains(&candidate.map(|v| v.floor() as i32))
@@ -1733,7 +1746,11 @@ impl Gear {
                 return Some(candidate);
             }
         }
-        Some([feet[0] + dx / dist.max(1.) * span, feet[1], feet[2] + dz / dist.max(1.) * span])
+        Some([
+            feet[0] + dx / dist.max(1.) * span,
+            feet[1] + rise,
+            feet[2] + dz / dist.max(1.) * span,
+        ])
     }
 
     pub(super) fn tick_night_pocket(
@@ -2547,6 +2564,21 @@ impl Gear {
             if self.combat_owner_kind.take().is_some() {
                 self.events.push(json!({
                     "kind": "combat_owner_released", "reason": "death", "position": feet,
+                }));
+            }
+            return false;
+        }
+        if self.home_route_active
+            && self.health_fraction.unwrap_or(1.) > 0.3
+            && !self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
+            })
+        {
+            if let Some(kind) = self.combat_owner_kind.take() {
+                self.events.push(json!({
+                    "kind": "combat_owner_released", "reason": "go_home_owner",
+                    "previous": kind, "position": feet,
                 }));
             }
             return false;
