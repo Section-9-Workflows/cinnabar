@@ -692,8 +692,14 @@ impl Gear {
             (owns_home_table || saving_home_wood) && !need_bed;
         let need_table =
             placed_table.is_none() && tables_carried == 0 && need_workbench_item && !suppress_spare_table;
-        let need_place_table =
-            placed_table.is_none() && tables_carried > 0 && need_workbench_item && !suppress_spare_table;
+        // The suppression above saves wood by not crafting a spare table.
+        // Placing an already-crafted table costs no wood, so it must not be
+        // suppressed while home has none: that blocked the door and bed
+        // crafts that need a table at home.
+        let need_place_table = placed_table.is_none()
+            && tables_carried > 0
+            && need_workbench_item
+            && !owns_home_table;
         let total_sticks_needed = u32::from(need_pick) * 2
             + u32::from(need_sword)
             + u32::from(need_axe) * 2
