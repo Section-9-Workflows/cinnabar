@@ -1127,14 +1127,17 @@ impl Gear {
             blocked(self, "door_carried", now);
             return;
         }
-        if let Some(active) = self.active_decision.as_ref()
-            && matches!(
+        if let Some(active) = self.active_decision.as_ref() {
+            if active.choice == "craft" {
+                return;
+            }
+            if matches!(
                 active.choice.as_str(),
                 "sleep_in_bed" | "rest" | "flee" | "fight" | "place_bed"
-            )
-        {
-            blocked(self, "active_decision", now);
-            return;
+            ) {
+                blocked(self, "active_decision", now);
+                return;
+            }
         }
         let Some(site) = self.shelter.as_ref() else {
             blocked(self, "no_refuge", now);
@@ -1152,10 +1155,6 @@ impl Gear {
             .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
             .is_some()
             || count(player, |id| id == "minecraft:crafting_table") > 0;
-        if !table {
-            blocked(self, "no_crafting_table", now);
-            return;
-        }
         let mut boards: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
         let mut logs: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
         for (_, id, n) in items(player) {
@@ -1166,10 +1165,20 @@ impl Gear {
             }
         }
         let board_total = count(player, planks);
-        let choice = if boards.values().any(|n| *n >= 6) {
+        let log_total: u32 = logs.values().sum();
+        let choice = if !table {
+            if board_total >= 4 {
+                "minecraft:crafting_table"
+            } else if log_total >= 1 {
+                "minecraft:planks"
+            } else {
+                blocked(self, "no_crafting_table", now);
+                return;
+            }
+        } else if boards.values().any(|n| *n >= 6) {
             "minecraft:door"
-        } else if let Some((id, _)) = logs.iter().find(|(_, n)| **n >= 2) {
-            id.as_str()
+        } else if log_total >= 1 {
+            "minecraft:planks"
         } else {
             blocked(self, "need_six_planks_or_two_logs", now);
             return;
@@ -1215,6 +1224,8 @@ impl Gear {
 
     pub(in crate::play::gear) fn home_wood_mission(
         &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
         player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
@@ -1230,9 +1241,14 @@ impl Gear {
         {
             return;
         }
+        let has_table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let needed_boards = if has_table { 6 } else { 10 };
         let boards = count(player, planks);
         let logs = count(player, |id| super::crafting::is_log(id));
-        let choice = if boards >= 6 {
+        let choice = if boards >= needed_boards {
             return;
         } else if logs > 0 {
             "minecraft:planks"
@@ -1271,8 +1287,7 @@ impl Gear {
             params.insert("known".to_owned(), serde_json::json!(tree.is_some()));
             let timeout = timeout_for("gather_wood", &params, &self.menu_state, feet, player);
             self.last_wood_mission_at = Some(now);
-            self.last_wood_mission_at = Some(now);
-        self.active_decision = Some(ActiveDecision {
+            self.active_decision = Some(ActiveDecision {
                 choice: "gather_wood".to_owned(),
                 params,
                 decision_id: None,

@@ -1529,6 +1529,7 @@ impl Gear {
             self.clear_pathfind_flags();
             self.home_route_active = false;
             self.home_route_goal = None;
+            self.respawn_cave_until = None;
             self.get_safe.active = false;
             return false;
         }
@@ -1657,7 +1658,9 @@ impl Gear {
                 self.pursue(Objective::SecureShelter, "go_home: digging or bridging a step");
                 return true;
             }
-            let use_go_home = feet[1] + 3.0 < home[1] || self.home_route_stall_streak > 0;
+            let use_go_home = dist <= 24.
+                || (feet[1] - home[1]).abs() > 2.5
+                || self.home_route_stall_streak > 0;
             if use_go_home {
                 self.pathfind.start_go_home(home, now);
             } else {
@@ -1727,15 +1730,35 @@ impl Gear {
             self.pursue(Objective::SecureShelter, "Home route: tunnel leg from stall");
             return true;
         }
+        if dist <= 20. && self.home_route_stall_streak == 0 {
+            self.home_route_goal = Some(home);
+            self.home_route_leg_started_at = now;
+            self.home_route_progress_at = now;
+            self.home_route_repath_at = now;
+            self.home_route_status = "running";
+            self.home_route_reason = None;
+            self.pathfind.start_go_home(home, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Home route: final approach to home",
+            );
+            self.pursue(Objective::SecureShelter, "Home route: final approach to home");
+            return true;
+        }
         let base_angle = dz.atan2(dx);
+        let span = 20f32.min(dist);
         let mut planned = None;
         for attempt in 0..6 {
             let angle = base_angle + self.home_route_heading_offset
                 + (attempt as f32) * 0.6 * if attempt % 2 == 0 { 1. } else { -1. };
             let candidate = [
-                feet[0] + angle.cos() * 20.,
+                feet[0] + angle.cos() * span,
                 feet[1],
-                feet[2] + angle.sin() * 20.,
+                feet[2] + angle.sin() * span,
             ];
             let cell = candidate.map(|v| v.floor() as i32);
             if self.home_route_failed_cells.contains(&cell) {
@@ -2004,6 +2027,16 @@ impl Gear {
             }));
             tracing::info!(cell = ?base, goal = ?toward, "Moving to a natural face to seal a pocket");
             gear.pathfind.start_go_to(toward, 1.5, now);
+        }
+        if gear.pocket_relocations > 0 {
+            let _ = gear.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Get safe: seeking a natural face to seal",
+            );
         }
         gear.pursue(Objective::Escape, "Get safe: seeking a natural face to seal");
         true
@@ -2299,8 +2332,16 @@ impl Gear {
                             "cell": under, "goal": goal, "position": feet,
                         }));
                         tracing::info!(cell = ?under, goal = ?goal, "Walking to eligible dig-down ground");
-                        self.pathfind.start_go_to(goal, 1.5, now);
                     }
+                    self.pathfind.start_go_to(goal, 1.5, now);
+                    let _ = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Walking to eligible dig-down ground",
+                    );
                     return true;
                 }
                 return false;
@@ -2570,6 +2611,14 @@ impl Gear {
             && (feet[1] - inside_pos[1]).abs() <= 1.5;
         if !inside_now {
             self.pathfind.start_go_to(inside_pos, 1.5, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Entering room 0 to plug the doorway",
+            );
             self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
             return true;
         }
@@ -3173,6 +3222,7 @@ impl Gear {
             self.basin_escape_started_at = now;
             self.basin_escape_breaks.clear();
             self.basin_escape_origin = Some(feet);
+            self.basin_escape_target = None;
             self.mine = None;
             self.mine_exact = false;
             self.goal = None;
@@ -3194,6 +3244,7 @@ impl Gear {
             self.basin_stuck_feet = Some(feet);
             self.basin_stuck_since = now;
             self.basin_escape_active = false;
+            self.basin_escape_target = None;
             self.home_route_active = false;
             self.home_route_goal = None;
             self.home_route_interrupted_at = None;
@@ -3255,6 +3306,7 @@ impl Gear {
         if let Some((next, _)) = walk_step {
             if !timed_out {
                 self.clear_pathfind_flags();
+                self.basin_escape_target = None;
                 self.mine = None;
                 self.mine_exact = false;
                 self.goal = Some(next);
@@ -3359,12 +3411,15 @@ impl Gear {
         self.goal = None;
         self.mine = Some(cell);
         self.mine_exact = true;
-        self.events.push(json!({
-            "kind": if natural { "escape_dig_natural" } else { "escape_break" },
-            "cell": cell, "block": block, "position": feet,
-            "breaks": self.basin_escape_breaks,
-        }));
-        tracing::info!(cell = ?cell, %block, natural, "Basin escape break sent");
+        if self.basin_escape_target != Some(cell) {
+            self.basin_escape_target = Some(cell);
+            self.events.push(json!({
+                "kind": if natural { "escape_dig_natural" } else { "escape_break" },
+                "cell": cell, "block": block, "position": feet,
+                "breaks": self.basin_escape_breaks,
+            }));
+            tracing::info!(cell = ?cell, %block, natural, "Basin escape break sent");
+        }
         self.pursue(Objective::Escape, "Digging out of the player-built basin");
         true
     }

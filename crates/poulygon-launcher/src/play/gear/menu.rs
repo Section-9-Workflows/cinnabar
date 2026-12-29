@@ -1873,6 +1873,14 @@ impl Gear {
             && let Some(home) = self.home_entrance().or_else(|| self.home_center())
         {
             self.pathfind.start_go_home(home, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Sheltering inside our home at night",
+            );
             self.pursue(Objective::SecureShelter, "Sheltering inside our home at night");
             return MenuOutcome::Active;
         }
@@ -2022,6 +2030,14 @@ impl Gear {
                     && let Some(home) = self.home_entrance().or_else(|| self.home_center())
                 {
                     self.pathfind.start_go_home(home, now);
+                    let _ = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Sheltering inside our home at night",
+                    );
                     self.pursue(Objective::SecureShelter, "Sheltering inside our home at night");
                     return MenuOutcome::Active;
                 }

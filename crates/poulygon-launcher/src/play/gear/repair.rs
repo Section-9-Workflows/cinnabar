@@ -426,6 +426,14 @@ impl Gear {
         if !at_stance && !face_visible(feet) {
             self.active_decision = None;
             self.pathfind.start_go_to(stand, 0.3, now);
+            let _ = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Stepping into position to repair the excavation",
+            );
             if self
                 .last_stance_diag
                 .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))

@@ -651,6 +651,7 @@ pub struct Gear {
     pub(in crate::play) basin_escape_started_at: Duration,
     pub(in crate::play) basin_escape_breaks: Vec<[i32; 3]>,
     pub(in crate::play) basin_escape_origin: Option<[f32; 3]>,
+    pub(in crate::play) basin_escape_target: Option<[i32; 3]>,
     pub(in crate::play) basin_stuck_feet: Option<[f32; 3]>,
     pub(in crate::play) basin_stuck_since: Duration,
     pub(in crate::play) basin_stuck_log_at: Duration,
@@ -2207,6 +2208,12 @@ impl Gear {
         // menu offered a night stay at dusk that ended as soon as it began.
         self.dark = prefer_refuge || self.dusk_near || (self.after_dawn && self.in_closed_refuge);
         if alive {
+            if self
+                .respawn_cave_until
+                .is_some_and(|until| now >= until || self.at_home(feet))
+            {
+                self.respawn_cave_until = None;
+            }
             self.restore_home_at_day(stream, collisions, player, feet, now);
             if self.fill_gather_until.is_none()
                 && self.at_home(feet)
@@ -2251,7 +2258,9 @@ impl Gear {
                 && self.fill_gather_until.is_none()
             {
                 self.camp.deposit_done = false;
-                self.manage_stores(stream, collisions, player, feet, now);
+                if self.manage_stores(stream, collisions, player, feet, now) {
+                    return;
+                }
             }
         }
         self.refresh_own_table(stream, collisions, feet, now);
@@ -2466,7 +2475,7 @@ impl Gear {
                 self.auto_bed_wool_mission(stream, collisions, player, feet, now);
                 self.auto_bed_mission(player, feet, now);
                 self.home_door_mission(stream, collisions, player, feet, now);
-                self.home_wood_mission(player, feet, now);
+                self.home_wood_mission(stream, collisions, player, feet, now);
                 if !self.camp.bed_registered
                     && count(player, crate::play::gear::crafting::is_bed) > 0
                 {

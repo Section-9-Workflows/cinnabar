@@ -48,7 +48,16 @@ impl Gear {
             .camp
             .owned
             .iter()
-            .find(|(_, id)| id == "minecraft:chest")
+            .filter(|(p, id)| {
+                id == "minecraft:chest"
+                    && (p[0] as f32 + 0.5 - feet[0]).hypot(p[2] as f32 + 0.5 - feet[2]) <= 20.
+                    && (p[1] as f32 - feet[1]).abs() <= 8.
+            })
+            .min_by(|(a, _), (b, _)| {
+                let da = (a[0] as f32 + 0.5 - feet[0]).hypot(a[2] as f32 + 0.5 - feet[2]);
+                let db = (b[0] as f32 + 0.5 - feet[0]).hypot(b[2] as f32 + 0.5 - feet[2]);
+                da.total_cmp(&db)
+            })
             .map(|(p, _)| *p)
         else {
             return false;
