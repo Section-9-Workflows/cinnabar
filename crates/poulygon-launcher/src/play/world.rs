@@ -1732,6 +1732,25 @@ impl Game {
         {
             return;
         }
+        // A re-serve of the material trip already running is not a new
+        // trip: adopting it as a fresh decision reset the hunt and gather
+        // run state every few seconds, so wool hunts ended within seconds
+        // without ever reaching a sheep. Keep the running decision; the
+        // model stays the decision-maker because it asked for this trip.
+        if matches!(choice, "hunt_animals" | "gather_wood")
+            && self
+                .gear
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| active.choice == choice)
+        {
+            tracing::info!(
+                choice,
+                position = ?feet,
+                "Material trip re-serve kept, running trip continues"
+            );
+            return;
+        }
         if choice == "hunt_animals"
             && self
                 .gear
