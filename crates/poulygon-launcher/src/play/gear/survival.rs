@@ -2643,7 +2643,22 @@ impl Gear {
                         .is_some_and(|h| h.block_pos == cell)
             })
         };
+        // A skeleton that survived the night (thunder light leaves them
+        // unburned) shoots through an opened door: keep it shut and hold
+        // inside while a ranged hostile is near the doorway.
+        let ranged_at_door = self.menu_state.threats.iter().any(|t| {
+            t["kind"].as_str().is_some_and(|k| k.contains("skeleton"))
+                && t["distance"].as_f64().is_some_and(|d| d <= 12.)
+        });
         if !self.dark && !self.dusk_near {
+            if has_door && inside_now && door_open == Some(false) && ranged_at_door {
+                self.goal = None;
+                self.pursue(
+                    Objective::SecureShelter,
+                    "Holding inside: ranged hostile at the doorway",
+                );
+                return true;
+            }
             if has_door && inside_now && door_open == Some(false) && home_dist <= 8. {
                 self.doorway_plug_active = true;
                 self.clear_pathfind_flags();
