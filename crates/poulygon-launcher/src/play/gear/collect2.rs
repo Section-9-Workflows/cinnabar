@@ -56,6 +56,7 @@ struct GroundedScan {
     tried: u32,
     near_build: u32,
     checked_cols: u32,
+    rejections: Vec<(Cell, &'static str)>,
 }
 
 struct LiveLogCache {
@@ -201,6 +202,31 @@ fn ring_offset(radius: i32, column: i32) -> (i32, i32) {
     }
 }
 
+/// Lowest log in a column whose block below is solid ground. A lower canopy
+/// or buried log must not hide a real trunk base higher up in the same column.
+/// The y window matches `log_nearby_log_columns` so offers and the executor
+/// name the same trunk.
+fn grounded_log_in_column(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    wx: i32,
+    wz: i32,
+    y_min: i32,
+    y_max: i32,
+) -> Option<Cell> {
+    for y in y_min..=y_max {
+        let cell = [wx, y, wz];
+        let below = terrain::identifier_uncached(stream, collisions, [wx, y - 1, wz]);
+        if terrain::identifier_uncached(stream, collisions, cell).is_some_and(log)
+            && !below.is_some_and(log)
+            && solid_support(below)
+        {
+            return Some(cell);
+        }
+    }
+    None
+}
+
 fn scan_column(
     view: &View<'_>,
     gear: &Gear,
@@ -212,36 +238,36 @@ fn scan_column(
 ) {
     scan.checked_cols += 1;
     let base = scan.origin;
-    let Some(cell) = terrain::first_in_column_uncached(
-        view.stream,
-        view.collisions,
-        wx,
-        wz,
-        base[1] - 16,
-        base[1] + 24,
-        log,
-    ) else {
+    let y_min = base[1] - 12;
+    let y_max = base[1] + 20;
+    let Some(cell) =
+        grounded_log_in_column(view.stream, view.collisions, wx, wz, y_min, y_max)
+    else {
         scan.no_log += 1;
         return;
     };
-    let below = terrain::identifier_uncached(view.stream, view.collisions, [wx, cell[1] - 1, wz]);
-    if below.is_some_and(log) || !solid_support(below) {
-        scan.unsupported += 1;
-        return;
-    }
     let pos = [wx as f32 + 0.5, cell[1] as f32, wz as f32 + 0.5];
     if !gear.within_material_radius(pos) {
         scan.outside_radius += 1;
+        if scan.rejections.len() < 8 {
+            scan.rejections.push((cell, "outside_radius"));
+        }
         return;
     }
     if tried.iter().any(|(c, until)| *c == cell && *until > now) {
         scan.tried += 1;
+        if scan.rejections.len() < 8 {
+            scan.rejections.push((cell, "tried"));
+        }
         return;
     }
     if terrain::constructed_near(view.stream, view.collisions, cell, 3)
         || terrain::threatens_structure(view.stream, view.collisions, cell, &scan.own)
     {
         scan.near_build += 1;
+        if scan.rejections.len() < 8 {
+            scan.rejections.push((cell, "near_build"));
+        }
         return;
     }
     let feet = scan.origin_feet;
@@ -581,22 +607,16 @@ impl Gear {
                 }) {
                     return;
                 }
-                let Some(cell) = terrain::first_in_column_uncached(
+                let Some(cell) = grounded_log_in_column(
                     stream,
                     collisions,
                     wx,
                     wz,
-                    base[1] - 16,
-                    base[1] + 24,
-                    log,
+                    base[1] - 12,
+                    base[1] + 20,
                 ) else {
                     return;
                 };
-                let below =
-                    terrain::identifier_uncached(stream, collisions, [wx, cell[1] - 1, wz]);
-                if below.is_some_and(log) || !solid_support(below) {
-                    return;
-                }
                 let pos = [cx, cell[1] as f32, cz];
                 if self.is_wood_site_exhausted(dimension, pos, now) {
                     return;
@@ -981,6 +1001,9 @@ impl Gear {
                         near_build = state.near_build,
                         "Collect2 grounded trunk scan finished"
                     );
+                    for (cell, reason) in state.rejections.drain(..) {
+                        tracing::info!(?cell, reason, "Collect2 rejected log column");
+                    }
                     self.collect2.scan_cache = finish_logs(std::mem::take(&mut state.found));
                     self.collect2.scan_at = Some(now);
                     state.next_radius = 0;

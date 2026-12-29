@@ -2414,6 +2414,32 @@ impl Gear {
             && alive
             && self.tick_get_safe(stream, collisions, player, feet, now, alive)
         {
+            // A served eat decision must still reach its executor while the
+            // sealed pocket owns the tick. Otherwise every re-served eat
+            // expires at its 60 s timeout with the food still carried.
+            if let Some(active) = self.active_decision.clone()
+                && active.choice == "eat"
+            {
+                match self.execute_food_choice(
+                    &active, stream, collisions, player, feet, now, route_blocked,
+                ) {
+                    hunt::FoodChoiceStep::Succeeded => {
+                        self.active_decision = None;
+                        let mut done = active;
+                        done.succeeded = true;
+                        self.menu_outcomes
+                            .push(self.decision_record(&done, "succeeded", None, player));
+                    }
+                    hunt::FoodChoiceStep::Failed(reason) => {
+                        if let menu::MenuOutcome::Finished(record) =
+                            self.finish_decision(reason, now, stream, player, feet)
+                        {
+                            self.menu_outcomes.push(record);
+                        }
+                    }
+                    hunt::FoodChoiceStep::Active => {}
+                }
+            }
             return;
         }
         if !alive {
