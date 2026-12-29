@@ -107,6 +107,7 @@ impl Gear {
         feet: [f32; 3],
         min_dist: f32,
         now: Duration,
+        guarded: impl Fn([f32; 3]) -> bool,
     ) -> Option<[f32; 3]> {
         let mut best: Option<(f32, [f32; 3])> = None;
         let mut consider = |pos: [f32; 3]| {
@@ -114,6 +115,7 @@ impl Gear {
             if dist < min_dist
                 || self.is_wood_site_exhausted(dimension, pos, now)
                 || !self.home_by_dark_with_margin(feet, pos, 24.)
+                || guarded(pos)
             {
                 return;
             }

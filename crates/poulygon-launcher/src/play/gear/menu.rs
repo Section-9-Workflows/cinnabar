@@ -1264,7 +1264,13 @@ pub(in crate::play) fn offer(
         None
     };
     let far_tree_goal = if local_tree_goal.is_none() && live_log_goal.is_none() {
-        gear.best_far_wood_site(dimension, feet, 0., now)
+        let own = gear.own_structure_cells(dimension);
+        let guarded = |pos: [f32; 3]| {
+            let cell = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+            terrain::constructed_near_exempt(stream, collisions, cell, 3, &own)
+                || terrain::threatens_structure(stream, collisions, cell, &own)
+        };
+        gear.best_far_wood_site(dimension, feet, 0., now, guarded)
             .filter(|goal| gear.within_material_radius(*goal))
     } else {
         None

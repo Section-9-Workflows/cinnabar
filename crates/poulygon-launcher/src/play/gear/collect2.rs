@@ -1230,8 +1230,24 @@ impl Gear {
                             *until > now && horizontal(*place, feet) > 2.
                         });
                         self.collect2.explored.push((feet, now + EXPLORED_FOR));
+                        let own = self.own_structure_cells(dimension);
+                        let guarded = |pos: [f32; 3]| {
+                            let cell = cell_of(pos);
+                            terrain::constructed_near_exempt(
+                                view.stream,
+                                view.collisions,
+                                cell,
+                                3,
+                                &own,
+                            ) || terrain::threatens_structure(
+                                view.stream,
+                                view.collisions,
+                                cell,
+                                &own,
+                            )
+                        };
                         if let Some(site) = self
-                            .best_far_wood_site(dimension, feet, 16., now)
+                            .best_far_wood_site(dimension, feet, 16., now, guarded)
                             .filter(|site| {
                                 !self
                                     .collect2
