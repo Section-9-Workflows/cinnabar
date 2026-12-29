@@ -2923,7 +2923,8 @@ impl Gear {
             }));
             tracing::info!(reason, position = ?feet, "Holding safely between brain picks");
         }
-        self.enabled = false;
+        self.pursue(Objective::SecureShelter, "Holding safely between brain picks");
+        self.note("Holding safely between brain picks");
         true
     }
 }
@@ -3046,10 +3047,7 @@ impl Gear {
             .collect::<Vec<_>>();
         let constructed_walls = near_surrounds
             .iter()
-            .filter(|p| {
-                id(**p).is_some_and(super::terrain::is_constructed)
-                    && super::terrain::first_constructed(stream, collisions, **p, &own).is_none()
-            })
+            .filter(|p| id(**p).is_some_and(super::terrain::is_constructed) && !own.contains(*p))
             .count();
         if let Some(prev) = self.basin_stuck_feet {
             if (feet[0] - prev[0]).hypot(feet[2] - prev[2]) > 0.5
@@ -3080,7 +3078,7 @@ impl Gear {
         }
         if !self.basin_escape_active {
             let stuck = now.saturating_sub(self.basin_stuck_since) >= Duration::from_secs(4);
-            if !stuck || (constructed_walls < 1 && !self.route_blocked_hint) {
+            if !stuck || !self.route_blocked_hint {
                 return false;
             }
             self.basin_escape_active = true;
@@ -3088,16 +3086,14 @@ impl Gear {
             self.basin_escape_started_at = now;
             self.basin_escape_breaks.clear();
             self.basin_escape_origin = Some(feet);
+            self.mine = None;
+            self.mine_exact = false;
+            self.goal = None;
             self.events.push(json!({
                 "kind": "basin_escape_started", "cell": base, "position": feet,
                 "constructed_walls": constructed_walls,
             }));
             tracing::info!(cell = ?base, constructed_walls, "Basin escape started");
-        }
-        if now.saturating_sub(self.basin_step_at) >= Duration::from_secs(3) {
-            self.basin_step_at = now;
-            self.pathfind
-                .start_go_to([feet[0] - 3., feet[1], feet[2] - 1.], 1.5, now);
         }
         let origin = self.basin_escape_origin.unwrap_or(feet);
         let exited = (feet[0] - origin[0]).hypot(feet[2] - origin[2]) >= 2.0
@@ -3119,26 +3115,9 @@ impl Gear {
             self.clear_pathfind_flags();
             return false;
         }
-        if now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(16)
-            || self.basin_escape_breaks.len() >= 2
-        {
-            let reason = if self.basin_escape_breaks.len() >= 2 {
-                "stale_world_no_progress"
-            } else if constructed_walls > 0 {
-                "placed_build_protected"
-            } else {
-                "basin_no_natural_exit"
-            };
-            self.events.push(json!({
-                "kind": "escape_blocked", "reason": reason, "cell": base,
-                "position": feet, "breaks": self.basin_escape_breaks,
-            }));
-            tracing::info!(reason, cell = ?base, "Basin escape blocked");
-            self.basin_escape_active = false;
-            return false;
-        }
+        let timed_out = now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(25);
         if self.mine.is_some() && self.mine_exact {
-            if id(self.mine.unwrap()).is_some_and(|b| b != "minecraft:air") {
+            if !timed_out && id(self.mine.unwrap()).is_some_and(|b| b != "minecraft:air") {
                 return true;
             }
             self.mine = None;
@@ -3154,6 +3133,66 @@ impl Gear {
                 [0, dz.signum() as i32]
             }
         });
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let current_dist = (feet[0] - origin[0]).hypot(feet[2] - origin[2]);
+        let mut walk_step: Option<([f32; 3], f32)> = None;
+        for [dx, dz] in [toward, [1, 0], [-1, 0], [0, 1], [0, -1]] {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let nx = (base[0] + dx) as f32 + 0.5;
+            let nz = (base[2] + dz) as f32 + 0.5;
+            let Some(next) = crate::play::observer::navigation::standing(&world, nx, nz, feet[1])
+            else {
+                continue;
+            };
+            if crate::play::observer::navigation::passage(&world, feet, next).is_none() {
+                continue;
+            }
+            let dist = (next[0] - origin[0]).hypot(next[2] - origin[2]);
+            if dist > current_dist + 0.25 && walk_step.is_none_or(|(_, best)| dist > best) {
+                walk_step = Some((next, dist));
+            }
+        }
+        if walk_step.is_none() {
+            let origin_cell = origin.map(|v| v.floor() as i32);
+            let center = [base[0] as f32 + 0.5, feet[1], base[2] as f32 + 0.5];
+            if base != origin_cell && (feet[0] - center[0]).hypot(feet[2] - center[2]) > 0.25 {
+                walk_step = Some((center, current_dist));
+            }
+        }
+        if let Some((next, _)) = walk_step {
+            if !timed_out {
+                self.clear_pathfind_flags();
+                self.mine = None;
+                self.mine_exact = false;
+                self.goal = Some(next);
+                self.pursue(Objective::Escape, "Stepping out of the player-built basin");
+                return true;
+            }
+        }
+        if timed_out || self.basin_escape_breaks.len() >= 3 {
+            let reason = if self.basin_escape_breaks.len() >= 3 {
+                "break_limit_3"
+            } else if timed_out && !self.basin_escape_breaks.is_empty() {
+                "stale_world_no_progress"
+            } else if constructed_walls > 0 {
+                "placed_build_protected"
+            } else {
+                "basin_no_natural_exit"
+            };
+            self.events.push(json!({
+                "kind": "escape_blocked", "reason": reason, "cell": base,
+                "position": feet, "breaks": self.basin_escape_breaks,
+            }));
+            tracing::info!(reason, cell = ?base, "Basin escape blocked");
+            self.basin_escape_active = false;
+            return false;
+        }
         let mut ordered = vec![
             [base[0] + toward[0], base[1], base[2] + toward[1]],
             [base[0] + toward[0], base[1] + 1, base[2] + toward[1]],
@@ -3190,7 +3229,15 @@ impl Gear {
             for &cell in &ordered {
                 let Some(block) = id(cell) else { continue };
                 if !super::terrain::is_constructed(block)
-                    || super::terrain::first_constructed(stream, collisions, cell, &own).is_none()
+                    || own.contains(&cell)
+                    || matches!(
+                        block,
+                        "minecraft:chest"
+                            | "minecraft:trapped_chest"
+                            | "minecraft:ender_chest"
+                            | "minecraft:barrel"
+                            | "minecraft:shulker_box"
+                    )
                     || self.basin_escape_breaks.contains(&cell)
                 {
                     continue;
@@ -3209,9 +3256,9 @@ impl Gear {
         };
         let natural = natural.is_some();
         if !natural {
-            if self.basin_escape_breaks.len() >= 2 {
+            if self.basin_escape_breaks.len() >= 3 {
                 self.events.push(json!({
-                    "kind": "escape_blocked", "reason": "stale_world_no_progress",
+                    "kind": "escape_blocked", "reason": "break_limit_3",
                     "cell": cell, "position": feet, "breaks": self.basin_escape_breaks,
                 }));
                 self.basin_escape_active = false;
@@ -3222,6 +3269,7 @@ impl Gear {
         self.clear_pathfind_flags();
         super::close(player);
         super::select_tool(player, "_pickaxe");
+        self.goal = None;
         self.mine = Some(cell);
         self.mine_exact = true;
         self.events.push(json!({

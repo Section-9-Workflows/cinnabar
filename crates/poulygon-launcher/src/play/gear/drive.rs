@@ -126,6 +126,26 @@ impl Gear {
             }
             return;
         }
+        if self.basin_escape_active && self.mine.is_none() {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.jump = Default::default();
+            if let Some(goal) = self.goal {
+                let target = [goal[0], eye[1], goal[2]];
+                if crate::play::observer::steer(input, rotation, eye, target, delta) {
+                    input.movement = [0., 1.];
+                    input.buttons.forward = true;
+                    if goal[1] > eye[1] - 1.62 + 0.4 {
+                        input.jump = semantic_input::ActionPhase {
+                            pressed: true,
+                            held: true,
+                            released: false,
+                        };
+                    }
+                }
+            }
+            return;
+        }
         // Direct step-off when perched on a stuck 1x1 pillar/ledge or descending
         // onto a checked landing whose drop exceeds normal A* walking height limits.
         // A committed swim out of a pit must reach the water even when a
@@ -375,10 +395,25 @@ impl Gear {
                     return;
                 }
             }
+            let basin_escape_allowed = self.basin_escape_active
+                && self.mine == Some(target)
+                && target_id.is_some_and(|id| {
+                    !super::terrain::is_constructed(id)
+                        || (self.basin_escape_breaks.contains(&target)
+                            && !matches!(
+                                id,
+                                "minecraft:chest"
+                                    | "minecraft:trapped_chest"
+                                    | "minecraft:ender_chest"
+                                    | "minecraft:barrel"
+                                    | "minecraft:shulker_box"
+                            ))
+                });
             let allowed = plug_allowed
                 || trapped.as_ref().is_some_and(|v| v.allowed)
                 || pathfind_natural
-                || pathfind_placed;
+                || pathfind_placed
+                || basin_escape_allowed;
             if let Some(cut) = trapped
                 .as_ref()
                 .filter(|v| v.allowed && v.nearest.is_some())

@@ -287,6 +287,7 @@ impl Gear {
                     super::strategy::Objective::RecoverHealth
                         | super::strategy::Objective::StockFood
                 ))
+            || self.basin_escape_active
             || (self.mine.is_some() && matches!(self.objective, super::strategy::Objective::Escape))
             // A committed starter wood trip must keep driving while a
             // remembered-only threat keeps the observer in escape mode:

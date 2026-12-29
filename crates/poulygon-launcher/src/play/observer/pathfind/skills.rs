@@ -2552,8 +2552,9 @@ pub(in crate::play) fn boxed_in(
     !plan.reached && started.elapsed() < BUDGET
 }
 
-/// True when every loaded side of the feet cell is blocked. An open air
-/// neighbor means the player can walk or drop without breaking a wall.
+/// True when every loaded side of the feet cell is blocked or drops past a
+/// survivable landing. An open air neighbor with a safe floor or water below
+/// means the player can walk or drop without breaking a wall.
 fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
     let fx = feet[0].floor() as i32;
     let fy = feet[1].floor() as i32;
@@ -2564,7 +2565,13 @@ fn enclosed(world: &LiveWorld<'_>, feet: [f32; 3]) -> bool {
         if world.identifier(feet_n) == Some("minecraft:air")
             && world.identifier(head_n) == Some("minecraft:air")
         {
-            return false;
+            let nx = (fx + dx) as f32 + 0.5;
+            let nz = (fz + dz) as f32 + 0.5;
+            if let Some((landing, swim)) = super::standing_or_swim(world, nx, nz, feet[1] + 0.35)
+                && (swim || feet[1] - landing[1] <= 6.2)
+            {
+                return false;
+            }
         }
     }
     true
