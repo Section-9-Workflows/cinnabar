@@ -29,8 +29,8 @@ const SCAN_RADIUS: i32 = 48;
 /// Prefer wild trunks within this horizontal distance of home before wandering
 /// farther out within the material radius.
 const PREFERRED_HOME_WOOD_RADIUS: f32 = 30.0;
-const SKILL_TIMEOUT: Duration = Duration::from_secs(80);
-const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
+const SKILL_TIMEOUT: Duration = Duration::from_secs(160);
+const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(60);
 const TARGET_LEG_TIMEOUT: Duration = Duration::from_secs(16);
 /// Reuse the live grounded-log offer result while the player stays nearby so
 /// `menu::offer` does not rescan 48-block rings on every world-loop tick.
@@ -2280,7 +2280,7 @@ fn explore_stand(
             if terrain::constructed_near(view.stream, view.collisions, cell_of(stand), 3) {
                 continue;
             }
-            let home_penalty = gear.distance_from_home(stand).unwrap_or(0.) * 0.25;
+            let home_penalty = gear.distance_from_home(stand).unwrap_or(0.) * 0.05;
             let score = stand[1] + horizontal(feet, stand) * 0.05 - home_penalty;
             if best.is_none_or(|(_, s)| score > s) {
                 best = Some((stand, score));

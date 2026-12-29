@@ -5,13 +5,20 @@ use std::time::Duration;
 /// Wild tree stands observed in recorded Overworld play. Used as fallback
 /// wood-trip targets when no wild trunk sits inside the local scan, and
 /// skipped for 30 minutes if visited with no remaining trunk.
-const SCOUTED_OVERWORLD_TREES: [[f32; 3]; 6] = [
+const SCOUTED_OVERWORLD_TREES: &[[f32; 3]] = &[
     [-84.5, 62.0, 11.5],
     [-100.5, 62.0, -22.5],
     [-143.5, 71.0, -41.5],
     [-148.5, 71.0, -39.5],
     [-77.5, 87.0, -58.5],
     [-55.8, 89.0, -85.5],
+    [-189.5, 86.0, -73.5],
+    [-187.5, 92.0, -57.5],
+    [-190.5, 89.0, -62.5],
+    [-193.5, 83.0, -68.5],
+    [-194.5, 82.0, -74.5],
+    [-197.5, 83.0, -78.5],
+    [-194.5, 91.0, -55.5],
 ];
 
 const WOOD_SITE_EXHAUST_TTL: Duration = Duration::from_secs(1800);
@@ -142,7 +149,7 @@ impl Gear {
             }
         }
         if dimension == 0 {
-            for pos in SCOUTED_OVERWORLD_TREES {
+            for &pos in SCOUTED_OVERWORLD_TREES {
                 consider(pos);
             }
         }
