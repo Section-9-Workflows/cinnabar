@@ -2576,7 +2576,25 @@ impl Gear {
             vestibule[1] as f32,
             vestibule[2] as f32 + 0.5,
         ];
-        let inside_pos = [inside[0] as f32 + 0.5, inside[1] as f32, inside[2] as f32 + 0.5];
+        // The deep hold target is the farthest floor cell of room 0, not
+        // the first inside cell: the player used to hover on the vestibule
+        // boundary within arrival distance of the nearer target.
+        let deep_cell = self.shelter.as_ref().map_or(inside, |site| {
+            site.cavity
+                .iter()
+                .copied()
+                .filter(|cell| cell[1] == mouth[1])
+                .max_by_key(|cell| {
+                    let (depth, _, across) = site.local_coords(*cell);
+                    (depth, -across.abs())
+                })
+                .unwrap_or(inside)
+        });
+        let inside_pos = [
+            deep_cell[0] as f32 + 0.5,
+            deep_cell[1] as f32,
+            deep_cell[2] as f32 + 0.5,
+        ];
         let approach_pos = [
             approach[0] as f32 + 0.5,
             approach[1] as f32,
