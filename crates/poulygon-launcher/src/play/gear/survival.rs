@@ -2882,6 +2882,36 @@ impl Gear {
                     );
                     return true;
                 }
+                // Stage through the doorstep landing first: targeting the
+                // deep inside cell from beside the shell found no walkable
+                // route and left the player walking the outside wall.
+                if home_dist > 3.2 || (feet[1] - mouth[1] as f32).abs() > 1.5 {
+                    self.pathfind.start_go_to(approach_pos, 0.8, now);
+                    let outcome = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Approaching home door landing to enter room 0",
+                    );
+                    if matches!(
+                        outcome,
+                        crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                    ) {
+                        self.goal = Some(approach_pos);
+                        self.pathfind_close = true;
+                        self.events.push(json!({
+                            "kind": "home_door_approach_direct", "cell": mouth,
+                            "position": feet,
+                        }));
+                    }
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Approaching home door landing to enter room 0",
+                    );
+                    return true;
+                }
                 self.pathfind.start_go_to(inside_pos, 0.8, now);
                 let _ = self.tick_pathfind_drive(
                     stream,
