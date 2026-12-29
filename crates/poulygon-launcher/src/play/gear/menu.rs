@@ -2061,6 +2061,23 @@ impl Gear {
                 }
             }
             "hide" => {
+                // A served hide at night far from home with no closed refuge
+                // is the night pocket's job (dig, seal, verify, hold to
+                // dawn), not a dig-in here: dig-in refuses the built basin
+                // at spawn, so hide failed and was re-served all night on
+                // R44 while the player died in the open.
+                let far_from_home = self
+                    .home_center()
+                    .or_else(|| self.home_entrance())
+                    .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > 30.);
+                if self.dark
+                    && far_from_home
+                    && !self.in_closed_refuge
+                    && self.tick_night_pocket(stream, collisions, player, feet, now, true)
+                {
+                    self.pursue(Objective::Escape, "Brain choice: hide far from home, night pocket");
+                    return MenuOutcome::Active;
+                }
                 if self.home_reachable_at_night(feet)
                     && let Some(home) = self.home_entrance().or_else(|| self.home_center())
                 {

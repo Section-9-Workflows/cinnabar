@@ -1987,7 +1987,15 @@ impl Gear {
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
         });
-        if close_hostile {
+        // A served hide is the brain's night order: a close hostile is the
+        // reason to dig now, not a reason to give the tick back (on R44
+        // this bail handed every tick to the failing dig-in and the flee
+        // reflex while the player stood in the open basin).
+        let served_hide = self
+            .active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "hide");
+        if close_hostile && !served_hide {
             return false;
         }
         let origin = *self.pocket_origin.get_or_insert(feet);
