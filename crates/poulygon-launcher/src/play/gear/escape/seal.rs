@@ -317,7 +317,40 @@ impl Gear {
         self.hide_seal_target = Some(cell);
         self.hide_seal_since = None;
         self.hide_seal_retry = now;
+        tracing::info!(cell = ?cell, reason = "open_side", "Pocket seal target");
         true
+    }
+
+    /// Choose an open face around the feet or head cells that is backed by
+    /// existing solid ground or roof, so a pocket always has placement faces
+    /// even when dig_in carved no recorded side step.
+    fn direct_seal_face(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        base: [i32; 3],
+    ) -> Option<[i32; 3]> {
+        let own = self.own_structure_cells(stream.current_dimension());
+        let id = |p: [i32; 3]| terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| id(p).is_some_and(terrain::natural_solid);
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [0, 1] {
+                let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                if id(cell) != Some("minecraft:air")
+                    || !solid([cell[0], cell[1] - 1, cell[2]])
+                    || !(solid([cell[0] - dx, cell[1], cell[2] - dz])
+                        || id([cell[0], cell[1] + 1, cell[2]])
+                            .is_some_and(terrain::natural_solid))
+                    || terrain::constructed_near_exempt(stream, collisions, cell, 2, &own)
+                    || terrain::threatens_structure(stream, collisions, cell, &own)
+                {
+                    continue;
+                }
+                tracing::info!(cell = ?cell, reason = "open_face_direct", "Pocket seal target");
+                return Some(cell);
+            }
+        }
+        None
     }
 
     /// Record a plug placement that was really sent into an empty cell.
@@ -811,11 +844,16 @@ impl Gear {
             return self.deepen_for_roof(base, now);
         }
         let Some(cell) = self.hide_seal_target else {
-            if landed
-                && !burrow_digging
-                && !Self::sides_closed(stream, collisions, base)
-            {
-                return self.deepen_for_roof(base, now);
+            if landed && !burrow_digging {
+                if let Some(face) = self.direct_seal_face(stream, collisions, base) {
+                    self.hide_seal_target = Some(face);
+                    self.hide_seal_since = None;
+                    self.hide_seal_retry = now;
+                    return true;
+                }
+                if !Self::sides_closed(stream, collisions, base) {
+                    return self.deepen_for_roof(base, now);
+                }
             }
             return false;
         };
