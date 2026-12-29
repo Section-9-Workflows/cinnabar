@@ -331,7 +331,8 @@ impl Gear {
                 target,
                 &self.own_plugs,
                 dimension,
-            ) || self.own_home_wall(stream, collisions, target);
+            ) || self.own_home_wall(stream, collisions, target)
+                || self.own_home_mouth_plug(stream, collisions, target);
             let feet = [eye[0], eye[1] - 1.62, eye[2]];
             let allow_trapped = self.dig_out_active || self.trapped_climb(stream, collisions, feet);
             let trapped = allow_trapped.then(|| {

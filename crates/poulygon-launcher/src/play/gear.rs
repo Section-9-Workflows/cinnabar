@@ -2185,10 +2185,14 @@ impl Gear {
             self.refresh_bed(stream, collisions, feet, now);
         }
         self.relocate_distant_unexpanded_refuge(now);
-        self.in_closed_refuge = self
-            .shelter
-            .as_ref()
-            .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        self.in_closed_refuge = self.shelter.as_ref().is_some_and(|s| {
+            let feet_cell = feet.map(|v| v.floor() as i32);
+            let inside = feet_cell != s.mouth
+                && (s.contains(feet) || feet_cell == s.cell(1, 0, 0));
+            inside
+                && (s.closed_door(stream, collisions)
+                    || (!self.home_adopted_now() && s.plugged_doorway(stream, collisions)))
+        });
         match self.shelter.as_ref() {
             None => self.shelter_habitable = false,
             Some(_) if self.home_adopted_now() => self.shelter_habitable = true,
@@ -2616,10 +2620,14 @@ impl Gear {
             return;
         }
         self.securing_refuge = false;
-        self.in_closed_refuge = self
-            .shelter
-            .as_ref()
-            .is_some_and(|s| s.closed_door(stream, collisions) && s.contains(feet));
+        self.in_closed_refuge = self.shelter.as_ref().is_some_and(|s| {
+            let feet_cell = feet.map(|v| v.floor() as i32);
+            let inside = feet_cell != s.mouth
+                && (s.contains(feet) || feet_cell == s.cell(1, 0, 0));
+            inside
+                && (s.closed_door(stream, collisions)
+                    || (!self.home_adopted_now() && s.plugged_doorway(stream, collisions)))
+        });
         match self.shelter.as_ref() {
             None => self.shelter_habitable = false,
             Some(_) if self.home_adopted_now() => self.shelter_habitable = true,

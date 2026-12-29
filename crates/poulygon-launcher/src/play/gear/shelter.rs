@@ -163,6 +163,23 @@ impl Shelter {
             && self.door_open(stream, collisions) == Some(false)
     }
 
+    /// True when both doorway mouth cells are sealed with solid non-door blocks.
+    pub(super) fn plugged_doorway(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        if self.dimension != stream.current_dimension() || self.has_door(stream, collisions) {
+            return false;
+        }
+        let head = [self.mouth[0], self.mouth[1] + 1, self.mouth[2]];
+        [self.mouth, head].into_iter().all(|cell| {
+            terrain::identifier(stream, collisions, cell).is_some_and(|b| {
+                !door(b) && (terrain::natural_solid(b) || terrain::is_constructed(b))
+            })
+        })
+    }
+
     pub fn has_door(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> bool {
         terrain::identifier(stream, collisions, self.mouth).is_some_and(door)
     }
@@ -1220,6 +1237,41 @@ impl Gear {
             Some(feet),
             now,
         );
+    }
+
+    /// True when `target` is a non-door solid plug sitting in our own
+    /// self-built shelter's doorway cells (`mouth` or `mouth + y`).
+    pub(in crate::play::gear) fn own_home_mouth_plug(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        target: [i32; 3],
+    ) -> bool {
+        if self.home_adopted_now() {
+            return false;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        if site.dimension != stream.current_dimension() {
+            return false;
+        }
+        let head = [site.mouth[0], site.mouth[1] + 1, site.mouth[2]];
+        if target != site.mouth && target != head {
+            return false;
+        }
+        terrain::identifier(stream, collisions, target).is_some_and(|b| {
+            !door(b)
+                && (terrain::natural_solid(b) || terrain::is_constructed(b))
+                && !matches!(
+                    b,
+                    "minecraft:chest"
+                        | "minecraft:trapped_chest"
+                        | "minecraft:ender_chest"
+                        | "minecraft:barrel"
+                        | "minecraft:shulker_box"
+                )
+        })
     }
 
     /// True when `cell` lies inside our home's interior (room cavity/vestibule

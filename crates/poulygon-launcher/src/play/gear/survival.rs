@@ -2536,10 +2536,19 @@ impl Gear {
             self.doorway_plug_active = false;
             return false;
         }
-        let Some((dimension, mouth, inside)) = self
+        let Some((dimension, mouth, vestibule, inside, approach, contains_feet)) = self
             .shelter
             .as_ref()
-            .map(|site| (site.dimension, site.mouth, site.cell(0, 0, 0)))
+            .map(|site| {
+                (
+                    site.dimension,
+                    site.mouth,
+                    site.cell(1, 0, 0),
+                    site.cell(2, 0, 0),
+                    site.cell(-1, 0, 0),
+                    site.contains(feet),
+                )
+            })
         else {
             return false;
         };
@@ -2547,49 +2556,86 @@ impl Gear {
             return false;
         }
         let head = [mouth[0], mouth[1] + 1, mouth[2]];
+        let vestibule_pos = [
+            vestibule[0] as f32 + 0.5,
+            vestibule[1] as f32,
+            vestibule[2] as f32 + 0.5,
+        ];
         let inside_pos = [inside[0] as f32 + 0.5, inside[1] as f32, inside[2] as f32 + 0.5];
+        let approach_pos = [
+            approach[0] as f32 + 0.5,
+            approach[1] as f32,
+            approach[2] as f32 + 0.5,
+        ];
+        let feet_cell = feet.map(|v| v.floor() as i32);
+        let inside_now = feet_cell != mouth && (contains_feet || feet_cell == vestibule);
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
         let solid = |p: [i32; 3]| {
             id(p).is_some_and(|b| super::terrain::natural_solid(b) || super::terrain::is_constructed(b))
         };
-        if !self.dark && !self.dusk_near {
-            if !self.doorway_plugs.is_empty() {
-                let cell = self.doorway_plugs[0];
-                if id(cell).is_some_and(super::terrain::is_constructed) {
-                    self.clear_pathfind_flags();
-                    super::close(player);
-                    super::select_tool(player, "_pickaxe");
-                    self.mine = Some(cell);
-                    self.mine_exact = true;
-                    self.events.push(json!({
-                        "kind": "home_doorway_unplug", "cell": cell, "position": feet,
-                    }));
-                    tracing::info!(cell = ?cell, "Breaking our doorway plug at daylight");
-                    return true;
-                }
-                self.doorway_plugs.remove(0);
-                return true;
-            }
-            self.doorway_plug_active = false;
-            return false;
-        }
         let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
             .hypot(feet[2] - (mouth[2] as f32 + 0.5));
         let has_door = self
             .shelter
             .as_ref()
             .is_some_and(|site| site.has_door(stream, collisions));
+        let door_cells = [mouth, head];
+        if !self.dark && !self.dusk_near {
+            if !self.home_adopted_now()
+                && !has_door
+                && home_dist <= 25.
+                && let Some(cell) = [head, mouth]
+                    .into_iter()
+                    .find(|&c| self.own_home_mouth_plug(stream, collisions, c))
+            {
+                let dist = (feet[0] - (cell[0] as f32 + 0.5))
+                    .hypot(feet[2] - (cell[2] as f32 + 0.5));
+                let dy = (feet[1] - cell[1] as f32).abs();
+                if dist > 3.8 || dy > 2.2 {
+                    let stand = if inside_now { vestibule_pos } else { approach_pos };
+                    self.pathfind.start_go_to(stand, 1.2, now);
+                    let _ = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Walking to unplug our home doorway at daylight",
+                    );
+                    self.pursue(Objective::Escape, "Walking to unplug our home doorway at daylight");
+                    return true;
+                }
+                self.clear_pathfind_flags();
+                super::close(player);
+                super::select_tool(player, "_pickaxe");
+                self.goal = None;
+                self.mine = Some(cell);
+                self.mine_exact = true;
+                if self.basin_escape_target != Some(cell) {
+                    self.basin_escape_target = Some(cell);
+                    self.events.push(json!({
+                        "kind": "home_doorway_unplug", "cell": cell, "position": feet,
+                    }));
+                    tracing::info!(cell = ?cell, "Breaking our doorway plug at daylight");
+                }
+                return true;
+            }
+            self.doorway_plugs.clear();
+            self.doorway_plug_active = false;
+            return false;
+        }
         if home_dist > 25. || has_door {
             self.doorway_plug_active = false;
             return false;
         }
-        let door_cells = [mouth, head];
-        if door_cells.iter().all(|&cell| solid(cell)) {
-            self.events.push(json!({
-                "kind": "home_doorway_plugged", "cells": door_cells,
-                "position": feet, "reason": "doorway_solid",
-            }));
-            tracing::info!(cells = ?door_cells, "Home doorway verified solid");
+        if door_cells.iter().all(|&cell| solid(cell)) && inside_now {
+            if self.doorway_plug_active {
+                self.events.push(json!({
+                    "kind": "home_doorway_plugged", "cells": door_cells,
+                    "position": feet, "reason": "doorway_solid",
+                }));
+                tracing::info!(cells = ?door_cells, position = ?feet, "Home doorway verified solid");
+            }
             self.doorway_plug_active = false;
             self.goal = None;
             self.pursue(Objective::Escape, "Holding inside the plugged home doorway");
@@ -2607,10 +2653,38 @@ impl Gear {
             self.doorway_plug_active = false;
             return false;
         }
-        let inside_now = (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) <= 1.5
-            && (feet[1] - inside_pos[1]).abs() <= 1.5;
         if !inside_now {
-            self.pathfind.start_go_to(inside_pos, 1.5, now);
+            if !self.home_adopted_now()
+                && let Some(cell) = [head, mouth]
+                    .into_iter()
+                    .find(|&c| self.own_home_mouth_plug(stream, collisions, c))
+            {
+                let dist = (feet[0] - (cell[0] as f32 + 0.5))
+                    .hypot(feet[2] - (cell[2] as f32 + 0.5));
+                let dy = (feet[1] - cell[1] as f32).abs();
+                if dist <= 3.8 && dy <= 2.2 {
+                    self.clear_pathfind_flags();
+                    super::close(player);
+                    super::select_tool(player, "_pickaxe");
+                    self.goal = None;
+                    self.mine = Some(cell);
+                    self.mine_exact = true;
+                    self.pursue(Objective::Escape, "Opening plugged home doorway to enter room 0");
+                    return true;
+                }
+                self.pathfind.start_go_to(approach_pos, 1.2, now);
+                let _ = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Approaching plugged home doorway to reopen it",
+                );
+                self.pursue(Objective::Escape, "Approaching plugged home doorway to reopen it");
+                return true;
+            }
+            self.pathfind.start_go_to(inside_pos, 1.2, now);
             let _ = self.tick_pathfind_drive(
                 stream,
                 collisions,
@@ -2620,6 +2694,11 @@ impl Gear {
                 "Entering room 0 to plug the doorway",
             );
             self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
+            return true;
+        }
+        if (feet[0] - (mouth[0] as f32 + 0.5)).hypot(feet[2] - (mouth[2] as f32 + 0.5)) > 3.5 {
+            self.goal = Some(vestibule_pos);
+            self.pursue(Objective::Escape, "Stepping to vestibule to plug the doorway");
             return true;
         }
         let world = sim::PaletteWorld::for_movement(
@@ -2866,7 +2945,7 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
-        if !alive {
+        if !alive || self.in_closed_refuge {
             self.flee_owner_active = false;
             return false;
         }
