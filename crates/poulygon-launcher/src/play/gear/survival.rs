@@ -10,6 +10,24 @@ mod evidence;
 
 const STALL: Duration = Duration::from_secs(5);
 const CLEAR: f32 = 7.;
+/// Hard per-episode cap on server-confirmed placed-block breaks during a
+/// basin escape (owner's builds rule).
+pub(super) const BASIN_ESCAPE_PLACED_CAP: usize = 6;
+/// Per-retry round limit on server-confirmed placed-block breaks during a
+/// basin escape.
+pub(super) const BASIN_ESCAPE_ROUND_LIMIT: usize = 3;
+
+/// Containers that basin escape must never break.
+pub(super) fn is_protected_container(block: &str) -> bool {
+    matches!(
+        block,
+        "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:ender_chest"
+            | "minecraft:barrel"
+            | "minecraft:shulker_box"
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Survival {
@@ -4665,15 +4683,35 @@ impl Gear {
         if !alive {
             self.basin_escape_active = false;
             self.basin_escape_placed_breaks = 0;
-            return false;
-        }
-        if self.pocket_busy() {
-            self.basin_stuck_feet = Some(feet);
-            self.basin_stuck_since = now;
-            self.basin_escape_active = false;
+            self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
+        // Never treat an intentional shelter or pocket hold as a stuck basin:
+        // R52 run-1798582375-f2be42a0 (seq=6842..8543) showed tick_basin_escape
+        // firing every 22 s inside plugged room 0 and targeting our own house
+        // walls ([-110,73,-81], [-108,74,-81]).
+        let holding_home_overnight = (self.dark || self.dusk_near || self.after_dawn)
+            && self.shelter.as_ref().is_some_and(|site| {
+                site.dimension == stream.current_dimension()
+                    && (site.contains(feet)
+                        || base == site.cell(1, 0, 0)
+                        || base == site.cell(2, 0, 0))
+            });
+        if self.pocket_busy()
+            || self.in_closed_refuge
+            || self.covered()
+            || self.doorway_plug_active
+            || holding_home_overnight
+        {
+            self.basin_stuck_feet = Some(feet);
+            self.basin_stuck_since = now;
+            self.basin_escape_active = false;
+            self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
+            return false;
+        }
         let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
         let own = self.own_structure_cells(stream.current_dimension());
         let near_surrounds = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -4741,6 +4779,7 @@ impl Gear {
             self.basin_escape_placed_breaks = 0;
             self.basin_escape_origin = Some(feet);
             self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
             self.mine = None;
             self.mine_exact = false;
             self.goal = None;
@@ -4763,6 +4802,7 @@ impl Gear {
             self.basin_stuck_since = now;
             self.basin_escape_active = false;
             self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
             self.basin_escape_placed_breaks = 0;
             self.home_route_active = false;
             self.home_route_goal = None;
@@ -4773,12 +4813,48 @@ impl Gear {
             return false;
         }
         let timed_out = now.saturating_sub(self.basin_escape_started_at) >= Duration::from_secs(25);
-        if self.mine.is_some() && self.mine_exact {
-            if !timed_out && id(self.mine.unwrap()).is_some_and(|b| b != "minecraft:air") {
-                return true;
+        // `gear.rs` clears `self.mine` at the start of every tick, so track the
+        // active target in `self.basin_escape_target` and hold mining across
+        // ticks until the server confirms clearance (`air` / water). Count a
+        // placed break only on that server confirmation, never on selection.
+        if let Some(target) = self.basin_escape_target {
+            match id(target) {
+                Some("minecraft:air" | "minecraft:water" | "minecraft:flowing_water") => {
+                    self.basin_escape_target = None;
+                    if std::mem::take(&mut self.basin_escape_target_placed) {
+                        if !self.basin_escape_breaks.contains(&target) {
+                            self.basin_escape_breaks.push(target);
+                        }
+                        self.basin_escape_placed_breaks += 1;
+                        self.events.push(json!({
+                            "kind": "escape_break_confirmed",
+                            "cell": target,
+                            "position": feet,
+                            "breaks": self.basin_escape_breaks,
+                            "placed_breaks": self.basin_escape_placed_breaks,
+                        }));
+                        tracing::info!(
+                            cell = ?target,
+                            placed_breaks = self.basin_escape_placed_breaks,
+                            "Basin escape break confirmed by server"
+                        );
+                    }
+                }
+                Some(_) if !timed_out => {
+                    self.clear_pathfind_flags();
+                    super::close(player);
+                    super::select_tool(player, "_pickaxe");
+                    self.goal = None;
+                    self.mine = Some(target);
+                    self.mine_exact = true;
+                    self.pursue(Objective::Escape, "Digging out of the player-built basin");
+                    return true;
+                }
+                _ => {
+                    self.basin_escape_target = None;
+                    self.basin_escape_target_placed = false;
+                }
             }
-            self.mine = None;
-            self.mine_exact = false;
         }
         let home = self.home_center().or_else(|| self.home_entrance());
         let toward = home.map_or([1, 0], |h| {
@@ -4826,6 +4902,7 @@ impl Gear {
             if !timed_out {
                 self.clear_pathfind_flags();
                 self.basin_escape_target = None;
+                self.basin_escape_target_placed = false;
                 self.mine = None;
                 self.mine_exact = false;
                 self.goal = Some(next);
@@ -4833,8 +4910,8 @@ impl Gear {
                 return true;
             }
         }
-        if timed_out || self.basin_escape_breaks.len() >= 3 {
-            let reason = if self.basin_escape_breaks.len() >= 3 {
+        if timed_out || self.basin_escape_breaks.len() >= BASIN_ESCAPE_ROUND_LIMIT {
+            let reason = if self.basin_escape_breaks.len() >= BASIN_ESCAPE_ROUND_LIMIT {
                 "break_limit_3"
             } else if timed_out && !self.basin_escape_breaks.is_empty() {
                 "stale_world_no_progress"
@@ -4861,11 +4938,15 @@ impl Gear {
                 self.basin_escape_breaks.clear();
                 self.basin_escape_started_at = now;
                 self.basin_escape_origin = Some(feet);
+                self.basin_escape_target = None;
+                self.basin_escape_target_placed = false;
                 self.mine = None;
                 self.mine_exact = false;
                 return true;
             }
             self.basin_escape_active = false;
+            self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
             return false;
         }
         let mut ordered = vec![
@@ -4905,14 +4986,7 @@ impl Gear {
                 let Some(block) = id(cell) else { continue };
                 if !super::terrain::is_constructed(block)
                     || own.contains(&cell)
-                    || matches!(
-                        block,
-                        "minecraft:chest"
-                            | "minecraft:trapped_chest"
-                            | "minecraft:ender_chest"
-                            | "minecraft:barrel"
-                            | "minecraft:shulker_box"
-                    )
+                    || is_protected_container(block)
                     || self.basin_escape_breaks.contains(&cell)
                 {
                     continue;
@@ -4923,10 +4997,10 @@ impl Gear {
         }
         // Placed blocks have a hard per-episode cap (the owner's builds
         // rule): natural blocks keep the renewable retry budget, but once
-        // 6 placed blocks are broken in one stuck episode the escape stops
-        // breaking and names the blocker instead.
-        const PLACED_BREAK_CAP: usize = 6;
-        let placed_capped = placed.is_some() && self.basin_escape_placed_breaks >= PLACED_BREAK_CAP;
+        // 6 placed blocks are confirmed broken in one stuck episode the
+        // escape stops breaking and names the blocker instead.
+        let placed_capped =
+            placed.is_some() && self.basin_escape_placed_breaks >= BASIN_ESCAPE_PLACED_CAP;
         let chosen = if placed_capped { natural } else { natural.or(placed) };
         let Some((cell, block)) = chosen else {
             let reason = if placed_capped {
@@ -4941,20 +5015,20 @@ impl Gear {
             }));
             tracing::info!(reason, cell = ?base, "Basin escape blocked");
             self.basin_escape_active = false;
+            self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
             return false;
         };
         let natural = natural.is_some();
-        if !natural {
-            if self.basin_escape_breaks.len() >= 3 {
-                self.events.push(json!({
-                    "kind": "escape_blocked", "reason": "break_limit_3",
-                    "cell": cell, "position": feet, "breaks": self.basin_escape_breaks,
-                }));
-                self.basin_escape_active = false;
-                return false;
-            }
-            self.basin_escape_breaks.push(cell);
-            self.basin_escape_placed_breaks += 1;
+        if !natural && self.basin_escape_breaks.len() >= BASIN_ESCAPE_ROUND_LIMIT {
+            self.events.push(json!({
+                "kind": "escape_blocked", "reason": "break_limit_3",
+                "cell": cell, "position": feet, "breaks": self.basin_escape_breaks,
+            }));
+            self.basin_escape_active = false;
+            self.basin_escape_target = None;
+            self.basin_escape_target_placed = false;
+            return false;
         }
         self.clear_pathfind_flags();
         super::close(player);
@@ -4964,6 +5038,7 @@ impl Gear {
         self.mine_exact = true;
         if self.basin_escape_target != Some(cell) {
             self.basin_escape_target = Some(cell);
+            self.basin_escape_target_placed = !natural;
             self.events.push(json!({
                 "kind": if natural { "escape_dig_natural" } else { "escape_break" },
                 "cell": cell, "block": block, "position": feet,

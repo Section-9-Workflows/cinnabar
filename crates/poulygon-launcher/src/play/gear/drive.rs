@@ -403,15 +403,12 @@ impl Gear {
                 && self.mine == Some(target)
                 && target_id.is_some_and(|id| {
                     !super::terrain::is_constructed(id)
-                        || (self.basin_escape_breaks.contains(&target)
-                            && !matches!(
-                                id,
-                                "minecraft:chest"
-                                    | "minecraft:trapped_chest"
-                                    | "minecraft:ender_chest"
-                                    | "minecraft:barrel"
-                                    | "minecraft:shulker_box"
-                            ))
+                        || (self.basin_escape_target == Some(target)
+                            && self.basin_escape_placed_breaks
+                                < super::survival::BASIN_ESCAPE_PLACED_CAP
+                            && self.basin_escape_breaks.len()
+                                < super::survival::BASIN_ESCAPE_ROUND_LIMIT
+                            && !super::survival::is_protected_container(id))
                 });
             let allowed = plug_allowed
                 || trapped.as_ref().is_some_and(|v| v.allowed)

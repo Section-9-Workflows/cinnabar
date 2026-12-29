@@ -655,6 +655,9 @@ pub struct Gear {
     pub(in crate::play) basin_escape_placed_breaks: usize,
     pub(in crate::play) basin_escape_origin: Option<[f32; 3]>,
     pub(in crate::play) basin_escape_target: Option<[i32; 3]>,
+    /// Whether `basin_escape_target` is a placed (non-natural) block counted
+    /// toward `basin_escape_placed_breaks` once the server confirms clearance.
+    pub(in crate::play) basin_escape_target_placed: bool,
     pub(in crate::play) basin_stuck_feet: Option<[f32; 3]>,
     pub(in crate::play) basin_stuck_since: Duration,
     pub(in crate::play) basin_stuck_log_at: Duration,
