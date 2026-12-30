@@ -143,6 +143,8 @@ pub struct Gear {
     pub(super) health_fraction: Option<f32>,
     /// Decision id of the last held hunt whose carve-out dispatch was logged.
     last_hunt_dispatch_logged: Option<String>,
+    /// Decision id of the last hunt whose day-radius hold was logged.
+    last_radius_hold_logged: Option<String>,
     /// Latest attributed damage mirrored from movement's retaliation record,
     /// so a salvage return can skip when a player (not a mob) killed us.
     pub(in crate::play) last_damage: Option<(Option<String>, Duration)>,
@@ -2831,6 +2833,51 @@ impl Gear {
                 }
             }
         {
+            // A hunt goal inside the material radius can fall outside the
+            // 40-block day radius only because a hostile within 16 blocks
+            // withdrew the material allowance. The offer used the material
+            // radius, so failing the trip on that flicker teaches the brain
+            // that a served hunt died at the door. Hold the trip instead:
+            // the decision keeps its tick, the executor stays put while
+            // the hostile is close, and the trip resumes or times out on
+            // its own bound once the threat clears.
+            let hunt_goal = self.active_decision.as_ref().and_then(|active| {
+                let a = active.params.get("goal")?.as_array()?;
+                Some([
+                    a.first()?.as_f64()? as f32,
+                    a.get(1)?.as_f64()? as f32,
+                    a.get(2)?.as_f64()? as f32,
+                ])
+            });
+            if self
+                .active_decision
+                .as_ref()
+                .is_some_and(|active| {
+                    matches!(active.choice.as_str(), "hunt_animals" | "forage_food")
+                })
+                && hunt_goal.is_some_and(|goal| self.within_material_radius(goal))
+            {
+                let decision_id = self
+                    .active_decision
+                    .as_ref()
+                    .and_then(|active| active.decision_id.clone());
+                if self.last_radius_hold_logged != decision_id {
+                    self.last_radius_hold_logged = decision_id.clone();
+                    self.events.push(serde_json::json!({
+                        "kind": "hunt_trip_radius_hold",
+                        "active_choice": self.active_decision.as_ref().map(|a| a.choice.clone()),
+                        "decision_id": decision_id,
+                        "goal": hunt_goal,
+                        "home_distance": self.menu_state.home_distance,
+                    }));
+                    tracing::info!(
+                        ?hunt_goal,
+                        "Holding a hunt trip inside the material radius while a close hostile holds the day radius"
+                    );
+                }
+                self.note("Holding a hunt trip until the close hostile clears");
+                return;
+            }
             self.clear_pathfind_flags();
             if let menu::MenuOutcome::Finished(record) =
                 self.finish_decision("outside_day_radius", now, stream, player, feet)
