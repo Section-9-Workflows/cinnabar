@@ -228,17 +228,21 @@ fn grounded_log_in_column(
 }
 
 /// Whether harvesting this trunk base could touch another player's build.
-/// The wide `threatens_structure` volume protects cuts that hollow ground
-/// under a build; breaking one log cannot. Only a constructed block stacked
-/// in the trunk's own column, or one beside the base, is close enough to be
-/// affected. Own refuge cells are exempt, as with the other structure guards.
+/// A proven natural tree (natural soil support and leaves in its canopy) is
+/// safe to harvest beside a build: the owner allows breaking natural blocks
+/// next to other players' builds and forbids only their placed blocks. Keep
+/// the wide `threatens_structure` volume for cuts that hollow ground under a
+/// build; breaking one log cannot. Only a constructed block stacked in the
+/// trunk's own column, or a nearby constructed block around an unproven log,
+/// is enough to refuse. Own refuge cells are exempt.
 fn log_harvest_guarded(
     stream: &WorldStream,
     collisions: &gameplay::movement::PhysicsCollisionRegistries,
     cell: Cell,
     own: &[Cell],
+    proven_natural: bool,
 ) -> bool {
-    if terrain::constructed_near_exempt(stream, collisions, cell, 3, own) {
+    if !proven_natural && terrain::constructed_near_exempt(stream, collisions, cell, 3, own) {
         return true;
     }
     (cell[1] + 1..=cell[1] + 12).any(|y| {
@@ -309,13 +313,6 @@ fn scan_column(
         }
         return;
     }
-    if log_harvest_guarded(view.stream, view.collisions, cell, &scan.own) {
-        scan.near_build += 1;
-        if scan.rejections.len() < 8 {
-            scan.rejections.push((cell, "near_build"));
-        }
-        return;
-    }
     let Some(leaves) = natural_tree_evidence(view.stream, view.collisions, cell) else {
         scan.near_build += 1;
         if scan.rejections.len() < 8 {
@@ -323,6 +320,13 @@ fn scan_column(
         }
         return;
     };
+    if log_harvest_guarded(view.stream, view.collisions, cell, &scan.own, true) {
+        scan.near_build += 1;
+        if scan.rejections.len() < 8 {
+            scan.rejections.push((cell, "near_build"));
+        }
+        return;
+    }
     tracing::info!(?cell, ?leaves, "Collect2 accepted a natural tree trunk");
     let feet = scan.origin_feet;
     let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
@@ -676,8 +680,8 @@ impl Gear {
                     return;
                 }
                 let own_cells = own.get_or_insert_with(|| self.own_structure_cells(dimension));
-                if log_harvest_guarded(stream, collisions, cell, own_cells)
-                    || natural_tree_evidence(stream, collisions, cell).is_none()
+                if natural_tree_evidence(stream, collisions, cell).is_none()
+                    || log_harvest_guarded(stream, collisions, cell, own_cells, true)
                 {
                     return;
                 }
@@ -1284,6 +1288,27 @@ impl Gear {
                             *until > now && horizontal(*place, feet) > 2.
                         });
                         self.collect2.explored.push((feet, now + EXPLORED_FOR));
+                        // Deliberate outward search first: a short leg that
+                        // leads away from the empty ground, bounded by the
+                        // return-before-dusk budget. Remembered sites are only
+                        // a decaying hint, so they come after the search leg.
+                        let search_leg = explore_stand(
+                            &view,
+                            self,
+                            feet,
+                            &self.collect2.explore_failed,
+                            &self.collect2.explored,
+                            now,
+                        )
+                        .filter(|goal| self.home_by_dark_with_margin(feet, *goal, 24.));
+                        if let Some(goal) = search_leg {
+                            tracing::info!(?goal, "Collect2 deliberate outward tree search leg");
+                            self.collect2.set_explore_goal(goal, now);
+                            self.collect2.explore_is_wood_site = false;
+                            self.goal = Some(goal);
+                            self.note("Collect2: deliberate outward search leg for trees");
+                            return MenuOutcome::Active;
+                        }
                         let own = self.own_structure_cells(dimension);
                         let guarded = |pos: [f32; 3]| {
                             let cell = cell_of(pos);
@@ -1319,27 +1344,9 @@ impl Gear {
                             self.note("Collect2: walking to a remembered wood site");
                             return MenuOutcome::Active;
                         }
-                        match explore_stand(
-                            &view,
-                            self,
-                            feet,
-                            &self.collect2.explore_failed,
-                            &self.collect2.explored,
-                            now,
-                        ) {
-                            Some(goal) => {
-                                self.collect2.set_explore_goal(goal, now);
-                                self.collect2.explore_is_wood_site = false;
-                                self.goal = Some(goal);
-                                self.note("Collect2: exploring for a grounded trunk");
-                                return MenuOutcome::Active;
-                            }
-                            None => {
-                                self.mark_failed_wood_goal(stream, feet, now);
-                                self.collect2.reset();
-                                return self.finish_decision("collect2_no_log", now, stream, player, feet);
-                            }
-                        }
+                        self.mark_failed_wood_goal(stream, feet, now);
+                        self.collect2.reset();
+                        return self.finish_decision("collect2_no_log", now, stream, player, feet);
                     }
                 }
             }
