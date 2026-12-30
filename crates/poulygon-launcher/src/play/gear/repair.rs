@@ -36,6 +36,8 @@ pub(crate) struct Repair {
     /// Cached (target, support, face, stance) for the current fill, so the
     /// full stance search does not run again every tick.
     pub plan: Option<([i32; 3], [i32; 3], u8, [f32; 3])>,
+    /// Alternative stances tried for the current target after unreachable timeouts.
+    pub stance_retries: u8,
 }
 
 /// Solid blocks a fill may use, most expendable first.
@@ -126,6 +128,7 @@ impl Gear {
             skip_reason: None,
             shell: false,
             plan: None,
+            stance_retries: 0,
         });
     }
 
@@ -155,6 +158,7 @@ impl Gear {
             skip_reason: None,
             shell: true,
             plan: None,
+            stance_retries: 0,
         });
     }
 
@@ -229,6 +233,8 @@ impl Gear {
             }
         }
         job.last_tick = now;
+        self.repair_failed_stances
+            .retain(|(_, _, until)| *until > now);
         job.cells
             .retain(|c| terrain::identifier(stream, collisions, *c) == Some("minecraft:air"));
         if job.cells.is_empty() {
@@ -329,6 +335,7 @@ impl Gear {
             job.target = Some(target);
             job.target_since = now;
             job.target_deadline = Some(now + Duration::from_secs(25));
+            job.stance_retries = 0;
             self.home_bed_diagnostic(
                 "shell_repair_target",
                 serde_json::Value::Null,
@@ -356,37 +363,8 @@ impl Gear {
             *t != target || !full_solid(*support)
         });
         if stale {
-            let mut plan = None;
-            if job.shell {
-                plan = Self::roof_fill_plan(stream, collisions, target, feet, &full_solid);
-            }
-            if plan.is_none() {
-                if full_solid(below)
-                    && let Some(stand) = terrain::stand_beside(stream, collisions, target, feet)
-                {
-                    plan = Some((target, below, 1_u8, stand));
-                }
-                if plan.is_none() {
-                    let options = [
-                        ([target[0] + 1, target[1], target[2]], 4),
-                        ([target[0] - 1, target[1], target[2]], 5),
-                        ([target[0], target[1], target[2] + 1], 2),
-                        ([target[0], target[1], target[2] - 1], 3),
-                        ([target[0], target[1] + 1, target[2]], 0),
-                    ];
-                    for (cell, face) in options {
-                        if full_solid(cell)
-                            && let Some(stand) = terrain::stand_for_fill_face(
-                                stream, collisions, target, cell, face, feet,
-                            )
-                        {
-                            plan = Some((target, cell, face, stand));
-                            break;
-                        }
-                    }
-                }
-            }
-            job.plan = plan;
+            job.plan =
+                self.best_fill_plan(stream, collisions, target, feet, job.shell, &full_solid);
         }
         self.goal = job.plan.map(|(_, _, _, stand)| stand);
         let horizontal =
@@ -407,6 +385,40 @@ impl Gear {
             .is_some_and(|deadline| now >= deadline)
             || now.saturating_sub(job.target_since) > Duration::from_secs(10);
         if expired {
+            if let Some((t, _, _, failed_stand)) = job.plan {
+                let stand_cell = failed_stand.map(|v| v.floor() as i32);
+                self.repair_failed_stances
+                    .retain(|(prev_t, prev_s, _)| !(*prev_t == t && *prev_s == stand_cell));
+                self.repair_failed_stances
+                    .push((t, stand_cell, now + Duration::from_secs(180)));
+                if job.stance_retries < 3
+                    && let Some(next_plan) =
+                        self.best_fill_plan(stream, collisions, target, feet, job.shell, &full_solid)
+                {
+                    job.stance_retries = job.stance_retries.saturating_add(1);
+                    job.plan = Some(next_plan);
+                    job.target_since = now;
+                    job.target_deadline = Some(now + Duration::from_secs(20));
+                    self.clear_pathfind_flags();
+                    self.home_bed_diagnostic(
+                        "shell_repair_stance_retry",
+                        serde_json::Value::Null,
+                        serde_json::json!({
+                            "target": target,
+                            "failed_stand": failed_stand,
+                            "failed_stand_cell": stand_cell,
+                            "next_plan": next_plan,
+                            "retry": job.stance_retries,
+                            "feet": feet,
+                        }),
+                        "retrying_alternate_stance",
+                        Some(feet),
+                        now,
+                    );
+                    self.repair = Some(job);
+                    return true;
+                }
+            }
             let face_seen = job.plan.is_some();
             self.home_bed_diagnostic(
                 "shell_repair_skip",
@@ -527,16 +539,6 @@ impl Gear {
             }
         }
         if !can_place_here {
-            if job.shell && stand[1] > feet[1] + 0.5 {
-                if let Some(roof) = Self::roof_fill_plan(stream, collisions, target, feet, &full_solid)
-                {
-                    job.plan = Some(roof);
-                    job.target_since = now;
-                    self.note("Climbing the hill to seal the roof hole from above");
-                    self.repair = Some(job);
-                    return true;
-                }
-            }
             self.note("Stepping into position to repair the excavation");
             self.repair = Some(job);
             return true;
@@ -568,15 +570,19 @@ impl Gear {
         true
     }
 
-    /// Find a placement that lands in `hole` itself from a solid neighbour.
-    /// Each candidate is a solid adjacent block plus the face of that block
-    /// whose normal points into `hole`, so the placed block occupies `hole`
-    /// and nothing else. Stands on the hill surface when the hole is sky-open.
-    fn roof_fill_plan(
+    /// Choose the best reachable-candidate `(hole, support, face, stand)` across
+    /// all 6 adjacent solid faces and heights from `hole.y + 2` down to
+    /// `hole.y - 3`, skipping stances that recently timed out on `hole`. For
+    /// refuge shell holes, exterior stances are preferred over interior cavity
+    /// cells so indoor obstructions (such as a crafting table in the entry neck)
+    /// do not trap exterior wall repairs.
+    fn best_fill_plan(
+        &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         hole: [i32; 3],
         feet: [f32; 3],
+        shell: bool,
         full_solid: &impl Fn([i32; 3]) -> bool,
     ) -> Option<([i32; 3], [i32; 3], u8, [f32; 3])> {
         let world = sim::PaletteWorld::for_movement(
@@ -586,48 +592,84 @@ impl Gear {
         );
         // (offset from hole to support, face on support that looks into hole)
         // Face ids: 0 down, 1 up, 2 north(-z), 3 south(+z), 4 west(-x), 5 east(+x).
-        let supports = [
+        let supports: Vec<([i32; 3], u8, [f32; 3])> = [
             ([0, -1, 0], 1_u8),
             ([1, 0, 0], 4),
             ([-1, 0, 0], 5),
             ([0, 0, 1], 2),
             ([0, 0, -1], 3),
             ([0, 1, 0], 0),
-        ];
-        let mut best: Option<([i32; 3], u8, [f32; 3], f32)> = None;
-        for (offset, face) in supports {
+        ]
+        .into_iter()
+        .filter_map(|(offset, face)| {
             let support = [
                 hole[0] + offset[0],
                 hole[1] + offset[1],
                 hole[2] + offset[2],
             ];
-            if !full_solid(support) {
+            full_solid(support).then(|| (support, face, terrain::face_center(support, face)))
+        })
+        .collect();
+        if supports.is_empty() {
+            return None;
+        }
+        let cavity: Option<&[[i32; 3]]> = shell
+            .then(|| {
+                self.shelter
+                    .as_ref()
+                    .filter(|site| site.dimension == stream.current_dimension())
+                    .map(|site| site.cavity.as_slice())
+            })
+            .flatten();
+        let mut stands: Vec<([i32; 3], [f32; 3])> = Vec::new();
+        for dx in -3_i32..=3 {
+            for dz in -3_i32..=3 {
+                let cx = hole[0] as f32 + dx as f32 + 0.5;
+                let cz = hole[2] as f32 + dz as f32 + 0.5;
+                for height in [
+                    hole[1] + 2,
+                    hole[1] + 1,
+                    hole[1],
+                    hole[1] - 1,
+                    hole[1] - 2,
+                    hole[1] - 3,
+                ] {
+                    let Some(stand) =
+                        super::super::observer::navigation::standing(&world, cx, cz, height as f32)
+                    else {
+                        continue;
+                    };
+                    let stand_cell = stand.map(|v| v.floor() as i32);
+                    if stand_cell == hole
+                        || stand_cell == [hole[0], hole[1] + 1, hole[2]]
+                        || player_intersects_cell(stand, hole)
+                        || self
+                            .repair_failed_stances
+                            .iter()
+                            .any(|(t, s, _)| *t == hole && *s == stand_cell)
+                        || stands.iter().any(|(prev, _)| *prev == stand_cell)
+                    {
+                        continue;
+                    }
+                    stands.push((stand_cell, stand));
+                }
+            }
+        }
+        let mut best: Option<([i32; 3], u8, [f32; 3], f32)> = None;
+        for (stand_cell, stand) in stands {
+            let eye = sim::Vec3::new(stand[0].into(), f64::from(stand[1]) + 1.62, stand[2].into());
+            let interior_penalty = if cavity.is_some_and(|c| c.contains(&stand_cell)) {
+                16.0
+            } else {
+                0.0
+            };
+            let base_cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
+                + (stand[1] - feet[1]).abs() * 1.25
+                + interior_penalty;
+            if best.as_ref().is_some_and(|(_, _, _, b)| base_cost >= *b) {
                 continue;
             }
-            let aim = terrain::face_center(support, face);
-            let ground_y = if offset[1] == -1 { hole[1] - 1 } else { hole[1] };
-            let stand_from = if face == 0 {
-                (hole[1] - 1) as f32
-            } else {
-                (ground_y + 2) as f32
-            };
-            for (sx, sz) in [(0_i32, 0_i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let cx = hole[0] as f32 + 0.5 + sx as f32;
-                let cz = hole[2] as f32 + 0.5 + sz as f32;
-                let Some(stand) =
-                    super::super::observer::navigation::standing(&world, cx, cz, stand_from)
-                else {
-                    continue;
-                };
-                let stand_cell = stand.map(|v| v.floor() as i32);
-                if stand_cell == hole
-                    || stand_cell == [hole[0], hole[1] + 1, hole[2]]
-                    || player_intersects_cell(stand, hole)
-                    || stand[1] < hole[1] as f32 - 0.5
-                {
-                    continue;
-                }
-                let eye = sim::Vec3::new(stand[0].into(), f64::from(stand[1]) + 1.62, stand[2].into());
+            for &(support, face, aim) in &supports {
                 let target = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
                 let delta = target - eye;
                 let dist = delta.length_squared().sqrt();
@@ -642,11 +684,10 @@ impl Gear {
                 if !visible {
                     continue;
                 }
-                let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2])
-                    + (stand[1] - feet[1]).abs() * 1.5;
-                if best.as_ref().is_none_or(|(_, _, _, b)| cost < *b) {
-                    best = Some((support, face, stand, cost));
+                if best.as_ref().is_none_or(|(_, _, _, b)| base_cost < *b) {
+                    best = Some((support, face, stand, base_cost));
                 }
+                break;
             }
         }
         best.map(|(support, face, stand, _)| (hole, support, face, stand))

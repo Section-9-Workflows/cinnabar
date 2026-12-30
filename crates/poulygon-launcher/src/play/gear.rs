@@ -445,6 +445,9 @@ pub struct Gear {
     last_respawn_fill_start: Option<Duration>,
     last_fill_dig: Option<([i32; 3], Duration)>,
     last_stance_diag: Option<Duration>,
+    /// Repair stances `(target_cell, stand_cell, until)` that timed out without
+    /// landing a placement, excluded so retries pick a different side or face.
+    repair_failed_stances: Vec<([i32; 3], [i32; 3], Duration)>,
     /// Last loaded check of the current home's shell, used when its terrain
     /// is not streamed in. Cleared for an intact or replaced shelter.
     home_last_holed: bool,
