@@ -3391,6 +3391,7 @@ impl Gear {
         if !alive {
             self.doorway_plug_active = false;
             self.doorway_hold_since = None;
+            self.doorway_breakout = None;
             self.home_door_night_held = false;
             return false;
         }
@@ -3523,6 +3524,257 @@ impl Gear {
             })
         };
         if !self.dark && !self.dusk_near {
+            if let Some(mut bo) = self.doorway_breakout.clone() {
+                let creeper_close = self.menu_state.threats.iter().any(|t| {
+                    t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                        && t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+                });
+                if self.after_dawn || creeper_close || self.home_adopted_now() {
+                    let abort_reason = if self.after_dawn {
+                        "after_dawn"
+                    } else if creeper_close {
+                        "creeper_within_8m"
+                    } else {
+                        "adopted_home"
+                    };
+                    self.events.push(json!({
+                        "kind": "home_door_breakout_aborted",
+                        "reason": abort_reason,
+                        "mouth": mouth,
+                        "wall_lo": bo.wall_lo,
+                        "wall_hi": bo.wall_hi,
+                        "position": feet,
+                    }));
+                    tracing::info!(reason = abort_reason, mouth = ?mouth, "Unarmed siege breakout aborted");
+                    self.doorway_breakout = None;
+                    self.doorway_plug_active = false;
+                    self.doorway_hold_since = Some(now);
+                    self.mine = None;
+                    self.mine_exact = false;
+                    self.goal = None;
+                } else {
+                    // Defer shell repair and fill gathering while breaking out
+                    // and briefly after stepping outside so repair does not
+                    // immediately re-plug the breakout wall in front of the
+                    // doorway hostile; repair runs automatically on return.
+                    self.shell_repair_after =
+                        self.shell_repair_after.max(now + Duration::from_secs(90));
+                    if !inside_now && feet_cell != bo.wall_lo && feet_cell != mouth {
+                        self.events.push(json!({
+                            "kind": "home_door_breakout_completed",
+                            "mouth": mouth,
+                            "pre_break": bo.pre_break,
+                            "wall_lo": bo.wall_lo,
+                            "wall_hi": bo.wall_hi,
+                            "exit_outside": bo.exit_outside,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            mouth = ?mouth,
+                            wall_lo = ?bo.wall_lo,
+                            wall_hi = ?bo.wall_hi,
+                            position = ?feet,
+                            "Unarmed siege wall breakout completed"
+                        );
+                        eprintln!(
+                            "Home unarmed siege breakout completed mouth={mouth:?} wall=[{:?},{:?}] pos={feet:?}",
+                            bo.wall_lo, bo.wall_hi
+                        );
+                        if self.home_door_night_held {
+                            self.home_door_night_held = false;
+                            self.events.push(json!({
+                                "kind": "home_door_dawn_exit",
+                                "reason": "unarmed_siege_breakout",
+                                "mouth": mouth,
+                                "door_open": door_open,
+                                "inside": inside_now,
+                                "position": feet,
+                            }));
+                            self.events.push(json!({
+                                "kind": "get_safe_completed",
+                                "step": "dawn_exit",
+                                "reason": "unarmed_siege_breakout",
+                                "mouth": mouth,
+                                "position": feet,
+                            }));
+                        }
+                        self.doorway_breakout = None;
+                        self.doorway_plug_active = false;
+                        self.doorway_hold_since = None;
+                        self.mine = None;
+                        self.mine_exact = false;
+                        self.goal = None;
+                        self.clear_pathfind_flags();
+                        return false;
+                    }
+                    if now.saturating_sub(bo.started_at) >= Duration::from_secs(30) {
+                        self.events.push(json!({
+                            "kind": "home_door_breakout_aborted",
+                            "reason": "timeout_30s",
+                            "mouth": mouth,
+                            "wall_lo": bo.wall_lo,
+                            "wall_hi": bo.wall_hi,
+                            "position": feet,
+                        }));
+                        tracing::info!(mouth = ?mouth, "Unarmed siege breakout timed out");
+                        self.doorway_breakout = None;
+                        self.doorway_plug_active = false;
+                        self.doorway_hold_since = Some(now);
+                        self.mine = None;
+                        self.mine_exact = false;
+                        self.goal = None;
+                        self.clear_pathfind_flags();
+                        return true;
+                    }
+                    let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
+                    let next_break: Option<(&'static str, [i32; 3], [f32; 3])> =
+                        if let Some(pb) = bo.pre_break.filter(|&c| !open_cell(c)) {
+                            Some((
+                                "pre_break",
+                                pb,
+                                [pb[0] as f32 + 0.5, (pb[1] - 2) as f32, pb[2] as f32 + 0.5],
+                            ))
+                        } else if !open_cell(bo.wall_hi) {
+                            Some((
+                                "wall_hi",
+                                bo.wall_hi,
+                                [
+                                    bo.stand_inside[0] as f32 + 0.5,
+                                    bo.stand_inside[1] as f32,
+                                    bo.stand_inside[2] as f32 + 0.5,
+                                ],
+                            ))
+                        } else if !open_cell(bo.wall_lo) {
+                            Some((
+                                "wall_lo",
+                                bo.wall_lo,
+                                [
+                                    bo.stand_inside[0] as f32 + 0.5,
+                                    bo.stand_inside[1] as f32,
+                                    bo.stand_inside[2] as f32 + 0.5,
+                                ],
+                            ))
+                        } else {
+                            None
+                        };
+                    if let Some((stage, target, stand_pos)) = next_break {
+                        let stand_horiz = (feet[0] - stand_pos[0]).hypot(feet[2] - stand_pos[2]);
+                        let stand_dy = (feet[1] - stand_pos[1]).abs();
+                        let need_walk = if stage == "pre_break" {
+                            stand_horiz > 1.8 || !cell_visible(target)
+                        } else {
+                            stand_horiz > 0.85 || stand_dy > 0.6 || !cell_visible(target)
+                        };
+                        if need_walk {
+                            self.mine = None;
+                            self.mine_exact = false;
+                            if stage == "pre_break" {
+                                self.clear_pathfind_flags();
+                                self.pathfind_close = true;
+                                self.goal = Some(stand_pos);
+                            } else {
+                                self.pathfind.start_go_to(stand_pos, 0.7, now);
+                                let outcome = self.tick_pathfind_drive(
+                                    stream,
+                                    collisions,
+                                    player,
+                                    feet,
+                                    now,
+                                    "Walking to side wall for unarmed siege breakout",
+                                );
+                                if matches!(
+                                    outcome,
+                                    crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                                ) || (self.goal.is_none() && self.mine.is_none())
+                                {
+                                    self.clear_pathfind_flags();
+                                    self.pathfind_close = true;
+                                    self.goal = Some(stand_pos);
+                                }
+                            }
+                            self.doorway_plug_active = true;
+                            self.doorway_breakout = Some(bo);
+                            self.pursue(
+                                Objective::SecureShelter,
+                                "Walking to side wall for unarmed siege breakout",
+                            );
+                            return true;
+                        }
+                        if bo.last_logged_cell != Some(target) {
+                            bo.last_logged_cell = Some(target);
+                            bo.break_sent_at = now;
+                            let block = id(target).unwrap_or("unknown");
+                            self.events.push(json!({
+                                "kind": "home_door_breakout_break",
+                                "stage": stage,
+                                "cell": target,
+                                "block": block,
+                                "mouth": mouth,
+                                "position": feet,
+                            }));
+                            tracing::info!(
+                                stage,
+                                cell = ?target,
+                                %block,
+                                mouth = ?mouth,
+                                "Breaking own wall cell for unarmed siege breakout"
+                            );
+                            eprintln!(
+                                "Home unarmed siege breakout break stage={stage} cell={target:?} block={block}"
+                            );
+                        } else if now.saturating_sub(bo.break_sent_at) >= Duration::from_secs(15) {
+                            self.events.push(json!({
+                                "kind": "home_door_breakout_aborted",
+                                "reason": "break_timeout",
+                                "stage": stage,
+                                "cell": target,
+                                "mouth": mouth,
+                                "position": feet,
+                            }));
+                            self.doorway_breakout = None;
+                            self.doorway_plug_active = false;
+                            self.doorway_hold_since = Some(now);
+                            self.mine = None;
+                            self.mine_exact = false;
+                            self.goal = None;
+                            return true;
+                        }
+                        self.clear_pathfind_flags();
+                        self.goal = None;
+                        super::close(player);
+                        let tool = if breakout_soft_block(id(target)) {
+                            "_shovel"
+                        } else {
+                            "_pickaxe"
+                        };
+                        super::select_tool(player, tool);
+                        self.mine = Some(target);
+                        self.mine_exact = true;
+                        self.doorway_plug_active = true;
+                        self.doorway_breakout = Some(bo);
+                        self.pursue(
+                            Objective::SecureShelter,
+                            "Breaking side wall for unarmed siege breakout",
+                        );
+                        return true;
+                    }
+                    // Both wall cells are server-confirmed open: step straight
+                    // through the opening to exit_outside without touching the
+                    // closed front door.
+                    self.clear_pathfind_flags();
+                    self.mine = None;
+                    self.mine_exact = false;
+                    self.pathfind_close = true;
+                    self.goal = Some(bo.exit_outside);
+                    self.doorway_plug_active = true;
+                    self.doorway_breakout = Some(bo);
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Stepping out through side-wall siege breakout",
+                    );
+                    return true;
+                }
+            }
             let plugged_from_inside = inside_now
                 && !has_door
                 && !self.home_adopted_now()
@@ -3654,6 +3906,54 @@ impl Gear {
                         && armed
                         && close_door_hostiles <= 2;
                     if !safe_sortie {
+                        let unarmed_breakout_due = !self.after_dawn
+                            && held_secs >= 45
+                            && !creeper_near_door
+                            && !critical_health
+                            && !armed
+                            && !self.home_adopted_now();
+                        if unarmed_breakout_due
+                            && let Some(plan) = self.plan_siege_breakout(
+                                stream, collisions, player, feet, now,
+                            )
+                        {
+                            self.shell_repair_after =
+                                self.shell_repair_after.max(now + Duration::from_secs(90));
+                            self.events.push(json!({
+                                "kind": "home_door_siege_release",
+                                "reason": "unarmed_siege_breakout",
+                                "held_seconds": held_secs,
+                                "close_hostiles": close_door_hostiles,
+                                "mouth": mouth,
+                                "pre_break": plan.pre_break,
+                                "stand_inside": plan.stand_inside,
+                                "wall_lo": plan.wall_lo,
+                                "wall_hi": plan.wall_hi,
+                                "exit_outside": plan.exit_outside,
+                                "position": feet,
+                            }));
+                            tracing::info!(
+                                held_secs,
+                                close_door_hostiles,
+                                mouth = ?mouth,
+                                pre_break = ?plan.pre_break,
+                                wall_lo = ?plan.wall_lo,
+                                wall_hi = ?plan.wall_hi,
+                                exit_outside = ?plan.exit_outside,
+                                "Starting unarmed siege breakout through own wall"
+                            );
+                            eprintln!(
+                                "Home doorway siege release reason=unarmed_siege_breakout held_s={held_secs} pre={:?} wall=[{:?},{:?}] exit={:?}",
+                                plan.pre_break, plan.wall_lo, plan.wall_hi, plan.exit_outside
+                            );
+                            self.doorway_breakout = Some(plan);
+                            self.doorway_plug_active = true;
+                            self.pursue(
+                                Objective::SecureShelter,
+                                "Starting unarmed siege breakout through side wall",
+                            );
+                            return true;
+                        }
                         self.goal = None;
                         self.pursue(Objective::SecureShelter, reason);
                         return true;
@@ -3781,9 +4081,11 @@ impl Gear {
             self.doorway_plugs.clear();
             self.doorway_plug_active = false;
             self.doorway_hold_since = None;
+            self.doorway_breakout = None;
             return false;
         }
         self.doorway_hold_since = None;
+        self.doorway_breakout = None;
         if home_dist > 25. {
             self.doorway_plug_active = false;
             return false;
@@ -4350,7 +4652,10 @@ impl Gear {
             }
             return false;
         }
-        if self.pocket_holding_sealed() || self.dig_pocket_step == 7 {
+        if self.pocket_holding_sealed()
+            || self.dig_pocket_step == 7
+            || self.doorway_breakout.is_some()
+        {
             self.combat_owner_kind = None;
             return false;
         }
@@ -4561,7 +4866,12 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
-        if !alive || self.in_closed_refuge || self.pocket_holding_sealed() || self.dig_pocket_step == 7 {
+        if !alive
+            || self.in_closed_refuge
+            || self.doorway_breakout.is_some()
+            || self.pocket_holding_sealed()
+            || self.dig_pocket_step == 7
+        {
             self.flee_owner_active = false;
             self.clear_stale_flee_home_route();
             return false;
@@ -5439,6 +5749,320 @@ impl Gear {
         self.pursue(Objective::Escape, "Digging out of the player-built basin");
         true
     }
+    /// Choose a safe back- or side-wall breakout path out of our own room 0
+    /// during a full-daylight unarmed doorway siege. Searches reachable room
+    /// cells (allowing at most one soft ceiling clearance over an interior
+    /// step such as a crafting table), requires a 1-block-thick breakable wall
+    /// into open air with <= 3 block drop, no creeper within 8 m, and >= 4.5 m
+    /// clearance from all hostiles, preferring soft-only walls and blocked
+    /// ranged line of sight.
+    fn plan_siege_breakout(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<super::DoorwayBreakout> {
+        let site = self.shelter.as_ref()?;
+        if site.dimension != stream.current_dimension() || self.home_adopted_now() {
+            return None;
+        }
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let solid = |p: [i32; 3]| {
+            let bid = id(p);
+            bid.is_some() && !breakout_standable_open(bid) && !breakout_is_fluid(bid)
+        };
+        let standable = |p: [i32; 3]| {
+            solid([p[0], p[1] - 1, p[2]])
+                && breakout_standable_open(id(p))
+                && breakout_standable_open(id([p[0], p[1] + 1, p[2]]))
+                && !breakout_is_fluid(id(p))
+                && !breakout_is_fluid(id([p[0], p[1] + 1, p[2]]))
+        };
+        let mut own = self.own_structure_cells(stream.current_dimension());
+        own.extend(site.shell_cells());
+        own.sort_unstable();
+        own.dedup();
+        let breakable_own_or_natural = |p: [i32; 3]| {
+            !breakout_is_fluid(id(p))
+                && super::terrain::first_constructed(stream, collisions, p, &own).is_none()
+                && (breakout_soft_block(id(p)) || breakout_hard_block(id(p)))
+        };
+        let mouth = site.mouth;
+        let approach = site.cell(-1, 0, 0);
+        let mut room: std::collections::HashSet<[i32; 3]> = site.cavity.iter().copied().collect();
+        for d in 0..=super::shelter::ROOM_DEPTH {
+            for h in 0..2 {
+                room.insert(site.cell(d, h, 0));
+            }
+        }
+        let start = feet.map(|v| v.floor() as i32);
+        let mut best_pre: std::collections::HashMap<[i32; 3], Option<[i32; 3]>> =
+            std::collections::HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        best_pre.insert(start, None);
+        queue.push_back((start, None));
+        while let Some((cur, pre)) = queue.pop_front() {
+            for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                let (nx, nz) = (cur[0] + dx, cur[2] + dz);
+                for ny in [cur[1], cur[1] - 1] {
+                    let next = [nx, ny, nz];
+                    if room.contains(&next) && standable(next) && !best_pre.contains_key(&next) {
+                        best_pre.insert(next, pre);
+                        queue.push_back((next, pre));
+                    }
+                }
+                let step_up = [nx, cur[1] + 1, nz];
+                if room.contains(&step_up) && standable(step_up) && !best_pre.contains_key(&step_up)
+                {
+                    let head = [cur[0], cur[1] + 2, cur[2]];
+                    if breakout_standable_open(id(head)) {
+                        best_pre.insert(step_up, pre);
+                        queue.push_back((step_up, pre));
+                    } else if pre.is_none()
+                        && breakout_soft_block(id(head))
+                        && super::terrain::first_constructed(stream, collisions, head, &own)
+                            .is_none()
+                    {
+                        best_pre.insert(step_up, Some(head));
+                        queue.push_back((step_up, Some(head)));
+                    }
+                }
+            }
+        }
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let threats: Vec<(&str, [f64; 3])> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter_map(|t| {
+                let kind = t["kind"].as_str()?;
+                let pos = t["position"].as_array()?;
+                Some((
+                    kind,
+                    [
+                        pos.first()?.as_f64()?,
+                        pos.get(1)?.as_f64()?,
+                        pos.get(2)?.as_f64()?,
+                    ],
+                ))
+            })
+            .collect();
+        let has_pickaxe = super::count(player, |b| b.ends_with("_pickaxe")) > 0;
+        let mut best: Option<((u8, u8, u8, i32), super::DoorwayBreakout)> = None;
+        for (inside_cell, pre_break) in best_pre {
+            if inside_cell[1] != mouth[1] {
+                continue;
+            }
+            for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                let wall_lo = [inside_cell[0] + dx, inside_cell[1], inside_cell[2] + dz];
+                let wall_hi = [wall_lo[0], wall_lo[1] + 1, wall_lo[2]];
+                let out_lo = [wall_lo[0] + dx, wall_lo[1], wall_lo[2] + dz];
+                let out_hi = [out_lo[0], out_lo[1] + 1, out_lo[2]];
+                if wall_lo == mouth
+                    || wall_lo == approach
+                    || out_lo == approach
+                    || room.contains(&wall_lo)
+                    || room.contains(&out_lo)
+                {
+                    continue;
+                }
+                let mut hard_blocks = 0u8;
+                let mut wall_ok = true;
+                for wc in [wall_lo, wall_hi] {
+                    if breakout_standable_open(id(wc)) {
+                        continue;
+                    }
+                    if !breakable_own_or_natural(wc) {
+                        wall_ok = false;
+                        break;
+                    }
+                    if breakout_hard_block(id(wc)) {
+                        hard_blocks = hard_blocks.saturating_add(1);
+                    }
+                }
+                if !wall_ok || (hard_blocks > 0 && !has_pickaxe && hard_blocks > 1) {
+                    continue;
+                }
+                if !breakout_standable_open(id(out_lo))
+                    || !breakout_standable_open(id(out_hi))
+                    || breakout_is_fluid(id(out_lo))
+                    || breakout_is_fluid(id(out_hi))
+                {
+                    continue;
+                }
+                let Some(y_land) = (0..=3).find_map(|down| {
+                    let y = inside_cell[1] - down;
+                    let floor_ok = solid([out_lo[0], y - 1, out_lo[2]]);
+                    let shaft_ok = (y..=(inside_cell[1] + 1)).all(|ky| {
+                        let c = [out_lo[0], ky, out_lo[2]];
+                        breakout_standable_open(id(c)) && !breakout_is_fluid(id(c))
+                    });
+                    (floor_ok && shaft_ok).then_some(y)
+                }) else {
+                    continue;
+                };
+                // Confirm exterior landing is not a 1x1 sealed pit.
+                let has_exterior_outlet = [[1, 0], [-1, 0], [0, 1], [0, -1]].into_iter().any(
+                    |[ox, oz]| {
+                        let nx = out_lo[0] + ox;
+                        let nz = out_lo[2] + oz;
+                        if [nx, inside_cell[1], nz] == wall_lo {
+                            return false;
+                        }
+                        (-1..=1).any(|dy| standable([nx, y_land + dy, nz]))
+                    },
+                );
+                if !has_exterior_outlet {
+                    continue;
+                }
+                let exit_outside = [
+                    out_lo[0] as f32 + 0.5,
+                    y_land as f32,
+                    out_lo[2] as f32 + 0.5,
+                ];
+                let mut creeper_too_close = false;
+                let mut min_threat = f64::MAX;
+                let mut ranged_los = false;
+                let exit_eye = sim::Vec3::new(
+                    f64::from(exit_outside[0]),
+                    f64::from(exit_outside[1]) + 1.4,
+                    f64::from(exit_outside[2]),
+                );
+                for &(kind, tp) in &threats {
+                    let dist = (f64::from(exit_outside[0]) - tp[0])
+                        .hypot(f64::from(exit_outside[2]) - tp[2]);
+                    if kind.contains("creeper") && dist <= 8. {
+                        creeper_too_close = true;
+                        break;
+                    }
+                    if dist < min_threat {
+                        min_threat = dist;
+                    }
+                    let is_ranged = kind.contains("skeleton")
+                        || kind.contains("stray")
+                        || kind.contains("pillager")
+                        || kind.contains("witch");
+                    if is_ranged && dist <= 12. {
+                        let mob_eye = sim::Vec3::new(tp[0], tp[1] + 1.5, tp[2]);
+                        let delta = exit_eye - mob_eye;
+                        let d3 = delta.length_squared().sqrt();
+                        if d3 <= 0.5
+                            || world
+                                .block_interaction_ray_current(mob_eye, delta * (1. / d3), d3)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        {
+                            ranged_los = true;
+                        }
+                    }
+                }
+                if creeper_too_close || min_threat < 4.5 {
+                    continue;
+                }
+                let key = (
+                    hard_blocks,
+                    u8::from(ranged_los),
+                    u8::from(pre_break.is_some()),
+                    -((min_threat.min(100.) * 100.) as i32),
+                );
+                if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+                    best = Some((
+                        key,
+                        super::DoorwayBreakout {
+                            pre_break,
+                            stand_inside: inside_cell,
+                            wall_lo,
+                            wall_hi,
+                            exit_outside,
+                            started_at: now,
+                            break_sent_at: now,
+                            last_logged_cell: None,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, plan)| plan)
+    }
+}
+
+fn breakout_standable_open(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:air"
+                | "minecraft:cave_air"
+                | "minecraft:short_grass"
+                | "minecraft:tallgrass"
+                | "minecraft:tall_grass"
+                | "minecraft:fern"
+                | "minecraft:large_fern"
+                | "minecraft:deadbush"
+                | "minecraft:snow_layer"
+                | "minecraft:leaf_litter"
+                | "minecraft:dandelion"
+                | "minecraft:poppy"
+                | "minecraft:torch"
+                | "minecraft:wall_torch"
+        )
+    )
+}
+
+fn breakout_is_fluid(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:water"
+                | "minecraft:flowing_water"
+                | "minecraft:lava"
+                | "minecraft:flowing_lava"
+        )
+    )
+}
+
+fn breakout_soft_block(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:coarse_dirt"
+                | "minecraft:rooted_dirt"
+                | "minecraft:podzol"
+                | "minecraft:mud"
+                | "minecraft:mycelium"
+                | "minecraft:sand"
+                | "minecraft:red_sand"
+                | "minecraft:gravel"
+                | "minecraft:clay"
+                | "minecraft:snow"
+        )
+    )
+}
+
+fn breakout_hard_block(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "minecraft:stone"
+                | "minecraft:cobblestone"
+                | "minecraft:deepslate"
+                | "minecraft:cobbled_deepslate"
+                | "minecraft:granite"
+                | "minecraft:diorite"
+                | "minecraft:andesite"
+                | "minecraft:tuff"
+                | "minecraft:sandstone"
+                | "minecraft:terracotta"
+        )
+    )
 }
 
 /// Walk candidate flee rays away from `threat_pos` one block at a time,

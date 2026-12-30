@@ -85,6 +85,20 @@ pub struct BrainExecution {
     pub tick: Option<u64>,
 }
 
+/// State for a full-daylight unarmed-siege breakout through our own room 0
+/// back or side wall, away from a camping doorway hostile.
+#[derive(Clone, Debug)]
+pub(in crate::play) struct DoorwayBreakout {
+    pub pre_break: Option<[i32; 3]>,
+    pub stand_inside: [i32; 3],
+    pub wall_lo: [i32; 3],
+    pub wall_hi: [i32; 3],
+    pub exit_outside: [f32; 3],
+    pub started_at: Duration,
+    pub break_sent_at: Duration,
+    pub last_logged_cell: Option<[i32; 3]>,
+}
+
 /// One owner for the night and respawn "get safe" job: reach cover, seal,
 /// wait until daylight, then walk home.
 #[derive(Default)]
@@ -667,6 +681,8 @@ pub struct Gear {
     /// Start of a continuous full-daylight doorway hostile hold inside closed
     /// room 0, used to bound shaded-doorstep holds for a healthy armed player.
     pub(in crate::play) doorway_hold_since: Option<Duration>,
+    /// Active unarmed-siege breakout plan through our own back or side wall.
+    pub(in crate::play) doorway_breakout: Option<DoorwayBreakout>,
     /// Armed only while holding inside our closed doored home during night or
     /// `after_dawn`, and cleared on death or once the server-confirmed daylight
     /// door-open/exit event fires (never reused across nights).
@@ -2246,6 +2262,7 @@ impl Gear {
             if self.dark || self.dusk_near {
                 self.fill_gather_until = None;
             } else if self.fill_gather_until.is_none()
+                && now >= self.shell_repair_after
                 && self.at_home(feet)
                 && repair::fill_material_shell(player).is_none()
                 && self.repair.is_none()
@@ -2767,6 +2784,7 @@ impl Gear {
         if !alive {
             self.end_night_platform_hold(now, "death");
             self.home_door_night_held = false;
+            self.doorway_breakout = None;
             self.approach_clear_logged = None;
             self.pursue(Objective::Respawn, "Waiting for server-confirmed recovery");
             self.tree = None;
