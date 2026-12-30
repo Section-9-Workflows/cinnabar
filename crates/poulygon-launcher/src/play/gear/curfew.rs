@@ -125,13 +125,19 @@ impl Gear {
             // Work stays within reach of our own home at all hours. By day
             // with no close hostile, material trips for wood or bed wool may
             // reach the nearest known source up to the wider material radius.
+            let food_need = state.hunger.is_some_and(|h| h < 0.35)
+                && no_edible_carried;
             let day_material = !self.dark
                 && !state.threats.iter().any(|t| {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                 })
                 && (choice == "gather_wood"
                     || (choice == "hunt_animals"
-                        && offer["params"]["kind"] == "bed_wool"));
+                        && offer["params"]["kind"] == "bed_wool")
+                    || (food_need
+                        && (choice == "forage_food"
+                            || (choice == "hunt_animals"
+                                && offer["params"]["kind"] != "bed_wool"))));
             if (is_trip(choice) || choice == "follow_route")
                 && (if day_material {
                     self.outside_material_radius(feet, explicit_goal)

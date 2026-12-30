@@ -1608,10 +1608,16 @@ pub(in crate::play) fn offer(
                     | "work_on_monument"
             )
             && goal.is_some_and(|goal| {
+                let food_need = state.hunger.is_some_and(|h| h < 0.35)
+                    && super::count(player, super::health::edible_food) == 0;
                 let material = !dark
                     && (id == "gather_wood"
                         || (id == "hunt_animals"
-                            && offer["params"]["kind"] == "bed_wool"));
+                            && offer["params"]["kind"] == "bed_wool")
+                        || (food_need
+                            && (id == "forage_food"
+                                || (id == "hunt_animals"
+                                    && offer["params"]["kind"] != "bed_wool"))));
                 if material {
                     !gear.within_material_radius(goal)
                 } else {

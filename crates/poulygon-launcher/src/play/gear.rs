@@ -2520,6 +2520,8 @@ impl Gear {
                         a.get(2)?.as_f64()? as f32,
                     ])
                 });
+                let food_need = self.menu_state.hunger.is_some_and(|h| h < 0.35)
+                    && count(player, health::edible_food) == 0;
                 let day_material = !self.dark
                     && !self.menu_state.threats.iter().any(|t| {
                         t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
@@ -2529,7 +2531,14 @@ impl Gear {
                             && active
                                 .and_then(|a| a.params.get("kind"))
                                 .and_then(serde_json::Value::as_str)
-                                == Some("bed_wool")));
+                                == Some("bed_wool"))
+                        || (food_need
+                            && (choice == "forage_food"
+                                || (choice == "hunt_animals"
+                                    && active
+                                        .and_then(|a| a.params.get("kind"))
+                                        .and_then(serde_json::Value::as_str)
+                                        != Some("bed_wool")))));
                 if self.daylight_wool_target(
                     &self.menu_state, choice,
                     active.and_then(|a| a.params.get("source")).and_then(serde_json::Value::as_str),
