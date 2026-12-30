@@ -640,9 +640,14 @@ impl Gear {
         // armed daylight sortie, so hold back exactly the bed's planks and no more.
         // The stick is not required here: need_sticks_now crafts one from the
         // reserved planks, and step 3a waits for it before offering the sword.
+        // When the sword recipe itself is ready (two planks and one stick),
+        // offer it even if the bed's three planks cannot also be held back:
+        // the bed needs another harvest either way, and the armed sortie must
+        // not wait for a reserve that is already spent.
         let sword_while_saving = !has_any_sword
             && sword_id == "minecraft:wooden_sword"
-            && boards >= sword_boards + 3;
+            && boards >= sword_boards
+            && (boards >= sword_boards + 3 || sticks >= 1);
         let need_wooden_sword =
             !has_any_sword && sword_boards > 0 && (!saving_home_wood || sword_while_saving);
         let need_axe = !need_wooden_sword
