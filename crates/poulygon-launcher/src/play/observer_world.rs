@@ -69,8 +69,20 @@ impl ObserverWorld {
             if self.cursor % 256 == 0 && budget.elapsed().as_millis() >= 2 { break; }
         }
         if self.cursor == CELLS {
+            let mut actors: Vec<_> = stream.authority().remote_actors()
+                .filter(|a| a.position.iter().all(|v| v.is_finite()))
+                .filter(|a| (a.position[0]-feet[0]).abs() <= 40. && (a.position[2]-feet[2]).abs() <= 40.)
+                .collect();
+            actors.sort_by(|a,b| {
+                let distance = |p: [f32;3]| p.iter().zip(feet).map(|(a,b)| (a-b)*(a-b)).sum::<f32>();
+                distance(a.position).total_cmp(&distance(b.position))
+            });
+            let entities: Vec<_> = actors.into_iter().take(32).map(|a| json!({
+                "runtime_id":a.runtime_id, "position":a.position,
+                "kind":a.entity_fact.native_class.identifier().unwrap_or("unknown")
+            })).collect();
             let _ = sender.try_send(json!({"v":1, "scene":self.scene, "started_at":self.started,
-                "captured_at":stamp(), "dims":DIMS, "origin":self.origin,
+                "captured_at":stamp(), "entities":entities, "dims":DIMS, "origin":self.origin,
                 "classes":base64::engine::general_purpose::STANDARD.encode(&self.classes)}));
             self.cursor = 0;
         }
