@@ -177,6 +177,10 @@ pub(super) struct HuntState {
     pub(super) wool_bank: Option<(Duration, f32, u32)>,
     /// This decision already logged its no-target search diagnostic.
     search_logged: bool,
+    /// Last feet position that counted as travel progress, and when.
+    travel_anchor: Option<([f32; 3], Duration)>,
+    /// Committed step-down off a stuck cell: (goal, deadline).
+    step_down: Option<([f32; 3], Duration)>,
 }
 
 impl HuntState {
@@ -1349,6 +1353,63 @@ impl Gear {
 
     /// Execute one tick of `eat`, `forage_food`, or `hunt_animals`.
     #[allow(clippy::too_many_arguments)]
+    /// A way down off a stuck hunt cell: the home door landing when the
+    /// player is above its own mouth, else the first downhill neighbour
+    /// with solid ground and air above it, drops of one to three blocks.
+    fn hunt_step_down_target(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) -> Option<([f32; 3], &'static str)> {
+        if let Some(site) = &self.shelter
+            && feet[1] > site.mouth[1] as f32
+            && (feet[0] - (site.mouth[0] as f32 + 0.5)).hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
+                <= 12.
+        {
+            let landing = site.cell(-2, 0, 0);
+            return Some((
+                [
+                    landing[0] as f32 + 0.5,
+                    landing[1] as f32,
+                    landing[2] as f32 + 0.5,
+                ],
+                "home_door_exit",
+            ));
+        }
+        let (fx, fy, fz) = (
+            feet[0].floor() as i32,
+            feet[1].floor() as i32,
+            feet[2].floor() as i32,
+        );
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for drop in 1..=3 {
+                let support = [fx + dx, fy - drop, fz + dz];
+                let standing = support[1] + 1;
+                let solid = terrain::identifier(stream, collisions, support)
+                    .is_some_and(|id| id != "minecraft:air");
+                let clear = terrain::identifier(stream, collisions, [support[0], standing, support[2]])
+                    == Some("minecraft:air")
+                    && terrain::identifier(
+                        stream,
+                        collisions,
+                        [support[0], standing + 1, support[2]],
+                    ) == Some("minecraft:air");
+                if solid && clear {
+                    return Some((
+                        [
+                            support[0] as f32 + 0.5,
+                            standing as f32,
+                            support[2] as f32 + 0.5,
+                        ],
+                        "downhill_neighbour",
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn execute_food_choice(
         &mut self,
         active: &menu::ActiveDecision,
@@ -1529,6 +1590,88 @@ impl Gear {
         let inv = menu::inventory_snapshot(player);
         // A food-kind hunt targets food animals even while the bed still
         // needs wool; the bed wool step no longer replaces that offer.
+        // Bounded travel progress: a hunt with no locked target that does
+        // not move for 6 seconds is stuck on its cell. Step down off it
+        // through the home door or a downhill neighbour first; if that
+        // also makes no progress in 10 seconds, end the trip as
+        // no_progress so it cannot hold the tick for its full timeout.
+        if self.hunt.target.is_none() {
+            let moved = self.hunt.travel_anchor.is_some_and(|(pos, _)| {
+                (feet[0] - pos[0]).hypot(feet[2] - pos[2]) > 1.0
+                    || (feet[1] - pos[1]).abs() > 1.0
+            });
+            if moved || self.hunt.travel_anchor.is_none() {
+                self.hunt.travel_anchor = Some((feet, now));
+                if moved {
+                    self.hunt.step_down = None;
+                }
+            }
+            if let Some((goal, deadline)) = self.hunt.step_down {
+                if now >= deadline {
+                    let cell = feet.map(|v| v.floor() as i32);
+                    self.events.push(serde_json::json!({
+                        "kind": "hunt_trip_no_progress",
+                        "cell": cell,
+                        "decision_id": active.decision_id.clone(),
+                    }));
+                    tracing::info!(?cell, "Hunt trip made no progress off its stuck cell");
+                    self.hunt.step_down = None;
+                    self.hunt.travel_anchor = None;
+                    return FoodChoiceStep::Failed("no_progress");
+                }
+                self.go_to_with_pathfind(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    goal,
+                    1.0,
+                    "Hunt pathfind: stepping down off a stuck cell",
+                );
+                return FoodChoiceStep::Active;
+            }
+            if self
+                .hunt
+                .travel_anchor
+                .is_some_and(|(_, at)| now.saturating_sub(at) >= Duration::from_secs(6))
+            {
+                if let Some((goal, via)) = self.hunt_step_down_target(stream, collisions, feet) {
+                    self.events.push(serde_json::json!({
+                        "kind": "hunt_trip_step_down",
+                        "from": feet,
+                        "goal": goal,
+                        "via": via,
+                        "decision_id": active.decision_id.clone(),
+                    }));
+                    tracing::info!(?feet, ?goal, via, "Hunt trip stepping down off a stuck cell");
+                    self.hunt.step_down = Some((goal, now + Duration::from_secs(10)));
+                    self.go_to_with_pathfind(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        goal,
+                        1.0,
+                        "Hunt pathfind: stepping down off a stuck cell",
+                    );
+                    return FoodChoiceStep::Active;
+                }
+                let cell = feet.map(|v| v.floor() as i32);
+                self.events.push(serde_json::json!({
+                    "kind": "hunt_trip_no_progress",
+                    "cell": cell,
+                    "decision_id": active.decision_id.clone(),
+                }));
+                tracing::info!(?cell, "Hunt trip stuck with no step down off its cell");
+                self.hunt.travel_anchor = None;
+                return FoodChoiceStep::Failed("no_progress");
+            }
+        } else {
+            self.hunt.travel_anchor = None;
+            self.hunt.step_down = None;
+        }
         let food_hunt = hunt_mode
             && active.params.get("kind").and_then(Value::as_str) == Some("food");
         let want_wool = hunt_mode && !food_hunt && needs_bed_wool(player, self.camp.bed_registered);
