@@ -638,10 +638,11 @@ impl Gear {
         // bed: it costs two planks and one stick, and the bed still needs only
         // three planks. Without a sword the sealed player cannot take the
         // armed daylight sortie, so hold back exactly the bed's planks and no more.
+        // The stick is not required here: need_sticks_now crafts one from the
+        // reserved planks, and step 3a waits for it before offering the sword.
         let sword_while_saving = !has_any_sword
             && sword_id == "minecraft:wooden_sword"
-            && boards >= sword_boards + 3
-            && sticks >= 1;
+            && boards >= sword_boards + 3;
         let need_wooden_sword =
             !has_any_sword && sword_boards > 0 && (!saving_home_wood || sword_while_saving);
         let need_axe = !need_wooden_sword
