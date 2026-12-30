@@ -2611,6 +2611,41 @@ impl Gear {
         {
             return;
         }
+        // Near-home dusk return: within 20 blocks of home at dusk or in
+        // the dark, the return takes the tick from gathering and work
+        // trips and walks into room 0, instead of planning legs outside
+        // until a hostile arrives. A close hostile keeps the tick with
+        // the flee and combat owners above.
+        if self.enabled
+            && alive
+            && (self.dusk_near || self.dark)
+            && !self.in_closed_refuge
+            && !self.at_home(feet)
+            && self.shelter.is_some()
+            && self.home_center().is_some_and(|home| {
+                (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 20.
+            })
+            && !self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+            })
+        {
+            if !self.home_route_active {
+                self.events.push(serde_json::json!({
+                    "kind": "dusk_return_near_home",
+                    "position": feet,
+                    "home_distance": self.menu_state.home_distance,
+                    "seconds_until_dusk": self.seconds_until_dusk,
+                }));
+                tracing::info!(
+                    position = ?feet,
+                    "Dusk return within 20 blocks of home: entering room 0"
+                );
+            }
+            self.home_route_active = true;
+            if self.tick_home_route(stream, collisions, player, feet, now, alive) {
+                return;
+            }
+        }
         // A held hunt takes this tick from the home route only in safe
         // daylight with a loaded animal in reach of a return before dusk.
         // Flee and combat owners above keep the tick when a threat is
