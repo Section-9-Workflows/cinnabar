@@ -6,14 +6,14 @@
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use serde_json::{Value, json};
-use sim::{Aabb, CollisionWorld, Vec3};
+use sim::{Aabb, BlockPhysicsFlags, CollisionWorld, Vec3};
 
 /// X (east), Y (up), Z (south) extent of the captured grid.
 const DIMS: [i32; 3] = [17, 9, 17];
 /// Offset of index 0 from the player's feet cell.
 const OFFSET: [i32; 3] = [8, 3, 8];
 
-/// Class ids; the final table is recorded in VOXEL-CONTRACT.md.
+/// Class ids; v1 (0..=18) and append-only v2 (19..=24) are recorded in VOXEL-CONTRACT.md.
 mod class {
     pub const AIR: u8 = 0;
     pub const UNLOADED: u8 = 1;
@@ -34,13 +34,93 @@ mod class {
     pub const STONE_WORKED: u8 = 16;
     pub const FIXTURE: u8 = 17;
     pub const FABRIC: u8 = 18;
+    pub const FOLIAGE: u8 = 19;
+    pub const FLOWER: u8 = 20;
+    pub const SNOW_LAYER: u8 = 21;
+    pub const BERRY_BUSH: u8 = 22;
+    pub const CROP: u8 = 23;
+    pub const VINE: u8 = 24;
 }
 
 fn ends_with_any(id: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|s| id.ends_with(s))
 }
 
-/// Final class of one real block identifier, in the live hashed id mode.
+fn is_foliage_ground_cover(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:tallgrass"
+            | "minecraft:short_dry_grass"
+            | "minecraft:tall_dry_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:leaf_litter"
+            | "minecraft:deadbush"
+            | "minecraft:bush"
+            | "minecraft:firefly_bush"
+            | "minecraft:moss_carpet"
+            | "minecraft:glow_lichen"
+            | "minecraft:pale_hanging_moss"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:kelp"
+    ) || id.ends_with("_sapling")
+}
+
+fn is_flower_or_petal(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:dandelion"
+            | "minecraft:poppy"
+            | "minecraft:wildflowers"
+            | "minecraft:pink_petals"
+            | "minecraft:red_flower"
+            | "minecraft:yellow_flower"
+            | "minecraft:blue_orchid"
+            | "minecraft:allium"
+            | "minecraft:azure_bluet"
+            | "minecraft:oxeye_daisy"
+            | "minecraft:cornflower"
+            | "minecraft:lily_of_the_valley"
+            | "minecraft:sunflower"
+            | "minecraft:lilac"
+            | "minecraft:rose_bush"
+            | "minecraft:peony"
+            | "minecraft:double_plant"
+            | "minecraft:wither_rose"
+            | "minecraft:torchflower"
+            | "minecraft:pitcher_plant"
+    ) || id.ends_with("_tulip")
+        || id.ends_with("_flowers")
+}
+
+fn is_crop_or_edible_plant(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:wheat"
+            | "minecraft:carrots"
+            | "minecraft:potatoes"
+            | "minecraft:beetroots"
+            | "minecraft:melon_stem"
+            | "minecraft:pumpkin_stem"
+            | "minecraft:sugar_cane"
+            | "minecraft:brown_mushroom"
+            | "minecraft:red_mushroom"
+            | "minecraft:nether_wart"
+            | "minecraft:bamboo"
+            | "minecraft:bamboo_sapling"
+            | "minecraft:pitcher_crop"
+    )
+}
+
+fn is_vine(id: &str) -> bool {
+    id == "minecraft:vine" || id.ends_with("_vines")
+}
+
+/// Contract v1 class of one real block identifier. Kept unchanged for live
+/// v1 checkpoints (`9679fee7`) and the Dreamglass observer export.
 pub(super) fn class_of(id: &str) -> u8 {
     use class::*;
     if matches!(id, "minecraft:air" | "minecraft:short_grass" | "minecraft:tallgrass"
@@ -128,9 +208,74 @@ pub(super) fn class_of(id: &str) -> u8 {
     OTHER
 }
 
+/// Contract v2 class of one real block identifier: keeps ids 0..=18 unrenumbered,
+/// narrows class 0 to true air, and places vegetation and snow layers in 19..=24.
+pub(super) fn class_of_v2(id: &str) -> u8 {
+    use class::*;
+    if matches!(id, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+        return AIR;
+    }
+    if id == "minecraft:soul_fire" {
+        return LAVA;
+    }
+    if is_foliage_ground_cover(id) {
+        return FOLIAGE;
+    }
+    if is_flower_or_petal(id) {
+        return FLOWER;
+    }
+    if id == "minecraft:snow_layer" {
+        return SNOW_LAYER;
+    }
+    if id == "minecraft:sweet_berry_bush" {
+        return BERRY_BUSH;
+    }
+    if is_crop_or_edible_plant(id) {
+        return CROP;
+    }
+    if is_vine(id) {
+        return VINE;
+    }
+    class_of(id)
+}
+
 /// Whether the identifier is one of the placed blocks the structure guard protects.
 fn constructed(id: &str) -> bool {
     super::gear::terrain::is_constructed(id)
+}
+
+/// Whether a door's canonical state has `open_bit` set.
+fn door_open(
+    collisions: &PhysicsCollisionRegistries,
+    mode: assets::NetworkIdMode,
+    runtime_id: u32,
+) -> bool {
+    let Some(raw) = collisions.block_canonical_state(mode, runtime_id) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(state) = value.get("open_bit") else {
+        return false;
+    };
+    let state = state.get("value").unwrap_or(state);
+    state
+        .as_bool()
+        .or_else(|| state.as_i64().map(|v| v != 0))
+        .unwrap_or(false)
+}
+
+/// Whether occupying `cell` triggers burning or immobilizing hazards.
+fn is_hazard(world: &sim::PaletteWorld<'_>, cell: [i32; 3], id: &str) -> bool {
+    matches!(id, "minecraft:fire" | "minecraft:soul_fire")
+        || world.block_physics(cell).is_ok_and(|sample| {
+            sample.layers.iter().any(|layer| {
+                layer.flags.contains(BlockPhysicsFlags::LAVA)
+                    || layer.flags.contains(BlockPhysicsFlags::POWDER_SNOW)
+                    || layer.flags.contains(BlockPhysicsFlags::COBWEB)
+            })
+        })
 }
 
 /// Packs one bit per cell in the contract's index order.
@@ -144,18 +289,29 @@ fn bitset(bits: &[bool]) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
 }
 
+#[derive(Clone, Copy)]
+struct CellFacts {
+    class_v1: u8,
+    class_v2: u8,
+    guard: bool,
+    solid: bool,
+    passable: bool,
+}
+
 /// Reusable view: the grid is rebuilt only when the feet cell or the loaded
-/// chunk generation changes; the class lookup and collision-shape verdict are
-/// cached per runtime id.
+/// chunk generation changes; the class lookup and collision/passability verdicts
+/// are cached per runtime id.
 #[derive(Default)]
 pub struct VoxelView {
     classes: Vec<u8>,
+    classes_v2: Vec<u8>,
     guard: Vec<bool>,
     solid: Vec<bool>,
+    passable: Vec<bool>,
     origin: Option<[i32; 3]>,
     generation: Option<u64>,
     unloaded: u32,
-    ids: std::collections::BTreeMap<u32, (u8, bool, bool)>,
+    ids: std::collections::BTreeMap<u32, CellFacts>,
 }
 
 impl VoxelView {
@@ -168,10 +324,14 @@ impl VoxelView {
         let count = (DIMS[0] * DIMS[1] * DIMS[2]) as usize;
         self.classes.clear();
         self.classes.resize(count, class::UNLOADED);
+        self.classes_v2.clear();
+        self.classes_v2.resize(count, class::UNLOADED);
         self.guard.clear();
         self.guard.resize(count, false);
         self.solid.clear();
         self.solid.resize(count, false);
+        self.passable.clear();
+        self.passable.resize(count, false);
         self.unloaded = 0;
         self.ids.clear();
         let mode = stream.network_id_mode();
@@ -200,17 +360,33 @@ impl VoxelView {
                                 Vec3::new(cell[0] as f64 + 0.001, cell[1] as f64 + 0.001, cell[2] as f64 + 0.001),
                                 Vec3::new(cell[0] as f64 + 0.999, cell[1] as f64 + 0.999, cell[2] as f64 + 0.999),
                             );
-                            let solid = world
-                                .collision_boxes(probe)
-                                .is_ok_and(|q| !q.value.is_empty());
-                            let facts = (class_of(id), constructed(id), solid);
+                            let boxes = world.collision_boxes(probe).ok().map(|q| q.value);
+                            let solid = boxes.as_ref().is_some_and(|b| !b.is_empty());
+                            let steppable_snow = id == "minecraft:snow_layer"
+                                && boxes
+                                    .as_ref()
+                                    .is_some_and(|b| b.iter().all(|aabb| aabb.max.y <= cell[1] as f64 + 0.5));
+                            let open_door = id.ends_with("_door")
+                                && !id.ends_with("_trapdoor")
+                                && door_open(collisions, mode, runtime_id);
+                            let passable = !is_hazard(&world, cell, id)
+                                && (!solid || steppable_snow || open_door);
+                            let facts = CellFacts {
+                                class_v1: class_of(id),
+                                class_v2: class_of_v2(id),
+                                guard: constructed(id),
+                                solid,
+                                passable,
+                            };
                             self.ids.insert(runtime_id, facts);
                             facts
                         }
                     };
-                    self.classes[i] = facts.0;
-                    self.guard[i] = facts.1;
-                    self.solid[i] = facts.2;
+                    self.classes[i] = facts.class_v1;
+                    self.classes_v2[i] = facts.class_v2;
+                    self.guard[i] = facts.guard;
+                    self.solid[i] = facts.solid;
+                    self.passable[i] = facts.passable;
                 }
             }
         }
@@ -243,6 +419,8 @@ impl VoxelView {
     }
 
     /// Builds the `voxel` field for one observation, plus its serialized size.
+    /// Keeps top-level v1 fields intact for live v1 checkpoints (`9679fee7`),
+    /// brain `10d5d593`, and Dreamglass, while carrying v2 semantics in `v2`.
     pub fn build(
         &mut self,
         stream: &WorldStream,
@@ -274,6 +452,11 @@ impl VoxelView {
             "guard": bitset(&self.guard),
             "solid": bitset(&self.solid),
             "unloaded": self.unloaded,
+            "v2": {
+                "v": 2,
+                "classes": base64::engine::general_purpose::STANDARD.encode(&self.classes_v2),
+                "passable": bitset(&self.passable),
+            },
         });
         let bytes = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
         (value, bytes)
