@@ -1735,10 +1735,9 @@ pub(in crate::play) fn offer(
             }));
         }
     } else if let Some(offer) = gear.wool_step_offer(stream, collisions, player, feet, state, now) {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|o| o["id"] == "hunt_animals" && o["params"]["kind"] == "bed_wool")
-        {
+        // One hunt_animals offer reaches the brain. The wool step may carry a
+        // live food target instead of bed wool when the player is starving.
+        if let Some(existing) = out.iter_mut().find(|o| o["id"] == "hunt_animals") {
             *existing = offer;
         } else {
             out.push(offer);

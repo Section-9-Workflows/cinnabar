@@ -663,7 +663,7 @@ pub(in crate::play) fn skill_options(
         let id = offer["id"].as_str().unwrap_or_default();
         let params = &offer["params"];
         let chain = match id {
-            "hunt_animals" if params["kind"] == "bed_wool" => "bed",
+            "hunt_animals" if matches!(params["kind"].as_str(), Some("bed_wool" | "food")) => "bed",
             "place_bed" => "bed",
             "gather_wood" => "bed_iron",
             "mine" if params["ore"].is_string() => "iron",

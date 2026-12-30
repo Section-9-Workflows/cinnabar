@@ -1772,8 +1772,12 @@ impl Game {
             // A bed-wool hunt is the other half of the same bed the wood
             // trip feeds: without wool the gathered planks cannot become
             // a bed, so a served wool hunt may take over a fresh wood trip.
+            // A live food target does the same for a starving player.
             && !(choice == "hunt_animals"
-                && params.get("kind").and_then(|v| v.as_str()) == Some("bed_wool"))
+                && matches!(
+                    params.get("kind").and_then(|v| v.as_str()),
+                    Some("bed_wool" | "food")
+                ))
         {
             return;
         }

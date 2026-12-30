@@ -441,6 +441,24 @@ impl Gear {
         {
             return None;
         }
+        // A hungry player with a live food animal in view needs that animal
+        // exposed through the action the fixed model actually picks. The bed
+        // wool step otherwise replaces hunt_animals with a wool-only target.
+        if food_target_needed(player)
+            && let Some((runtime_id, kind, pos)) = food_animal_in_view(&state.animals)
+        {
+            return Some(json!({
+                "id": "hunt_animals",
+                "reason": "Wild food animal within range",
+                "params": {
+                    "kind": "food",
+                    "source": "food_in_sight",
+                    "entity": {"runtime_id": runtime_id, "kind": kind, "position": pos},
+                },
+                "goal": pos,
+                "active_choice": false,
+            }));
+        }
         let live = pick_live_animal(
             stream,
             collisions,
@@ -876,6 +894,17 @@ fn search_leg_goal(
     open_grass_goal(stream, collisions, gear, feet, now)
         .or_else(|| outward_search_goal(stream, collisions, gear, feet, now))
         .filter(|goal| gear.within_material_radius(*goal))
+}
+
+/// Whether a live food target should take the `hunt_animals` offer. Uses the
+/// eat path's own hunger test (`current < maximum`) and no carried edible food,
+/// so a player at 7/20 hunger with nothing to eat qualifies.
+fn food_target_needed(player: &PlayerState) -> bool {
+    let hungry_any = player
+        .facts
+        .hunger()
+        .is_some_and(|h| h.current() < h.maximum());
+    hungry_any && super::count(player, health::edible_food) == 0
 }
 
 /// First live entity from `nearby_animals` that yields food (and wool for a
@@ -1476,7 +1505,11 @@ impl Gear {
             .began_with_wool
             .get_or_insert_with(|| health::wool_of_one_colour(player) >= 3);
         let inv = menu::inventory_snapshot(player);
-        let want_wool = hunt_mode && needs_bed_wool(player, self.camp.bed_registered);
+        // A food-kind hunt targets food animals even while the bed still
+        // needs wool; the bed wool step no longer replaces that offer.
+        let food_hunt = hunt_mode
+            && active.params.get("kind").and_then(Value::as_str) == Some("food");
+        let want_wool = hunt_mode && !food_hunt && needs_bed_wool(player, self.camp.bed_registered);
         let more_wool_needed = want_wool && health::wool_of_one_colour(player) < 3;
         let gain_pred: fn(&str) -> bool = if hunt_mode { is_hunt_gain } else { is_forage_gain };
         // A wool hunt also collects the meat its kills drop: a sheep kill
