@@ -143,6 +143,8 @@ pub struct Gear {
     pub(super) health_fraction: Option<f32>,
     /// Decision id of the last held hunt whose carve-out dispatch was logged.
     last_hunt_dispatch_logged: Option<String>,
+    /// Reason of the last storage yield to a threat, for one log per cause.
+    last_stores_yield_reason: Option<String>,
     /// Decision id of the last hunt whose day-radius hold was logged.
     last_radius_hold_logged: Option<String>,
     /// Latest attributed damage mirrored from movement's retaliation record,
@@ -2493,9 +2495,53 @@ impl Gear {
                 && self.repair.is_none()
                 && self.fill_gather_until.is_none()
             {
-                self.camp.deposit_done = false;
-                if self.manage_stores(stream, collisions, player, feet, now) {
-                    return;
+                // Storage never holds the tick against a threat. The
+                // R100 attacker death ran 712 of 722 observations under
+                // "Returning to home storage" while a remembered player
+                // attacker beat the player beside room 0, because this
+                // call had no threat check and returns before the flee,
+                // combat, home-route and get-safe owners. Yield while a
+                // hostile is within 16 blocks, a player attacker is
+                // listed or remembered, or damage landed in the last
+                // 5 seconds, and log the yield once per cause.
+                let yield_reason = if self.menu_state.threats.iter().any(|t| {
+                    t["kind"].as_str() == Some("player")
+                }) || self.last_damage.as_ref().is_some_and(|(source, at)| {
+                    source.as_deref().is_some_and(|name| !name.is_empty())
+                        && now.saturating_sub(*at) <= Duration::from_secs(60)
+                }) {
+                    Some("player_attacker_close")
+                } else if self.menu_state.threats.iter().any(|t| {
+                    t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+                }) {
+                    Some("hostile_close")
+                } else if self.last_damage.as_ref().is_some_and(|(_, at)| {
+                    now.saturating_sub(*at) <= Duration::from_secs(5)
+                }) {
+                    Some("recent_damage")
+                } else {
+                    None
+                };
+                if let Some(reason) = yield_reason {
+                    if self.last_stores_yield_reason.as_deref() != Some(reason) {
+                        self.last_stores_yield_reason = Some(reason.to_owned());
+                        self.events.push(serde_json::json!({
+                            "kind": "storage_yielded_to_threat",
+                            "reason": reason,
+                            "displaced": "manage_stores",
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            reason,
+                            "Storage yielded the tick to a close threat"
+                        );
+                    }
+                } else {
+                    self.last_stores_yield_reason = None;
+                    self.camp.deposit_done = false;
+                    if self.manage_stores(stream, collisions, player, feet, now) {
+                        return;
+                    }
                 }
             }
         }
