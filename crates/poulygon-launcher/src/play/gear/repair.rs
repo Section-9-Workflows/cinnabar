@@ -9,10 +9,14 @@
 //! The encounter and its outcome are journal events, so the
 //! owner can see where it happened and whether it was sealed.
 
+mod fill;
+
 use super::strategy::Objective;
-use super::{Gear, equip, items, terrain};
+use super::{Gear, equip, terrain};
 use crate::play::observer::pathfind::SkillOutcome;
 use chunk_pipeline::WorldStream;
+use fill::{fill_counts, fill_material_shell_reserved};
+pub(super) use fill::{fill_material, fill_material_shell, placeable_count};
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
@@ -41,20 +45,6 @@ pub(crate) struct Repair {
     pub stance_retries: u8,
 }
 
-/// Solid blocks a fill may use, most expendable first.
-const FILL_PRIORITY: &[&str] = &[
-    "minecraft:cobblestone",
-    "minecraft:stone",
-    "minecraft:cobbled_deepslate",
-    "minecraft:deepslate",
-    "minecraft:granite",
-    "minecraft:diorite",
-    "minecraft:andesite",
-    "minecraft:dirt",
-    "minecraft:sand",
-    "minecraft:gravel",
-];
-
 /// Horizontal distance from a fill cell inside which a cell that takes no
 /// block for ten seconds is skipped.
 const SKIP_RANGE: f32 = 8.0;
@@ -70,35 +60,6 @@ pub(super) fn player_intersects_cell(feet: [f32; 3], cell: [i32; 3]) -> bool {
         && feet[2] - HALF < cell[2] as f32 + 1.0
         && feet[1] + HEIGHT > cell[1] as f32
         && feet[1] < cell[1] as f32 + 1.0
-}
-
-pub(super) fn fill_material_shell(player: &PlayerState) -> Option<(u8, String)> {
-    let carried: Vec<(u8, &str)> = items(player)
-        .filter(|(_, _, count)| *count > 0)
-        .map(|(slot, id, _)| (slot, id))
-        .collect();
-    for wanted in FILL_PRIORITY {
-        if let Some((slot, _)) = carried.iter().find(|(_, id)| id == wanted) {
-            return Some((*slot, (*wanted).to_string()));
-        }
-    }
-    None
-}
-
-pub(super) fn fill_material(player: &PlayerState) -> Option<(u8, String)> {
-    let carried: Vec<(u8, &str)> = items(player)
-        .filter(|(_, _, count)| *count > 0)
-        .map(|(slot, id, _)| (slot, id))
-        .collect();
-    for wanted in FILL_PRIORITY {
-        if let Some((slot, _)) = carried.iter().find(|(_, id)| id == wanted) {
-            return Some((*slot, (*wanted).to_string()));
-        }
-    }
-    carried
-        .iter()
-        .find(|(_, id)| id.ends_with("_planks") || id.ends_with("_log"))
-        .map(|(slot, id)| (*slot, (*id).to_string()))
 }
 
 impl Gear {
@@ -242,23 +203,42 @@ impl Gear {
             self.end_repair(&job, "sealed");
             return false;
         }
-        let material_choice = if job.shell {
-            fill_material_shell(player)
+        // When room 0 has no door, keep 2 plug-compatible blocks reserved for
+        // mouth and head at dusk instead of spending carried fill down to 0,
+        // and gather enough in one batch for the open holes plus that reserve.
+        let (target_fill, plug_reserve) = if job.shell {
+            self.shell_fill_demand(stream, collisions, Some(job.cells.len()))
+        } else {
+            (job.cells.len(), 0)
+        };
+        let (shell_carried, plug_carried) = fill_counts(player);
+        let gather_batch_open = job.shell
+            && !self.dark
+            && !self.dusk_near
+            && self.fill_gather_until.is_some()
+            && (shell_carried < target_fill || plug_carried < plug_reserve);
+        let material_choice = if gather_batch_open {
+            None
+        } else if job.shell {
+            fill_material_shell_reserved(player, plug_reserve)
         } else {
             fill_material(player)
         };
         let Some((slot, material)) = material_choice else {
-            // A shell job that runs dry gathers more fill instead of
-            // ending: ending here made the doorway owner restart it every
-            // tick, logging no_material many times per second while the
-            // holes stayed open. The job is restored before returning so
-            // gathering and placing stay one continuous job.
             if job.shell && !self.dark && !self.dusk_near {
                 if self.fill_gather_until.is_none() {
                     self.fill_gather_until = Some(now + Duration::from_secs(45));
                 }
-                let gathering = self.gather_fill_step(stream, collisions, player, feet, now);
-                if gathering || fill_material_shell(player).is_some() {
+                let gathering = self.gather_fill_target(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    target_fill,
+                    plug_reserve,
+                );
+                if gathering || fill_material_shell_reserved(player, plug_reserve).is_some() {
                     self.repair = Some(job);
                     return true;
                 }
@@ -266,8 +246,6 @@ impl Gear {
             self.end_repair(&job, "no_material");
             return false;
         };
-        // Reset the fill-gather deadline once fill is in hand so later dry
-        // spells in a multi-cell daytime repair each get a fresh budget.
         self.fill_gather_until = None;
         let full_solid = |p: [i32; 3]| {
             terrain::identifier(stream, collisions, p).is_some_and(|id| {
@@ -279,17 +257,10 @@ impl Gear {
                     ))
                     && !matches!(
                         id,
-                        "minecraft:air"
-                            | "minecraft:water"
-                            | "minecraft:flowing_water"
-                            | "minecraft:lava"
-                            | "minecraft:flowing_lava"
-                            | "minecraft:short_grass"
-                            | "minecraft:tallgrass"
-                            | "minecraft:fern"
-                            | "minecraft:snow_layer"
-                            | "minecraft:vine"
-                            | "minecraft:leaf_litter"
+                        "minecraft:air" | "minecraft:water" | "minecraft:flowing_water"
+                            | "minecraft:lava" | "minecraft:flowing_lava"
+                            | "minecraft:short_grass" | "minecraft:tallgrass" | "minecraft:fern"
+                            | "minecraft:snow_layer" | "minecraft:vine" | "minecraft:leaf_litter"
                     )
                     && !id.contains("flower")
                     && !id.contains("torch")
@@ -693,307 +664,4 @@ impl Gear {
         }
         best.map(|(support, face, stand, _)| (hole, support, face, stand))
     }
-
-    pub(in crate::play::gear) fn gather_fill_step(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        player: &mut PlayerState,
-        feet: [f32; 3],
-        now: Duration,
-    ) -> bool {
-        if self.dark || self.dusk_near {
-            self.fill_gather_until = None;
-            self.last_fill_dig = None;
-            return false;
-        }
-        if self.fill_gather_until.is_some_and(|until| now >= until) {
-            self.fill_gather_until = None;
-        }
-        if self.fill_gather_until.is_none()
-            || fill_material_shell(player).is_some()
-            || self.repair.is_some()
-        {
-            self.last_fill_dig = None;
-            return false;
-        }
-        let Some(home) = self.menu_state.home else {
-            self.last_fill_dig = None;
-            return false;
-        };
-        if let Some((cell, started)) = self.last_fill_dig
-            && now.saturating_sub(started) >= Duration::from_secs(15)
-        {
-            self.rejected.push((cell, now + Duration::from_secs(180)));
-            self.last_fill_dig = None;
-            self.mine = None;
-            self.mine_exact = false;
-            self.clear_pathfind_flags();
-        }
-        // Keep one chosen fill cell until it is broken, invalidated,
-        // unreachable, or its reject timer fires; re-scanning every tick
-        // flipped targets whenever feet.y crossed an integer boundary.
-        let pinned = self.last_fill_dig.map(|(c, _)| c);
-        let Some((cell, id)) = self.natural_fill_cell(
-            stream,
-            collisions,
-            player,
-            feet,
-            14,
-            22.,
-            Some(home),
-            pinned,
-            now,
-        ) else {
-            self.last_fill_dig = None;
-            return false;
-        };
-        if self.last_fill_dig.is_none_or(|(c, _)| c != cell) {
-            self.last_fill_dig = Some((cell, now));
-            self.home_bed_diagnostic(
-                "home_fill_gathered",
-                serde_json::Value::Null,
-                serde_json::json!({"cell": cell, "block": id}),
-                "no_fill_material",
-                Some(feet),
-                now,
-            );
-        }
-        let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-        let eye = [feet[0], feet[1] + 1.62, feet[2]];
-        let dist = ((center[0] - eye[0]).powi(2)
-            + (center[1] + 0.5 - eye[1]).powi(2)
-            + (center[2] - eye[2]).powi(2))
-        .sqrt();
-        if dist > 4.0 {
-            self.mine = None;
-            self.mine_exact = false;
-            self.pathfind.start_go_to(center, 2.0, now);
-            let outcome = self.tick_pathfind_drive(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                "Walking to natural ground beside home for shell repair",
-            );
-            if matches!(outcome, SkillOutcome::Failed { .. }) {
-                self.rejected.push((cell, now + Duration::from_secs(180)));
-                self.last_fill_dig = None;
-                self.mine = None;
-                self.mine_exact = false;
-                self.clear_pathfind_flags();
-            }
-        } else {
-            self.clear_pathfind_flags();
-            self.goal = None;
-            self.mine = Some(cell);
-            self.mine_exact = true;
-            super::select_tool(
-                player,
-                if id == "minecraft:stone" {
-                    "_pickaxe"
-                } else {
-                    "_shovel"
-                },
-            );
-        }
-        self.pursue(
-            Objective::SecureShelter,
-            "Gathering natural fill for our home shell",
-        );
-        self.note("Digging natural ground beside home for shell repair");
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn natural_fill_cell(
-        &self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        player: &PlayerState,
-        feet: [f32; 3],
-        radius: i32,
-        max_home_dist: f32,
-        home: Option<[f32; 3]>,
-        pinned: Option<[i32; 3]>,
-        now: Duration,
-    ) -> Option<([i32; 3], String)> {
-        let dim = stream.current_dimension();
-        let own = self.own_structure_cells(dim);
-        let shell = self.refuge_shell(dim);
-        let has_pick = items(player)
-            .any(|(_, id, count)| count > 0 && super::crafting::is_stone_or_better_pickaxe(id));
-        let valid_fill = |cell: [i32; 3]| -> Option<String> {
-            let center = [
-                cell[0] as f32 + 0.5,
-                cell[1] as f32,
-                cell[2] as f32 + 0.5,
-            ];
-            if home.is_some_and(|h| {
-                super::crafting::table::horizontal_dist(center, h) > max_home_dist
-            }) {
-                return None;
-            }
-            let id = terrain::identifier(stream, collisions, cell)?;
-            let natural = matches!(
-                id,
-                "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
-            ) || (has_pick && id == "minecraft:stone");
-            let protects_home = self
-                .shelter
-                .as_ref()
-                .is_some_and(|s| s.dimension == dim && s.near_shell(cell));
-            if !natural
-                || own.contains(&cell)
-                || shell.contains(&cell)
-                || protects_home
-                || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
-                || self
-                    .rejected
-                    .iter()
-                    .any(|(c, until)| *until > now && *c == cell)
-            {
-                return None;
-            }
-            let above = [cell[0], cell[1] + 1, cell[2]];
-            if terrain::identifier(stream, collisions, above)
-                .is_some_and(|above_id| above_id != "minecraft:air")
-            {
-                return None;
-            }
-            Some(id.to_owned())
-        };
-        if let Some(cell) = pinned
-            && let Some(id) = valid_fill(cell)
-        {
-            return Some((cell, id));
-        }
-        let base = feet.map(|v| v.floor() as i32);
-        let mut best: Option<(f32, [i32; 3], String)> = None;
-        for dy in -3_i32..=2 {
-            for dx in -radius..=radius {
-                for dz in -radius..=radius {
-                    let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
-                    let Some(id) = valid_fill(cell) else {
-                        continue;
-                    };
-                    let center = [
-                        cell[0] as f32 + 0.5,
-                        cell[1] as f32,
-                        cell[2] as f32 + 0.5,
-                    ];
-                    let mut cost = super::crafting::table::horizontal_dist(feet, center)
-                        + (feet[1] - center[1]).abs() * 2.;
-                    if let Some(h) = home {
-                        let foot_dist = super::crafting::table::horizontal_dist(feet, h);
-                        let cell_dist = super::crafting::table::horizontal_dist(center, h);
-                        if cell_dist > foot_dist + 1. {
-                            cost += (cell_dist - foot_dist) * 2.;
-                        }
-                    }
-                    if best.as_ref().is_none_or(|(b, _, _)| cost < *b) {
-                        best = Some((cost, cell, id));
-                    }
-                }
-            }
-        }
-        best.map(|(_, cell, id)| (cell, id))
-    }
-
-    pub(in crate::play::gear) fn respawn_fill_step(
-        &mut self,
-        stream: &WorldStream,
-        collisions: &PhysicsCollisionRegistries,
-        player: &mut PlayerState,
-        feet: [f32; 3],
-        now: Duration,
-    ) {
-        if self.respawn_fill_until.is_none()
-            || now >= self.respawn_fill_until.unwrap_or(now)
-            || self.at_home(feet)
-            || self.repair.is_some()
-            || placeable_count(player) >= 16
-        {
-            self.respawn_fill_until = None;
-            return;
-        }
-        if self.respawn_fill_count >= 24 {
-            self.respawn_fill_until = None;
-            return;
-        }
-        let home = self.menu_state.home;
-        let max_home_dist = home
-            .map(|h| super::crafting::table::horizontal_dist(feet, h) + 4.)
-            .unwrap_or(24.)
-            .min(96.);
-        let Some((cell, id)) = self.natural_fill_cell(
-            stream,
-            collisions,
-            player,
-            feet,
-            8,
-            max_home_dist,
-            home,
-            None,
-            now,
-        ) else {
-            return;
-        };
-        if self
-            .last_respawn_fill_dig
-            .is_some_and(|(at, c)| c == cell && now.saturating_sub(at) < Duration::from_secs(10))
-            && self.mine == Some(cell)
-        {
-            return;
-        }
-        let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
-        self.goal = Some(center);
-        self.mine = Some(cell);
-        self.mine_exact = true;
-        super::select_tool(
-            player,
-            if id == "minecraft:stone" {
-                "_pickaxe"
-            } else {
-                "_shovel"
-            },
-        );
-        self.pursue(Objective::SecureShelter, "Gathering fill after respawn");
-        self.note("Gathering natural ground for the trip home");
-        if self
-            .last_respawn_fill_dig
-            .is_none_or(|(at, c)| c != cell || now.saturating_sub(at) >= Duration::from_secs(10))
-        {
-            self.last_respawn_fill_dig = Some((now, cell));
-            self.respawn_fill_count += 1;
-            self.home_bed_diagnostic(
-                "respawn_fill_gather",
-                serde_json::Value::Null,
-                serde_json::json!({
-                    "cell": cell,
-                    "block": id,
-                    "carried": placeable_count(player),
-                    "cap": 24,
-                    "home_distance": home
-                        .map(|h| super::crafting::table::horizontal_dist(feet, h)),
-                }),
-                "respawn_fill",
-                Some(feet),
-                now,
-            );
-        }
-    }
-}
-
-pub(super) fn placeable_count(player: &PlayerState) -> u32 {
-    items(player)
-        .filter(|(_, id, count)| {
-            *count > 0
-                && (FILL_PRIORITY.contains(id)
-                    || id.ends_with("_planks")
-                    || id.ends_with("_log"))
-        })
-        .map(|(_, _, count)| count)
-        .sum()
 }
