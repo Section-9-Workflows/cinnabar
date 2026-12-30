@@ -2527,19 +2527,25 @@ impl Gear {
             }
             // A served craft decision must also reach its executor while the
             // closed home owns the tick, or the player stays unarmed behind a
-            // shut door with the planks and home table needed for a sword.
-            // Only a wooden sword may be crafted here, and only inside a
-            // verified closed refuge at an already reachable indoor table:
-            // the craft never opens the door, never stages a room entry and
-            // never sends a goal outside the room.
+            // shut door or dirt plug with the planks and home table needed for
+            // a sword or breakout pickaxe. Only a wooden sword or wooden
+            // pickaxe may be crafted here, and only inside a verified closed
+            // refuge (shut door or dirt-plugged doorway) at an already
+            // reachable indoor table: the craft never opens the door, never
+            // stages a room entry and never sends a goal outside the room.
             let craft_table = (self.doorway_breakout.is_none()
                 && !self.doorway_plug_active
-                && self.shelter_habitable)
+                && self.in_closed_refuge)
                 .then(|| self.shelter.as_ref())
                 .flatten()
                 .filter(|site| {
+                    let plugged =
+                        !self.home_adopted_now() && site.plugged_doorway(stream, collisions);
+                    let closed_or_plugged = site.closed_door(stream, collisions) || plugged;
+                    let sealed_habitable = self.shelter_habitable || plugged;
                     site.dimension == stream.current_dimension()
-                        && site.closed_door(stream, collisions)
+                        && closed_or_plugged
+                        && sealed_habitable
                         && site.intact_shell(stream, collisions)
                 })
                 .and_then(|site| {
@@ -2558,8 +2564,10 @@ impl Gear {
                 && self.use_block.is_none()
                 && let Some(active) = self.active_decision.clone()
                 && active.choice == "craft"
-                && active.params.get("item").and_then(|v| v.as_str())
-                    == Some("minecraft:wooden_sword")
+                && matches!(
+                    active.params.get("item").and_then(|v| v.as_str()),
+                    Some("minecraft:wooden_sword" | "minecraft:wooden_pickaxe")
+                )
             {
                 match self.execute_craft_choice(
                     stream, collisions, player, feet, &active, route_blocked, now,
