@@ -1209,6 +1209,7 @@ impl Gear {
             .active_decision
             .as_ref()
             .map(|active| active.choice.clone());
+        self.last_chest_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,
@@ -1317,6 +1318,95 @@ impl Gear {
         })
     }
 
+    /// Stage outside-to-inside entry through room 0's doorstep and doorway
+    /// before walking to an indoor fixture or bed stand. Returns `true` while
+    /// still staging into room 0; returns `false` once inside room 0 (or when
+    /// using an adopted house).
+    pub(in crate::play::gear) fn stage_room0_entry(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> bool {
+        if self.home_adopted_now() {
+            return false;
+        }
+        let Some((mouth, approach, vestibule, inside, contains_feet, closed_door)) =
+            self.shelter.as_ref().and_then(|site| {
+                (site.dimension == stream.current_dimension()).then(|| {
+                    (
+                        site.mouth,
+                        site.cell(-1, 0, 0),
+                        site.cell(1, 0, 0),
+                        site.cell(2, 0, 0),
+                        site.contains(feet),
+                        site.closed_door(stream, collisions),
+                    )
+                })
+            })
+        else {
+            return false;
+        };
+        let feet_cell = feet.map(|v| v.floor() as i32);
+        let inside_now = feet_cell != mouth
+            && (contains_feet || feet_cell == vestibule || feet_cell == inside);
+        if inside_now {
+            return false;
+        }
+        let approach_pos = [
+            approach[0] as f32 + 0.5,
+            approach[1] as f32,
+            approach[2] as f32 + 0.5,
+        ];
+        let vestibule_pos = [
+            vestibule[0] as f32 + 0.5,
+            vestibule[1] as f32,
+            vestibule[2] as f32 + 0.5,
+        ];
+        let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
+            .hypot(feet[2] - (mouth[2] as f32 + 0.5));
+        let approach_dist = (feet[0] - approach_pos[0]).hypot(feet[2] - approach_pos[2]);
+        let staged_at_door = (approach_dist <= 0.65 || home_dist <= 0.65)
+            && (feet[1] - mouth[1] as f32).abs() <= 0.35;
+        super::close(player);
+        if !staged_at_door {
+            if !self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                approach_pos,
+                0.5,
+                now,
+                "Pathfind: staging at home doorstep",
+            ) {
+                self.goal = Some(approach_pos);
+                self.pathfind_close = true;
+            }
+            self.note(note);
+            return true;
+        }
+        if closed_door {
+            self.clear_pathfind_flags();
+            self.door_hands_off = false;
+            self.goal = Some(approach_pos);
+            if now >= self.next_action {
+                self.use_block = Some((mouth, false));
+                self.use_face = None;
+            }
+            self.note("Opening our home door to enter room 0");
+            return true;
+        }
+        self.clear_pathfind_flags();
+        self.goal = Some(vestibule_pos);
+        self.pathfind_close = true;
+        self.note(note);
+        true
+    }
+
     pub(in crate::play::gear) fn home_chest_mission(
         &mut self,
         stream: &WorldStream,
@@ -1325,7 +1415,13 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
-        if !self.enabled || self.dark || !self.at_home(feet) {
+        if !self.enabled
+            || self.dark
+            || !self.at_home(feet)
+            || self
+                .last_chest_mission_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30))
+        {
             return;
         }
         if !self.needs_home_chest(stream, collisions) {
@@ -1378,6 +1474,7 @@ impl Gear {
             .active_decision
             .as_ref()
             .map(|active| active.choice.clone());
+        self.last_chest_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,

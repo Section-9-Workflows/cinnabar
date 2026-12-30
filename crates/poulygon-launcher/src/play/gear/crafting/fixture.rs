@@ -328,6 +328,18 @@ impl Gear {
             if now.saturating_sub(since) >= WALK_LIMIT {
                 return self.next_fixture_spot(player, cell, now);
             }
+            if matches!(mode, FixtureTarget::AgainstWall | FixtureTarget::BesideTable)
+                && self.stage_room0_entry(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Entering room 0 through the doorway to place our fixture",
+                )
+            {
+                return Ok(false);
+            }
             close(player);
             if one_step_away(feet, stand) {
                 self.clear_pathfind_flags();
@@ -389,6 +401,7 @@ impl Gear {
         }
         close(player);
         self.craft_state = CraftState::default();
+        self.last_chest_mission_at = Some(now);
         Err("fixture_placement_failed")
     }
 

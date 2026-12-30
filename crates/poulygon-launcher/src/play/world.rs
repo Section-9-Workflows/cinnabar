@@ -1709,6 +1709,37 @@ impl Game {
             return;
         }
         if let Some(active) = self.gear.active_decision.as_ref()
+            && active.choice == "craft"
+            && active
+                .params
+                .get("item")
+                .and_then(|v| v.as_str())
+                .is_some_and(|item| {
+                    matches!(item, "place_chest" | "minecraft:chest" | "minecraft:door")
+                })
+            && now.saturating_sub(active.started_at) < Duration::from_secs(30)
+            && !matches!(
+                choice,
+                "flee"
+                    | "fight"
+                    | "hide"
+                    | "heal"
+                    | "eat"
+                    | "rest"
+                    | "sleep_in_bed"
+                    | "self_preservation"
+                    | "unstuck"
+                    | "place_bed"
+                    | "dig_out"
+            )
+            && !(choice == "go_home"
+                && (self.gear.menu_state.night
+                    || self.gear.menu_state.storm
+                    || self.gear.dusk_near))
+        {
+            return;
+        }
+        if let Some(active) = self.gear.active_decision.as_ref()
             && active.choice == "gather_wood"
             && now.saturating_sub(active.started_at) < Duration::from_secs(90)
             && !matches!(
