@@ -619,6 +619,7 @@ pub struct Gear {
     pub(in crate::play) get_safe_handoff_blocked_until: Duration,
     pub(in crate::play) go_home_no_route_since: Option<Duration>,
     pub(in crate::play) home_route_active: bool,
+    pub(in crate::play) home_route_go_home: bool,
     pub(in crate::play) home_route_goal: Option<[f32; 3]>,
     pub(in crate::play) home_route_leg_started_at: Duration,
     pub(in crate::play) home_route_progress_at: Duration,

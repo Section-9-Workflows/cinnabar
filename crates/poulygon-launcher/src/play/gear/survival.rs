@@ -1584,6 +1584,7 @@ impl Gear {
             self.hide_seal_since = None;
             self.hide_seal_target = None;
             self.home_route_active = true;
+            self.home_route_go_home = false;
             self.home_route_goal = None;
             self.home_route_started_at = now;
             self.home_route_id = self.home_route_id.saturating_add(1);
@@ -1619,6 +1620,7 @@ impl Gear {
         }
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             self.home_route_active = false;
+            self.home_route_go_home = false;
             self.home_route_goal = None;
             self.home_route_interrupted_at = None;
             self.home_route_reason = None;
@@ -1648,6 +1650,7 @@ impl Gear {
             }
             self.clear_pathfind_flags();
             self.home_route_active = false;
+            self.home_route_go_home = false;
             self.home_route_goal = None;
             self.home_route_interrupted_at = None;
             self.respawn_cave_until = None;
@@ -1663,13 +1666,21 @@ impl Gear {
         let dx = home[0] - feet[0];
         let dz = home[2] - feet[2];
         let dist = dx.hypot(dz).max(0.001);
-        let prev = self.home_route_last_feet.unwrap_or(feet);
-        let moved = (feet[0] - prev[0]).hypot(feet[2] - prev[2]);
-        self.home_route_last_feet = Some(feet);
-        if moved > 0.05 {
+        let anchor = self.home_route_last_feet.unwrap_or(feet);
+        let moved = (feet[0] - anchor[0]).hypot(feet[2] - anchor[2]);
+        if self.home_route_last_feet.is_none() || moved >= 1.0 {
+            self.home_route_last_feet = Some(feet);
             self.home_route_progress_at = now;
         }
         if let Some(goal) = self.home_route_goal {
+            let goal_dist_home = (goal[0] - home[0]).hypot(goal[2] - home[2]);
+            if goal_dist_home > dist + 4.0 {
+                self.home_route_goal = None;
+                if !self.home_route_go_home {
+                    self.clear_pathfind_flags();
+                }
+                return true;
+            }
             let arrived = (feet[0] - goal[0]).hypot(feet[2] - goal[2]) <= 2.5
                 && (feet[1] - goal[1]).abs() <= 2.5;
             if arrived {
@@ -1682,6 +1693,7 @@ impl Gear {
                 self.home_route_reason = None;
                 self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
                 self.home_route_stall_streak = 0;
+                self.home_route_go_home = false;
                 self.home_route_goal = None;
                 self.clear_pathfind_flags();
                 return true;
@@ -1706,7 +1718,9 @@ impl Gear {
                 self.home_route_reason = Some(reason.to_owned());
                 self.home_route_leg_index = self.home_route_leg_index.saturating_add(1);
                 self.home_route_goal = self.home_route_local_leg(feet, home);
+                self.home_route_go_home = false;
                 self.home_route_leg_started_at = now;
+                self.home_route_last_feet = Some(feet);
                 self.home_route_progress_at = now;
                 self.pathfind.reset();
                 self.clear_pathfind_flags();
@@ -1779,10 +1793,16 @@ impl Gear {
                 self.pursue(Objective::SecureShelter, "go_home: digging or bridging a step");
                 return true;
             }
-            let use_go_home = dist <= 24.
+            // Latch GoHome once entered for this leg so mid-jump height or
+            // distance jitter across 2.5 m / 24 m cannot flip between
+            // start_go_home and start_go_to and reset pathfind every tick.
+            let want_go_home = dist <= 24.
                 || (feet[1] - home[1]).abs() > 2.5
                 || self.home_route_stall_streak > 0;
-            if use_go_home {
+            if want_go_home {
+                self.home_route_go_home = true;
+            }
+            if self.home_route_go_home {
                 self.pathfind.start_go_home(home, now);
             } else {
                 self.pathfind.start_go_to(goal, 1.5, now);
@@ -1797,6 +1817,7 @@ impl Gear {
             ) {
                 crate::play::observer::pathfind::SkillOutcome::Active => {}
                 crate::play::observer::pathfind::SkillOutcome::Succeeded { .. } => {
+                    self.home_route_go_home = false;
                     self.home_route_goal = None;
                     self.home_route_stall_streak = 0;
                 }
@@ -1808,6 +1829,7 @@ impl Gear {
                     self.home_route_stall_streak = self.home_route_stall_streak.saturating_add(1);
                     let sign = if self.home_route_leg_index % 2 == 0 { 1. } else { -1. };
                     self.home_route_heading_offset += sign * 0.6;
+                    self.home_route_go_home = false;
                     self.home_route_goal = None;
                     self.events.push(json!({
                         "kind": "home_route_leg_failed", "reason": reason,
@@ -1852,6 +1874,7 @@ impl Gear {
             return true;
         }
         if dist <= 20. && self.home_route_stall_streak == 0 {
+            self.home_route_go_home = true;
             self.home_route_goal = Some(home);
             self.home_route_leg_started_at = now;
             self.home_route_progress_at = now;
