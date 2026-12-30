@@ -2629,12 +2629,26 @@ impl Gear {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
             })
         {
+            // Route to the surface doorstep first. Legs aimed at the
+            // room centre from beside or below the hill dig under the
+            // floor and stall there, because the room cells refuse
+            // digs; the doorstep outside the mouth is the known surface
+            // entrance, and the route's own entry takes over from it.
+            let doorstep = self.shelter.as_ref().map(|site| {
+                let landing = site.cell(-2, 0, 0);
+                [
+                    landing[0] as f32 + 0.5,
+                    landing[1] as f32,
+                    landing[2] as f32 + 0.5,
+                ]
+            });
             if !self.home_route_active {
                 self.events.push(serde_json::json!({
                     "kind": "dusk_return_near_home",
                     "position": feet,
                     "home_distance": self.menu_state.home_distance,
                     "seconds_until_dusk": self.seconds_until_dusk,
+                    "doorstep": doorstep,
                 }));
                 tracing::info!(
                     position = ?feet,
@@ -2642,6 +2656,17 @@ impl Gear {
                 );
             }
             self.home_route_active = true;
+            if let Some(goal) = doorstep {
+                let at_doorstep = (feet[0] - goal[0]).hypot(feet[2] - goal[2]) <= 2.5
+                    && (feet[1] - goal[1]).abs() <= 2.5;
+                if at_doorstep {
+                    if self.home_route_goal == Some(goal) {
+                        self.home_route_goal = None;
+                    }
+                } else {
+                    self.home_route_goal = Some(goal);
+                }
+            }
             if self.tick_home_route(stream, collisions, player, feet, now, alive) {
                 return;
             }
