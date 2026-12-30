@@ -123,40 +123,127 @@ impl Gear {
         }
     }
 
-    /// A remembered attacker currently close enough to the covered shaft
-    /// that leaving it would hand them a defenceless player.
-    fn decoy_near(&self, stream: &WorldStream, feet: [f32; 3]) -> Option<(u64, f32)> {
-        if self.hostile_players.is_empty() {
+    /// Nearest live remote player within `max_dist` blocks horizontally.
+    pub(in super::super) fn nearest_remote_player(
+        &self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        max_dist: f32,
+    ) -> Option<(u64, String, f32, [f32; 3], [u8; 16])> {
+        let local_id = stream.local_player_runtime_id();
+        stream
+            .authority()
+            .remote_actors()
+            .filter(|a| {
+                a.runtime_id != local_id
+                    && !a.life().dead
+                    && !a.is_owned_or_tamed()
+                    && a.position.iter().all(|v| v.is_finite())
+            })
+            .filter_map(|a| {
+                let (uuid, username) = match &a.kind {
+                    protocol::ActorKind::Player { uuid, username } => (*uuid, username.as_ref()),
+                    _ => return None,
+                };
+                let d = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
+                (d <= max_dist).then(|| {
+                    let name = if username.is_empty() {
+                        format!("player_{}", a.runtime_id)
+                    } else {
+                        username.to_owned()
+                    };
+                    (a.runtime_id, name, d, a.position, uuid)
+                })
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
+    /// Nearest known remote player attacker within `max_dist` blocks horizontally,
+    /// checking both session-remembered attackers (`hostile_players`) and live
+    /// `kind == "player"` entries in `menu_state.threats`.
+    pub(in super::super) fn player_attacker_within(
+        &self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        max_dist: f32,
+    ) -> Option<(u64, String, f32, [f32; 3])> {
+        let local_id = stream.local_player_runtime_id();
+        let threat_player_names: Vec<&str> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter(|t| t["kind"].as_str() == Some("player"))
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let threat_player_ids: Vec<u64> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter(|t| t["kind"].as_str() == Some("player"))
+            .filter_map(|t| t["runtime_id"].as_u64())
+            .collect();
+        if self.hostile_players.is_empty()
+            && threat_player_names.is_empty()
+            && threat_player_ids.is_empty()
+        {
             return None;
         }
         stream
             .authority()
             .remote_actors()
-            .filter(|a| !a.life().dead && !a.is_owned_or_tamed())
+            .filter(|a| {
+                a.runtime_id != local_id
+                    && !a.life().dead
+                    && !a.is_owned_or_tamed()
+                    && a.position.iter().all(|v| v.is_finite())
+            })
             .filter_map(|a| {
-                let uuid = match &a.kind {
-                    protocol::ActorKind::Player { uuid, .. } => *uuid,
+                let (uuid, username) = match &a.kind {
+                    protocol::ActorKind::Player { uuid, username } => (*uuid, username.as_ref()),
                     _ => return None,
                 };
-                if !self.hostile_players.contains(&uuid) {
+                let known = self.hostile_players.contains(&uuid)
+                    || threat_player_ids.contains(&a.runtime_id)
+                    || (!username.is_empty() && threat_player_names.contains(&username));
+                if !known {
                     return None;
                 }
                 let d = (a.position[0] - feet[0]).hypot(a.position[2] - feet[2]);
-                (d <= 24. && a.position.iter().all(|v| v.is_finite())).then_some((a.runtime_id, d))
+                (d <= max_dist).then(|| {
+                    let name = if username.is_empty() {
+                        format!("player_{}", a.runtime_id)
+                    } else {
+                        username.to_owned()
+                    };
+                    (a.runtime_id, name, d, a.position)
+                })
             })
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .min_by(|a, b| a.2.total_cmp(&b.2))
     }
 
-    /// Leave the sealed shaft as a decoy when a remembered attacker comes
-    /// close. Reuses the burrow's cut checks and the seam plug behind each
-    /// step; the one use per approach is spaced by a minute.
-    fn start_decoy_burrow(
+    /// A remembered attacker currently close enough to the covered shaft
+    /// that leaving it would hand them a defenceless player.
+    fn decoy_near(&self, stream: &WorldStream, feet: [f32; 3]) -> Option<(u64, String, f32, [f32; 3])> {
+        self.player_attacker_within(stream, feet, 16.)
+    }
+
+    /// Shared decoy-burrow launcher reused by both `dig_in` (`start_decoy_burrow`)
+    /// and sealed field pockets (`tick_dig_down_pocket`). Burrows 4 to 8 blocks
+    /// sideways away from the attacker through natural blocks only, plugging
+    /// the seam behind the player and leaving the first shaft as a decoy.
+    pub(in super::super) fn start_decoy_burrow_for(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
         player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
+        trigger: &str,
+        actor: u64,
+        actor_name: &str,
+        distance: f32,
+        actor_pos: [f32; 3],
+        bypass_cooldown: bool,
     ) -> bool {
         if self.hide.is_none()
             || !self.hide_sealed
@@ -165,16 +252,13 @@ impl Gear {
         {
             return false;
         }
-        if self
-            .decoy_last_at
-            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(60))
+        if !bypass_cooldown
+            && self
+                .decoy_last_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(60))
         {
             return false;
         }
-        let Some((actor, distance)) = self.decoy_near(stream, feet) else {
-            return false;
-        };
-        let mob = stream.authority().actor(actor).map(|a| a.position);
         let base = feet.map(|v| v.floor() as i32);
         let no_pickaxe = count(player, |id| id.ends_with("_pickaxe")) == 0;
         let has_heading = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
@@ -183,13 +267,17 @@ impl Gear {
         if !has_heading {
             return false;
         }
-        let goal = match mob {
-            Some(m) => [
-                feet[0] - (m[0] - feet[0]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01),
+        let dx = actor_pos[0] - feet[0];
+        let dz = actor_pos[2] - feet[2];
+        let horiz = dx.hypot(dz);
+        let goal = if horiz > 0.01 {
+            [
+                feet[0] - dx * 8. / horiz,
                 feet[1],
-                feet[2] - (m[2] - feet[2]) * 14. / (m[0] - feet[0]).hypot(m[2] - feet[2]).max(0.01),
-            ],
-            None => self.burrow_goal(stream, feet),
+                feet[2] - dz * 8. / horiz,
+            ]
+        } else {
+            self.burrow_goal(stream, feet)
         };
         self.burrow_away = Some(BurrowAway {
             started: now,
@@ -207,10 +295,65 @@ impl Gear {
         self.decoy_last_at = Some(now);
         self.burrow_clear_since = None;
         self.events.push(serde_json::json!({
-            "kind": "decoy_left", "position": feet, "distance": distance,
+            "kind": "decoy_burrow_started",
+            "trigger": trigger,
+            "actor": actor_name,
+            "runtime_id": actor,
+            "distance": distance,
+            "origin": feet,
+            "goal": goal,
+            "position": feet,
             "seconds": now.as_secs(),
         }));
+        self.events.push(serde_json::json!({
+            "kind": "decoy_left",
+            "trigger": trigger,
+            "actor": actor_name,
+            "runtime_id": actor,
+            "position": feet,
+            "distance": distance,
+            "goal": goal,
+            "seconds": now.as_secs(),
+        }));
+        tracing::info!(
+            trigger,
+            actor = %actor_name,
+            runtime_id = actor,
+            distance,
+            origin = ?feet,
+            goal = ?goal,
+            "Started sideways decoy burrow away from player attacker"
+        );
         true
+    }
+
+    /// Leave the sealed shaft as a decoy when a remembered attacker comes
+    /// close. Reuses the burrow's cut checks and the seam plug behind each
+    /// step; the one use per approach is spaced by a minute.
+    fn start_decoy_burrow(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some((actor, actor_name, distance, actor_pos)) = self.decoy_near(stream, feet) else {
+            return false;
+        };
+        self.start_decoy_burrow_for(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            "player_attacker_within_16m",
+            actor,
+            &actor_name,
+            distance,
+            actor_pos,
+            false,
+        )
     }
 
     /// Nearest live hostile waiting near the shaft mouth on the surface.
@@ -848,10 +991,21 @@ impl Gear {
                 no_pickaxe,
             )
         });
+        let dist_to_goal = (feet[0] - away.goal[0]).hypot(feet[2] - away.goal[2]);
         let reason = if !covered {
             Some("no_covered_heading")
         } else if now.saturating_sub(away.started) >= Duration::from_secs(100) {
             Some("time")
+        } else if self.decoy_active {
+            if away.cells >= 8 {
+                Some("decoy_distance_8")
+            } else if away.cells >= 4 && traveled >= 4. && decoy_near.is_none() {
+                Some("decoy_clear")
+            } else if away.cells >= 4 && dist_to_goal <= 1.5 {
+                Some("decoy_goal")
+            } else {
+                None
+            }
         } else if away.cells >= 14 {
             Some("cells")
         } else if decoy_near.is_none()
@@ -861,10 +1015,7 @@ impl Gear {
                 .is_some_and(|at| now.saturating_sub(at) >= Duration::from_secs(3))
         {
             Some("clear")
-        } else if (feet[0] - away.goal[0]).hypot(feet[2] - away.goal[2]) <= 3.
-            && threat.is_none()
-            && decoy_near.is_none()
-        {
+        } else if dist_to_goal <= 3. && threat.is_none() && decoy_near.is_none() {
             Some("goal")
         } else {
             None
@@ -887,15 +1038,40 @@ impl Gear {
         let Some(away) = self.burrow_away.take() else {
             return;
         };
-        let mob_pos = stream.authority().actor(away.mob).map(|a| a.position);
+        let actor_snap = stream.authority().actor(away.mob);
+        let mob_pos = actor_snap.map(|a| a.position);
+        let actor_name = actor_snap.and_then(|a| match &a.kind {
+            protocol::ActorKind::Player { username, .. } if !username.is_empty() => {
+                Some(username.as_ref().to_owned())
+            }
+            _ => None,
+        });
         let distance = mob_pos.map_or(away.distance_taken, |m| {
             (m[0] - feet[0]).hypot(m[2] - feet[2])
         });
+        let was_decoy = self.decoy_active;
         self.events.push(serde_json::json!({
-            "kind": "burrow_away_ended", "reason": reason,
-            "cells": away.cells, "seconds": now.saturating_sub(away.started).as_secs(),
-            "position": feet, "mob": away.mob, "distance": distance,
+            "kind": "burrow_away_ended",
+            "reason": reason,
+            "decoy": was_decoy,
+            "actor": actor_name,
+            "cells": away.cells,
+            "seconds": now.saturating_sub(away.started).as_secs(),
+            "position": feet,
+            "mob": away.mob,
+            "distance": distance,
         }));
+        if was_decoy {
+            tracing::info!(
+                reason,
+                actor = ?actor_name,
+                runtime_id = away.mob,
+                cells = away.cells,
+                distance,
+                position = ?feet,
+                "Decoy burrow finished; sealing seam behind"
+            );
+        }
         self.burrow_clear_since = None;
         if self.decoy_active && reason != "clear" {
             self.decoy_camped = true;
@@ -1524,8 +1700,15 @@ impl Gear {
             .burrow_away
             .as_ref()
             .map_or_else(|| self.burrow_goal(stream, feet), |b| b.goal);
-        let arrived = (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2])
-            <= if self.burrow_away.is_some() { 3. } else { 6. };
+        let arrived = if self.decoy_active {
+            self.burrow_away.as_ref().is_some_and(|b| {
+                b.cells >= 4
+                    && (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2]) <= 1.5
+            })
+        } else {
+            (feet[0] - goal_here[0]).hypot(feet[2] - goal_here[2])
+                <= if self.burrow_away.is_some() { 3. } else { 6. }
+        };
         let burrow_digging = burrowing && (!stay_under || self.decoy_active) && !arrived;
         // A fight or a fall can carry the player far from the shaft. Once it
         // is off the built cover and none of this hide's cuts is near, the
@@ -2732,7 +2915,9 @@ impl Gear {
                     feet[2] - 8.,
                 ])
             };
-            let bend_budget: u8 = if self.burrow_away.is_some() {
+            let bend_budget: u8 = if self.decoy_active {
+                8
+            } else if self.burrow_away.is_some() {
                 14
             } else if burrowing {
                 64
