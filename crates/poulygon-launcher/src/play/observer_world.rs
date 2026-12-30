@@ -86,7 +86,10 @@ impl ObserverWorld {
             });
             let entities: Vec<_> = actors.into_iter().take(32).map(|a| json!({
                 "runtime_id":a.runtime_id, "position":a.position, "yaw":a.yaw,
-                "kind":a.entity_fact.native_class.identifier().unwrap_or("unknown")
+                "kind":match &a.kind {
+                    protocol::ActorKind::Entity { identifier } => identifier.as_ref(),
+                    _ => a.entity_fact.native_class.identifier().unwrap_or("unknown"),
+                }
             })).collect();
             let _ = sender.try_send(json!({"v":1, "scene":self.scene, "started_at":self.started,
                 "captured_at":stamp(), "entities":entities,
