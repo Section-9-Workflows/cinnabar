@@ -1236,6 +1236,7 @@ pub fn run(
                         }),
                 );
                 game.observer.hide_active = game.gear.hidden();
+                game.observer.breakout_active = game.gear.doorway_breakout.is_some();
                 game.observer.holding_cover = game.gear.holding_cover(
                     &game.stream,
                     &resources.collisions,

@@ -3546,10 +3546,40 @@ impl Gear {
                         .is_some_and(|h| h.block_pos == cell)
             })
         };
+        let hostile_in_room_now = self.room_0_has_hostile(mouth, head);
         if let Some(bo) = self.doorway_breakout.clone()
             && bo.resealing
         {
-            return self.tick_breakout_reseal(stream, collisions, player, feet, now, mouth, bo);
+            if hostile_in_room_now {
+                self.events.push(json!({
+                    "kind": "home_door_breakout_aborted",
+                    "reason": "hostile_inside_room",
+                    "resealing": false,
+                    "mouth": mouth,
+                    "pre_break": bo.pre_break,
+                    "wall_lo": bo.wall_lo,
+                    "wall_hi": bo.wall_hi,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    mouth = ?mouth,
+                    "Aborting breakout reseal: hostile inside room 0"
+                );
+                self.shell_repair_after = now;
+                self.doorway_breakout = None;
+                self.doorway_plug_active = false;
+                self.doorway_hold_since = None;
+                self.use_block = None;
+                self.use_face = None;
+                self.mine = None;
+                self.mine_exact = false;
+                self.goal = None;
+                self.clear_pathfind_flags();
+            } else {
+                return self.tick_breakout_reseal(
+                    stream, collisions, player, feet, now, mouth, bo,
+                );
+            }
         }
         if !self.dark && !self.dusk_near {
             if let Some(mut bo) = self.doorway_breakout.clone() {
@@ -3557,71 +3587,11 @@ impl Gear {
                 let any_opened = bo.pre_break.is_some_and(open_cell)
                     || open_cell(bo.wall_hi)
                     || open_cell(bo.wall_lo);
-                let creeper_close = if !any_opened {
-                    self.menu_state.threats.iter().any(|t| {
-                        t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
-                            && t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
-                    })
-                } else {
-                    let world = sim::PaletteWorld::for_movement(
-                        stream.collision_store(),
-                        collisions.registry(stream.network_id_mode()),
-                        stream.current_dimension(),
-                    );
-                    let exit_eye = sim::Vec3::new(
-                        f64::from(bo.exit_outside[0]),
-                        f64::from(bo.exit_outside[1]) + 1.2,
-                        f64::from(bo.exit_outside[2]),
-                    );
-                    let player_eye = sim::Vec3::new(
-                        f64::from(feet[0]),
-                        f64::from(feet[1]) + 1.4,
-                        f64::from(feet[2]),
-                    );
-                    let has_ray = |from: sim::Vec3, to: sim::Vec3| -> bool {
-                        let delta = to - from;
-                        let dist = delta.length_squared().sqrt();
-                        dist <= 0.5
-                            || world
-                                .block_interaction_ray_current(from, delta * (1. / dist), dist)
-                                .ok()
-                                .flatten()
-                                .is_none()
-                    };
-                    self.menu_state.threats.iter().any(|t| {
-                        if !t["kind"].as_str().is_some_and(|k| k.contains("creeper")) {
-                            return false;
-                        }
-                        let Some(pos) = t["position"].as_array() else {
-                            return false;
-                        };
-                        let (Some(mx), Some(my), Some(mz)) = (
-                            pos.first().and_then(|v| v.as_f64()),
-                            pos.get(1).and_then(|v| v.as_f64()),
-                            pos.get(2).and_then(|v| v.as_f64()),
-                        ) else {
-                            return false;
-                        };
-                        let mob_eye = sim::Vec3::new(mx, my + 1.2, mz);
-                        let exit_dist = (mx - f64::from(bo.exit_outside[0]))
-                            .hypot(mz - f64::from(bo.exit_outside[2]));
-                        let feet_dist = t["distance"].as_f64().unwrap_or(f64::MAX);
-                        (exit_dist <= 8. && has_ray(mob_eye, exit_eye))
-                            || (feet_dist <= 6. && has_ray(mob_eye, player_eye))
-                    })
-                };
-                if self.after_dawn || creeper_close || self.home_adopted_now() {
-                    let abort_reason = if self.after_dawn {
-                        "after_dawn"
-                    } else if creeper_close {
-                        "creeper_within_8m"
-                    } else {
-                        "adopted_home"
-                    };
+                if hostile_in_room_now {
                     self.events.push(json!({
                         "kind": "home_door_breakout_aborted",
-                        "reason": abort_reason,
-                        "resealing": any_opened,
+                        "reason": "hostile_inside_room",
+                        "resealing": false,
                         "mouth": mouth,
                         "pre_break": bo.pre_break,
                         "wall_lo": bo.wall_lo,
@@ -3629,27 +3599,140 @@ impl Gear {
                         "position": feet,
                     }));
                     tracing::info!(
-                        reason = abort_reason,
-                        resealing = any_opened,
                         mouth = ?mouth,
-                        "Unarmed siege breakout aborted"
+                        "Aborting unarmed siege breakout: hostile inside room 0"
+                    );
+                    eprintln!(
+                        "Home doorway breakout aborted reason=hostile_inside_room mouth={mouth:?} pos={feet:?}"
                     );
                     self.shell_repair_after = now;
+                    self.doorway_breakout = None;
+                    self.doorway_plug_active = false;
+                    self.doorway_hold_since = None;
                     self.mine = None;
                     self.mine_exact = false;
                     self.goal = None;
-                    if any_opened && !self.home_adopted_now() {
-                        bo.resealing = true;
-                        bo.started_at = now;
-                        bo.last_logged_cell = None;
-                        return self.tick_breakout_reseal(
-                            stream, collisions, player, feet, now, mouth, bo,
-                        );
-                    }
-                    self.doorway_breakout = None;
-                    self.doorway_plug_active = false;
-                    self.doorway_hold_since = Some(now);
+                    self.clear_pathfind_flags();
                 } else {
+                    let creeper_close = if !any_opened {
+                        self.menu_state.threats.iter().any(|t| {
+                            t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                                && t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+                        })
+                    } else {
+                        let world = sim::PaletteWorld::for_movement(
+                            stream.collision_store(),
+                            collisions.registry(stream.network_id_mode()),
+                            stream.current_dimension(),
+                        );
+                        let exit_eye = sim::Vec3::new(
+                            f64::from(bo.exit_outside[0]),
+                            f64::from(bo.exit_outside[1]) + 1.2,
+                            f64::from(bo.exit_outside[2]),
+                        );
+                        let player_eye = sim::Vec3::new(
+                            f64::from(feet[0]),
+                            f64::from(feet[1]) + 1.4,
+                            f64::from(feet[2]),
+                        );
+                        let has_ray = |from: sim::Vec3, to: sim::Vec3| -> bool {
+                            let delta = to - from;
+                            let dist = delta.length_squared().sqrt();
+                            dist <= 0.5
+                                || world
+                                    .block_interaction_ray_current(from, delta * (1. / dist), dist)
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                        };
+                        self.menu_state.threats.iter().any(|t| {
+                            if !t["kind"].as_str().is_some_and(|k| k.contains("creeper")) {
+                                return false;
+                            }
+                            let Some(pos) = t["position"].as_array() else {
+                                return false;
+                            };
+                            let (Some(mx), Some(my), Some(mz)) = (
+                                pos.first().and_then(|v| v.as_f64()),
+                                pos.get(1).and_then(|v| v.as_f64()),
+                                pos.get(2).and_then(|v| v.as_f64()),
+                            ) else {
+                                return false;
+                            };
+                            let mob_eye = sim::Vec3::new(mx, my + 1.2, mz);
+                            let exit_dist = (mx - f64::from(bo.exit_outside[0]))
+                                .hypot(mz - f64::from(bo.exit_outside[2]));
+                            let feet_dist = t["distance"].as_f64().unwrap_or(f64::MAX);
+                            (exit_dist <= 8. && has_ray(mob_eye, exit_eye))
+                                || (feet_dist <= 6. && has_ray(mob_eye, player_eye))
+                        })
+                    };
+                    let exit_blocked_hostile = any_opened
+                        && inside_now
+                        && self.menu_state.threats.iter().any(|t| {
+                            let Some(pos) = t["position"].as_array() else {
+                                return false;
+                            };
+                            let (Some(mx), Some(my), Some(mz)) = (
+                                pos.first().and_then(|v| v.as_f64()),
+                                pos.get(1).and_then(|v| v.as_f64()),
+                                pos.get(2).and_then(|v| v.as_f64()),
+                            ) else {
+                                return false;
+                            };
+                            let exit_dist = (mx - f64::from(bo.exit_outside[0]))
+                                .hypot(mz - f64::from(bo.exit_outside[2]));
+                            let wall_dist = (mx - (f64::from(bo.wall_lo[0]) + 0.5))
+                                .hypot(mz - (f64::from(bo.wall_lo[2]) + 0.5));
+                            let dy = (my - f64::from(bo.wall_lo[1])).abs();
+                            dy <= 2.5 && (exit_dist <= 2.5 || wall_dist <= 2.2)
+                        });
+                    if self.after_dawn
+                        || creeper_close
+                        || exit_blocked_hostile
+                        || self.home_adopted_now()
+                    {
+                        let abort_reason = if self.after_dawn {
+                            "after_dawn"
+                        } else if creeper_close {
+                            "creeper_within_8m"
+                        } else if exit_blocked_hostile {
+                            "hostile_at_exit"
+                        } else {
+                            "adopted_home"
+                        };
+                        self.events.push(json!({
+                            "kind": "home_door_breakout_aborted",
+                            "reason": abort_reason,
+                            "resealing": any_opened,
+                            "mouth": mouth,
+                            "pre_break": bo.pre_break,
+                            "wall_lo": bo.wall_lo,
+                            "wall_hi": bo.wall_hi,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            reason = abort_reason,
+                            resealing = any_opened,
+                            mouth = ?mouth,
+                            "Unarmed siege breakout aborted"
+                        );
+                        self.shell_repair_after = now;
+                        self.mine = None;
+                        self.mine_exact = false;
+                        self.goal = None;
+                        if any_opened && !self.home_adopted_now() {
+                            bo.resealing = true;
+                            bo.started_at = now;
+                            bo.last_logged_cell = None;
+                            return self.tick_breakout_reseal(
+                                stream, collisions, player, feet, now, mouth, bo,
+                            );
+                        }
+                        self.doorway_breakout = None;
+                        self.doorway_plug_active = false;
+                        self.doorway_hold_since = Some(now);
+                    } else {
                     // Defer shell repair and fill gathering while breaking out
                     // and briefly after stepping outside so repair does not
                     // immediately re-plug the breakout wall in front of the
@@ -3875,12 +3958,66 @@ impl Gear {
                         );
                         return true;
                     }
-                    // Both wall cells are server-confirmed open: step straight
-                    // through the opening to exit_outside without touching the
-                    // closed front door.
-                    self.clear_pathfind_flags();
+                    // Both wall cells are server-confirmed open: align at
+                    // stand_inside first so the player enters the 1-block-wide
+                    // opening squarely instead of hitting the adjacent wall,
+                    // then step straight out to exit_outside.
+                    let stand_pos = [
+                        bo.stand_inside[0] as f32 + 0.5,
+                        bo.stand_inside[1] as f32,
+                        bo.stand_inside[2] as f32 + 0.5,
+                    ];
+                    let axis_dx = (bo.wall_lo[0] - bo.stand_inside[0]) as f32;
+                    let axis_dz = (bo.wall_lo[2] - bo.stand_inside[2]) as f32;
+                    let lateral = if axis_dx.abs() > 0.5 {
+                        (feet[2] - stand_pos[2]).abs()
+                    } else {
+                        (feet[0] - stand_pos[0]).abs()
+                    };
+                    let behind =
+                        (stand_pos[0] - feet[0]) * axis_dx + (stand_pos[2] - feet[2]) * axis_dz;
+                    let aligned_for_exit = feet_cell == bo.wall_lo
+                        || (lateral <= 0.30
+                            && behind <= 0.45
+                            && (feet[1] - stand_pos[1]).abs() <= 0.6);
                     self.mine = None;
                     self.mine_exact = false;
+                    if !aligned_for_exit {
+                        let stand_horiz =
+                            (feet[0] - stand_pos[0]).hypot(feet[2] - stand_pos[2]);
+                        if stand_horiz > 1.2 {
+                            self.pathfind.start_go_to(stand_pos, 0.35, now);
+                            let outcome = self.tick_pathfind_drive(
+                                stream,
+                                collisions,
+                                player,
+                                feet,
+                                now,
+                                "Aligning at side wall for unarmed siege breakout",
+                            );
+                            if matches!(
+                                outcome,
+                                crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                            ) || (self.goal.is_none() && self.mine.is_none())
+                            {
+                                self.clear_pathfind_flags();
+                                self.pathfind_close = true;
+                                self.goal = Some(stand_pos);
+                            }
+                        } else {
+                            self.clear_pathfind_flags();
+                            self.pathfind_close = true;
+                            self.goal = Some(stand_pos);
+                        }
+                        self.doorway_plug_active = true;
+                        self.doorway_breakout = Some(bo);
+                        self.pursue(
+                            Objective::SecureShelter,
+                            "Aligning at side wall for unarmed siege breakout",
+                        );
+                        return true;
+                    }
+                    self.clear_pathfind_flags();
                     self.pathfind_close = true;
                     self.goal = Some(bo.exit_outside);
                     self.doorway_plug_active = true;
@@ -3890,6 +4027,7 @@ impl Gear {
                         "Stepping out through side-wall siege breakout",
                     );
                     return true;
+                }
                 }
             }
             let plugged_from_inside = inside_now
@@ -3959,23 +4097,7 @@ impl Gear {
                 let mut hold_reason: Option<&'static str> = None;
                 let mut creeper_near_door = false;
                 let mut close_door_hostiles = 0usize;
-                let room_cells: std::collections::HashSet<[i32; 3]> = self
-                    .shelter
-                    .as_ref()
-                    .map(|site| {
-                        let mut cells: std::collections::HashSet<[i32; 3]> =
-                            site.cavity.iter().copied().collect();
-                        for d in 1..=super::shelter::ROOM_DEPTH {
-                            for h in 0..2 {
-                                cells.insert(site.cell(d, h, 0));
-                            }
-                        }
-                        cells.remove(&mouth);
-                        cells.remove(&head);
-                        cells
-                    })
-                    .unwrap_or_default();
-                let mut hostile_inside_room = false;
+                let hostile_inside_room = hostile_in_room_now;
                 for t in &self.menu_state.threats {
                     let Some(kind) = t["kind"].as_str() else {
                         continue;
@@ -3993,12 +4115,6 @@ impl Gear {
                     ) else {
                         continue;
                     };
-                    let mob_cell = [mx.floor() as i32, my.floor() as i32, mz.floor() as i32];
-                    if room_cells.contains(&mob_cell)
-                        || room_cells.contains(&[mob_cell[0], mob_cell[1] + 1, mob_cell[2]])
-                    {
-                        hostile_inside_room = true;
-                    }
                     let is_ranged = kind.contains("skeleton")
                         || kind.contains("stray")
                         || kind.contains("pillager")
@@ -6285,6 +6401,39 @@ impl Gear {
             }
         }
         best.map(|(_, plan)| plan)
+    }
+
+    /// True when any live threat in `menu_state.threats` occupies an interior
+    /// cell of room 0 (cavity plus corridor depths `1..=ROOM_DEPTH`, excluding
+    /// the door `mouth` and `head`).
+    fn room_0_has_hostile(&self, mouth: [i32; 3], head: [i32; 3]) -> bool {
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
+        let mut room_cells: std::collections::HashSet<[i32; 3]> =
+            site.cavity.iter().copied().collect();
+        for d in 1..=super::shelter::ROOM_DEPTH {
+            for h in 0..2 {
+                room_cells.insert(site.cell(d, h, 0));
+            }
+        }
+        room_cells.remove(&mouth);
+        room_cells.remove(&head);
+        self.menu_state.threats.iter().any(|t| {
+            let Some(pos) = t["position"].as_array() else {
+                return false;
+            };
+            let (Some(mx), Some(my), Some(mz)) = (
+                pos.first().and_then(|v| v.as_f64()),
+                pos.get(1).and_then(|v| v.as_f64()),
+                pos.get(2).and_then(|v| v.as_f64()),
+            ) else {
+                return false;
+            };
+            let mob_cell = [mx.floor() as i32, my.floor() as i32, mz.floor() as i32];
+            room_cells.contains(&mob_cell)
+                || room_cells.contains(&[mob_cell[0], mob_cell[1] + 1, mob_cell[2]])
+        })
     }
 
     /// Reseal any cell already opened by an aborted doorway breakout before

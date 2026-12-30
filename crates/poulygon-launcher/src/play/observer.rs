@@ -47,6 +47,9 @@ pub struct Observer {
     /// route or mine on its own: an unfinished shaft would be opened by the
     /// route out, and a stuck hide would be walked away from.
     pub hide_active: bool,
+    /// An unarmed siege breakout through room 0's side wall is active; swarm
+    /// avoidance and hunt-closing must not push the player away from the exit.
+    pub breakout_active: bool,
     /// Next planned route step must mine this natural block before walking.
     pub dig_request: Option<[i32; 3]>,
     dig_target: Option<[i32; 3]>,
@@ -122,6 +125,7 @@ impl Observer {
             excavation_safe: false,
             holding_cover: false,
             hide_active: false,
+            breakout_active: false,
             dig_request: None,
             dig_target: None,
             dig_since: Duration::ZERO,
@@ -873,6 +877,7 @@ impl Observer {
         // Close-range direct pursuit during a hunt avoids stalling on A*
         // replanning every time a panicked sheep hops two blocks after a hit.
         if self.hunt_trip
+            && !self.breakout_active
             && self.work_target.is_none()
             && crossing_launch.is_none()
             && escape.as_ref().is_none_or(|e| e.engage.is_none())
@@ -1018,6 +1023,7 @@ impl Observer {
             if (escape.is_some() || nearest < 6.)
                 && !self.engaging
                 && !self.hide_active
+                && !self.breakout_active
                 && self.dig_request.is_none()
             {
                 if nearest < 12. {
