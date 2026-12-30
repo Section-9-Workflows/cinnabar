@@ -683,6 +683,8 @@ pub struct Gear {
     pub(in crate::play) doorway_hold_since: Option<Duration>,
     /// Active unarmed-siege breakout plan through our own back or side wall.
     pub(in crate::play) doorway_breakout: Option<DoorwayBreakout>,
+    /// Last breakout cell logged as exempted by the structure guard in `drive.rs`.
+    pub(in crate::play) breakout_exempt_cell: Option<[i32; 3]>,
     /// Armed only while holding inside our closed doored home during night or
     /// `after_dawn`, and cleared on death or once the server-confirmed daylight
     /// door-open/exit event fires (never reused across nights).
@@ -2785,6 +2787,7 @@ impl Gear {
             self.end_night_platform_hold(now, "death");
             self.home_door_night_held = false;
             self.doorway_breakout = None;
+            self.breakout_exempt_cell = None;
             self.approach_clear_logged = None;
             self.pursue(Objective::Respawn, "Waiting for server-confirmed recovery");
             self.tree = None;

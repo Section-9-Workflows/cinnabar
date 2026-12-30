@@ -413,11 +413,53 @@ impl Gear {
                                 < super::survival::BASIN_ESCAPE_ROUND_LIMIT
                             && !super::survival::is_protected_container(id))
                 });
+            let breakout_exempt_reason = if !self.home_adopted_now()
+                && self.doorway_breakout.as_ref().is_some_and(|bo| {
+                    bo.pre_break == Some(target) || bo.wall_lo == target || bo.wall_hi == target
+                })
+            {
+                if own_cells.contains(&target) {
+                    Some("own_recorded_cell")
+                } else if target_id.is_some_and(|id| {
+                    super::terrain::natural_solid(id) && !super::terrain::is_constructed(id)
+                }) {
+                    Some("natural_ground")
+                } else {
+                    None
+                }
+            } else {
+                if self.doorway_breakout.is_none() {
+                    self.breakout_exempt_cell = None;
+                }
+                None
+            };
             let allowed = plug_allowed
                 || trapped.as_ref().is_some_and(|v| v.allowed)
                 || pathfind_natural
                 || pathfind_placed
-                || basin_escape_allowed;
+                || basin_escape_allowed
+                || breakout_exempt_reason.is_some();
+            if let Some(reason) = breakout_exempt_reason
+                && self.breakout_exempt_cell != Some(target)
+            {
+                self.breakout_exempt_cell = Some(target);
+                let block = target_id.unwrap_or("unknown");
+                self.events.push(serde_json::json!({
+                    "kind": "home_door_breakout_guard_exempt",
+                    "cell": target,
+                    "block": block,
+                    "reason": reason,
+                }));
+                tracing::info!(
+                    cell = ?target,
+                    %block,
+                    reason,
+                    "Structure guard exempted active doorway breakout cell"
+                );
+                eprintln!(
+                    "Home doorway breakout guard exempt cell={target:?} block={block} reason={reason}"
+                );
+            }
             if let Some(cut) = trapped
                 .as_ref()
                 .filter(|v| v.allowed && v.nearest.is_some())
