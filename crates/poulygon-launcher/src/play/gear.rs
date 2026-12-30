@@ -2031,12 +2031,20 @@ impl Gear {
     }
 
     /// A hostile stands in room 0's cavity or corridor, including the cell
-    /// above its feet. Used to keep an in-refuge craft from running while the
-    /// room is breached.
+    /// above its feet. The door mouth and its head are excluded: a mob pressed
+    /// against the outside face of a shut door is not inside the room and must
+    /// not suppress the in-refuge sword craft. Used to keep that craft from
+    /// running while the room is actually breached.
     fn hostile_in_room(&self, site: &shelter::Shelter) -> bool {
-        let room_cells: Vec<[i32; 3]> = (0..=shelter::ROOM_DEPTH)
-            .flat_map(|d| (0..2).map(move |h| site.cell(d, h, 0)))
-            .collect();
+        let mouth = site.mouth;
+        let head = [mouth[0], mouth[1] + 1, mouth[2]];
+        let mut room_cells: Vec<[i32; 3]> = site.cavity.to_vec();
+        for d in 1..=shelter::ROOM_DEPTH {
+            for h in 0..2 {
+                room_cells.push(site.cell(d, h, 0));
+            }
+        }
+        room_cells.retain(|cell| *cell != mouth && *cell != head);
         self.menu_state.threats.iter().any(|t| {
             let Some(pos) = t["position"].as_array() else {
                 return false;

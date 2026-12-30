@@ -632,11 +632,6 @@ impl Gear {
         let saving_iron = ["minecraft:iron_boots", "minecraft:iron_helmet",
             "minecraft:iron_leggings", "minecraft:iron_chestplate", "minecraft:shield"]
             .iter().any(|item| super::outfit::needs_defense_piece(player, item));
-        let need_axe = !(saving_iron && axe_id == "minecraft:iron_axe")
-            && !has_stone_or_better_axe
-            && !saving_home_wood
-            && (has_any_pick || !has_any_axe)
-            && (axe_boards == 0 || boards >= axe_boards);
         let need_iron_sword = !saving_iron && !has_iron_or_better_sword && iron >= 2;
         let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
         // A wooden sword is worth its boards even while saving wood for the
@@ -649,9 +644,19 @@ impl Gear {
             && sticks >= 1;
         let need_wooden_sword =
             !has_any_sword && sword_boards > 0 && (!saving_home_wood || sword_while_saving);
+        let need_axe = !need_wooden_sword
+            && !(saving_iron && axe_id == "minecraft:iron_axe")
+            && !has_stone_or_better_axe
+            && !saving_home_wood
+            && (has_any_pick || !has_any_axe)
+            && (axe_boards == 0 || boards >= axe_boards);
         let need_iron_pick = !saving_iron && !has_iron_or_better_pick && iron >= 3;
         let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
-        let need_wooden_pick = !has_any_pick && pick_boards > 0 && !saving_home_wood;
+        // The sword's two planks and one stick come before a chest or another
+        // wooden tool. Otherwise an unarmed player spends the whole harvest on
+        // those and never becomes armed enough for the daylight sortie.
+        let need_wooden_pick =
+            !need_wooden_sword && !has_any_pick && pick_boards > 0 && !saving_home_wood;
         let need_door = !has_door_or_refuge
             && ((self.shelter.is_some() && !self.home_adopted_now())
                 || (has_any_sword && has_any_pick));
@@ -659,6 +664,7 @@ impl Gear {
         let need_own_chest = self.needs_home_chest(stream, collisions);
         let chests_carried = count(player, |id| id == "minecraft:chest");
         let need_chest = need_own_chest
+            && !need_wooden_sword
             && !saving_home_wood
             && chests_carried == 0
             && boards + logs * 4 >= CHEST_BOARDS;
@@ -825,6 +831,17 @@ impl Gear {
         {
             return Some((CraftStep::Sticks, None));
         }
+        // 3a. Arm first: offer the wooden sword as soon as its two planks and
+        // one stick and a usable table are available, before any chest or
+        // spare-tool step can spend the same boards.
+        if need_wooden_sword
+            && sticks >= 1
+            && (sword_boards == 0 || boards >= sword_boards)
+            && placed_table.is_some()
+            && step_recipe_ready(player, CraftStep::Tool("minecraft:wooden_sword"), allow_drop)
+        {
+            return Some((CraftStep::Tool("minecraft:wooden_sword"), table_goal));
+        }
         // 3b. Boards for the home chest once no tool is missing. They need no table,
         // so neither a spare table nor the furnace may hide them.
         if need_chest
@@ -841,6 +858,7 @@ impl Gear {
             return Some((CraftStep::PlaceCraftingTable, place_goal));
         }
         if need_own_chest
+            && !need_wooden_sword
             && chests_carried > 0
             && let Some(spot) =
                 self.home_fixture_spots(stream, collisions, feet, now).against_wall
