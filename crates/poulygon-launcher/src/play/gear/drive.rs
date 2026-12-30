@@ -335,7 +335,10 @@ impl Gear {
                 &self.own_plugs,
                 dimension,
             ) || self.own_home_wall(stream, collisions, target)
-                || self.own_home_mouth_plug(stream, collisions, target);
+                || self.own_home_mouth_plug(stream, collisions, target)
+                || self
+                    .own_home_approach_blocker_at(stream, collisions, target)
+                    .is_some();
             let feet = [eye[0], eye[1] - 1.62, eye[2]];
             let allow_trapped = self.dig_out_active || self.trapped_climb(stream, collisions, feet);
             let trapped = allow_trapped.then(|| {
@@ -472,6 +475,29 @@ impl Gear {
             }
         }
         let placing = self.use_block.is_some_and(|(_, p)| p);
+        if placing {
+            let face = self.use_face.unwrap_or(1);
+            let placed = match face {
+                0 => [target[0], target[1] - 1, target[2]],
+                1 => [target[0], target[1] + 1, target[2]],
+                2 => [target[0], target[1], target[2] - 1],
+                3 => [target[0], target[1], target[2] + 1],
+                4 => [target[0] - 1, target[1], target[2]],
+                5 => [target[0] + 1, target[1], target[2]],
+                _ => [target[0], target[1] + 1, target[2]],
+            };
+            if self.is_home_approach_cell(placed, stream.current_dimension()) {
+                tracing::info!(
+                    cell = ?placed,
+                    support = ?target,
+                    face,
+                    "Blocked block placement onto protected home approach cell"
+                );
+                self.use_block = None;
+                self.use_face = None;
+                return;
+            }
+        }
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),

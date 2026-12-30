@@ -78,6 +78,18 @@ fn note_route_leg(
     }
 }
 
+fn placed_cell_for(support: [i32; 3], face: Option<u8>) -> [i32; 3] {
+    match face.unwrap_or(1) {
+        0 => [support[0], support[1] - 1, support[2]],
+        1 => [support[0], support[1] + 1, support[2]],
+        2 => [support[0], support[1], support[2] - 1],
+        3 => [support[0], support[1], support[2] + 1],
+        4 => [support[0] - 1, support[1], support[2]],
+        5 => [support[0] + 1, support[1], support[2]],
+        _ => [support[0], support[1] + 1, support[2]],
+    }
+}
+
 impl Gear {
     pub(in crate::play) fn sync_pathfind_refuge_shell(&mut self, shell: Vec<[i32; 3]>) {
         self.pathfind.refuge_shell = shell.clone();
@@ -118,9 +130,26 @@ impl Gear {
                 super::equip(player, slot, stream.local_player_runtime_id());
             }
         }
-        if let Some(use_block) = drive.use_block {
-            self.use_block = Some(use_block);
-            self.use_face = drive.use_face;
+        if let Some((support, place)) = drive.use_block {
+            if place {
+                let dim = stream.current_dimension();
+                let placed = placed_cell_for(support, drive.use_face);
+                if self.is_home_approach_cell(placed, dim) {
+                    tracing::info!(
+                        cell = ?placed,
+                        support = ?support,
+                        face = ?drive.use_face,
+                        "Pathfind drive skipped placement on protected home approach cell"
+                    );
+                } else {
+                    self.remember_plug(dim, placed);
+                    self.use_block = Some((support, true));
+                    self.use_face = drive.use_face;
+                }
+            } else {
+                self.use_block = Some((support, false));
+                self.use_face = drive.use_face;
+            }
         }
         self.note(drive.note);
     }
@@ -205,8 +234,32 @@ impl Gear {
         self.pathfind_close = drive.goal.is_some();
         self.mine = drive.mine;
         self.mine_exact = drive.mine_exact;
-        self.use_block = drive.use_block;
-        self.use_face = drive.use_face;
+        if let Some((support, place)) = drive.use_block {
+            if place {
+                let dim = stream.current_dimension();
+                let placed = placed_cell_for(support, drive.use_face);
+                if self.is_home_approach_cell(placed, dim) {
+                    tracing::info!(
+                        cell = ?placed,
+                        support = ?support,
+                        face = ?drive.use_face,
+                        "Pathfind reflex skipped placement on protected home approach cell"
+                    );
+                    self.use_block = None;
+                    self.use_face = None;
+                } else {
+                    self.remember_plug(dim, placed);
+                    self.use_block = Some((support, true));
+                    self.use_face = drive.use_face;
+                }
+            } else {
+                self.use_block = Some((support, false));
+                self.use_face = drive.use_face;
+            }
+        } else {
+            self.use_block = None;
+            self.use_face = None;
+        }
         self.pathfind_natural_cut = self.reflex.natural_cut;
         self.pathfind_placed_cut = self.reflex.placed_cut;
         self.pathfind_pillar = self.reflex.pillar;
@@ -880,9 +933,26 @@ impl Gear {
                 super::equip(player, slot, stream.local_player_runtime_id());
             }
         }
-        if let Some(use_block) = drive.use_block {
-            self.use_block = Some(use_block);
-            self.use_face = drive.use_face;
+        if let Some((support, place)) = drive.use_block {
+            if place {
+                let dim = stream.current_dimension();
+                let placed = placed_cell_for(support, drive.use_face);
+                if self.is_home_approach_cell(placed, dim) {
+                    tracing::info!(
+                        cell = ?placed,
+                        support = ?support,
+                        face = ?drive.use_face,
+                        "Pathfind decision skipped placement on protected home approach cell"
+                    );
+                } else {
+                    self.remember_plug(dim, placed);
+                    self.use_block = Some((support, true));
+                    self.use_face = drive.use_face;
+                }
+            } else {
+                self.use_block = Some((support, false));
+                self.use_face = drive.use_face;
+            }
         }
         // A meal started after a kill ended as soon as the trip home began, and
         // the player then walked home hungry with beef in its pack.
@@ -989,8 +1059,32 @@ impl Gear {
                 super::equip(player, slot, stream.local_player_runtime_id());
             }
         }
-        self.use_block = drive.use_block;
-        self.use_face = drive.use_face;
+        if let Some((support, place)) = drive.use_block {
+            if place {
+                let dim = stream.current_dimension();
+                let placed = placed_cell_for(support, drive.use_face);
+                if self.is_home_approach_cell(placed, dim) {
+                    tracing::info!(
+                        cell = ?placed,
+                        support = ?support,
+                        face = ?drive.use_face,
+                        "Pathfind tick skipped placement on protected home approach cell"
+                    );
+                    self.use_block = None;
+                    self.use_face = None;
+                } else {
+                    self.remember_plug(dim, placed);
+                    self.use_block = Some((support, true));
+                    self.use_face = drive.use_face;
+                }
+            } else {
+                self.use_block = Some((support, false));
+                self.use_face = drive.use_face;
+            }
+        } else {
+            self.use_block = None;
+            self.use_face = None;
+        }
         self.note(drive.note);
         if matches!(outcome, SkillOutcome::Failed { .. }) {
             self.pathfind.reset();
@@ -1159,8 +1253,9 @@ impl Gear {
             }
         }
         let gap = [base[0] + sx, base[1] - 1, base[2] + sz];
-        if (air(gap)
-            || matches!(id(gap), Some("minecraft:water" | "minecraft:flowing_water")))
+        if !self.is_home_approach_cell(gap, stream.current_dimension())
+            && (air(gap)
+                || matches!(id(gap), Some("minecraft:water" | "minecraft:flowing_water")))
             && air([gap[0], gap[1] + 1, gap[2]])
             && self
                 .home_path_skip
@@ -1425,6 +1520,9 @@ impl Gear {
             }));
             return false;
         };
+        if self.is_home_approach_cell(target, stream.current_dimension()) {
+            return false;
+        }
         if !id(support).is_some_and(super::terrain::natural_solid) || !air(target) {
             self.events.push(serde_json::json!({
                 "kind": "route_unstuck_blocked", "reason": "no_support",

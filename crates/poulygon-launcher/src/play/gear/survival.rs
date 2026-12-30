@@ -3368,6 +3368,7 @@ impl Gear {
     ) -> bool {
         if !alive {
             self.doorway_plug_active = false;
+            self.home_door_night_held = false;
             return false;
         }
         let Some((dimension, mouth, vestibule, inside, approach, contains_feet)) = self
@@ -3524,6 +3525,52 @@ impl Gear {
                     self.use_face = None;
                 }
                 self.pursue(Objective::SecureShelter, "Opening our home door at daylight");
+                return true;
+            }
+            if self.home_door_night_held {
+                if has_door && (door_open == Some(true) || !inside_now) {
+                    let reason = if door_open == Some(true) {
+                        "door_open_confirmed"
+                    } else {
+                        "stepped_outside"
+                    };
+                    self.home_door_night_held = false;
+                    self.doorway_plug_active = false;
+                    self.events.push(json!({
+                        "kind": "home_door_dawn_exit",
+                        "reason": reason,
+                        "mouth": mouth,
+                        "door_open": door_open,
+                        "inside": inside_now,
+                        "position": feet,
+                    }));
+                    self.events.push(json!({
+                        "kind": "get_safe_completed",
+                        "step": "dawn_exit",
+                        "reason": reason,
+                        "mouth": mouth,
+                        "position": feet,
+                    }));
+                    tracing::info!(
+                        reason,
+                        mouth = ?mouth,
+                        door_open = ?door_open,
+                        inside = inside_now,
+                        position = ?feet,
+                        "Home door dawn exit confirmed by server"
+                    );
+                    eprintln!(
+                        "Home door dawn exit confirmed reason={reason} mouth={mouth:?} door_open={door_open:?} pos={feet:?}"
+                    );
+                } else if !has_door || !inside_now {
+                    self.home_door_night_held = false;
+                }
+            }
+            if !self.home_adopted_now()
+                && home_dist <= 12.
+                && (!inside_now || door_open == Some(true))
+                && self.clear_home_approach_blocker(stream, collisions, player, feet, now)
+            {
                 return true;
             }
             if !self.home_adopted_now()
@@ -3719,6 +3766,9 @@ impl Gear {
                     tracing::info!(cells = ?door_cells, position = ?feet, "Home door verified closed from inside");
                 }
                 self.doorway_plug_active = false;
+                if self.menu_state.night || self.after_dawn {
+                    self.home_door_night_held = true;
+                }
                 if self.camp.bed_registered {
                     return false;
                 }
@@ -3802,6 +3852,9 @@ impl Gear {
                 return false;
             }
             if !inside_now {
+                if self.clear_home_approach_blocker(stream, collisions, player, feet, now) {
+                    return true;
+                }
                 if door_open == Some(false) {
                     if !cell_visible(mouth)
                         || (home_dist > 3.2 && (feet[1] - mouth[1] as f32).abs() > 1.5)
@@ -3958,6 +4011,9 @@ impl Gear {
             return false;
         }
         if !inside_now {
+            if self.clear_home_approach_blocker(stream, collisions, player, feet, now) {
+                return true;
+            }
             if !self.home_adopted_now()
                 && let Some(cell) = [head, mouth]
                     .into_iter()

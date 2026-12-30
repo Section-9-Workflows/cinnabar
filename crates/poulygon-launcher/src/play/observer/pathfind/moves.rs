@@ -470,7 +470,10 @@ fn try_bridge(ctx: &Expand<'_>, dx: i32, dz: i32, out: &mut Vec<(Step, u32)>) {
         }
     }
     let dest = [nx, support_y, nz];
-    if !ctx.world.loaded(dest) || ctx.world.lava_or_hazard(dest) {
+    if !ctx.world.loaded(dest)
+        || ctx.world.lava_or_hazard(dest)
+        || ctx.world.is_refuge_shell(dest)
+    {
         return;
     }
     if !ctx.world.identifier(dest).is_some_and(replaceable_for_place) {
@@ -522,6 +525,7 @@ fn try_pillar(ctx: &Expand<'_>, out: &mut Vec<(Step, u32)>) {
     let above = [x, feet_y + 2, z];
     if !ctx.world.loaded(above)
         || ctx.world.lava_or_hazard(above)
+        || ctx.world.is_refuge_shell(feet_cell)
         || !body_open(ctx.world, above)
         || ctx.world.water_at(above)
     {

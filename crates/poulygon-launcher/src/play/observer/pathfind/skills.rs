@@ -1646,6 +1646,16 @@ fn apply_step(
         }
         StepKind::Pillar | StepKind::Bridge => {
             if let Some(at) = step.place_at {
+                if world.is_refuge_shell(at) {
+                    tracing::info!(
+                        cell = ?at,
+                        kind = ?step.kind,
+                        "Pathfind refused placement on protected refuge or approach cell"
+                    );
+                    gear.goal = Some(step.to);
+                    gear.note = "Pathfind: walking";
+                    return;
+                }
                 if !world.identifier(at).is_none_or(replaceable_for_place) {
                     gear.goal = Some(step.to);
                     gear.note = "Pathfind: walking";

@@ -3,7 +3,8 @@
 //! The spots come from the blocks seen in the house now. Nothing is broken to
 //! make room, and no spot closes a way through the house.
 use super::super::crafting::table::{
-    cell_center, horizontal_dist, is_interactive_ground, replaceable_for_table, stand_near_table,
+    cell_center, horizontal_dist, is_interactive_ground, overlaps_player, replaceable_for_table,
+    stand_near_table,
 };
 use super::super::{Gear, door, terrain};
 use super::{SIDES, air_id, blocked, cell_of, constructed_id, support};
@@ -70,12 +71,15 @@ impl Gear {
             };
             let table = self.known_crafting_table(stream, collisions, feet, None, now);
             let mouth = site.mouth;
-            let vestibule = site.cell(0, 0, 0);
+            let vestibule = site.cell(1, 0, 0);
+            let inside = site.cell(2, 0, 0);
             let cavity = site.cavity.clone();
             let mut wall: Option<(f32, FixtureSpot)> = None;
             let mut beside: Option<(f32, FixtureSpot)> = None;
-            for cell in cavity {
-                if cell == mouth
+            for cell in &cavity {
+                let cell = *cell;
+                if cell[1] != mouth[1]
+                    || cell == mouth
                     || cell == vestibule
                     || !self.fixture_fits(stream, collisions, cell, now)
                     || self.touches_storage(stream, collisions, cell)
@@ -95,7 +99,9 @@ impl Gear {
                             })
                     })
                     .count();
-                let Some(spot) = spot_at(stream, collisions, cell, feet) else {
+                let Some(spot) = room0_spot_at(
+                    stream, collisions, mouth, vestibule, inside, &cavity, cell, feet,
+                ) else {
                     continue;
                 };
                 let mouth_dist = horizontal_dist(cell_center(cell), cell_center(mouth));
@@ -337,5 +343,66 @@ fn spot_at(
         cell,
         ground: [cell[0], cell[1] - 1, cell[2]],
         stand: terrain::stand_beside(stream, collisions, cell, feet)?,
+    })
+}
+
+/// Floor-level indoor stand inside a self-built room 0 (`y == mouth[1]`) with
+/// line of sight to the top face of `ground`, avoiding `y + 1` ledges or stands
+/// outside the shelter walls.
+#[allow(clippy::too_many_arguments)]
+fn room0_spot_at(
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    mouth: [i32; 3],
+    vestibule: [i32; 3],
+    inside: [i32; 3],
+    cavity: &[[i32; 3]],
+    cell: [i32; 3],
+    feet: [f32; 3],
+) -> Option<FixtureSpot> {
+    let floor_y = mouth[1];
+    if cell[1] != floor_y {
+        return None;
+    }
+    let ground = [cell[0], cell[1] - 1, cell[2]];
+    let world = sim::PaletteWorld::for_movement(
+        stream.collision_store(),
+        collisions.registry(stream.network_id_mode()),
+        stream.current_dimension(),
+    );
+    let mut best: Option<([f32; 3], f32)> = None;
+    for cand in cavity.iter().copied().chain([vestibule, inside]) {
+        if cand[1] != floor_y || cand == cell || cand == mouth {
+            continue;
+        }
+        let cx = cand[0] as f32 + 0.5;
+        let cz = cand[2] as f32 + 0.5;
+        let Some(stand) = super::super::super::observer::navigation::standing(
+            &world,
+            cx,
+            cz,
+            floor_y as f32,
+        ) else {
+            continue;
+        };
+        if (stand[1] - floor_y as f32).abs() > 0.35
+            || overlaps_player(stand, cell)
+            || !Gear::sees_top(stream, collisions, ground, stand).0
+        {
+            continue;
+        }
+        let gap = (stand[0] - (cell[0] as f32 + 0.5)).hypot(stand[2] - (cell[2] as f32 + 0.5));
+        if !(0.9..=3.8).contains(&gap) {
+            continue;
+        }
+        let cost = (stand[0] - feet[0]).hypot(stand[2] - feet[2]) + (gap - 1.6).abs();
+        if best.is_none_or(|(_, b)| cost < b) {
+            best = Some((stand, cost));
+        }
+    }
+    best.map(|(stand, _)| FixtureSpot {
+        cell,
+        ground,
+        stand,
     })
 }

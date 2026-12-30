@@ -122,8 +122,32 @@ impl Shelter {
             .chain(self.cavity.iter().copied())
     }
 
-    /// Cells a travel route must not cut: the interior and the blocks around
-    /// it. Keep the floor under the approach too.
+    /// Doorstep and landing corridor outside the home mouth, ordered top-down
+    /// so stacked blockers clear from head to feet.
+    pub(super) fn approach_cells(&self) -> [[i32; 3]; 4] {
+        [
+            self.cell(-1, 1, 0),
+            self.cell(-1, 0, 0),
+            self.cell(-2, 1, 0),
+            self.cell(-2, 0, 0),
+        ]
+    }
+
+    /// Approach cells pathfind must never pillar or place blocks onto: the two
+    /// landing columns and the cell above the doorstep head.
+    pub(super) fn protected_approach_cells(&self) -> [[i32; 3]; 5] {
+        [
+            self.cell(-1, 0, 0),
+            self.cell(-1, 1, 0),
+            self.cell(-1, 2, 0),
+            self.cell(-2, 0, 0),
+            self.cell(-2, 1, 0),
+        ]
+    }
+
+    /// Cells a travel route must not cut or place onto: the interior, the
+    /// surrounding shell, the floor under the approach, and the approach
+    /// corridor itself.
     pub(super) fn shell_cells(&self) -> Vec<[i32; 3]> {
         let mut cells: Vec<_> = self
             .interior()
@@ -135,6 +159,7 @@ impl Shelter {
             })
             .filter(|p| self.local_coords(*p).0 >= 0)
             .chain([self.cell(-1, -1, 0), self.cell(-2, -1, 0)])
+            .chain(self.protected_approach_cells())
             .collect();
         cells.sort_unstable();
         cells.dedup();
@@ -1209,6 +1234,7 @@ impl Gear {
             .active_decision
             .as_ref()
             .map(|active| active.choice.clone());
+        self.last_chest_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,
@@ -1317,6 +1343,317 @@ impl Gear {
         })
     }
 
+    /// True when `cell` lies in the doorstep or landing corridor of our own
+    /// self-built home where pathfind must never pillar or place a block.
+    pub(in crate::play::gear) fn is_home_approach_cell(
+        &self,
+        cell: [i32; 3],
+        dimension: i32,
+    ) -> bool {
+        !self.home_adopted_now()
+            && self.shelter.as_ref().is_some_and(|site| {
+                site.dimension == dimension
+                    && site.protected_approach_cells().contains(&cell)
+            })
+    }
+
+    /// Returns `(block_id, own_logged)` when `target` is a blocking placement
+    /// on our own self-built home's approach that we are allowed to clear
+    /// without touching another player's build: either one of our own logged
+    /// placements in `own_plugs`, or a natural earth/dirt fill block on the
+    /// immediate two-high doorstep (`cell(-1, 0..=1, 0)`). Never breaks doors,
+    /// beds, containers, or another player's constructed blocks.
+    pub(in crate::play::gear) fn own_home_approach_blocker_at(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        target: [i32; 3],
+    ) -> Option<(String, bool)> {
+        if self.home_adopted_now() {
+            return None;
+        }
+        let dim = stream.current_dimension();
+        let site = self.shelter.as_ref()?;
+        if site.dimension != dim {
+            return None;
+        }
+        let immediate = target == site.cell(-1, 0, 0) || target == site.cell(-1, 1, 0);
+        let outer = target == site.cell(-2, 0, 0) || target == site.cell(-2, 1, 0);
+        if !immediate && !outer {
+            return None;
+        }
+        let id = terrain::identifier(stream, collisions, target)?;
+        if door(id)
+            || super::crafting::is_bed(id)
+            || matches!(
+                id,
+                "minecraft:chest"
+                    | "minecraft:trapped_chest"
+                    | "minecraft:ender_chest"
+                    | "minecraft:barrel"
+                    | "minecraft:shulker_box"
+                    | "minecraft:furnace"
+                    | "minecraft:blast_furnace"
+                    | "minecraft:smoker"
+                    | "minecraft:crafting_table"
+            )
+        {
+            return None;
+        }
+        let own_logged = self
+            .own_plugs
+            .iter()
+            .any(|(d, cell)| *d == dim && *cell == target);
+        let earth_fill = matches!(
+            id,
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:coarse_dirt"
+                | "minecraft:rooted_dirt"
+                | "minecraft:sand"
+                | "minecraft:gravel"
+                | "minecraft:snow_layer"
+                | "minecraft:snow"
+        );
+        if own_logged && (terrain::natural_solid(id) || terrain::is_constructed(id)) {
+            return Some((id.to_owned(), true));
+        }
+        if immediate && earth_fill {
+            return Some((id.to_owned(), false));
+        }
+        None
+    }
+
+    /// First blocking placement on our own self-built home approach, checked
+    /// top-down across `approach_cells`.
+    pub(in crate::play::gear) fn own_home_approach_blocker(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> Option<([i32; 3], String, bool)> {
+        let site = self.shelter.as_ref()?;
+        if self.home_adopted_now() || site.dimension != stream.current_dimension() {
+            return None;
+        }
+        for cell in site.approach_cells() {
+            if let Some((block, own_logged)) =
+                self.own_home_approach_blocker_at(stream, collisions, cell)
+            {
+                return Some((cell, block, own_logged));
+            }
+        }
+        None
+    }
+
+    /// Clear our own blocking placement on the room 0 approach before staging
+    /// through the doorstep. Logs each break with exact cell and block type.
+    /// Returns `true` while walking to or breaking the blocker.
+    pub(in crate::play::gear) fn clear_home_approach_blocker(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some((cell, block, own_logged)) = self.own_home_approach_blocker(stream, collisions)
+        else {
+            self.approach_clear_logged = None;
+            return false;
+        };
+        let outer = self
+            .shelter
+            .as_ref()
+            .map(|site| site.cell(-2, 0, 0))
+            .unwrap_or(cell);
+        let outer_pos = [
+            outer[0] as f32 + 0.5,
+            outer[1] as f32,
+            outer[2] as f32 + 0.5,
+        ];
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let ray_hits = |point: [f32; 3]| -> bool {
+            let aim = sim::Vec3::new(point[0].into(), point[1].into(), point[2].into());
+            let delta = aim - eye;
+            let dist = delta.length_squared().sqrt();
+            dist > 0.01
+                && dist <= f64::from(super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == cell)
+        };
+        let visible = ray_hits(terrain::block_center(&world, cell))
+            || (0..6u8).any(|face| ray_hits(terrain::face_center(cell, face)));
+        if !visible {
+            self.pathfind.start_go_to(outer_pos, 0.9, now);
+            let outcome = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Approaching blocked home doorstep to clear our placement",
+            );
+            if matches!(
+                outcome,
+                crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+            ) {
+                self.goal = Some(outer_pos);
+                self.pathfind_close = true;
+            }
+            self.pursue(
+                super::Objective::SecureShelter,
+                "Approaching blocked home doorstep to clear our placement",
+            );
+            return true;
+        }
+        self.clear_pathfind_flags();
+        self.pathfind.reset();
+        super::close(player);
+        if matches!(
+            block.as_str(),
+            "minecraft:dirt"
+                | "minecraft:grass_block"
+                | "minecraft:coarse_dirt"
+                | "minecraft:rooted_dirt"
+                | "minecraft:sand"
+                | "minecraft:gravel"
+                | "minecraft:snow_layer"
+                | "minecraft:snow"
+        ) {
+            select_tool(player, "_shovel");
+        } else {
+            select_tool(player, "_pickaxe");
+        }
+        self.goal = None;
+        self.mine = Some(cell);
+        self.mine_exact = true;
+        if self.approach_clear_logged != Some(cell) {
+            self.approach_clear_logged = Some(cell);
+            self.events.push(serde_json::json!({
+                "kind": "home_approach_blocker_break",
+                "cell": cell,
+                "block": block,
+                "own_logged": own_logged,
+                "position": feet,
+            }));
+            tracing::info!(
+                cell = ?cell,
+                block = %block,
+                own_logged,
+                position = ?feet,
+                "Breaking own blocking placement on home approach"
+            );
+            eprintln!(
+                "Home approach blocker break cell={cell:?} block={block} own_logged={own_logged} pos={feet:?}"
+            );
+        }
+        self.pursue(
+            super::Objective::SecureShelter,
+            "Clearing our blocking placement from the home approach",
+        );
+        true
+    }
+
+    /// Stage outside-to-inside entry through room 0's doorstep and doorway
+    /// before walking to an indoor fixture or bed stand. Returns `true` while
+    /// still staging into room 0; returns `false` once inside room 0 (or when
+    /// using an adopted house).
+    pub(in crate::play::gear) fn stage_room0_entry(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        note: &'static str,
+    ) -> bool {
+        if self.home_adopted_now() {
+            return false;
+        }
+        let Some((mouth, approach, vestibule, inside, contains_feet, closed_door)) =
+            self.shelter.as_ref().and_then(|site| {
+                (site.dimension == stream.current_dimension()).then(|| {
+                    (
+                        site.mouth,
+                        site.cell(-1, 0, 0),
+                        site.cell(1, 0, 0),
+                        site.cell(2, 0, 0),
+                        site.contains(feet),
+                        site.closed_door(stream, collisions),
+                    )
+                })
+            })
+        else {
+            return false;
+        };
+        let feet_cell = feet.map(|v| v.floor() as i32);
+        let inside_now = feet_cell != mouth
+            && (contains_feet || feet_cell == vestibule || feet_cell == inside);
+        if inside_now {
+            return false;
+        }
+        if self.clear_home_approach_blocker(stream, collisions, player, feet, now) {
+            return true;
+        }
+        let approach_pos = [
+            approach[0] as f32 + 0.5,
+            approach[1] as f32,
+            approach[2] as f32 + 0.5,
+        ];
+        let vestibule_pos = [
+            vestibule[0] as f32 + 0.5,
+            vestibule[1] as f32,
+            vestibule[2] as f32 + 0.5,
+        ];
+        let home_dist = (feet[0] - (mouth[0] as f32 + 0.5))
+            .hypot(feet[2] - (mouth[2] as f32 + 0.5));
+        let approach_dist = (feet[0] - approach_pos[0]).hypot(feet[2] - approach_pos[2]);
+        let staged_at_door = (approach_dist <= 0.65 || home_dist <= 0.65)
+            && (feet[1] - mouth[1] as f32).abs() <= 0.35;
+        super::close(player);
+        if !staged_at_door {
+            if !self.bed_walk_with_pathfind(
+                stream,
+                collisions,
+                player,
+                feet,
+                approach_pos,
+                0.5,
+                now,
+                "Pathfind: staging at home doorstep",
+            ) {
+                self.goal = Some(approach_pos);
+                self.pathfind_close = true;
+            }
+            self.note(note);
+            return true;
+        }
+        if closed_door {
+            self.clear_pathfind_flags();
+            self.door_hands_off = false;
+            self.goal = Some(approach_pos);
+            if now >= self.next_action {
+                self.use_block = Some((mouth, false));
+                self.use_face = None;
+            }
+            self.note("Opening our home door to enter room 0");
+            return true;
+        }
+        self.clear_pathfind_flags();
+        self.goal = Some(vestibule_pos);
+        self.pathfind_close = true;
+        self.note(note);
+        true
+    }
+
     pub(in crate::play::gear) fn home_chest_mission(
         &mut self,
         stream: &WorldStream,
@@ -1325,7 +1662,13 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) {
-        if !self.enabled || self.dark || !self.at_home(feet) {
+        if !self.enabled
+            || self.dark
+            || !self.at_home(feet)
+            || self
+                .last_chest_mission_at
+                .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(30))
+        {
             return;
         }
         if !self.needs_home_chest(stream, collisions) {
@@ -1378,6 +1721,7 @@ impl Gear {
             .active_decision
             .as_ref()
             .map(|active| active.choice.clone());
+        self.last_chest_mission_at = Some(now);
         self.active_decision = Some(ActiveDecision {
             choice: "craft".to_owned(),
             params,

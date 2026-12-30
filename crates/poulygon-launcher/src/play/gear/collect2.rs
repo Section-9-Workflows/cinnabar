@@ -1942,6 +1942,15 @@ impl Gear {
             }
             StepKind::Pillar | StepKind::Bridge => {
                 if let Some(at) = step.place_at {
+                    if self.is_home_approach_cell(at, view.stream.current_dimension()) {
+                        tracing::info!(
+                            cell = ?at,
+                            kind = ?step.kind,
+                            "Collect2 refused placement on protected home approach cell"
+                        );
+                        self.goal = Some(step.to);
+                        return;
+                    }
                     if view.id(at).is_some_and(|id| id != "minecraft:air") {
                         self.goal = Some(step.to);
                         return;
@@ -1960,6 +1969,9 @@ impl Gear {
                 }
                 self.pathfind_pillar = step.kind == StepKind::Pillar;
                 if let Some((against, face)) = step.place_against {
+                    if let Some(at) = step.place_at {
+                        self.remember_plug(view.stream.current_dimension(), at);
+                    }
                     self.use_block = Some((against, true));
                     self.use_face = Some(face);
                     self.note(if self.pathfind_pillar { "Collect2: pillaring up" } else { "Collect2: bridging a gap" });

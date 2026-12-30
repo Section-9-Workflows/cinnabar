@@ -419,6 +419,7 @@ pub struct Gear {
     last_torch_at: Option<Duration>,
     last_wood_mission_at: Option<Duration>,
     last_bed_mission_at: Option<Duration>,
+    pub(super) last_chest_mission_at: Option<Duration>,
     bed_stash_until: Option<Duration>,
     last_bed_trip_log: Option<Duration>,
     fill_gather_until: Option<Duration>,
@@ -663,6 +664,13 @@ pub struct Gear {
     pub(in crate::play) basin_stuck_log_at: Duration,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
+    /// Armed only while holding inside our closed doored home during night or
+    /// `after_dawn`, and cleared on death or once the server-confirmed daylight
+    /// door-open/exit event fires (never reused across nights).
+    pub(in crate::play) home_door_night_held: bool,
+    /// Last blocked home-approach cell logged for breaking so repeated ticks
+    /// emit one log line per cleared cell.
+    pub(in crate::play) approach_clear_logged: Option<[i32; 3]>,
     pub(in crate::play) dig_pocket_started_at: Duration,
     pub(in crate::play) dig_pocket_sent_at: Duration,
     pub(in crate::play) pocket_log_at: Duration,
@@ -2747,6 +2755,8 @@ impl Gear {
         }
         if !alive {
             self.end_night_platform_hold(now, "death");
+            self.home_door_night_held = false;
+            self.approach_clear_logged = None;
             self.pursue(Objective::Respawn, "Waiting for server-confirmed recovery");
             self.tree = None;
             self.waiting_craft = None;
