@@ -628,6 +628,8 @@ impl AudioEngine {
             self.stats.no_definition += 1;
             return None;
         };
+        let category = AudioCategory::from_definition(definition.category.as_deref());
+        if settings.effective(category) <= 0. { return None; }
         let alternatives: Vec<&assets::AudioAlternative> = definition
             .alternatives
             .iter()

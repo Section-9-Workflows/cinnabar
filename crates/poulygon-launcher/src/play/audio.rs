@@ -10,6 +10,7 @@ use client_audio::{
 };
 
 pub struct Audio {
+    _capture: Option<super::observer_audio::Capture>,
     engine: AudioEngine,
     device: AudioDevice,
     settings: AudioSettings,
@@ -41,10 +42,19 @@ impl Audio {
             })?;
         bank.prewarm_common();
         eprintln!("Audio: loaded {} sound files", bank.file_count());
+        let remote = std::env::var_os("POULYGON_OBSERVER_AUDIO_PATH").is_some();
+        let mut device = if remote { AudioDevice::disabled() } else { AudioDevice::open_default_once() };
+        let capture = if remote { Some(super::observer_audio::Capture::open(&mut device)?) } else { None };
+        let mut settings = AudioSettings::default();
+        if remote {
+            settings.set(assets::audio_category::AudioCategory::Music, 0.);
+            settings.set(assets::audio_category::AudioCategory::Records, 0.);
+        }
         Ok(Self {
+            _capture: capture,
             engine: AudioEngine::new(Some(bank)),
-            device: AudioDevice::open_default_once(),
-            settings: AudioSettings::default(),
+            device,
+            settings,
             ingress: Default::default(),
             motion: Default::default(),
             ambience: Default::default(),

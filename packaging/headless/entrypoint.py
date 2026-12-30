@@ -20,6 +20,7 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path("/opt/poulygon")
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", "/data/state"))
@@ -38,6 +39,7 @@ STOP_GRACE = 4
 HOLD_EXIT_CODE = 75
 
 os.environ.setdefault("POULYGON_OBSERVER_WORLD_PATH", "/tmp/observer-world.json")
+os.environ.setdefault("POULYGON_OBSERVER_AUDIO_PATH", "/tmp/observer-effects")
 
 heartbeat = {"at": 0.0, "phase": "starting", "client_running": False}
 
@@ -239,6 +241,33 @@ def run_setup(env):
 
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
+        if urlsplit(self.path).path == "/observer/audio":
+            try:
+                query = parse_qs(urlsplit(self.path).query)
+                after = max(-1, int(query.get("after", ["-1"])[0]))
+                epoch = query.get("epoch", [""])[0]
+                directory = Path(os.environ["POULYGON_OBSERVER_AUDIO_PATH"])
+                index = json.loads((directory / "index.json").read_text())
+                if not heartbeat["client_running"]: raise OSError("client stopped")
+                latest = int(index["seq"])
+                if epoch != index["epoch"] or after > latest: after = latest - 2
+                frames = []
+                for seq in range(max(after+1, latest-2), latest+1):
+                    frame = json.loads((directory / f"{seq % 10}.json").read_text())
+                    if frame["seq"] != seq or frame["epoch"] != index["epoch"]: raise OSError("rollover")
+                    if not -1 <= time.time()-frame["at"] <= 1: raise OSError("stale")
+                    frames.append(frame)
+                body = json.dumps({"frames":frames}).encode()
+            except (OSError, ValueError, KeyError, TypeError):
+                self.send_error(503)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/observer/world":
             try:
                 path = Path(os.environ["POULYGON_OBSERVER_WORLD_PATH"])

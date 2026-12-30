@@ -34,7 +34,12 @@ pub fn run(
     // runs without it. Desktop and irix behaviour is unchanged without the flag.
     let headless = std::env::var_os("POULYGON_HEADLESS").is_some_and(|value| value == "1");
     let mut audio = if headless {
-        None
+        if std::env::var_os("POULYGON_OBSERVER_AUDIO_PATH").is_some() {
+            match super::audio::Audio::open(&resources) {
+                Ok(audio) => Some(audio),
+                Err(error) => { eprintln!("Observer effects unavailable: {error}"); None }
+            }
+        } else { None }
     } else {
         Some(super::audio::Audio::open(&resources)?)
     };

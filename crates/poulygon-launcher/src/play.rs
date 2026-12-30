@@ -14,6 +14,7 @@ mod mobs;
 mod movement;
 mod observer;
 mod observer_world;
+mod observer_audio;
 mod overlay;
 mod player_log;
 mod players;
