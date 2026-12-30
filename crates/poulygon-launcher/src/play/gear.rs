@@ -2320,7 +2320,14 @@ impl Gear {
                 && !self.menu_state.threats.iter().any(|t| {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
                 });
-            if !daylight_respawn_route {
+            // A death-drop return or the committed walk into room 0 keeps the
+            // tick over fill gathering: gathering fill beside home once stole
+            // the whole walk home, so the drops despawned before the player
+            // reached them. Fill gathering resumes once the return is done.
+            let return_owns_tick = self.lost_drops_open(stream.current_dimension())
+                || self.home_route_active
+                || self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home");
+            if !daylight_respawn_route && !return_owns_tick {
                 if !self.dark
                     && !self.dusk_near
                     && self.gather_fill_step(stream, collisions, player, feet, now)
