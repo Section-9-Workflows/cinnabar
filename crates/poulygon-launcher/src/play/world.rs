@@ -1725,21 +1725,19 @@ impl Game {
             tracing::info!(next_choice = choice, "Holding hunt owner through a brain pick");
             return;
         }
-        // A served food trip needs one tick to reach its executor. The brain
-        // re-serves craft within a fraction of a second, so without this hold
-        // every forage_food or food hunt_animals decision dies as superseded.
-        // Emergencies and the dusk return still take the tick.
-        if self
-            .gear
-            .active_decision
-            .as_ref()
-            .is_some_and(|active| {
-                (active.choice == "forage_food"
-                    || (active.choice == "hunt_animals"
-                        && active.params.get("kind").and_then(|v| v.as_str()) == Some("food")))
-                    && now.saturating_sub(active.started_at) < Duration::from_secs(30)
-            })
-            && !matches!(
+        // A served hunt or forage trip keeps the tick until its executor
+        // finishes (kill, pickup, lost or unreachable target) or its timeout.
+        // The brain re-serves go_home or craft within seconds, so without this
+        // hold every started hunt_animals decision dies as superseded, whether
+        // it is a food hunt or a bed-wool hunt. Emergencies and the dusk return
+        // still take the tick, and that preemption is logged with what it
+        // displaced; the hold itself logs the choice it held back.
+        let held = self.gear.active_decision.as_ref().filter(|active| {
+            matches!(active.choice.as_str(), "hunt_animals" | "forage_food")
+                && now.saturating_sub(active.started_at) < Duration::from_secs(30)
+        });
+        if let Some(active) = held {
+            let emergency = matches!(
                 choice,
                 "go_home"
                     | "flee"
@@ -1753,14 +1751,30 @@ impl Game {
                     | "unstuck"
                     | "place_bed"
                     | "dig_out"
-            )
-        {
-            self.gear.events.push(serde_json::json!({
-                "kind": "food_trip_hold",
-                "next_choice": choice,
-            }));
-            tracing::info!(next_choice = choice, "Holding a served food trip through a brain pick");
-            return;
+            );
+            if emergency {
+                self.gear.events.push(serde_json::json!({
+                    "kind": "hunt_trip_hold_released",
+                    "reason": "emergency_choice",
+                    "next_choice": choice,
+                    "active_choice": active.choice,
+                    "decision_id": active.decision_id,
+                }));
+                tracing::info!(
+                    next_choice = choice,
+                    active_choice = active.choice.as_str(),
+                    "Recorded emergency preemption of a hunt trip hold"
+                );
+            } else {
+                self.gear.events.push(serde_json::json!({
+                    "kind": "food_trip_hold",
+                    "next_choice": choice,
+                    "active_choice": active.choice,
+                    "decision_id": active.decision_id,
+                }));
+                tracing::info!(next_choice = choice, "Holding a served food trip through a brain pick");
+                return;
+            }
         }
         if let Some(active) = self.gear.active_decision.as_ref()
             && active.choice == "go_home"
