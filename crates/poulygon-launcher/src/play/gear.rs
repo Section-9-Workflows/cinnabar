@@ -97,6 +97,7 @@ pub(in crate::play) struct DoorwayBreakout {
     pub started_at: Duration,
     pub break_sent_at: Duration,
     pub last_logged_cell: Option<[i32; 3]>,
+    pub resealing: bool,
 }
 
 /// One owner for the night and respawn "get safe" job: reach cover, seal,

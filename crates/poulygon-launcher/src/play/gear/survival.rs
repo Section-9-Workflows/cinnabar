@@ -3523,12 +3523,70 @@ impl Gear {
                         .is_some_and(|h| h.block_pos == cell)
             })
         };
+        if let Some(bo) = self.doorway_breakout.clone()
+            && bo.resealing
+        {
+            return self.tick_breakout_reseal(stream, collisions, player, feet, now, mouth, bo);
+        }
         if !self.dark && !self.dusk_near {
             if let Some(mut bo) = self.doorway_breakout.clone() {
-                let creeper_close = self.menu_state.threats.iter().any(|t| {
-                    t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
-                        && t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
-                });
+                let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
+                let any_opened = bo.pre_break.is_some_and(open_cell)
+                    || open_cell(bo.wall_hi)
+                    || open_cell(bo.wall_lo);
+                let creeper_close = if !any_opened {
+                    self.menu_state.threats.iter().any(|t| {
+                        t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                            && t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+                    })
+                } else {
+                    let world = sim::PaletteWorld::for_movement(
+                        stream.collision_store(),
+                        collisions.registry(stream.network_id_mode()),
+                        stream.current_dimension(),
+                    );
+                    let exit_eye = sim::Vec3::new(
+                        f64::from(bo.exit_outside[0]),
+                        f64::from(bo.exit_outside[1]) + 1.2,
+                        f64::from(bo.exit_outside[2]),
+                    );
+                    let player_eye = sim::Vec3::new(
+                        f64::from(feet[0]),
+                        f64::from(feet[1]) + 1.4,
+                        f64::from(feet[2]),
+                    );
+                    let has_ray = |from: sim::Vec3, to: sim::Vec3| -> bool {
+                        let delta = to - from;
+                        let dist = delta.length_squared().sqrt();
+                        dist <= 0.5
+                            || world
+                                .block_interaction_ray_current(from, delta * (1. / dist), dist)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                    };
+                    self.menu_state.threats.iter().any(|t| {
+                        if !t["kind"].as_str().is_some_and(|k| k.contains("creeper")) {
+                            return false;
+                        }
+                        let Some(pos) = t["position"].as_array() else {
+                            return false;
+                        };
+                        let (Some(mx), Some(my), Some(mz)) = (
+                            pos.first().and_then(|v| v.as_f64()),
+                            pos.get(1).and_then(|v| v.as_f64()),
+                            pos.get(2).and_then(|v| v.as_f64()),
+                        ) else {
+                            return false;
+                        };
+                        let mob_eye = sim::Vec3::new(mx, my + 1.2, mz);
+                        let exit_dist = (mx - f64::from(bo.exit_outside[0]))
+                            .hypot(mz - f64::from(bo.exit_outside[2]));
+                        let feet_dist = t["distance"].as_f64().unwrap_or(f64::MAX);
+                        (exit_dist <= 8. && has_ray(mob_eye, exit_eye))
+                            || (feet_dist <= 6. && has_ray(mob_eye, player_eye))
+                    })
+                };
                 if self.after_dawn || creeper_close || self.home_adopted_now() {
                     let abort_reason = if self.after_dawn {
                         "after_dawn"
@@ -3540,18 +3598,34 @@ impl Gear {
                     self.events.push(json!({
                         "kind": "home_door_breakout_aborted",
                         "reason": abort_reason,
+                        "resealing": any_opened,
                         "mouth": mouth,
+                        "pre_break": bo.pre_break,
                         "wall_lo": bo.wall_lo,
                         "wall_hi": bo.wall_hi,
                         "position": feet,
                     }));
-                    tracing::info!(reason = abort_reason, mouth = ?mouth, "Unarmed siege breakout aborted");
-                    self.doorway_breakout = None;
-                    self.doorway_plug_active = false;
-                    self.doorway_hold_since = Some(now);
+                    tracing::info!(
+                        reason = abort_reason,
+                        resealing = any_opened,
+                        mouth = ?mouth,
+                        "Unarmed siege breakout aborted"
+                    );
+                    self.shell_repair_after = now;
                     self.mine = None;
                     self.mine_exact = false;
                     self.goal = None;
+                    if any_opened && !self.home_adopted_now() {
+                        bo.resealing = true;
+                        bo.started_at = now;
+                        bo.last_logged_cell = None;
+                        return self.tick_breakout_reseal(
+                            stream, collisions, player, feet, now, mouth, bo,
+                        );
+                    }
+                    self.doorway_breakout = None;
+                    self.doorway_plug_active = false;
+                    self.doorway_hold_since = Some(now);
                 } else {
                     // Defer shell repair and fill gathering while breaking out
                     // and briefly after stepping outside so repair does not
@@ -3611,22 +3685,32 @@ impl Gear {
                         self.events.push(json!({
                             "kind": "home_door_breakout_aborted",
                             "reason": "timeout_30s",
+                            "resealing": any_opened,
                             "mouth": mouth,
+                            "pre_break": bo.pre_break,
                             "wall_lo": bo.wall_lo,
                             "wall_hi": bo.wall_hi,
                             "position": feet,
                         }));
-                        tracing::info!(mouth = ?mouth, "Unarmed siege breakout timed out");
-                        self.doorway_breakout = None;
-                        self.doorway_plug_active = false;
-                        self.doorway_hold_since = Some(now);
+                        tracing::info!(mouth = ?mouth, resealing = any_opened, "Unarmed siege breakout timed out");
+                        self.shell_repair_after = now;
                         self.mine = None;
                         self.mine_exact = false;
                         self.goal = None;
                         self.clear_pathfind_flags();
+                        if any_opened && !self.home_adopted_now() {
+                            bo.resealing = true;
+                            bo.started_at = now;
+                            bo.last_logged_cell = None;
+                            return self.tick_breakout_reseal(
+                                stream, collisions, player, feet, now, mouth, bo,
+                            );
+                        }
+                        self.doorway_breakout = None;
+                        self.doorway_plug_active = false;
+                        self.doorway_hold_since = Some(now);
                         return true;
                     }
-                    let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
                     let next_break: Option<(&'static str, [i32; 3], [f32; 3])> =
                         if let Some(pb) = bo.pre_break.filter(|&c| !open_cell(c)) {
                             Some((
@@ -3726,17 +3810,27 @@ impl Gear {
                             self.events.push(json!({
                                 "kind": "home_door_breakout_aborted",
                                 "reason": "break_timeout",
+                                "resealing": any_opened,
                                 "stage": stage,
                                 "cell": target,
                                 "mouth": mouth,
                                 "position": feet,
                             }));
-                            self.doorway_breakout = None;
-                            self.doorway_plug_active = false;
-                            self.doorway_hold_since = Some(now);
+                            self.shell_repair_after = now;
                             self.mine = None;
                             self.mine_exact = false;
                             self.goal = None;
+                            if any_opened && !self.home_adopted_now() {
+                                bo.resealing = true;
+                                bo.started_at = now;
+                                bo.last_logged_cell = None;
+                                return self.tick_breakout_reseal(
+                                    stream, collisions, player, feet, now, mouth, bo,
+                                );
+                            }
+                            self.doorway_breakout = None;
+                            self.doorway_plug_active = false;
+                            self.doorway_hold_since = Some(now);
                             return true;
                         }
                         self.clear_pathfind_flags();
@@ -3842,6 +3936,21 @@ impl Gear {
                 let mut hold_reason: Option<&'static str> = None;
                 let mut creeper_near_door = false;
                 let mut close_door_hostiles = 0usize;
+                let room_cells: std::collections::HashSet<[i32; 3]> = self
+                    .shelter
+                    .as_ref()
+                    .map(|site| {
+                        let mut cells: std::collections::HashSet<[i32; 3]> =
+                            site.cavity.iter().copied().collect();
+                        for d in 0..=super::shelter::ROOM_DEPTH {
+                            for h in 0..2 {
+                                cells.insert(site.cell(d, h, 0));
+                            }
+                        }
+                        cells
+                    })
+                    .unwrap_or_default();
+                let mut hostile_inside_room = false;
                 for t in &self.menu_state.threats {
                     let Some(kind) = t["kind"].as_str() else {
                         continue;
@@ -3859,6 +3968,12 @@ impl Gear {
                     ) else {
                         continue;
                     };
+                    let mob_cell = [mx.floor() as i32, my.floor() as i32, mz.floor() as i32];
+                    if room_cells.contains(&mob_cell)
+                        || room_cells.contains(&[mob_cell[0], mob_cell[1] + 1, mob_cell[2]])
+                    {
+                        hostile_inside_room = true;
+                    }
                     let is_ranged = kind.contains("skeleton")
                         || kind.contains("stray")
                         || kind.contains("pillager")
@@ -3889,7 +4004,28 @@ impl Gear {
                         }
                     }
                 }
-                if let Some(reason) = hold_reason {
+                if hostile_inside_room {
+                    // A hostile is already inside room 0: never freeze behind a
+                    // closed door while taking hits inside; open the door and
+                    // release the hold immediately.
+                    if !self.doorway_plug_active {
+                        self.events.push(json!({
+                            "kind": "home_door_siege_release",
+                            "reason": "hostile_inside_room",
+                            "mouth": mouth,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            mouth = ?mouth,
+                            position = ?feet,
+                            "Releasing daylight doorway hold: hostile inside room 0"
+                        );
+                        eprintln!(
+                            "Home doorway siege release reason=hostile_inside_room mouth={mouth:?} pos={feet:?}"
+                        );
+                    }
+                    self.doorway_hold_since = None;
+                } else if let Some(reason) = hold_reason {
                     let held_since = *self.doorway_hold_since.get_or_insert(now);
                     let held_secs = now.saturating_sub(held_since).as_secs();
                     let armed = super::count(player, super::sword) > 0;
@@ -4085,7 +4221,32 @@ impl Gear {
             return false;
         }
         self.doorway_hold_since = None;
-        self.doorway_breakout = None;
+        if let Some(mut bo) = self.doorway_breakout.clone() {
+            let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
+            let any_opened = bo.pre_break.is_some_and(open_cell)
+                || open_cell(bo.wall_hi)
+                || open_cell(bo.wall_lo);
+            self.shell_repair_after = now;
+            if any_opened && !self.home_adopted_now() {
+                self.events.push(json!({
+                    "kind": "home_door_breakout_aborted",
+                    "reason": "dark_or_dusk",
+                    "resealing": true,
+                    "mouth": mouth,
+                    "pre_break": bo.pre_break,
+                    "wall_lo": bo.wall_lo,
+                    "wall_hi": bo.wall_hi,
+                    "position": feet,
+                }));
+                bo.resealing = true;
+                bo.started_at = now;
+                bo.last_logged_cell = None;
+                return self.tick_breakout_reseal(
+                    stream, collisions, player, feet, now, mouth, bo,
+                );
+            }
+            self.doorway_breakout = None;
+        }
         if home_dist > 25. {
             self.doorway_plug_active = false;
             return false;
@@ -5984,12 +6145,229 @@ impl Gear {
                             started_at: now,
                             break_sent_at: now,
                             last_logged_cell: None,
+                            resealing: false,
                         },
                     ));
                 }
             }
         }
         best.map(|(_, plan)| plan)
+    }
+
+    /// Reseal any cell already opened by an aborted doorway breakout before
+    /// returning to a closed-room hold so an abort never leaves a hole in the
+    /// shell. Bounded to 10 s and requires carried fill.
+    fn tick_breakout_reseal(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        mouth: [i32; 3],
+        mut bo: super::DoorwayBreakout,
+    ) -> bool {
+        let id = |p: [i32; 3]| super::terrain::identifier(stream, collisions, p);
+        let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
+        let solid_support = |p: [i32; 3]| {
+            let bid = id(p);
+            bid.is_some() && !breakout_standable_open(bid) && !breakout_is_fluid(bid)
+        };
+        let next_open: Option<([i32; 3], [f32; 3])> = if open_cell(bo.wall_lo) {
+            Some((
+                bo.wall_lo,
+                [
+                    bo.stand_inside[0] as f32 + 0.5,
+                    bo.stand_inside[1] as f32,
+                    bo.stand_inside[2] as f32 + 0.5,
+                ],
+            ))
+        } else if open_cell(bo.wall_hi) {
+            Some((
+                bo.wall_hi,
+                [
+                    bo.stand_inside[0] as f32 + 0.5,
+                    bo.stand_inside[1] as f32,
+                    bo.stand_inside[2] as f32 + 0.5,
+                ],
+            ))
+        } else if let Some(pb) = bo.pre_break.filter(|&c| open_cell(c)) {
+            Some((
+                pb,
+                [
+                    pb[0] as f32 + 0.5,
+                    (pb[1] - 2).max(mouth[1]) as f32,
+                    pb[2] as f32 + 0.5,
+                ],
+            ))
+        } else {
+            None
+        };
+        let Some((open_target, stand_pos)) = next_open else {
+            self.events.push(json!({
+                "kind": "home_door_breakout_resealed",
+                "mouth": mouth,
+                "pre_break": bo.pre_break,
+                "wall_lo": bo.wall_lo,
+                "wall_hi": bo.wall_hi,
+                "position": feet,
+            }));
+            tracing::info!(mouth = ?mouth, position = ?feet, "Aborted breakout cells resealed");
+            eprintln!("Home doorway breakout resealed mouth={mouth:?} pos={feet:?}");
+            self.doorway_breakout = None;
+            self.doorway_plug_active = false;
+            self.doorway_hold_since = Some(now);
+            self.use_block = None;
+            self.use_face = None;
+            self.mine = None;
+            self.mine_exact = false;
+            self.goal = None;
+            self.clear_pathfind_flags();
+            return true;
+        };
+        let fail_reason = if now.saturating_sub(bo.started_at) >= Duration::from_secs(10) {
+            Some("timeout_10s")
+        } else if self.place_fill_inventory(player).is_none() {
+            Some("no_fill")
+        } else {
+            None
+        };
+        if let Some(reason) = fail_reason {
+            self.events.push(json!({
+                "kind": "home_door_breakout_reseal_failed",
+                "reason": reason,
+                "cell": open_target,
+                "mouth": mouth,
+                "position": feet,
+            }));
+            tracing::info!(reason, cell = ?open_target, mouth = ?mouth, "Breakout reseal failed");
+            eprintln!(
+                "Home doorway breakout reseal failed reason={reason} cell={open_target:?} mouth={mouth:?}"
+            );
+            self.doorway_breakout = None;
+            self.doorway_plug_active = false;
+            self.doorway_hold_since = Some(now);
+            self.shell_repair_after = now;
+            self.use_block = None;
+            self.use_face = None;
+            self.mine = None;
+            self.mine_exact = false;
+            self.goal = None;
+            self.clear_pathfind_flags();
+            return false;
+        }
+        let Some((slot, material)) = self.place_fill_inventory(player) else {
+            return false;
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+        let support_face = [
+            ([0, 0, 1], 2u8),
+            ([0, 0, -1], 3u8),
+            ([1, 0, 0], 4u8),
+            ([-1, 0, 0], 5u8),
+            ([0, -1, 0], 1u8),
+            ([0, 1, 0], 0u8),
+        ]
+        .into_iter()
+        .find_map(|([dx, dy, dz], face)| {
+            let support = [open_target[0] + dx, open_target[1] + dy, open_target[2] + dz];
+            if !solid_support(support) {
+                return None;
+            }
+            let aim = super::terrain::face_center(support, face);
+            let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+            let delta = aim_vec - eye;
+            let dist = delta.length_squared().sqrt();
+            (dist > 0.01
+                && dist <= f64::from(super::INTERACTION_DISTANCE)
+                && world
+                    .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.block_pos == support && h.face == face))
+            .then_some((support, face))
+        });
+        let Some((support, face)) = support_face else {
+            self.mine = None;
+            self.mine_exact = false;
+            self.use_block = None;
+            self.use_face = None;
+            self.pathfind.start_go_to(stand_pos, 0.7, now);
+            let outcome = self.tick_pathfind_drive(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Moving to reseal aborted breakout cell",
+            );
+            if matches!(
+                outcome,
+                crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+            ) || (self.goal.is_none() && self.mine.is_none())
+            {
+                self.clear_pathfind_flags();
+                self.pathfind_close = true;
+                self.goal = Some(stand_pos);
+            }
+            self.doorway_breakout = Some(bo);
+            self.doorway_plug_active = true;
+            self.pursue(
+                Objective::SecureShelter,
+                "Moving to reseal aborted breakout cell",
+            );
+            return true;
+        };
+        self.clear_pathfind_flags();
+        self.goal = None;
+        self.mine = None;
+        self.mine_exact = false;
+        super::close(player);
+        if !super::equip(player, slot, stream.local_player_runtime_id()) {
+            self.doorway_breakout = Some(bo);
+            self.doorway_plug_active = true;
+            self.pursue(
+                Objective::SecureShelter,
+                "Equipping fill to reseal aborted breakout cell",
+            );
+            return true;
+        }
+        if now >= self.next_action {
+            self.use_block = Some((support, true));
+            self.use_face = Some(face);
+        }
+        if bo.last_logged_cell != Some(open_target) {
+            bo.last_logged_cell = Some(open_target);
+            self.events.push(json!({
+                "kind": "home_door_breakout_reseal",
+                "cell": open_target,
+                "support": support,
+                "face": face,
+                "material": material,
+                "mouth": mouth,
+                "position": feet,
+            }));
+            tracing::info!(
+                cell = ?open_target,
+                support = ?support,
+                face,
+                %material,
+                mouth = ?mouth,
+                "Resealing aborted breakout cell"
+            );
+            eprintln!(
+                "Home doorway breakout reseal cell={open_target:?} support={support:?} face={face} mat={material}"
+            );
+        }
+        self.doorway_breakout = Some(bo);
+        self.doorway_plug_active = true;
+        self.pursue(Objective::SecureShelter, "Resealing aborted breakout cell");
+        true
     }
 }
 
