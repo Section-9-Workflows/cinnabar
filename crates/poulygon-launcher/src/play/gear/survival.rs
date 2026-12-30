@@ -49,6 +49,61 @@ pub(super) struct Survival {
     player_door_log_at: Option<Duration>,
     player_sneak_log_at: Option<Duration>,
     decoy_unavailable_log_at: Option<Duration>,
+    pocket_roof: Option<PocketRoof>,
+    /// The player ended up outside any walled cell after a failed roof, so
+    /// the older hide fallback in `tick_night_pocket` keeps this episode.
+    pocket_hide_fallback: bool,
+}
+
+/// How long step 5 retries a missing roof face against the anchored roof.
+const ROOF_RETRY: Duration = Duration::from_secs(4);
+/// Length of one reseal round after the retries fail.
+const ROOF_RESEAL_ROUND: Duration = Duration::from_secs(10);
+/// Extra blocks a reseal may dig below the planned pocket floor.
+const ROOF_DEEPEN_LIMIT: u8 = 2;
+/// Above this lift the player's head is inside the roof cell.
+const ROOF_LIFT_CLEARANCE: f32 = 0.2;
+
+/// Ceiling of the dig-down pocket, fixed when the dig begins, and the
+/// recovery state used when that ceiling cannot be sealed at night.
+#[derive(Clone, Copy)]
+struct PocketRoof {
+    cell: [i32; 3],
+    /// False after a decoy burrow: the roof follows the feet until a miss.
+    pinned: bool,
+    reason: &'static str,
+    miss_since: Option<Duration>,
+    logged_at: Duration,
+    retries: u32,
+    reseal_round: u32,
+    round_since: Duration,
+    deepen_since: Option<Duration>,
+    deepened: u8,
+}
+
+impl PocketRoof {
+    fn at(cell: [i32; 3], pinned: bool) -> Self {
+        Self {
+            cell,
+            pinned,
+            reason: "",
+            miss_since: None,
+            logged_at: Duration::ZERO,
+            retries: 0,
+            reseal_round: 0,
+            round_since: Duration::ZERO,
+            deepen_since: None,
+            deepened: 0,
+        }
+    }
+
+    /// Forget one recovery episode and keep the ceiling and the dig budget.
+    fn settled(self) -> Self {
+        Self {
+            deepened: self.deepened,
+            ..Self::at(self.cell, self.pinned)
+        }
+    }
 }
 
 /// Horizontal distance for movement progress.
@@ -2265,6 +2320,8 @@ impl Gear {
     }
 
     fn reset_night_pocket_state(&mut self) {
+        self.survival.pocket_roof = None;
+        self.survival.pocket_hide_fallback = false;
         self.dig_pocket_step = 0;
         self.dig_pocket_target = None;
         self.dig_pocket_goal = None;
@@ -2358,6 +2415,9 @@ impl Gear {
                         .dig_pocket_target
                         .map_or(base[1] + 2, |anchor| anchor[1].max(base[1] + 2));
                     self.dig_pocket_target = Some([base[0], prev_surface_y, base[2]]);
+                    // The burrow left the dug column, so its ceiling is void.
+                    self.survival.pocket_roof = None;
+                    self.survival.pocket_hide_fallback = false;
                     self.dig_pocket_step = 6;
                     self.dig_pocket_started_at = now;
                     self.dig_pocket_sent_at = Duration::ZERO;
@@ -2444,7 +2504,9 @@ impl Gear {
         if !self.far_from_home(feet) && self.dig_pocket_step == 0 && self.pocket_origin.is_none() {
             return false;
         }
-        if self.tick_dig_down_pocket(stream, collisions, player, feet, now) {
+        if !(self.dark && self.survival.pocket_hide_fallback)
+            && self.tick_dig_down_pocket(stream, collisions, player, feet, now)
+        {
             return true;
         }
         // Fallback if no eligible natural dig-down column exists within 24 blocks:
@@ -3337,6 +3399,25 @@ impl Gear {
             self.dig_pocket_step = 1;
             self.dig_pocket_goal = None;
             self.dig_pocket_target = Some(base);
+            // Same choice as `eligible_column`: a supported roof stays at the
+            // start cell, otherwise the roof sits one block lower.
+            let roof_y = if solid_block([base[0], base[1] - 3, base[2]])
+                && has_roof_support(base[0], base[1], base[2])
+            {
+                base[1]
+            } else {
+                base[1] - 1
+            };
+            let planned_roof = [base[0], roof_y, base[2]];
+            self.survival.pocket_roof = Some(PocketRoof::at(planned_roof, true));
+            if self.dark {
+                self.events.push(json!({
+                    "kind": "dig_pocket_roof_anchored", "cell": planned_roof,
+                    "anchor": base, "position": feet,
+                }));
+                tracing::info!(cell = ?planned_roof, anchor = ?base, "Dig-down pocket roof anchored");
+                eprintln!("Dig-down pocket roof anchored cell={planned_roof:?} anchor={base:?}");
+            }
             self.dig_pocket_started_at = now;
             self.dig_pocket_sent_at = Duration::ZERO;
             self.pocket_origin = Some(feet);
@@ -3445,6 +3526,20 @@ impl Gear {
                     && (diggable([cx, cy - 3, cz]) || hard_fill_ground([cx, cy - 3, cz]))
                     && solid_block([cx, cy - 4, cz])
                     && sides_closed(cx, cy - 3, cz);
+                // Follow the depth this dig really takes. The cell still
+                // comes from the anchor and never from the live feet.
+                let dug_roof = [cx, if can_dig_third { cy - 1 } else { cy }, cz];
+                if self.survival.pocket_roof.is_none_or(|r| r.cell != dug_roof) {
+                    self.survival.pocket_roof = Some(PocketRoof::at(dug_roof, true));
+                    if self.dark {
+                        self.events.push(json!({
+                            "kind": "dig_pocket_roof_anchored", "cell": dug_roof,
+                            "anchor": anchor, "position": feet, "reason": "dig_depth_changed",
+                        }));
+                        tracing::info!(cell = ?dug_roof, anchor = ?anchor, reason = "dig_depth_changed", "Dig-down pocket roof anchored");
+                        eprintln!("Dig-down pocket roof anchored cell={dug_roof:?} anchor={anchor:?} reason=dig_depth_changed");
+                    }
+                }
                 if can_dig_third {
                     self.dig_pocket_step = 3;
                 } else {
@@ -3484,12 +3579,123 @@ impl Gear {
             return true;
         }
 
-        // STEP 5: Place one non-gravity roof block at [base[0], base[1] + 2, base[2]]
-        // and verify all six sides of the 1x2x1 cavity.
+        // STEP 5: Place one non-gravity roof block and verify all six sides of
+        // the 1x2x1 cavity. At night the roof is the cell anchored at dig
+        // start, so a jump or knockback cannot move it. By day it stays at
+        // [base[0], base[1] + 2, base[2]].
         if self.dig_pocket_step == 5 {
             self.set_get_safe_step("seal_pocket", feet);
+            let live_roof = [base[0], base[1] + 2, base[2]];
+            let mut night = self.dark.then(|| match self.survival.pocket_roof {
+                Some(r) if r.pinned => r,
+                _ => PocketRoof::at(live_roof, false),
+            });
+            if let Some(mut r) = night {
+                let floor = [r.cell[0], r.cell[1] - 2, r.cell[2]];
+                let in_column = base[0] == floor[0] && base[2] == floor[2];
+                let lift = feet[1] - floor[1] as f32;
+                let center = [floor[0] as f32 + 0.5, floor[1] as f32, floor[2] as f32 + 0.5];
+                let off_center = (feet[0] - center[0]).hypot(feet[2] - center[2]);
+                self.clear_pathfind_flags();
+                self.goal = None;
+                self.mine = None;
+                self.mine_exact = false;
+
+                // Reseal in progress: dig one block deeper inside step 5, so
+                // a failed cut cannot reach the exit in steps 1 to 3.
+                if let Some(since) = r.deepen_since {
+                    let target = [floor[0], floor[1] - 1, floor[2]];
+                    let expired = now.saturating_sub(since) >= Duration::from_secs(12);
+                    let open = standable_open(target);
+                    if open && (lift <= -0.75 || expired) {
+                        self.remember_cut(target);
+                        r.cell[1] -= 1;
+                        r.deepen_since = None;
+                        r.round_since = now;
+                        self.dig_pocket_sent_at = Duration::ZERO;
+                        self.log_pocket_roof("dig_pocket_roof_reseal", &r, "deepened", feet);
+                    } else if expired || (!in_column && !open) {
+                        r.deepen_since = None;
+                        r.deepened = ROOF_DEEPEN_LIMIT;
+                        r.round_since = now;
+                        self.log_pocket_roof("dig_pocket_roof_reseal", &r, "deepen_failed", feet);
+                    } else if open {
+                        self.pathfind_close = true;
+                        self.goal = Some([center[0], target[1] as f32, center[2]]);
+                    } else if off_center > 0.40 {
+                        self.pathfind_close = true;
+                        self.goal = Some([center[0], feet[1], center[2]]);
+                    } else {
+                        super::close(player);
+                        let tool = if soft_fill_ground(target) { "_shovel" } else { "_pickaxe" };
+                        super::select_tool(player, tool);
+                        self.mine = Some(target);
+                        self.mine_exact = true;
+                    }
+                    self.survival.pocket_roof = Some(r);
+                    self.pursue(Objective::Escape, "Get safe: deepening night pocket to reseal");
+                    return true;
+                }
+
+                // Knocked out of the column, dropped below its floor, or
+                // standing above a roof that is already closed.
+                let above_closed = solid_block(r.cell) && lift > 1.0;
+                if !in_column || lift < -0.5 || above_closed {
+                    let settled = feet[1] - base[1] as f32 <= ROOF_LIFT_CLEARANCE
+                        && solid_block([base[0], base[1] - 1, base[2]]);
+                    let reseal = self.pocket_roof_miss(&mut r, "no_roof_reference_face", "outside_pocket_cell", feet, now);
+                    // A stand on a partial block never reads as settled.
+                    let waited = now.saturating_sub(r.round_since) >= ROOF_RETRY;
+                    if reseal && (settled || waited) {
+                        if !sides_closed(base[0], base[1], base[2]) {
+                            // Already out in the open: there is no pocket
+                            // cell here to reseal.
+                            self.log_pocket_roof("dig_pocket_roof_hide_fallback", &r, "outside_pocket_cell", feet);
+                            self.survival.pocket_roof = None;
+                            self.survival.pocket_hide_fallback = true;
+                            self.dig_pocket_step = 0;
+                            self.dig_pocket_target = None;
+                            self.dig_pocket_goal = None;
+                            self.dig_pocket_sent_at = Duration::ZERO;
+                            self.pocket_origin = Some(feet);
+                            self.pocket_started_at = now;
+                            self.pocket_relocations = 0;
+                            self.pocket_state = "";
+                            self.hide = None;
+                            self.hide_sealed = false;
+                            self.hide_roof = None;
+                            self.hide_seal_target = None;
+                            self.hide_seal_since = None;
+                            return false;
+                        }
+                        r.cell = live_roof;
+                        r.round_since = now;
+                        r.logged_at = Duration::ZERO;
+                        if cy < base[1] + 2 {
+                            self.dig_pocket_target = Some([base[0], base[1] + 2, base[2]]);
+                        }
+                        self.log_pocket_roof("dig_pocket_roof_reseal", &r, "adopted_current_cell", feet);
+                    } else if settled && off_center <= 1.6 && lift >= -0.5 && !above_closed {
+                        self.pathfind_close = true;
+                        self.goal = Some(center);
+                    } else {
+                        self.holding_now = true;
+                    }
+                    self.survival.pocket_roof = Some(r);
+                    self.pursue(Objective::Escape, "Get safe: returning to night pocket cell");
+                    return true;
+                }
+                self.survival.pocket_roof = Some(r);
+            }
+            let base = night.map_or(base, |r| [r.cell[0], r.cell[1] - 2, r.cell[2]]);
             let roof = [base[0], base[1] + 2, base[2]];
             if solid_block(roof) {
+                if let Some(r) = night {
+                    if r.miss_since.is_some() {
+                        self.log_pocket_roof("dig_pocket_roof_recovered", &r, "roof_solid", feet);
+                    }
+                    self.survival.pocket_roof = Some(r.settled());
+                }
                 let (sides, solid_flags, all_solid) = verify_cavity_six_sides(stream, collisions, base);
                 self.remember_plug(stream.current_dimension(), roof);
                 let placed_id = static_fill_id(id(roof).unwrap_or("minecraft:dirt"));
@@ -3540,7 +3746,20 @@ impl Gear {
                 self.note(super::escape::HIDING);
                 return true;
             }
-            if now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(15) {
+            let timed_out = now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(15);
+            if let Some(r) = night.as_mut()
+                && timed_out
+                && r.reseal_round == 0
+            {
+                r.pinned = true;
+                r.reason = "roof_place_timeout";
+                r.miss_since.get_or_insert(now);
+                r.reseal_round = 1;
+                r.round_since = now;
+                r.logged_at = Duration::ZERO;
+                self.log_pocket_roof("dig_pocket_roof_reseal", r, "reseal_started", feet);
+            }
+            if night.is_none() && timed_out {
                 self.events.push(json!({
                     "kind": "dig_pocket_aborted", "reason": "roof_place_timeout",
                     "cell": roof, "position": feet,
@@ -3551,7 +3770,157 @@ impl Gear {
                 self.dig_pocket_sent_at = Duration::ZERO;
                 return true;
             }
-            let Some((slot, material)) = self.place_fill_inventory(player) else {
+            let fill = self.place_fill_inventory(player);
+            if let Some(mut r) = night {
+                let lift = feet[1] - base[1] as f32;
+                // A later reseal round tries anyway from a low stand that
+                // never settles, so an odd floor cannot block every attempt.
+                let clearance = if r.reseal_round >= 2 { 0.6 } else { ROOF_LIFT_CLEARANCE };
+                let lifted = lift > clearance;
+                let center = [base[0] as f32 + 0.5, feet[1], base[2] as f32 + 0.5];
+                let world = sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                );
+                let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
+                // The block over the roof is a fifth support, used only to reseal.
+                let reach = if r.reseal_round > 0 { 5 } else { 4 };
+                let supports: Vec<([i32; 3], u8)> = [
+                    (1, 0, 0, 4u8),
+                    (-1, 0, 0, 5u8),
+                    (0, 0, 1, 2u8),
+                    (0, 0, -1, 3u8),
+                    (0, 1, 0, 0u8),
+                ]
+                .into_iter()
+                .take(reach)
+                .map(|(dx, dy, dz, face)| ([roof[0] + dx, roof[1] + dy, roof[2] + dz], face))
+                .filter(|(support, _)| solid_block(*support))
+                .collect();
+                let visible: Vec<([i32; 3], u8)> = supports
+                    .iter()
+                    .copied()
+                    .filter(|&(support, face)| {
+                        let aim = super::terrain::face_center(support, face);
+                        let aim_vec = sim::Vec3::new(aim[0].into(), aim[1].into(), aim[2].into());
+                        let delta = aim_vec - eye;
+                        let dist = delta.length_squared().sqrt();
+                        dist > 0.01
+                            && dist <= f64::from(super::INTERACTION_DISTANCE)
+                            && world
+                                .block_interaction_ray_current(eye, delta * (1. / dist), dist + 0.01)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|h| h.block_pos == support && h.face == face)
+                    })
+                    .collect();
+                let has_any_support =
+                    has_roof_support(roof[0], roof[1], roof[2]) || solid_block([roof[0], roof[1] + 1, roof[2]]);
+                let blocked = if fill.is_none() {
+                    Some(("no_fill_for_roof", "no_fill"))
+                } else if lifted {
+                    Some(("feet_lifted", "feet_lifted"))
+                } else if visible.is_empty() {
+                    Some((
+                        "no_roof_reference_face",
+                        if supports.is_empty() { "no_support" } else { "face_not_visible" },
+                    ))
+                } else {
+                    None
+                };
+                if let Some((reason, cause)) = blocked {
+                    self.pocket_roof_miss(&mut r, reason, cause, feet, now);
+                } else if r.reseal_round == 0 && r.reason == "feet_lifted" {
+                    // The feet came back down, so this was only a passing lift.
+                    r = r.settled();
+                }
+                if r.reseal_round > 0 {
+                    let next_round = now.saturating_sub(r.round_since) >= ROOF_RESEAL_ROUND;
+                    if next_round {
+                        r.reseal_round = r.reseal_round.saturating_add(1);
+                        r.round_since = now;
+                        r.logged_at = Duration::ZERO;
+                    }
+                    // `logged_at` is zero until this round has chosen its action.
+                    if r.logged_at == Duration::ZERO && (!lifted || now.saturating_sub(r.round_since) >= ROOF_RETRY) {
+                        r.logged_at = now.max(Duration::from_millis(1));
+                        let floor = [base[0], base[1] - 1, base[2]];
+                        let wants_deeper = !has_any_support || fill.is_none() || r.reseal_round >= 2;
+                        let can_deepen = !lifted
+                            && r.deepened < ROOF_DEEPEN_LIMIT
+                            && diggable(floor)
+                            && solid_block([floor[0], floor[1] - 1, floor[2]])
+                            && sides_closed(floor[0], floor[1], floor[2])
+                            && sides_closed(base[0], base[1], base[2])
+                            && ![(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0)]
+                                .into_iter()
+                                .any(|(dx, dy, dz)| {
+                                    is_fluid([floor[0] + dx, floor[1] + dy, floor[2] + dz])
+                                });
+                        if wants_deeper && can_deepen {
+                            r.deepened += 1;
+                            r.deepen_since = Some(now);
+                            self.log_pocket_roof("dig_pocket_roof_reseal", &r, "deepen_one_block", feet);
+                            self.survival.pocket_roof = Some(r);
+                            self.pursue(Objective::Escape, "Get safe: deepening night pocket to reseal");
+                            return true;
+                        }
+                        let action = if blocked.is_none() { "retry_placement" } else { "hold_in_pocket" };
+                        self.log_pocket_roof("dig_pocket_roof_reseal", &r, action, feet);
+                    }
+                }
+                self.survival.pocket_roof = Some(r);
+                if blocked.is_some() {
+                    // Shift the stand inside the cell so the next try has a
+                    // different line to the support face.
+                    let shift = if r.reseal_round > 0 {
+                        [(0., 0.), (0.15, 0.), (-0.15, 0.), (0., 0.15), (0., -0.15)]
+                            [(r.reseal_round as usize) % 5]
+                    } else {
+                        (0., 0.)
+                    };
+                    let stand = [center[0] + shift.0, feet[1], center[2] + shift.1];
+                    let gap = (feet[0] - stand[0]).hypot(feet[2] - stand[2]);
+                    if !lifted && fill.is_some() && gap > 0.12 {
+                        self.pathfind_close = true;
+                        self.goal = Some(stand);
+                    } else {
+                        self.holding_now = true;
+                    }
+                    self.pursue(Objective::Escape, "Get safe: retrying night pocket roof");
+                    return true;
+                }
+                let Some((slot, material)) = fill else {
+                    return true;
+                };
+                super::close(player);
+                if !super::equip(player, slot, stream.local_player_runtime_id()) {
+                    self.pursue(Objective::Escape, "Get safe: equipping fill for pocket roof");
+                    return true;
+                }
+                let pick = (r.reseal_round.saturating_sub(1) as usize) % visible.len();
+                let (support, face) = visible[pick];
+                if now >= self.next_action {
+                    self.use_block = Some((support, true));
+                    self.use_face = Some(face);
+                    if self.dig_pocket_sent_at == Duration::ZERO
+                        || now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(2)
+                    {
+                        self.dig_pocket_sent_at = now;
+                        self.events.push(json!({
+                            "kind": "dig_pocket_place", "cell": roof,
+                            "support": support, "face": face,
+                            "block": material, "position": feet,
+                        }));
+                        tracing::info!(cell = ?roof, support = ?support, face, %material, "Placing one roof block on the dig-down pocket");
+                        eprintln!("Dig-down pocket place roof={roof:?} support={support:?} face={face} block={material}");
+                    }
+                }
+                self.pursue(Objective::Escape, "Get safe: sealing pocket roof");
+                return true;
+            }
+            let Some((slot, material)) = fill else {
                 self.events.push(json!({
                     "kind": "dig_pocket_aborted", "reason": "no_fill_for_roof",
                     "cell": roof, "position": feet,
@@ -3716,6 +4085,7 @@ impl Gear {
             }
             if !solid_block(roof) {
                 // Roof was broken or server rejected placement; re-seal immediately.
+                self.survival.pocket_roof = self.survival.pocket_roof.map(PocketRoof::settled);
                 self.hide_sealed = false;
                 self.dig_pocket_step = 5;
                 self.dig_pocket_started_at = now;
@@ -3867,6 +4237,59 @@ impl Gear {
             return true;
         }
         false
+    }
+
+    /// Count one tick on which the anchored roof cannot be placed. Logs a
+    /// retry once a second, then moves to reseal. Returns true in reseal.
+    fn pocket_roof_miss(
+        &mut self,
+        r: &mut PocketRoof,
+        reason: &'static str,
+        cause: &'static str,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        r.pinned = true;
+        if r.reseal_round > 0 {
+            return true;
+        }
+        let since = *r.miss_since.get_or_insert(now);
+        let changed = r.reason != reason && reason != "feet_lifted";
+        // Keep a real failure over a passing lift in the same episode.
+        if r.reason.is_empty() || reason != "feet_lifted" {
+            r.reason = reason;
+        }
+        if now.saturating_sub(since) >= ROOF_RETRY {
+            r.reseal_round = 1;
+            r.round_since = now;
+            r.logged_at = Duration::ZERO;
+            self.log_pocket_roof("dig_pocket_roof_reseal", r, "reseal_started", feet);
+            return true;
+        }
+        if r.retries == 0 || changed || now.saturating_sub(r.logged_at) >= Duration::from_secs(1) {
+            r.retries += 1;
+            r.logged_at = now;
+            let shown = PocketRoof { reason, ..*r };
+            self.log_pocket_roof("dig_pocket_roof_retry", &shown, cause, feet);
+        }
+        false
+    }
+
+    fn log_pocket_roof(
+        &mut self,
+        kind: &'static str,
+        r: &PocketRoof,
+        cause: &'static str,
+        feet: [f32; 3],
+    ) {
+        let attempt = if r.reseal_round > 0 { r.reseal_round } else { r.retries };
+        let (reason, cell) = (r.reason, r.cell);
+        self.events.push(json!({
+            "kind": kind, "reason": reason, "cause": cause, "attempt": attempt,
+            "cell": cell, "position": feet,
+        }));
+        tracing::info!(kind, reason, cause, attempt, cell = ?cell, position = ?feet, "Dig-down pocket roof recovery");
+        eprintln!("Dig-down pocket roof recovery kind={kind} reason={reason} cause={cause} attempt={attempt} cell={cell:?} pos={feet:?}");
     }
 
     fn place_fill_inventory(&self, player: &PlayerState) -> Option<(u8, String)> {
