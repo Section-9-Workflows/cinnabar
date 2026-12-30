@@ -400,6 +400,8 @@ pub struct DecisionTiming {
 
 #[derive(Default)]
 struct TimingStore {
+    connection: u64,
+    served_version: Option<String>,
     latest: DecisionTiming,
     by_id: VecDeque<DecisionTiming>,
 }
@@ -577,7 +579,7 @@ fn load_config() -> Option<(String, String)> {
     ))
 }
 
-fn client_build_id() -> &'static str {
+pub(super) fn client_build_id() -> &'static str {
     option_env!("POULYGON_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
@@ -1207,6 +1209,10 @@ impl MandersLink {
         timing.is_pending(&id)
     }
 
+    pub(super) fn campaign_generation(&self) -> u64 {
+        self.timing.lock().map_or(0, |store| store.connection)
+    }
+
     /// Snapshot of the current state-to-action timing for observation records.
     pub fn timing_snapshot(&self) -> DecisionTiming {
         self.timing
@@ -1736,6 +1742,10 @@ fn session_loop(
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                         match value.get("kind").and_then(|k| k.as_str()) {
                             Some("welcome") => {
+                                if let Ok(mut store) = timing.lock() {
+                                    store.connection = store.connection.saturating_add(1);
+                                    store.served_version = None;
+                                }
                                 spool_v1 = value
                                     .get("capabilities")
                                     .and_then(|c| c.as_array())
@@ -1823,6 +1833,14 @@ fn session_loop(
                                     ..DecisionTiming::default()
                                 };
                                 if let Ok(mut store) = timing.lock() {
+                                    if let Some(version) = value.get("model_version").and_then(|v| v.as_str()) {
+                                        if store.served_version.as_deref().is_some_and(|old| old != version) {
+                                            store.connection = store.connection.saturating_add(1);
+                                        }
+                                        if store.served_version.as_deref() != Some(version) {
+                                            store.served_version = Some(version.to_owned());
+                                        }
+                                    }
                                     store.record_received(entry);
                                 }
                                 if let Ok(mut slot) = decisions.lock() {

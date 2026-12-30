@@ -79,7 +79,7 @@ fn touches_cliff_drop(
 }
 
 /// True when server `personal_spawn` confirms our bed in the current dimension.
-fn spawn_matches_bed(stream: &WorldStream, halves: &[[i32; 3]]) -> Option<[i32; 3]> {
+pub(super) fn spawn_matches_bed(stream: &WorldStream, halves: &[[i32; 3]]) -> Option<[i32; 3]> {
     let (dim, spawn) = stream.authority().personal_spawn()?;
     if dim != stream.current_dimension()
         || spawn[0] == i32::MIN

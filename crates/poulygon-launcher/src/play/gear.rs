@@ -3,6 +3,7 @@ mod bed;
 mod camp;
 mod collect2;
 pub(super) mod campaign;
+mod continuity;
 pub(in crate::play) mod contract_v3;
 mod crafting;
 mod curfew;
@@ -129,6 +130,7 @@ pub struct Gear {
     survival: survival::Survival,
     pub objective: Objective,
     pub campaign: campaign::CampaignPlan,
+    continuity: continuity::Continuity,
     /// Saved campaign counters seeded at startup, held until the world scan catches up.
     pub(super) campaign_seed: Option<(usize, usize, usize, usize, usize)>,
     pub(super) campaign_seed_since: Option<Duration>,
@@ -1439,9 +1441,11 @@ impl Gear {
         let pending_trail = self.pending_trail.take();
         let plug_pending = std::mem::take(&mut self.plug_pending);
         let hunt = self.hunt.take_memory();
+        let continuity = std::mem::take(&mut self.continuity);
         *self = Self {
             jobs,
             camp,
+            continuity,
             enabled: self.enabled,
             shelter,
             shelter_habitable: self.shelter_habitable,

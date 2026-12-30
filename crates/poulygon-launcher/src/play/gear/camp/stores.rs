@@ -62,7 +62,14 @@ impl Gear {
         else {
             return false;
         };
-        if terrain::identifier(stream, collisions, p) != Some("minecraft:chest") {
+        let verified = terrain::identifier(stream, collisions, p) == Some("minecraft:chest");
+        if self.continuity.chest != Some(p) || !verified {
+            self.continuity.chest = verified.then_some(p);
+            self.continuity.deposit = None;
+            self.continuity.withdrawal = None;
+            self.continuity.pending = None;
+        }
+        if !verified {
             self.camp.stored.clear();
             self.camp.storage_verified = None;
             return false;
@@ -102,6 +109,24 @@ impl Gear {
                     }
                     stacks.push((slot as u16, id, stack.count, stack.metadata as u32));
                 }
+            }
+        }
+        if let Some((chest, item, before, carried, deposit)) = self.continuity.pending.take()
+            && chest == p
+        {
+            let after = stored.get(&item).copied().unwrap_or(0);
+            let have = super::super::count(player, |id| id == item);
+            if after != before && (after > before) == deposit
+                && i64::from(after) - i64::from(before) == i64::from(carried) - i64::from(have)
+            {
+                let at = crate::play::progress::stamp();
+                if deposit {
+                    self.continuity.deposit = Some(at);
+                } else {
+                    self.continuity.withdrawal = Some(at);
+                }
+                self.events.push(serde_json::json!({"kind": "storage_transfer_confirmed",
+                    "position": p, "item": item, "deposit": deposit, "before": before, "after": after, "at": at}));
             }
         }
         if self.camp.stored != stored {
@@ -453,6 +478,7 @@ impl Gear {
                 .begin_deposit_count(InventoryTarget::Player(slot), n.min(have - keep) as u16)
             {
                 Ok(request) => {
+                    self.continuity.pending = Some((p, id.clone(), stored.get(&id).copied().unwrap_or(0), have, true));
                     self.events.push(
                         serde_json::json!({"kind":"storage_transfer_requested","request":request}),
                     );
@@ -478,11 +504,24 @@ impl Gear {
         count: u16,
         now: Duration,
     ) {
+        let ledger = player.inventory.ledger();
+        let withdrawal = if let InventoryTarget::Storage(slot) = from
+            && let Some(p) = ledger.window_position()
+            && let Some(stack) = ledger.storage_stack(slot)
+            && let Some(entry) = ledger.negotiated_item_entry(stack.network_id)
+        {
+            let id = entry.identifier.to_string();
+            let have = super::super::count(player, |name| name == id);
+            Some((p, id.clone(), self.camp.stored.get(&id).copied().unwrap_or(0), have, false))
+        } else {
+            None
+        };
         match player
             .inventory_commands()
             .begin_transfer_count(from, to, count)
         {
             Ok(request) => {
+                self.continuity.pending = withdrawal;
                 self.events.push(serde_json::json!({"kind":"storage_transfer_requested","request":request,"count":count}));
                 self.note("Waiting for server-confirmed storage transfer");
             }

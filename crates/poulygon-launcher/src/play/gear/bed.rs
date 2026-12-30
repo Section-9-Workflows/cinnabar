@@ -330,6 +330,21 @@ impl Gear {
         halves
     }
 
+    /// Respawn binding from server evidence only. A matching personal spawn
+    /// at our owned bed proves it. A remembered bed or a sleep event does not.
+    pub(super) fn live_bed_binding(&self, stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries) -> Option<bool> {
+        let bed = self.camp.bed_cell()?;
+        if !self.home_bed_cell(bed) || stream.current_dimension() != 0 {
+            return None;
+        }
+        if !is_bed_block(stream, collisions, bed)? {
+            return Some(false);
+        }
+        stream.authority().personal_spawn()?;
+        Some(place::spawn_matches_bed(stream, &self.owned_bed_halves(stream, collisions, bed)).is_some())
+    }
+
     /// A remembered bed used to suppress the wool hunt even after its blocks
     /// disappeared. Only a loaded Overworld cell can disprove the placement.
     pub(super) fn refresh_bed(&mut self, stream: &WorldStream,

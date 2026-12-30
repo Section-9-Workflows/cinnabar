@@ -975,6 +975,10 @@ pub fn run(
                         ] {
                             observation[key] = value;
                         }
+                        observation["campaign"]["receipt"] = game.gear.campaign_receipt(
+                            &game.stream, &resources.collisions, &game.player,
+                            life_snap.server_alive, &inventory, game.manders.campaign_generation(),
+                        );
                         observation["home_terms"] = game.gear.campaign.home_terms.clone();
                         let mut diagnostics = game.gear.home_bed_diagnostics.clone();
                         if let Some(event) = game.gear.latest_bed_event.as_ref()
