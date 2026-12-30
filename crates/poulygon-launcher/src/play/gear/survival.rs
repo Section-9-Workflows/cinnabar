@@ -3992,7 +3992,10 @@ impl Gear {
                         }
                     }
                     if hold_reason.is_none() {
-                        if is_ranged && dist <= 12. && has_los(mob_eye) {
+                        if is_ranged
+                            && ((door_dist <= 4.5 && dy <= 3.0)
+                                || (dist <= 12. && has_los(mob_eye)))
+                        {
                             hold_reason = Some("Holding inside: ranged hostile at the doorway");
                         } else if !is_ranged
                             && ((door_dist <= 4.5 && dy <= 3.0)
@@ -5036,6 +5039,8 @@ impl Gear {
             || self.dig_pocket_step == 7
         {
             self.flee_owner_active = false;
+            self.flee_owner_goal = None;
+            self.flee_owner_astar_since = None;
             self.clear_stale_flee_home_route();
             return false;
         }
@@ -5046,6 +5051,8 @@ impl Gear {
             });
             if !creeper_fuse {
                 self.flee_owner_active = false;
+                self.flee_owner_goal = None;
+                self.flee_owner_astar_since = None;
                 self.clear_stale_flee_home_route();
                 return false;
             }
@@ -5067,17 +5074,22 @@ impl Gear {
         if active_flee.is_none() && !critical_flee {
             if self.flee_owner_active {
                 self.flee_owner_active = false;
+                self.flee_owner_goal = None;
+                self.flee_owner_astar_since = None;
                 self.clear_stale_flee_home_route();
             }
             self.flee_owner_blocked = None;
             return false;
         }
-        // After a no_escape_path block with no model flee decision, back off
-        // briefly so critical_flee does not re-start and re-block every tick
-        // in place while another owner can move or take cover.
+        // After a no_escape_path or cornered block with no model flee decision,
+        // back off briefly so critical_flee does not re-start and re-block in
+        // place while another owner can move or take cover.
         if active_flee.is_none()
             && !self.flee_owner_active
-            && self.flee_owner_blocked.as_deref() == Some("no_escape_path")
+            && matches!(
+                self.flee_owner_blocked.as_deref(),
+                Some("no_escape_path" | "cornered")
+            )
             && now.saturating_sub(self.flee_owner_started_at) < Duration::from_secs(3)
         {
             return false;
@@ -5125,6 +5137,9 @@ impl Gear {
             self.flee_owner_active = true;
             self.flee_owner_started_at = now;
             self.flee_owner_last_feet = Some(feet);
+            self.flee_owner_progress_at = now;
+            self.flee_owner_goal = None;
+            self.flee_owner_astar_since = None;
             self.flee_owner_blocked = None;
             self.events.push(json!({
                 "kind": "flee_owner_started", "position": feet,
@@ -5132,13 +5147,13 @@ impl Gear {
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner started");
         }
-        let prev = self.flee_owner_last_feet.unwrap_or(feet);
-        self.flee_owner_last_feet = Some(feet);
-        let moved_away = threat_pos.map(|p| {
-            let before = (prev[0] - p[0]).hypot(prev[2] - p[2]);
-            let after = (feet[0] - p[0]).hypot(feet[2] - p[2]);
-            after - before
-        }).unwrap_or(0.);
+        let anchor = *self.flee_owner_last_feet.get_or_insert(feet);
+        let moved_from_anchor = (feet[0] - anchor[0]).hypot(feet[2] - anchor[2]);
+        if moved_from_anchor >= 2.0 {
+            self.flee_owner_last_feet = Some(feet);
+            self.flee_owner_progress_at = now;
+        }
+        let stalled_for = now.saturating_sub(self.flee_owner_progress_at);
         if threat_dist > 16. {
             self.events.push(json!({
                 "kind": "flee_owner_completed", "reason": "threat_out_of_range",
@@ -5147,6 +5162,8 @@ impl Gear {
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner completed");
             self.flee_owner_active = false;
+            self.flee_owner_goal = None;
+            self.flee_owner_astar_since = None;
             self.clear_stale_flee_home_route();
             if let Some(mut done) = active_flee {
                 done.succeeded = true;
@@ -5156,7 +5173,9 @@ impl Gear {
             }
             return false;
         }
-        let blocked_reason = if elapsed >= Duration::from_secs(20) && moved_away < 1. {
+        let blocked_reason = if stalled_for >= Duration::from_secs(10)
+            || (elapsed >= Duration::from_secs(20) && moved_from_anchor < 1.)
+        {
             Some("cornered")
         } else if ranged
             && threat_dist <= 12.
@@ -5179,7 +5198,10 @@ impl Gear {
             }));
             tracing::info!(reason, position = ?feet, "Flee owner blocked");
             self.flee_owner_blocked = Some(reason.to_owned());
+            self.flee_owner_started_at = now;
             self.flee_owner_active = false;
+            self.flee_owner_goal = None;
+            self.flee_owner_astar_since = None;
             self.clear_stale_flee_home_route();
             if let Some(active) = active_flee {
                 let record = self.decision_record(&active, "failed", Some(reason.to_owned()), player);
@@ -5205,6 +5227,8 @@ impl Gear {
                 if self.tick_home_route(stream, collisions, player, feet, now, alive)
                     && self.home_route_interrupted_at.is_none()
                 {
+                    self.flee_owner_goal = None;
+                    self.flee_owner_astar_since = None;
                     self.pursue(Objective::Escape, "Flee owner: taking the home path away from the threat");
                     return true;
                 }
@@ -5234,46 +5258,92 @@ impl Gear {
                 ])
             })
             .collect();
-        let best = threat_pos.and_then(|p| {
+        // Keep an active A* flee commitment steady instead of letting mid-jump
+        // height jitter re-enter GoTo and reset the planner every tick.
+        if let Some(since) = self.flee_owner_astar_since {
+            if now.saturating_sub(since) < Duration::from_secs(4)
+                && stalled_for < Duration::from_secs(4)
+            {
+                self.pathfind.start_flee(now);
+                let flee_outcome = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Flee owner: moving away from the threat",
+                );
+                if matches!(
+                    flee_outcome,
+                    crate::play::observer::pathfind::SkillOutcome::Active
+                ) && (self.goal.is_some() || self.mine.is_some())
+                {
+                    self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
+                    return true;
+                }
+            }
+            self.flee_owner_astar_since = None;
+        }
+        // Hold a committed GoTo flee target across ticks so start_go_to stays a
+        // no-op instead of wiping pathfind state and flipping direction every
+        // jump. Re-probe once the commitment expires, the target is reached,
+        // the player stalls, or a threat closes on the target.
+        let keep_goal = self.flee_owner_goal.filter(|&(g, _, since)| {
+            now.saturating_sub(since) < Duration::from_secs(4)
+                && stalled_for < Duration::from_secs(4)
+                && (feet[0] - g[0]).hypot(feet[2] - g[2]) > 2.0
+                && threat_pos.is_none_or(|tp| (g[0] - tp[0]).hypot(g[2] - tp[2]) >= 4.0)
+        });
+        let committed = keep_goal.or_else(|| {
             let world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            probe_safe_flee_goal(feet, p, &nearby_threats, flee_home_bias, |sx, sz, from_y| {
-                if let Some(landed) =
-                    crate::play::observer::navigation::standing(&world, sx, sz, from_y)
-                {
-                    return Some(landed[1]);
-                }
-                let cell_x = sx.floor() as i32;
-                let cell_y = from_y.floor() as i32;
-                let cell_z = sz.floor() as i32;
-                (0..=3).find_map(|down| {
-                    let y = cell_y - down;
-                    let water =
-                        super::terrain::identifier(stream, collisions, [cell_x, y, cell_z])
+            threat_pos
+                .and_then(|p| {
+                    probe_safe_flee_goal(feet, p, &nearby_threats, flee_home_bias, |sx, sz, from_y| {
+                        if let Some(landed) =
+                            crate::play::observer::navigation::standing(&world, sx, sz, from_y)
+                        {
+                            return Some(landed[1]);
+                        }
+                        let cell_x = sx.floor() as i32;
+                        let cell_y = from_y.floor() as i32;
+                        let cell_z = sz.floor() as i32;
+                        (0..=3).find_map(|down| {
+                            let y = cell_y - down;
+                            let water = super::terrain::identifier(
+                                stream,
+                                collisions,
+                                [cell_x, y, cell_z],
+                            )
                             .is_some_and(|id| {
                                 id == "minecraft:water" || id == "minecraft:flowing_water"
                             });
-                    let clear_above =
-                        super::terrain::identifier(stream, collisions, [cell_x, y + 1, cell_z])
+                            let clear_above = super::terrain::identifier(
+                                stream,
+                                collisions,
+                                [cell_x, y + 1, cell_z],
+                            )
                             .is_some_and(|id| {
                                 id == "minecraft:air"
                                     || id == "minecraft:water"
                                     || id == "minecraft:flowing_water"
                             });
-                    (water && clear_above).then_some(y as f32)
+                            (water && clear_above).then_some(y as f32)
+                        })
+                    })
                 })
-            })
+                .map(|(goal, flanking)| (goal, flanking, now))
         });
-        if let Some((goal, flanking_home)) = best {
+        self.flee_owner_goal = committed;
+        if let Some((goal, flanking_home, _)) = committed {
             let flee_reason = if flanking_home {
                 "Flee owner: flanking threat toward home"
             } else {
                 "Flee owner: moving away from the threat"
             };
-            self.clear_pathfind_flags();
             self.pathfind.start_go_to(goal, 1.5, now);
             let outcome = self.tick_pathfind_drive(
                 stream,
@@ -5283,19 +5353,19 @@ impl Gear {
                 now,
                 flee_reason,
             );
-            if !matches!(
+            if matches!(
                 outcome,
-                crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                crate::play::observer::pathfind::SkillOutcome::Active
             ) && (self.goal.is_some() || self.mine.is_some())
             {
                 self.pursue(Objective::Escape, flee_reason);
                 return true;
             }
+            self.flee_owner_goal = None;
         }
         // Fallback to A* flee search (which checks terrain drops and climbs)
-        // without ever falling back to raw straight-line steering over an
-        // unchecked drop.
-        self.clear_pathfind_flags();
+        // without resetting pathfind on every tick or falling back to raw
+        // straight-line steering over an unchecked drop.
         self.pathfind.start_flee(now);
         let flee_outcome = self.tick_pathfind_drive(
             stream,
@@ -5305,14 +5375,16 @@ impl Gear {
             now,
             "Flee owner: moving away from the threat",
         );
-        if !matches!(
+        if matches!(
             flee_outcome,
-            crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+            crate::play::observer::pathfind::SkillOutcome::Active
         ) && (self.goal.is_some() || self.mine.is_some())
         {
+            self.flee_owner_astar_since = Some(now);
             self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
             return true;
         }
+        self.flee_owner_astar_since = None;
         // No safe surface flee route exists: hand over with a named reason to
         // an alternative owner (home route or dig-in cover) instead of
         // re-blocking in place.
