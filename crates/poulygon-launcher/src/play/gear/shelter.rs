@@ -998,7 +998,6 @@ impl Gear {
             || self.dusk_near
             || now < self.shell_repair_after
             || !self.at_home(feet)
-            || super::repair::fill_material_shell(player).is_none()
             || self.active_decision.as_ref().is_some_and(|active| {
                 matches!(
                     active.choice.as_str(),
@@ -1030,7 +1029,7 @@ impl Gear {
                     "missing_count": holes.len(),
                     "missing_cells": holes.iter().take(12).collect::<Vec<_>>(),
                 }),
-                "at_home_with_fill",
+                "at_home_daylight",
                 Some(feet),
                 now,
             );
@@ -1045,9 +1044,9 @@ impl Gear {
         active
     }
 
-    /// Patch a holed home shell if the player is at its approach with fill
-    /// material and the retry spacing has elapsed. Returns true while a repair
-    /// job owns the tick.
+    /// Patch a holed home shell by day when the player is at its approach and
+    /// the retry spacing has elapsed, gathering nearby natural fill if empty.
+    /// Returns true while a repair job owns the tick.
     pub(super) fn shell_repair_due(
         &mut self,
         stream: &WorldStream,
@@ -1056,6 +1055,14 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        if self.dark || self.dusk_near {
+            if self.repair.as_ref().is_some_and(|job| job.shell)
+                && let Some(job) = self.repair.take()
+            {
+                self.end_repair(&job, "deferred_until_daylight");
+            }
+            return false;
+        }
         if self.repair.as_ref().is_some_and(|job| job.shell) {
             if self.repair.as_ref().is_some_and(|job| {
                 now.saturating_sub(job.started) > Duration::from_secs(90)
@@ -1075,7 +1082,6 @@ impl Gear {
         if site.intact_shell(stream, collisions)
             || now < self.shell_repair_after
             || self.shell_repairs >= SHELL_REPAIR_TRIES
-            || super::repair::fill_material_shell(player).is_none()
         {
             return false;
         }
@@ -1763,6 +1769,7 @@ impl Gear {
     ) {
         if !self.enabled
             || self.dark
+            || self.dusk_near
             || self.home_adopted_now()
             || count(player, door) > 0
             || self.camp.bed_registered
@@ -1792,9 +1799,24 @@ impl Gear {
         } else {
             return;
         };
+        let mut boards_by_species: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        for (_, id, n) in items(player) {
+            if planks(id) {
+                *boards_by_species.entry(id.to_owned()).or_default() += n;
+            }
+        }
+        let max_species_boards = boards_by_species.values().copied().max().unwrap_or(0);
         let boards = count(player, planks);
         let logs = count(player, |id| super::crafting::is_log(id));
-        let choice = if boards >= needed_boards {
+        // A Bedrock door recipe requires six planks of one wood species, so
+        // match home_door_mission before stopping wood gathering for a door.
+        let boards_ready = if !has_door {
+            max_species_boards >= 6 && boards >= needed_boards
+        } else {
+            boards >= needed_boards
+        };
+        let choice = if boards_ready {
             return;
         } else if logs > 0 {
             "minecraft:planks"
@@ -1905,6 +1927,7 @@ impl Gear {
     ) -> bool {
         if !self.enabled
             || self.dark
+            || self.dusk_near
             || self.menu_state.threats.iter().any(|t| {
                 t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
             })
@@ -1955,9 +1978,7 @@ impl Gear {
                 .last_restore_skip_at
                 .is_none_or(|at| now.saturating_sub(at) >= SHELL_REPAIR_SPACING)
         {
-            let reason = if super::repair::fill_material_shell(player).is_none() {
-                "no_fill_material"
-            } else if self.repair.is_some() {
+            let reason = if self.repair.is_some() {
                 "repair_in_progress"
             } else if now < self.shell_repair_after {
                 "repair_cooldown"
@@ -1985,7 +2006,6 @@ impl Gear {
         if !holes.is_empty()
             && self.repair.is_none()
             && now >= self.shell_repair_after
-            && super::repair::fill_material_shell(player).is_some()
         {
             if self.shell_diag_attempt != self.shell_attempt_seq.wrapping_add(1) {
                 self.shell_attempt_seq = self.shell_attempt_seq.wrapping_add(1);
@@ -2013,7 +2033,9 @@ impl Gear {
             }
             return false;
         }
-        if !has_door && room_clear {
+        let door_floor_solid = terrain::identifier(stream, collisions, door_cell)
+            .is_some_and(terrain::shelter_shell_solid);
+        if !has_door && room_clear && door_floor_solid {
             let Some(slot) = items(player).find(|(_, id, _)| door(id)).map(|(s, _, _)| s)
             else {
                 self.shelter_torch_step(stream, collisions, player, feet, now);
@@ -2407,6 +2429,10 @@ impl Gear {
             // player re-fills only open air cells of its own shell, and gives
             // the home up only when a few spaced attempts cannot close it.
             if self.repair.is_some() {
+                return;
+            }
+            if self.dark || self.dusk_near {
+                self.note("Deferring home shell repair until daylight");
                 return;
             }
             let holes = site.shell_holes(stream, collisions);

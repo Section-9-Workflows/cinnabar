@@ -210,6 +210,10 @@ impl Gear {
         let Some(mut job) = self.repair.take() else {
             return false;
         };
+        if job.shell && (self.dark || self.dusk_near) {
+            self.end_repair(&job, "deferred_until_daylight");
+            return false;
+        }
         if self.health_fraction.is_some_and(|h| h <= 0.25) {
             self.repair = Some(job);
             return false;
@@ -242,7 +246,7 @@ impl Gear {
             // tick, logging no_material many times per second while the
             // holes stayed open. The job is restored before returning so
             // gathering and placing stay one continuous job.
-            if job.shell {
+            if job.shell && !self.dark && !self.dusk_near {
                 if self.fill_gather_until.is_none() {
                     self.fill_gather_until = Some(now + Duration::from_secs(45));
                 }
@@ -255,6 +259,9 @@ impl Gear {
             self.end_repair(&job, "no_material");
             return false;
         };
+        // Reset the fill-gather deadline once fill is in hand so later dry
+        // spells in a multi-cell daytime repair each get a fresh budget.
+        self.fill_gather_until = None;
         let full_solid = |p: [i32; 3]| {
             terrain::identifier(stream, collisions, p).is_some_and(|id| {
                 (terrain::natural_solid(id)
@@ -297,6 +304,9 @@ impl Gear {
             .any(full_solid)
         };
         let feet_cell = feet.map(|v| v.floor() as i32);
+        // Fill the doorway sill cell directly under the mouth first so a
+        // replacement door has solid support before the rest of the shell.
+        let door_floor = [job.anchor[0], job.anchor[1] - 1, job.anchor[2]];
         let target = job
             .cells
             .iter()
@@ -304,6 +314,7 @@ impl Gear {
             .min_by_key(|c| {
                 (
                     !has_support(**c),
+                    !(job.shell && **c == door_floor),
                     (c[0] - job.anchor[0]).abs()
                         + (c[1] - job.anchor[1]).abs()
                         + (c[2] - job.anchor[2]).abs(),
@@ -649,6 +660,10 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        if self.dark || self.dusk_near {
+            self.fill_gather_until = None;
+            return false;
+        }
         if self.fill_gather_until.is_some_and(|until| now >= until) {
             self.fill_gather_until = None;
         }
@@ -662,7 +677,7 @@ impl Gear {
             return false;
         };
         let Some((cell, id)) =
-            self.natural_fill_cell(stream, collisions, player, feet, 10, 16., Some(home), now)
+            self.natural_fill_cell(stream, collisions, player, feet, 14, 22., Some(home), now)
         else {
             return false;
         };
@@ -741,7 +756,9 @@ impl Gear {
         home: Option<[f32; 3]>,
         now: Duration,
     ) -> Option<([i32; 3], String)> {
-        let own = self.own_structure_cells(stream.current_dimension());
+        let dim = stream.current_dimension();
+        let own = self.own_structure_cells(dim);
+        let shell = self.refuge_shell(dim);
         let has_pick = items(player)
             .any(|(_, id, count)| count > 0 && super::crafting::is_stone_or_better_pickaxe(id));
         let base = feet.map(|v| v.floor() as i32);
@@ -767,8 +784,14 @@ impl Gear {
                         id,
                         "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
                     ) || (has_pick && id == "minecraft:stone");
+                    let protects_home = self
+                        .shelter
+                        .as_ref()
+                        .is_some_and(|s| s.dimension == dim && s.near_shell(cell));
                     if !natural
                         || own.contains(&cell)
+                        || shell.contains(&cell)
+                        || protects_home
                         || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
                         || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
                     {

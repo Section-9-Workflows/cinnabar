@@ -3617,34 +3617,15 @@ impl Gear {
             self.doorway_plug_active = false;
             return false;
         }
-        // Inside with a holed shell (door or no door): patch the holes
-        // from inside before holding. Holding in an open ruin while mobs
-        // walk through the missing wall is how the R30 player died deep
-        // in room 0 with the shell 22 cells short.
-        if inside_now && (self.dark || self.dusk_near) {
-            let holes = self.shelter.as_ref().map_or_else(Vec::new, |site| {
-                site.shell_holes(stream, collisions)
-            });
-            if !holes.is_empty() && self.repair.is_none() {
-                // Start even with no fill in hand: the repair job gathers
-                // dirt itself. Requiring carried fill first meant the job
-                // only ever restarted after a respawn with one block.
-                self.events.push(json!({
-                    "kind": "home_shell_repair_inside", "cells": holes,
-                    "position": feet,
-                }));
-                tracing::info!(cells = ?holes, "Repairing home shell from inside before holding");
-                self.begin_shell_repair(holes, mouth, now);
-            }
-            if self.repair.as_ref().is_some_and(|job| job.shell)
-                && self.repair_active(stream, collisions, player, feet, now)
-            {
-                self.pursue(
-                    Objective::SecureShelter,
-                    "Repairing our home shell from inside",
-                );
-                return true;
-            }
+        // Never start or continue a shell repair inside room 0 at dusk or
+        // night: repair_active walks to exterior hill stances or leaves to
+        // gather fill, opening a closed door to mobs. Defer until daylight.
+        if inside_now
+            && (self.dark || self.dusk_near)
+            && self.repair.as_ref().is_some_and(|job| job.shell)
+            && let Some(job) = self.repair.take()
+        {
+            self.end_repair(&job, "deferred_until_daylight");
         }
         // If the doorstep floor block directly outside `mouth` was blown out
         // into a pit, fill it with one carried block before staging entry so
@@ -3772,31 +3753,12 @@ impl Gear {
                 if self.camp.bed_registered {
                     return false;
                 }
-                // Patch any shell holes from inside before holding for the
-                // night: a mob that is already inside, or that drops through
-                // a top gap, makes the closed door irrelevant.
-                let holes = self.shelter.as_ref().map_or_else(Vec::new, |site| {
-                    site.shell_holes(stream, collisions)
-                });
-                if !holes.is_empty()
-                    && self.repair.is_none()
-                    && super::repair::fill_material_shell(player).is_some()
-                {
-                    self.events.push(json!({
-                        "kind": "home_shell_repair_inside", "cells": holes,
-                        "position": feet,
-                    }));
-                    tracing::info!(cells = ?holes, "Repairing home shell from inside after closing the door");
-                    self.begin_shell_repair(holes, mouth, now);
-                }
+                // Never open a closed room 0 door at dusk or night for a
+                // shell repair; wait inside until daylight restores the shell.
                 if self.repair.as_ref().is_some_and(|job| job.shell)
-                    && self.repair_active(stream, collisions, player, feet, now)
+                    && let Some(job) = self.repair.take()
                 {
-                    self.pursue(
-                        Objective::SecureShelter,
-                        "Repairing our home shell from inside",
-                    );
-                    return true;
+                    self.end_repair(&job, "deferred_until_daylight");
                 }
                 // Hold deep in room 0, not at the vestibule by the door.
                 if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
