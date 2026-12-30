@@ -4724,6 +4724,36 @@ impl Gear {
             self.pursue(Objective::Escape, "Stepping to vestibule to plug the doorway");
             return true;
         }
+        // Stepping just past mouth marks inside_now while the player hitbox
+        // still clips the doorway cells, so Bedrock rejects every plug
+        // placement. Step further inside before sending use_block.
+        if door_cells
+            .into_iter()
+            .any(|cell| !solid(cell) && super::repair::player_intersects_cell(feet, cell))
+        {
+            let step_back = if standable(inside) {
+                [
+                    inside[0] as f32 + 0.5,
+                    inside[1] as f32,
+                    inside[2] as f32 + 0.5,
+                ]
+            } else {
+                vestibule_pos
+            };
+            self.clear_pathfind_flags();
+            self.pathfind.reset();
+            self.mine = None;
+            self.mine_exact = false;
+            self.use_block = None;
+            self.use_face = None;
+            self.goal = Some(step_back);
+            self.pathfind_close = true;
+            self.pursue(
+                Objective::SecureShelter,
+                "Stepping back inside before plugging the doorway",
+            );
+            return true;
+        }
         let world = sim::PaletteWorld::for_movement(
             stream.collision_store(),
             collisions.registry(stream.network_id_mode()),
@@ -4731,7 +4761,7 @@ impl Gear {
         );
         let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
         for cell in door_cells {
-            if solid(cell) {
+            if solid(cell) || super::repair::player_intersects_cell(feet, cell) {
                 continue;
             }
             let Some((slot, material)) = self.place_fill_inventory(player) else {
