@@ -1463,7 +1463,11 @@ impl Gear {
                 && self.menu_state.threats.iter().any(|t| {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
                 });
-            let preempt_reason = if low_health {
+            // Only preempt go_home for critical health when a hostile is within
+            // combat range (16 m); otherwise tick_combat_owner immediately
+            // releases with hostile_lost and the two owners thrash at 30 Hz
+            // while Explorer wanders away with gear.goal == None.
+            let preempt_reason = if low_health && close_hostile {
                 Some("critical_health")
             } else if creeper_fuse {
                 Some("creeper_fuse")
@@ -1495,7 +1499,7 @@ impl Gear {
                 self.goal = None;
                 if self.combat_owner_kind.is_none() {
                     let armed = super::count(player, super::sword) > 0;
-                    let kind = if creeper_fuse || !armed { "flee" } else { "fight" };
+                    let kind = if creeper_fuse || low_health || !armed { "flee" } else { "fight" };
                     self.combat_owner_kind = Some(kind);
                     self.combat_owner_started_at = now;
                     self.events.push(json!({
