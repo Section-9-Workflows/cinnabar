@@ -630,6 +630,7 @@ pub(in crate::play) fn observe_state(
                 );
                 threats.push(json!({
                     "kind": "player",
+                    "name": actor_name(actor),
                     "distance": dist,
                     "position": actor.position,
                     "health_fraction": actor_health(actor),
@@ -1063,10 +1064,18 @@ pub(in crate::play) fn offer(
         .threats
         .iter()
         .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.);
-    let threat_reach = state
-        .threats
-        .iter()
-        .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5);
+    let player_threat_close = state.threats.iter().any(|t| {
+        t["kind"].as_str() == Some("player")
+            && t["distance"].as_f64().unwrap_or(f64::MAX) <= f64::from(THREAT_RADIUS)
+    });
+    let mob_threat_reach = state.threats.iter().any(|t| {
+        t["kind"].as_str() != Some("player")
+            && t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5
+    });
+    let player_threat_reach = state.threats.iter().find(|t| {
+        t["kind"].as_str() == Some("player")
+            && t["distance"].as_f64().unwrap_or(f64::MAX) <= 4.5
+    });
     let hurt_recently =
         gear.hurt_at.is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(15));
     let flee_from =
@@ -1126,7 +1135,19 @@ pub(in crate::play) fn offer(
             p.get(2)?.as_f64()? as f32,
         ])
     });
-    if flee_from {
+    let nearest_mob_threat = state
+        .threats
+        .iter()
+        .find(|t| t["kind"].as_str() != Some("player"))
+        .and_then(|t| {
+            let p = t["position"].as_array()?;
+            Some([
+                p.first()?.as_f64()? as f32,
+                p.get(1)?.as_f64()? as f32,
+                p.get(2)?.as_f64()? as f32,
+            ])
+        });
+    if flee_from || player_threat_close {
         let away = nearest_threat.map(|threat| {
             let dx = feet[0] - threat[0];
             let dz = feet[2] - threat[2];
@@ -1162,9 +1183,21 @@ pub(in crate::play) fn offer(
             add("flee", reason, json!({}), refuge.or(away));
         }
     }
-    // Behind its own walls the player can neither hit nor be hit.
-    if threat_reach && !gear.walled_in && !gear.in_closed_refuge && (has_sword || has_axe) {
-        add("fight", "Hostile within attack reach and armed", json!({}), nearest_threat);
+    // Behind its own walls the player can neither hit nor be hit. Never offer
+    // a straight fight when the only threat in reach is another player.
+    if mob_threat_reach && !gear.walled_in && !gear.in_closed_refuge && (has_sword || has_axe) {
+        add("fight", "Hostile within attack reach and armed", json!({}), nearest_mob_threat);
+    } else if !gear.walled_in
+        && !gear.in_closed_refuge
+        && (has_sword || has_axe)
+        && let Some(pt) = player_threat_reach
+    {
+        gear.note_player_fight_suppressed(
+            pt["name"].as_str().unwrap_or("player"),
+            pt["runtime_id"].as_u64(),
+            pt["distance"].as_f64().unwrap_or(0.0),
+            now,
+        );
     }
     let at_home_doorstep = gear.shelter.as_ref().is_some_and(|site| {
         let center = site.center();

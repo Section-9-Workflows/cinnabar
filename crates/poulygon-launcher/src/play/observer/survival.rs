@@ -633,8 +633,7 @@ impl Survival {
         let creeper = matches!(&actor.kind, protocol::ActorKind::Entity { identifier }
             if identifier.as_ref() == "minecraft:creeper");
         let is_retaliation = retaliation_target == Some(actor.runtime_id);
-        let is_player_attacker =
-            is_retaliation && matches!(actor.kind, protocol::ActorKind::Player { .. });
+        let is_player_actor = matches!(actor.kind, protocol::ActorKind::Player { .. });
         let hp = health.unwrap_or(0.);
         // Unarmed shove: at high health, one close melee mob gets punched
         // for knockback separation instead of landing free hits on a
@@ -705,9 +704,24 @@ impl Survival {
             && close_count <= 1
             && (actor.position[1] - feet[1]).abs() <= 1.5
             && distance <= if engage_latched { 5. } else { 4. };
-        let can_engage = (armed || unarmed_shove || nowhere_to_go || witch_close)
+        if is_player_actor {
+            if self.engaging || self.threat != Some(actor.runtime_id) {
+                tracing::info!(
+                    actor = actor.runtime_id,
+                    kind = ?actor.kind,
+                    distance,
+                    "Observer refusing straight fight against player attacker; retreating instead"
+                );
+            }
+            if self.engage_target == Some(actor.runtime_id) {
+                self.engaging = false;
+                self.engage_target = None;
+            }
+        }
+        let can_engage = !is_player_actor
+            && (armed || unarmed_shove || nowhere_to_go || witch_close)
             && !(walking_trip && !is_retaliation && distance >= SHOOTER_KEEP_WALKING)
-            && (!outnumbered || is_player_attacker)
+            && !outnumbered
             && (!remembered_only || nowhere_to_go || witch_close)
             && !creeper
             && !creeper_close
@@ -716,8 +730,6 @@ impl Survival {
                 true
             } else if unarmed_shove {
                 true
-            } else if is_player_attacker {
-                hp >= 8. && distance < if engage_latched { 12. } else { 10. }
             } else if ranged(actor) {
                 nowhere_to_go
                     || (hp >= 12.
@@ -792,11 +804,12 @@ impl Survival {
         // same way. Let a trip that is already walking its route go on.
         // A drowned may hold a trident. Turning back at 10 blocks and walking on
         // at 12 kept the player inside its throwing range.
-        let far_enough = if ranged(actor) || kind_is(actor, "minecraft:drowned") {
-            SHOOTER_KEEP_WALKING
-        } else {
-            MOB_KEEP_WALKING
-        };
+        let far_enough =
+            if ranged(actor) || is_player_actor || kind_is(actor, "minecraft:drowned") {
+                SHOOTER_KEEP_WALKING
+            } else {
+                MOB_KEEP_WALKING
+            };
         // Live, a skeleton at 6 blocks flipped this answer several times a
         // second and the player stood still under its arrows. A zombie standing
         // beside the route turned it back at 10 blocks and let it go at 12 for
@@ -846,7 +859,7 @@ impl Survival {
         let pocketed = self
             .progress
             .is_some_and(|(_, at)| now.saturating_sub(at) >= Duration::from_secs(45));
-        if pocketed && !ranged(actor) && !creeper && !self.engaging {
+        if pocketed && !ranged(actor) && !is_player_actor && !creeper && !self.engaging {
             tracing::info!(
                 actor = actor.runtime_id,
                 distance,

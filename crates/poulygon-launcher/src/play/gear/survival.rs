@@ -45,6 +45,8 @@ pub(super) struct Survival {
     dark_floor: bool,
     doorway: Option<([i32; 3], Duration)>,
     yielded_to_retreat: bool,
+    player_fight_log_at: std::cell::Cell<Option<Duration>>,
+    player_door_log_at: Option<Duration>,
 }
 
 /// Horizontal distance for movement progress.
@@ -218,6 +220,82 @@ impl Gear {
     /// Return the current override separately from the brain's offers.
     pub(in crate::play) fn reflex_reason(&self) -> Option<&'static str> {
         self.survival.reflex
+    }
+
+    /// Nearest active player attacker within `max_dist` metres from `menu_state.threats`.
+    pub(super) fn near_player_attacker(&self, max_dist: f64) -> Option<(String, f64, Option<u64>)> {
+        self.menu_state
+            .threats
+            .iter()
+            .filter(|t| t["kind"].as_str() == Some("player"))
+            .filter_map(|t| {
+                let dist = t["distance"].as_f64()?;
+                (dist <= max_dist).then(|| {
+                    (
+                        t["name"].as_str().unwrap_or("player").to_owned(),
+                        dist,
+                        t["runtime_id"].as_u64(),
+                    )
+                })
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Rate-limited log when the menu suppresses `fight` against a player attacker.
+    pub(super) fn note_player_fight_suppressed(
+        &self,
+        actor: &str,
+        runtime_id: Option<u64>,
+        distance: f64,
+        now: Duration,
+    ) {
+        if self
+            .survival
+            .player_fight_log_at
+            .get()
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.survival.player_fight_log_at.set(Some(now));
+        tracing::info!(
+            actor,
+            runtime_id,
+            distance,
+            "Menu suppressed fight offer against player attacker"
+        );
+    }
+
+    /// True when the player is inside room 0, no hostile is inside room 0,
+    /// room 0 has a door or doorway plug, and a player attacker is within 16 m.
+    fn inside_room_0_for_player_hold(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+    ) -> Option<(String, f64, Option<u64>)> {
+        let attacker = self.near_player_attacker(16.0)?;
+        let site = self.shelter.as_ref()?;
+        if site.dimension != stream.current_dimension() {
+            return None;
+        }
+        let mouth = site.mouth;
+        let head = [mouth[0], mouth[1] + 1, mouth[2]];
+        let vestibule = site.cell(1, 0, 0);
+        let inside = site.cell(2, 0, 0);
+        let feet_cell = feet.map(|v| v.floor() as i32);
+        let inside_now = feet_cell != mouth
+            && (site.contains(feet) || feet_cell == vestibule || feet_cell == inside);
+        if !inside_now || self.room_0_has_hostile(mouth, head) {
+            return None;
+        }
+        let has_door = site.has_door(stream, collisions);
+        let plugged = !has_door
+            && !self.home_adopted_now()
+            && [head, mouth]
+                .into_iter()
+                .any(|c| self.own_home_mouth_plug(stream, collisions, c));
+        (has_door || plugged).then_some(attacker)
     }
 
     /// Keep the proposed action distinct from the one that actually ran.
@@ -3679,6 +3757,151 @@ impl Gear {
             }
         }
         if !self.dark && !self.dusk_near {
+            if inside_now
+                && !hostile_in_room_now
+                && let Some((attacker_name, attacker_dist, attacker_id)) =
+                    self.near_player_attacker(16.0)
+            {
+                let plugged_from_inside = !has_door
+                    && !self.home_adopted_now()
+                    && [head, mouth]
+                        .into_iter()
+                        .any(|c| self.own_home_mouth_plug(stream, collisions, c));
+                if has_door && door_open == Some(true) {
+                    if self
+                        .survival
+                        .player_door_log_at
+                        .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(3))
+                    {
+                        self.survival.player_door_log_at = Some(now);
+                        self.events.push(json!({
+                            "kind": "player_attacker_door_close",
+                            "actor": attacker_name,
+                            "runtime_id": attacker_id,
+                            "distance": attacker_dist,
+                            "mouth": mouth,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            actor = %attacker_name,
+                            runtime_id = attacker_id,
+                            distance = attacker_dist,
+                            mouth = ?mouth,
+                            position = ?feet,
+                            "Closing home door in daylight against nearby player attacker"
+                        );
+                    }
+                    self.doorway_breakout = None;
+                    self.doorway_plug_active = true;
+                    if home_dist > 3.5 {
+                        self.pathfind.start_go_to(vestibule_pos, 0.8, now);
+                        let _ = self.tick_pathfind_drive(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            "Stepping to vestibule to close home door against player attacker",
+                        );
+                        self.pursue(
+                            Objective::Escape,
+                            "Stepping to vestibule to close home door against player attacker",
+                        );
+                        return true;
+                    }
+                    self.clear_pathfind_flags();
+                    self.pathfind.reset();
+                    self.goal = None;
+                    if now >= self.next_action {
+                        self.use_block = Some((mouth, false));
+                        self.use_face = None;
+                    }
+                    self.pursue(
+                        Objective::Escape,
+                        "Closing home door in daylight against nearby player attacker",
+                    );
+                    return true;
+                }
+                if (has_door && door_open == Some(false)) || plugged_from_inside {
+                    if self.doorway_plug_active {
+                        self.events.push(json!({
+                            "kind": "home_doorway_plugged",
+                            "cells": door_cells,
+                            "position": feet,
+                            "reason": "player_attacker_door_closed",
+                            "actor": attacker_name,
+                            "runtime_id": attacker_id,
+                            "distance": attacker_dist,
+                        }));
+                        tracing::info!(
+                            actor = %attacker_name,
+                            runtime_id = attacker_id,
+                            distance = attacker_dist,
+                            cells = ?door_cells,
+                            position = ?feet,
+                            "Home door verified closed in daylight against player attacker"
+                        );
+                        self.doorway_plug_active = false;
+                    }
+                    if self
+                        .survival
+                        .player_door_log_at
+                        .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(5))
+                    {
+                        self.survival.player_door_log_at = Some(now);
+                        self.events.push(json!({
+                            "kind": "player_attacker_hold_inside",
+                            "actor": attacker_name,
+                            "runtime_id": attacker_id,
+                            "distance": attacker_dist,
+                            "mouth": mouth,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            actor = %attacker_name,
+                            runtime_id = attacker_id,
+                            distance = attacker_dist,
+                            mouth = ?mouth,
+                            position = ?feet,
+                            "Holding inside closed room 0 while player attacker stays near"
+                        );
+                    }
+                    self.doorway_breakout = None;
+                    if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
+                        || (feet[1] - inside_pos[1]).abs() > 1.0
+                    {
+                        self.pathfind.start_go_to(inside_pos, 0.8, now);
+                        let outcome = self.tick_pathfind_drive(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            "Stepping deep into room 0 while player attacker is near",
+                        );
+                        if matches!(
+                            outcome,
+                            crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+                        ) {
+                            self.goal = Some(inside_pos);
+                            self.pathfind_close = true;
+                        }
+                        self.pursue(
+                            Objective::Escape,
+                            "Stepping deep into room 0 while player attacker is near",
+                        );
+                        return true;
+                    }
+                    self.clear_pathfind_flags();
+                    self.pathfind.reset();
+                    self.goal = None;
+                    self.pursue(
+                        Objective::Escape,
+                        "Holding inside closed home: player attacker nearby",
+                    );
+                    return true;
+                }
+            }
             if let Some(mut bo) = self.doorway_breakout.clone() {
                 let open_cell = |p: [i32; 3]| breakout_standable_open(id(p));
                 let any_opened = bo.pre_break.is_some_and(open_cell)
@@ -5161,6 +5384,20 @@ impl Gear {
             }
             return false;
         }
+        if self
+            .inside_room_0_for_player_hold(stream, collisions, feet)
+            .is_some()
+        {
+            if let Some(kind) = self.combat_owner_kind.take() {
+                self.events.push(json!({
+                    "kind": "combat_owner_released",
+                    "reason": "player_attacker_room_0_hold",
+                    "previous": kind,
+                    "position": feet,
+                }));
+            }
+            return false;
+        }
         let hostile = self.menu_state.threats.iter().find_map(|t| {
             let dist = t["distance"].as_f64().unwrap_or(f64::MAX);
             (dist <= 16.).then_some((dist, t))
@@ -5196,10 +5433,17 @@ impl Gear {
             .map(|a| a.choice.as_str())
             .unwrap_or_default();
         let health = self.health_fraction.unwrap_or(1.);
+        let player_threat = threat["kind"].as_str() == Some("player");
+        let threat_actor = threat["name"]
+            .as_str()
+            .or_else(|| threat["kind"].as_str())
+            .unwrap_or("unknown");
         let creeper = threat["kind"].as_str().unwrap_or_default().contains("creeper")
             && dist <= 5.;
         let Some(mut kind) = self.combat_owner_kind else {
-            let start = if served == "flee" {
+            let start = if player_threat && matches!(served, "flee" | "fight") {
+                Some("flee")
+            } else if served == "flee" {
                 Some("flee")
             } else if served == "fight" {
                 Some("fight")
@@ -5212,12 +5456,26 @@ impl Gear {
             self.combat_owner_kind = Some(kind);
             self.combat_owner_started_at = now;
             self.combat_owner_last_preempt = now;
+            let start_reason = if player_threat && served == "fight" {
+                "player_attacker_no_fight"
+            } else if served == kind {
+                "brain_pick"
+            } else {
+                "close_hostile"
+            };
             self.events.push(json!({
                 "kind": "combat_owner_started", "owner": kind,
-                "reason": if served == kind { "brain_pick" } else { "close_hostile" },
+                "reason": start_reason, "actor": threat_actor,
                 "position": feet, "hostile_distance": dist,
             }));
-            tracing::info!(owner = kind, position = ?feet, "Combat owner started");
+            tracing::info!(
+                owner = kind,
+                reason = start_reason,
+                actor = threat_actor,
+                distance = dist,
+                position = ?feet,
+                "Combat owner started"
+            );
             self.pursue(
                 Objective::Escape,
                 if kind == "flee" { "Get safe: fleeing under one combat owner" } else { "Get safe: fighting under one combat owner" },
@@ -5226,7 +5484,10 @@ impl Gear {
         };
         let mut reason = None;
         let mut next = kind;
-        if creeper && kind == "fight" {
+        if player_threat && kind == "fight" {
+            next = "flee";
+            reason = Some("player_attacker_no_fight");
+        } else if creeper && kind == "fight" {
             next = "flee";
             reason = Some("creeper_fuse");
         } else if health <= 0.3 && kind == "fight" {
@@ -5235,7 +5496,8 @@ impl Gear {
         } else if served == "flee" && kind == "fight" {
             next = "flee";
             reason = Some("brain_flee_pick");
-        } else if served == "fight" && kind == "flee" && health > 0.6 && !creeper {
+        } else if !player_threat && served == "fight" && kind == "flee" && health > 0.6 && !creeper
+        {
             next = "fight";
             reason = Some("brain_fight_pick_healthy");
         }
@@ -5306,6 +5568,9 @@ impl Gear {
             || self.doorway_breakout.is_some()
             || self.pocket_holding_sealed()
             || self.dig_pocket_step == 7
+            || self
+                .inside_room_0_for_player_hold(stream, collisions, feet)
+                .is_some()
         {
             if self.flee_owner_active {
                 let reason = if self.in_closed_refuge {
@@ -5565,7 +5830,8 @@ impl Gear {
             .iter()
             .filter_map(|t| {
                 let dist = t["distance"].as_f64().unwrap_or(f64::MAX);
-                let is_ranged = is_ranged_hostile_kind(t["kind"].as_str().unwrap_or(""));
+                let kind = t["kind"].as_str().unwrap_or("");
+                let is_ranged = is_ranged_hostile_kind(kind) || kind == "player";
                 if dist > if is_ranged { 24.0 } else { 16.0 } {
                     return None;
                 }
@@ -6015,11 +6281,15 @@ impl Gear {
                         || base == site.cell(1, 0, 0)
                         || base == site.cell(2, 0, 0))
             });
+        let holding_home_player_attacker = self
+            .inside_room_0_for_player_hold(stream, collisions, feet)
+            .is_some();
         if self.pocket_busy()
             || self.in_closed_refuge
             || self.covered()
             || self.doorway_plug_active
             || holding_home_overnight
+            || holding_home_player_attacker
         {
             self.basin_stuck_feet = Some(feet);
             self.basin_stuck_since = now;

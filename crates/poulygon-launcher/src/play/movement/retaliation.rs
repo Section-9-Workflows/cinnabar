@@ -6,6 +6,7 @@ use std::time::Duration;
 const SWING_WINDOW: Duration = Duration::from_millis(1200);
 const HURT_WINDOW: Duration = Duration::from_millis(600);
 const RETALIATION_DURATION: Duration = Duration::from_secs(15);
+const PLAYER_THREAT_MEMORY: Duration = Duration::from_secs(60);
 const DISENGAGE_DISTANCE: f32 = 20.0;
 const DISENGAGE_GRACE: Duration = Duration::from_secs(6);
 
@@ -38,6 +39,7 @@ pub struct Retaliation {
     swings: Vec<(u64, u64, Duration)>,
     hurt_at: Option<Duration>,
     target: Option<(u64, u64, u64, Duration)>,
+    player_threat: Option<(u64, String, Duration)>,
     far_since: Option<Duration>,
     last_damage: Option<DamageRecord>,
 }
@@ -52,6 +54,7 @@ impl Default for Retaliation {
             swings: Vec::new(),
             hurt_at: None,
             target: None,
+            player_threat: None,
             far_since: None,
             last_damage: None,
         }
@@ -98,7 +101,18 @@ impl Retaliation {
             .map(|(id, _, _, _)| id)
     }
 
-    pub fn permits(&self, actor: &client_world::ActorSnapshot, now: Duration) -> bool {
+    /// Bounded memory of a player who attacked us, retained after the shorter
+    /// retaliation window so flee, hide and shelter holds do not drop a
+    /// ranged player attacker.
+    pub fn active_player_attacker(&self, now: Duration) -> Option<(u64, &str)> {
+        self.enabled
+            .then_some(self.player_threat.as_ref())
+            .flatten()
+            .filter(|(_, _, until)| now < *until)
+            .map(|(id, name, _)| (*id, name.as_str()))
+    }
+
+    fn tracks_target(&self, actor: &client_world::ActorSnapshot, now: Duration) -> bool {
         self.enabled
             && !actor.life().dead
             && self.target.is_some_and(|(id, spawn, life, until)| {
@@ -107,6 +121,14 @@ impl Retaliation {
                     && life == actor.life().life
                     && now < until
             })
+    }
+
+    /// Automatic melee retaliation permission. Never permits melee against a
+    /// player attacker: aggressive players are handled by hiding and fleeing,
+    /// never a straight fight.
+    pub fn permits(&self, actor: &client_world::ActorSnapshot, now: Duration) -> bool {
+        !matches!(actor.kind, protocol::ActorKind::Player { .. })
+            && self.tracks_target(actor, now)
     }
 
     pub fn update(
@@ -184,7 +206,7 @@ impl Retaliation {
             return;
         }
         if let Some((id, spawn, life, until)) = self.target {
-            let valid = authority.actor(id).filter(|a| self.permits(a, now));
+            let valid = authority.actor(id).filter(|a| self.tracks_target(a, now));
             if let Some(actor) = valid {
                 let dist = (actor.position[0] - eye[0])
                     .hypot(actor.position[2] - eye[2])
@@ -205,12 +227,26 @@ impl Retaliation {
                     if (hurt && dist <= 10.0) || (swung && dist <= 6.0) {
                         self.target =
                             Some((id, spawn, life, until.max(now + RETALIATION_DURATION)));
+                        if let protocol::ActorKind::Player { username, .. } = &actor.kind {
+                            self.player_threat = Some((
+                                id,
+                                username.to_string(),
+                                now + PLAYER_THREAT_MEMORY,
+                            ));
+                        }
                     }
                 }
             } else {
                 self.target = None;
                 self.far_since = None;
             }
+        }
+        if self
+            .player_threat
+            .as_ref()
+            .is_some_and(|(_, _, until)| now >= *until)
+        {
+            self.player_threat = None;
         }
         if hurt {
             self.hurt_at = Some(now);
@@ -331,6 +367,9 @@ impl Retaliation {
             return;
         };
         // shortcut: hurt has no attacker ID; replace swing/aim correlation when the server supplies one.
+        let dist = (actor.position[0] - eye[0])
+            .hypot(actor.position[2] - eye[2])
+            .hypot(actor.position[1] - eye[1]);
         self.target = Some((
             actor.runtime_id,
             actor.spawn_revision,
@@ -346,10 +385,27 @@ impl Retaliation {
         {
             record.source = damage_source(actor);
         }
-        tracing::warn!(
-            target = actor.runtime_id,
-            kind = ?actor.kind,
-            "Defensive retaliation armed by correlated damage and attack cue; attribution is approximate"
-        );
+        if let protocol::ActorKind::Player { username, .. } = &actor.kind {
+            self.player_threat = Some((
+                actor.runtime_id,
+                username.to_string(),
+                now + PLAYER_THREAT_MEMORY,
+            ));
+            tracing::warn!(
+                target = actor.runtime_id,
+                username = %username,
+                distance = dist,
+                memory_secs = PLAYER_THREAT_MEMORY.as_secs(),
+                melee_retaliation = false,
+                "Player attacker recorded in bounded threat memory; automatic melee retaliation suppressed"
+            );
+        } else {
+            tracing::warn!(
+                target = actor.runtime_id,
+                kind = ?actor.kind,
+                distance = dist,
+                "Defensive retaliation armed by correlated damage and attack cue; attribution is approximate"
+            );
+        }
     }
 }
