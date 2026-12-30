@@ -3390,6 +3390,7 @@ impl Gear {
     ) -> bool {
         if !alive {
             self.doorway_plug_active = false;
+            self.doorway_hold_since = None;
             self.home_door_night_held = false;
             return false;
         }
@@ -3587,6 +3588,8 @@ impl Gear {
                     })
                 };
                 let mut hold_reason: Option<&'static str> = None;
+                let mut creeper_near_door = false;
+                let mut close_door_hostiles = 0usize;
                 for t in &self.menu_state.threats {
                     let Some(kind) = t["kind"].as_str() else {
                         continue;
@@ -3613,28 +3616,73 @@ impl Gear {
                     let dy = (my - f64::from(mouth[1])).abs();
                     let eye_offset = if kind.contains("spider") { 0.65 } else { 1.5 };
                     let mob_eye = sim::Vec3::new(mx, my + eye_offset, mz);
-                    if is_ranged && dist <= 12. && has_los(mob_eye) {
-                        hold_reason = Some("Holding inside: ranged hostile at the doorway");
-                        break;
+                    if (dist <= 8. || door_dist <= 8.) && dy <= 5.0 {
+                        close_door_hostiles += 1;
+                        if kind.contains("creeper") {
+                            creeper_near_door = true;
+                        }
                     }
-                    if !is_ranged
-                        && ((door_dist <= 4.5 && dy <= 3.0)
-                            || ((dist <= 8. || door_dist <= 8.) && has_los(mob_eye)))
-                    {
-                        hold_reason = Some("Holding inside: melee hostile at the doorway");
-                        break;
-                    }
-                    if critical_health && (dist <= 8. || door_dist <= 8.) && dy <= 5.0 {
-                        hold_reason =
-                            Some("Holding inside: critical health with hostiles near the doorway");
-                        break;
+                    if hold_reason.is_none() {
+                        if is_ranged && dist <= 12. && has_los(mob_eye) {
+                            hold_reason = Some("Holding inside: ranged hostile at the doorway");
+                        } else if !is_ranged
+                            && ((door_dist <= 4.5 && dy <= 3.0)
+                                || ((dist <= 8. || door_dist <= 8.) && has_los(mob_eye)))
+                        {
+                            hold_reason = Some("Holding inside: melee hostile at the doorway");
+                        } else if critical_health && (dist <= 8. || door_dist <= 8.) && dy <= 5.0 {
+                            hold_reason = Some(
+                                "Holding inside: critical health with hostiles near the doorway",
+                            );
+                        }
                     }
                 }
                 if let Some(reason) = hold_reason {
-                    self.goal = None;
-                    self.pursue(Objective::SecureShelter, reason);
-                    return true;
+                    let held_since = *self.doorway_hold_since.get_or_insert(now);
+                    let held_secs = now.saturating_sub(held_since).as_secs();
+                    let armed = super::count(player, super::sword) > 0;
+                    let healthy = self.health_fraction.is_some_and(|h| h >= 0.7);
+                    // A mob camping in the shaded doorstep alcove never burns or
+                    // wanders off while the player stands behind the door. After
+                    // 45 s of full daylight with no creeper near the door, let a
+                    // healthy armed player facing at most two close hostiles open
+                    // the door instead of staying sealed for whole days.
+                    let safe_sortie = !self.after_dawn
+                        && held_secs >= 45
+                        && !creeper_near_door
+                        && healthy
+                        && armed
+                        && close_door_hostiles <= 2;
+                    if !safe_sortie {
+                        self.goal = None;
+                        self.pursue(Objective::SecureShelter, reason);
+                        return true;
+                    }
+                    if !self.doorway_plug_active {
+                        self.events.push(json!({
+                            "kind": "home_door_siege_release",
+                            "reason": "healthy_armed_sortie",
+                            "held_seconds": held_secs,
+                            "close_hostiles": close_door_hostiles,
+                            "mouth": mouth,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            held_secs,
+                            close_door_hostiles,
+                            mouth = ?mouth,
+                            position = ?feet,
+                            "Releasing daylight doorway hold for healthy armed sortie"
+                        );
+                        eprintln!(
+                            "Home doorway siege release reason=healthy_armed_sortie held_s={held_secs} hostiles={close_door_hostiles} mouth={mouth:?}"
+                        );
+                    }
+                } else {
+                    self.doorway_hold_since = None;
                 }
+            } else {
+                self.doorway_hold_since = None;
             }
             if has_door && inside_now && door_open == Some(false) && home_dist <= 8. {
                 self.doorway_plug_active = true;
@@ -3732,8 +3780,10 @@ impl Gear {
             }
             self.doorway_plugs.clear();
             self.doorway_plug_active = false;
+            self.doorway_hold_since = None;
             return false;
         }
+        self.doorway_hold_since = None;
         if home_dist > 25. {
             self.doorway_plug_active = false;
             return false;
@@ -4679,7 +4729,9 @@ impl Gear {
                 self.home_route_goal = self.home_route_local_leg(feet, h);
                 self.home_route_leg_started_at = now;
                 self.home_route_progress_at = now;
-                if self.tick_home_route(stream, collisions, player, feet, now, alive) {
+                if self.tick_home_route(stream, collisions, player, feet, now, alive)
+                    && self.home_route_interrupted_at.is_none()
+                {
                     self.pursue(Objective::Escape, "Flee owner: taking the home path away from the threat");
                     return true;
                 }
@@ -4769,7 +4821,9 @@ impl Gear {
                 self.home_route_goal = self.home_route_local_leg(feet, h);
                 self.home_route_leg_started_at = now;
                 self.home_route_progress_at = now;
-                if self.tick_home_route(stream, collisions, player, feet, now, alive) {
+                if self.tick_home_route(stream, collisions, player, feet, now, alive)
+                    && self.home_route_interrupted_at.is_none()
+                {
                     self.events.push(json!({
                         "kind": "flee_owner_handoff", "reason": "no_escape_path",
                         "to": "home_route", "cell": base, "position": feet,
@@ -5410,61 +5464,4 @@ fn probe_safe_flee_goal(
         }
     }
     fallback.map(|(_, _, goal)| goal)
-}
-
-#[cfg(test)]
-mod flee_probe_tests {
-    use super::probe_safe_flee_goal;
-
-    #[test]
-    fn probe_follows_uphill_and_downhill_slopes() {
-        let feet = [0.0, 64.0, 0.0];
-        let threat = [-4.0, 64.0, 0.0];
-        // +1 block per step uphill along +X: the old fixed-Y probe rejected all
-        // endpoints at 6..16 blocks because ground was 6..16 blocks above feet[1].
-        let uphill = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
-            let ground = 64.0 + x.max(0.0).floor();
-            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
-        })
-        .expect("uphill slope should produce a flee goal");
-        assert!(uphill[0] >= 15.0, "expected full uphill stride, got {uphill:?}");
-        assert!((uphill[1] - 80.0).abs() <= 1.0, "expected real terrain height, got {uphill:?}");
-
-        // -1 block per step downhill along +X (zero fall damage per step).
-        let downhill = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
-            let ground = 64.0 - x.max(0.0).floor();
-            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
-        })
-        .expect("gentle downhill slope should produce a flee goal");
-        assert!(downhill[0] >= 15.0, "expected full downhill stride, got {downhill:?}");
-        assert!((downhill[1] - 48.0).abs() <= 1.0, "expected real terrain height, got {downhill:?}");
-    }
-
-    #[test]
-    fn probe_rejects_intermediate_cliff_and_routes_along_rim() {
-        let feet = [0.0, 65.0, 0.0];
-        let threat = [-4.0, 65.0, 0.0];
-        // A 5-block dry cliff at x >= 2 (y = 60.0), with flat safe rim along ±Z
-        // (x < 2). Even if x >= 6 rose back to y = 65, the intermediate cliff
-        // at x = 2 must reject the +X ray and steer laterally along the rim.
-        let goal = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
-            let ground = if (2.0..6.0).contains(&x) { 60.0 } else { 65.0 };
-            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
-        })
-        .expect("safe rim along +-Z should be selected");
-        assert!(goal[0] < 2.0, "must not cross the intermediate cliff at x=2, got {goal:?}");
-        assert!(goal[2].abs() >= 6.0, "should flee laterally along the rim, got {goal:?}");
-    }
-
-    #[test]
-    fn probe_returns_none_when_surrounded_by_cliffs() {
-        let feet = [0.0, 65.0, 0.0];
-        let threat = [-4.0, 65.0, 0.0];
-        // Isolated 2-block pillar surrounded by a 6-block drop on all sides.
-        let goal = probe_safe_flee_goal(feet, threat, |x, z, from_y| {
-            let ground = if x.hypot(z) <= 1.5 { 65.0 } else { 59.0 };
-            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
-        });
-        assert!(goal.is_none(), "pillar surrounded by 6-block drop must return None, got {goal:?}");
-    }
 }

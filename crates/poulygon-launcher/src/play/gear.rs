@@ -664,6 +664,9 @@ pub struct Gear {
     pub(in crate::play) basin_stuck_log_at: Duration,
     pub(in crate::play) doorway_plug_active: bool,
     pub(in crate::play) doorway_plug_started_at: Duration,
+    /// Start of a continuous full-daylight doorway hostile hold inside closed
+    /// room 0, used to bound shaded-doorstep holds for a healthy armed player.
+    pub(in crate::play) doorway_hold_since: Option<Duration>,
     /// Armed only while holding inside our closed doored home during night or
     /// `after_dawn`, and cleared on death or once the server-confirmed daylight
     /// door-open/exit event fires (never reused across nights).
