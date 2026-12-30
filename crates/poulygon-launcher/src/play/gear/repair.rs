@@ -11,6 +11,7 @@
 
 use super::strategy::Objective;
 use super::{Gear, equip, items, terrain};
+use crate::play::observer::pathfind::SkillOutcome;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -703,6 +704,7 @@ impl Gear {
     ) -> bool {
         if self.dark || self.dusk_near {
             self.fill_gather_until = None;
+            self.last_fill_dig = None;
             return false;
         }
         if self.fill_gather_until.is_some_and(|until| now >= until) {
@@ -712,16 +714,51 @@ impl Gear {
             || fill_material_shell(player).is_some()
             || self.repair.is_some()
         {
+            self.last_fill_dig = None;
             return false;
         }
         let Some(home) = self.menu_state.home else {
+            self.last_fill_dig = None;
             return false;
         };
-        let Some((cell, id)) =
-            self.natural_fill_cell(stream, collisions, player, feet, 14, 22., Some(home), now)
-        else {
+        if let Some((cell, started)) = self.last_fill_dig
+            && now.saturating_sub(started) >= Duration::from_secs(15)
+        {
+            self.rejected.push((cell, now + Duration::from_secs(180)));
+            self.last_fill_dig = None;
+            self.mine = None;
+            self.mine_exact = false;
+            self.clear_pathfind_flags();
+        }
+        // Keep one chosen fill cell until it is broken, invalidated,
+        // unreachable, or its reject timer fires; re-scanning every tick
+        // flipped targets whenever feet.y crossed an integer boundary.
+        let pinned = self.last_fill_dig.map(|(c, _)| c);
+        let Some((cell, id)) = self.natural_fill_cell(
+            stream,
+            collisions,
+            player,
+            feet,
+            14,
+            22.,
+            Some(home),
+            pinned,
+            now,
+        ) else {
+            self.last_fill_dig = None;
             return false;
         };
+        if self.last_fill_dig.is_none_or(|(c, _)| c != cell) {
+            self.last_fill_dig = Some((cell, now));
+            self.home_bed_diagnostic(
+                "home_fill_gathered",
+                serde_json::Value::Null,
+                serde_json::json!({"cell": cell, "block": id}),
+                "no_fill_material",
+                Some(feet),
+                now,
+            );
+        }
         let center = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
         let eye = [feet[0], feet[1] + 1.62, feet[2]];
         let dist = ((center[0] - eye[0]).powi(2)
@@ -731,8 +768,8 @@ impl Gear {
         if dist > 4.0 {
             self.mine = None;
             self.mine_exact = false;
-            self.pathfind.start_go_to(center, 2.5, now);
-            let _ = self.tick_pathfind_drive(
+            self.pathfind.start_go_to(center, 2.0, now);
+            let outcome = self.tick_pathfind_drive(
                 stream,
                 collisions,
                 player,
@@ -740,6 +777,13 @@ impl Gear {
                 now,
                 "Walking to natural ground beside home for shell repair",
             );
+            if matches!(outcome, SkillOutcome::Failed { .. }) {
+                self.rejected.push((cell, now + Duration::from_secs(180)));
+                self.last_fill_dig = None;
+                self.mine = None;
+                self.mine_exact = false;
+                self.clear_pathfind_flags();
+            }
         } else {
             self.clear_pathfind_flags();
             self.goal = None;
@@ -754,38 +798,15 @@ impl Gear {
                 },
             );
         }
-        self.pursue(Objective::SecureShelter, "Gathering natural fill for our home shell");
+        self.pursue(
+            Objective::SecureShelter,
+            "Gathering natural fill for our home shell",
+        );
         self.note("Digging natural ground beside home for shell repair");
-        // A cell that stays unbroken after ten seconds of mining (its face
-        // is occluded or out of true reach) would be re-picked forever and
-        // the repair would starve: reject it and move to the next cell.
-        if self
-            .last_fill_dig
-            .is_some_and(|(c, at)| c == cell && now.saturating_sub(at) >= Duration::from_secs(10))
-        {
-            self.rejected.push((cell, now + Duration::from_secs(180)));
-            self.last_fill_dig = None;
-            self.mine = None;
-            self.mine_exact = false;
-            return true;
-        }
-        if self
-            .last_fill_dig
-            .is_none_or(|(c, at)| c != cell || now.saturating_sub(at) >= Duration::from_secs(10))
-        {
-            self.last_fill_dig = Some((cell, now));
-            self.home_bed_diagnostic(
-                "home_fill_gathered",
-                serde_json::Value::Null,
-                serde_json::json!({"cell": cell, "block": id}),
-                "no_fill_material",
-                Some(feet),
-                now,
-            );
-        }
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn natural_fill_cell(
         &self,
         stream: &WorldStream,
@@ -795,6 +816,7 @@ impl Gear {
         radius: i32,
         max_home_dist: f32,
         home: Option<[f32; 3]>,
+        pinned: Option<[i32; 3]>,
         now: Duration,
     ) -> Option<([i32; 3], String)> {
         let dim = stream.current_dimension();
@@ -802,48 +824,65 @@ impl Gear {
         let shell = self.refuge_shell(dim);
         let has_pick = items(player)
             .any(|(_, id, count)| count > 0 && super::crafting::is_stone_or_better_pickaxe(id));
+        let valid_fill = |cell: [i32; 3]| -> Option<String> {
+            let center = [
+                cell[0] as f32 + 0.5,
+                cell[1] as f32,
+                cell[2] as f32 + 0.5,
+            ];
+            if home.is_some_and(|h| {
+                super::crafting::table::horizontal_dist(center, h) > max_home_dist
+            }) {
+                return None;
+            }
+            let id = terrain::identifier(stream, collisions, cell)?;
+            let natural = matches!(
+                id,
+                "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
+            ) || (has_pick && id == "minecraft:stone");
+            let protects_home = self
+                .shelter
+                .as_ref()
+                .is_some_and(|s| s.dimension == dim && s.near_shell(cell));
+            if !natural
+                || own.contains(&cell)
+                || shell.contains(&cell)
+                || protects_home
+                || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
+                || self
+                    .rejected
+                    .iter()
+                    .any(|(c, until)| *until > now && *c == cell)
+            {
+                return None;
+            }
+            let above = [cell[0], cell[1] + 1, cell[2]];
+            if terrain::identifier(stream, collisions, above)
+                .is_some_and(|above_id| above_id != "minecraft:air")
+            {
+                return None;
+            }
+            Some(id.to_owned())
+        };
+        if let Some(cell) = pinned
+            && let Some(id) = valid_fill(cell)
+        {
+            return Some((cell, id));
+        }
         let base = feet.map(|v| v.floor() as i32);
         let mut best: Option<(f32, [i32; 3], String)> = None;
         for dy in -3_i32..=2 {
             for dx in -radius..=radius {
                 for dz in -radius..=radius {
                     let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let Some(id) = valid_fill(cell) else {
+                        continue;
+                    };
                     let center = [
                         cell[0] as f32 + 0.5,
                         cell[1] as f32,
                         cell[2] as f32 + 0.5,
                     ];
-                    if home.is_some_and(|h| {
-                        super::crafting::table::horizontal_dist(center, h) > max_home_dist
-                    }) {
-                        continue;
-                    }
-                    let Some(id) = terrain::identifier(stream, collisions, cell) else {
-                        continue;
-                    };
-                    let natural = matches!(
-                        id,
-                        "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:grass_block"
-                    ) || (has_pick && id == "minecraft:stone");
-                    let protects_home = self
-                        .shelter
-                        .as_ref()
-                        .is_some_and(|s| s.dimension == dim && s.near_shell(cell));
-                    if !natural
-                        || own.contains(&cell)
-                        || shell.contains(&cell)
-                        || protects_home
-                        || terrain::first_constructed(stream, collisions, cell, &[]).is_some()
-                        || self.rejected.iter().any(|(c, until)| *until > now && *c == cell)
-                    {
-                        continue;
-                    }
-                    let above = [cell[0], cell[1] + 1, cell[2]];
-                    if terrain::identifier(stream, collisions, above)
-                        .is_some_and(|id| id != "minecraft:air")
-                    {
-                        continue;
-                    }
                     let mut cost = super::crafting::table::horizontal_dist(feet, center)
                         + (feet[1] - center[1]).abs() * 2.;
                     if let Some(h) = home {
@@ -854,7 +893,7 @@ impl Gear {
                         }
                     }
                     if best.as_ref().is_none_or(|(b, _, _)| cost < *b) {
-                        best = Some((cost, cell, id.to_owned()));
+                        best = Some((cost, cell, id));
                     }
                 }
             }
@@ -888,9 +927,17 @@ impl Gear {
             .map(|h| super::crafting::table::horizontal_dist(feet, h) + 4.)
             .unwrap_or(24.)
             .min(96.);
-        let Some((cell, id)) =
-            self.natural_fill_cell(stream, collisions, player, feet, 8, max_home_dist, home, now)
-        else {
+        let Some((cell, id)) = self.natural_fill_cell(
+            stream,
+            collisions,
+            player,
+            feet,
+            8,
+            max_home_dist,
+            home,
+            None,
+            now,
+        ) else {
             return;
         };
         if self
