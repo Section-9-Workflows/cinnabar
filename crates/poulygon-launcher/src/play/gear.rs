@@ -141,6 +141,8 @@ pub struct Gear {
     pub enabled: bool,
     pub health_recovery: bool,
     pub(super) health_fraction: Option<f32>,
+    /// Decision id of the last held hunt whose carve-out dispatch was logged.
+    last_hunt_dispatch_logged: Option<String>,
     /// Latest attributed damage mirrored from movement's retaliation record,
     /// so a salvage return can skip when a player (not a mob) killed us.
     pub(in crate::play) last_damage: Option<(Option<String>, Duration)>,
@@ -1834,6 +1836,126 @@ impl Gear {
         self.hide.is_some() && self.hide_sealed
     }
 
+    /// Nearest loaded animal distance when a held hunt may take the tick
+    /// from the home route. The recorded safe windows had animals at
+    /// 28 to 44 m and none within 24 m, so the bound is 48 m: it covers
+    /// every recorded animal, stays inside the 64 m hunt scan radius, and
+    /// keeps the walk to the animal near 12 s at the 4 m/s rate the trip
+    /// timeouts use. Daylight must cover the walk out and back at the
+    /// conservative 2 m/s rate the dusk return uses, plus 60 s to kill
+    /// and collect. Returns None when any gate fails.
+    fn held_hunt_animal_distance(&self, now: Duration) -> Option<f32> {
+        if self.dark
+            || self.dusk_near
+            || !self.health_fraction.is_some_and(|h| h > 0.5)
+            || self.menu_state.threats.iter().any(|t| {
+                t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+            })
+            || self.goal.is_some()
+            || self.mine.is_some()
+            || self.use_block.is_some()
+        {
+            return None;
+        }
+        let active = self.active_decision.as_ref()?;
+        if !matches!(active.choice.as_str(), "hunt_animals" | "forage_food") {
+            return None;
+        }
+        // A decision this carve-out already dispatched keeps the executor
+        // until it ends, so a kill and its drop pickup can finish past the
+        // 30 s hold. A new dispatch must start inside the hold.
+        let already = active
+            .decision_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| self.last_hunt_dispatch_logged.as_deref() == Some(id));
+        if !already && now.saturating_sub(active.started_at) >= Duration::from_secs(30) {
+            return None;
+        }
+        let nearest = self
+            .menu_state
+            .animals
+            .iter()
+            .filter_map(|a| a["distance"].as_f64())
+            .min_by(|a, b| a.total_cmp(b))
+            .map(|d| d as f32);
+        let animal = match nearest {
+            Some(distance) if distance <= 48. => distance,
+            // After a kill no live animal remains, but the drops still
+            // need the executor. Only an already dispatched trip may
+            // continue without one.
+            _ if already => 0.,
+            _ => return None,
+        };
+        let home = self.menu_state.home_distance.unwrap_or(0.);
+        let needed = (animal + home) / 2. + 60.;
+        self.seconds_until_dusk
+            .is_some_and(|left| left >= needed)
+            .then_some(animal)
+    }
+
+    /// Run the held hunt executor in place of the home route for one tick.
+    /// The caller re-checks the gate each tick, so a hostile within 8 m,
+    /// health at or below half, dusk or night stops the dispatch at once
+    /// and the survival owners keep the tick. The home route stays active
+    /// and resumes through its interrupted-route path after the hunt ends.
+    fn dispatch_held_hunt_under_home_route(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &gameplay::movement::PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        route_blocked: bool,
+        animal_distance: f32,
+    ) -> bool {
+        let Some(active) = self.active_decision.clone() else {
+            return false;
+        };
+        if self.home_route_interrupted_at.is_none() {
+            self.home_route_interrupted_at = Some(now);
+        }
+        let dispatch_key = active.decision_id.clone().unwrap_or_default();
+        if self.last_hunt_dispatch_logged.as_deref() != Some(dispatch_key.as_str()) {
+            self.last_hunt_dispatch_logged = Some(dispatch_key);
+            self.events.push(serde_json::json!({
+                "kind": "hunt_trip_dispatched_under_home_route",
+                "displaced": "home_route",
+                "active_choice": active.choice.as_str(),
+                "decision_id": active.decision_id.clone(),
+                "health": self.health_fraction,
+                "animal_distance": animal_distance,
+                "home_distance": self.menu_state.home_distance,
+                "seconds_until_dusk": self.seconds_until_dusk,
+            }));
+            tracing::info!(
+                active_choice = active.choice.as_str(),
+                animal_distance,
+                "Dispatched a held hunt trip under the home route"
+            );
+        }
+        match self.execute_food_choice(
+            &active, stream, collisions, player, feet, now, route_blocked,
+        ) {
+            hunt::FoodChoiceStep::Succeeded => {
+                self.active_decision = None;
+                let mut done = active;
+                done.succeeded = true;
+                self.menu_outcomes
+                    .push(self.decision_record(&done, "succeeded", None, player));
+            }
+            hunt::FoodChoiceStep::Failed(reason) => {
+                if let menu::MenuOutcome::Finished(record) =
+                    self.finish_decision(reason, now, stream, player, feet)
+                {
+                    self.menu_outcomes.push(record);
+                }
+            }
+            hunt::FoodChoiceStep::Active => {}
+        }
+        true
+    }
+
     /// Centre of an area of repeated deaths the player has not yet left.
     pub fn unsafe_area(&self) -> Option<[f32; 3]> {
         self.death_nest.filter(|_| !self.death_nest_reached)
@@ -2484,6 +2606,27 @@ impl Gear {
                         .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                         <= 25.
             })
+        {
+            return;
+        }
+        // A held hunt takes this tick from the home route only in safe
+        // daylight with a loaded animal in reach of a return before dusk.
+        // Flee and combat owners above keep the tick when a threat is
+        // close, and the gate drops the dispatch on the tick any of its
+        // conditions fail.
+        if self.enabled
+            && alive
+            && self.home_route_active
+            && let Some(animal_distance) = self.held_hunt_animal_distance(now)
+            && self.dispatch_held_hunt_under_home_route(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                route_blocked,
+                animal_distance,
+            )
         {
             return;
         }
