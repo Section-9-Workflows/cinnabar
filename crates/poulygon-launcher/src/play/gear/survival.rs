@@ -47,6 +47,8 @@ pub(super) struct Survival {
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,
+    player_sneak_log_at: Option<Duration>,
+    decoy_unavailable_log_at: Option<Duration>,
 }
 
 /// Horizontal distance for movement progress.
@@ -947,6 +949,46 @@ impl Gear {
             input.sprint.held = true;
         } else {
             s.yielded_to_retreat = false;
+        }
+        // Sneak while holding a sealed pocket or closed room 0 whenever any
+        // remote player is within tracking range, hiding the Bedrock gamertag
+        // behind solid blocks without suppressing active block interactions.
+        if (self.pocket_holding_sealed() || self.hide_sealed || self.in_closed_refuge)
+            && !input.interact
+            && self.use_block.is_none()
+            && let Some((actor_id, actor_name, actor_dist, _, _)) =
+                self.nearest_remote_player(stream, feet, 64.)
+        {
+            input.sneak.held = true;
+            input.sprint = Default::default();
+            if self
+                .survival
+                .player_sneak_log_at
+                .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(15))
+            {
+                self.survival.player_sneak_log_at = Some(now);
+                let cover = if self.in_closed_refuge {
+                    "closed_room_0"
+                } else {
+                    "sealed_pocket"
+                };
+                self.events.push(json!({
+                    "kind": "player_evasion_sneak",
+                    "cover": cover,
+                    "actor": actor_name,
+                    "runtime_id": actor_id,
+                    "distance": actor_dist,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    cover,
+                    actor = %actor_name,
+                    runtime_id = actor_id,
+                    distance = actor_dist,
+                    position = ?feet,
+                    "Sneaking under cover to hide gamertag from remote player"
+                );
+            }
         }
     }
 }
@@ -2194,6 +2236,8 @@ impl Gear {
             .dig_pocket_target
             .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
         if self.dig_pocket_step >= 6
+            || self.pocket_state == "decoy_burrow"
+            || (self.burrow_away.is_some() && self.decoy_active)
             || (matches!(self.dig_pocket_step, 1..=5) && below_surface)
         {
             return true;
@@ -2211,6 +2255,8 @@ impl Gear {
     /// steal aim or walk the player out of cover.
     pub(in crate::play) fn pocket_busy(&self) -> bool {
         self.dig_pocket_step >= 1
+            || self.pocket_state == "decoy_burrow"
+            || (self.burrow_away.is_some() && self.decoy_active)
     }
 
     /// True once the pocket cavity is verified sealed on all six sides.
@@ -2291,6 +2337,52 @@ impl Gear {
         // Deliberate dawn exit runs to completion even after self.dark flips false.
         if self.dig_pocket_step == 7 {
             return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
+        }
+        // Active sideways decoy burrow runs through the natural-block tunnel
+        // and seam seal behind the player before resuming the sealed pocket hold.
+        if self.pocket_state == "decoy_burrow"
+            || (self.burrow_away.is_some() && self.decoy_active)
+        {
+            self.pocket_state = "decoy_burrow";
+            let drove = self.dig_in(stream, collisions, player, feet, now, true, true, true);
+            if self.burrow_away.is_some() {
+                self.dig_pocket_started_at = now;
+            } else {
+                let base = feet.map(|v| v.floor() as i32);
+                let (sides, solid_flags, all_solid) =
+                    verify_cavity_six_sides(stream, collisions, base);
+                let seal_timed_out =
+                    now.saturating_sub(self.dig_pocket_started_at) >= Duration::from_secs(20);
+                if self.hide_sealed || all_solid || !drove || seal_timed_out {
+                    let prev_surface_y = self
+                        .dig_pocket_target
+                        .map_or(base[1] + 2, |anchor| anchor[1].max(base[1] + 2));
+                    self.dig_pocket_target = Some([base[0], prev_surface_y, base[2]]);
+                    self.dig_pocket_step = 6;
+                    self.dig_pocket_started_at = now;
+                    self.dig_pocket_sent_at = Duration::ZERO;
+                    self.hide_sealed = self.hide_sealed || all_solid;
+                    self.pocket_state = "sealed_verified";
+                    self.set_get_safe_step("hold_pocket", feet);
+                    self.events.push(json!({
+                        "kind": "decoy_burrow_sealed",
+                        "cell": base,
+                        "position": feet,
+                        "sides": sides,
+                        "solid": solid_flags,
+                        "all_solid": all_solid,
+                        "hide_sealed": self.hide_sealed,
+                    }));
+                    tracing::info!(
+                        cell = ?base,
+                        position = ?feet,
+                        all_solid,
+                        hide_sealed = self.hide_sealed,
+                        "Decoy burrow sealed at new offset"
+                    );
+                }
+            }
+            return true;
         }
         if !self.dark && !(self.after_dawn && (self.pocket_holding_sealed() || self.covered())) {
             let below_surface = self
@@ -2944,8 +3036,43 @@ impl Gear {
                 && !rejected_cells.contains(&under)
                 && (eligible_column(base[0], base[1], base[2], false)
                     || eligible_column(base[0], base[1], base[2], true));
-            if !standing_ok {
-                let why = if !on_ground {
+            let active_attacker = self.player_attacker_within(stream, feet, 64.);
+            let attacker_world = active_attacker.as_ref().map(|_| {
+                sim::PaletteWorld::for_movement(
+                    stream.collision_store(),
+                    collisions.registry(stream.network_id_mode()),
+                    stream.current_dimension(),
+                )
+            });
+            let attacker_sees = |att_pos: [f32; 3], x: i32, y: i32, z: i32| -> bool {
+                let Some(ref world) = attacker_world else {
+                    return false;
+                };
+                let att_eye = sim::Vec3::new(
+                    f64::from(att_pos[0]),
+                    f64::from(att_pos[1]) + 1.62,
+                    f64::from(att_pos[2]),
+                );
+                let target = sim::Vec3::new(x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);
+                let delta = target - att_eye;
+                let dist = delta.length_squared().sqrt();
+                if dist <= 0.5 {
+                    return true;
+                }
+                world
+                    .block_interaction_ray_current(att_eye, delta * (1. / dist), dist)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            };
+            let standing_exposed = active_attacker
+                .as_ref()
+                .is_some_and(|(_, _, _, att_pos)| attacker_sees(*att_pos, base[0], base[1], base[2]));
+            let evade_standing_site = standing_ok && standing_exposed;
+            if !standing_ok || evade_standing_site {
+                let why = if evade_standing_site {
+                    "player_attacker_line_of_sight"
+                } else if !on_ground {
                     "not_standing_on_ground"
                 } else if rejected_cells.contains(&under) {
                     "recently_rejected"
@@ -2962,7 +3089,9 @@ impl Gear {
                 } else {
                     "no_roof_support_or_floor"
                 };
-                if now.saturating_sub(self.pocket_log_at) >= Duration::from_secs(2) {
+                if !evade_standing_site
+                    && now.saturating_sub(self.pocket_log_at) >= Duration::from_secs(2)
+                {
                     self.pocket_log_at = now;
                     self.events.push(json!({
                         "kind": "dig_pocket_rejected", "reason": why,
@@ -2999,7 +3128,10 @@ impl Gear {
                     let gx = existing[0].floor() as i32;
                     let gy = existing[1].floor() as i32;
                     let gz = existing[2].floor() as i32;
-                    if eligible_column(gx, gy, gz, true) {
+                    let still_hidden = active_attacker
+                        .as_ref()
+                        .is_none_or(|(_, _, _, att_pos)| !attacker_sees(*att_pos, gx, gy, gz));
+                    if eligible_column(gx, gy, gz, true) && (!evade_standing_site || still_hidden) {
                         Some(existing)
                     } else {
                         self.dig_pocket_goal = None;
@@ -3010,6 +3142,63 @@ impl Gear {
                 };
                 let goal = goal.or_else(|| {
                     let dy_order = [0i32, 1, -1, 2, -2, 3, -3, 4, -4, 5, 6];
+                    if let Some((_, _, att_dist, att_pos)) = active_attacker.as_ref() {
+                        let mut best: Option<(u8, f32, [f32; 3])> = None;
+                        for allow_hard_third in [false, true] {
+                            for radius in 1i32..=24 {
+                                for dx in -radius..=radius {
+                                    for dz in -radius..=radius {
+                                        if dx.abs() != radius && dz.abs() != radius {
+                                            continue;
+                                        }
+                                        let x = base[0] + dx;
+                                        let z = base[2] + dz;
+                                        for &dy in &dy_order {
+                                            let y = base[1] + dy;
+                                            let cu = [x, y - 1, z];
+                                            if rejected_cells.contains(&cu)
+                                                || !eligible_column(x, y, z, allow_hard_third)
+                                            {
+                                                continue;
+                                            }
+                                            let cand = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+                                            let occluded = !attacker_sees(*att_pos, x, y, z);
+                                            let cand_att_dist = (cand[0] - att_pos[0])
+                                                .hypot(cand[2] - att_pos[2]);
+                                            let farther = cand_att_dist >= *att_dist + 2.0;
+                                            let tier = match (occluded, farther) {
+                                                (true, true) => 3,
+                                                (true, false) => 2,
+                                                (false, true) => 1,
+                                                (false, false) => 0,
+                                            };
+                                            if evade_standing_site && tier == 0 {
+                                                continue;
+                                            }
+                                            let walk_dist = (cand[0] - feet[0])
+                                                .hypot(cand[2] - feet[2]);
+                                            let score = walk_dist - cand_att_dist * 0.25;
+                                            let better = best.is_none_or(|(bt, bs, _)| {
+                                                tier > bt || (tier == bt && score < bs)
+                                            });
+                                            if better {
+                                                best = Some((tier, score, cand));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if best.is_some_and(|(t, _, _)| t >= 2) {
+                                break;
+                            }
+                        }
+                        if let Some((_, _, cand)) = best {
+                            return Some(cand);
+                        }
+                        if evade_standing_site {
+                            return None;
+                        }
+                    }
                     for allow_hard_third in [false, true] {
                         for radius in 1i32..=24 {
                             for dx in -radius..=radius {
@@ -3073,6 +3262,33 @@ impl Gear {
                             "kind": "dig_pocket_walk_to_ground", "reason": why,
                             "cell": under, "goal": goal, "position": feet,
                         }));
+                        if let Some((att_id, ref att_name, att_dist, att_pos)) = active_attacker {
+                            let gx = goal[0].floor() as i32;
+                            let gy = goal[1].floor() as i32;
+                            let gz = goal[2].floor() as i32;
+                            let occluded = !attacker_sees(att_pos, gx, gy, gz);
+                            let goal_att_dist =
+                                (goal[0] - att_pos[0]).hypot(goal[2] - att_pos[2]);
+                            self.events.push(json!({
+                                "kind": "player_evasion_pocket_site",
+                                "actor": att_name,
+                                "runtime_id": att_id,
+                                "distance": att_dist,
+                                "occluded": occluded,
+                                "goal_distance_from_attacker": goal_att_dist,
+                                "goal": goal,
+                                "position": feet,
+                            }));
+                            tracing::info!(
+                                actor = %att_name,
+                                runtime_id = att_id,
+                                distance = att_dist,
+                                occluded,
+                                goal_distance_from_attacker = goal_att_dist,
+                                goal = ?goal,
+                                "Moving to pocket site out of player attacker sight"
+                            );
+                        }
                         tracing::info!(cell = ?under, goal = ?goal, "Walking to eligible dig-down ground");
                         eprintln!("Dig-down pocket walk_to_ground goal={goal:?} from={feet:?}");
                     }
@@ -3094,7 +3310,28 @@ impl Gear {
                     self.pursue(Objective::Escape, "Get safe: walking to natural ground for night pocket");
                     return true;
                 }
-                return false;
+                if !standing_ok {
+                    return false;
+                }
+            }
+            if let Some((att_id, ref att_name, att_dist, _)) = active_attacker {
+                self.events.push(json!({
+                    "kind": "player_evasion_pocket_site_ready",
+                    "actor": att_name,
+                    "runtime_id": att_id,
+                    "distance": att_dist,
+                    "occluded": !standing_exposed,
+                    "cell": base,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    actor = %att_name,
+                    runtime_id = att_id,
+                    distance = att_dist,
+                    occluded = !standing_exposed,
+                    cell = ?base,
+                    "Committed pocket site with player attacker in range"
+                );
             }
             // Standing on eligible natural ground: commit anchor [cx, cy, cz]!
             self.dig_pocket_step = 1;
@@ -3391,6 +3628,92 @@ impl Gear {
         // STEP 6: Hold sealed inside the verified 6-side pocket until dawn.
         if self.dig_pocket_step == 6 {
             let roof = [base[0], base[1] + 2, base[2]];
+            let wall_breached = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                !solid_block([base[0] + dx, base[1], base[2] + dz])
+                    || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
+            });
+            let pocket_breached = !solid_block(roof) || wall_breached;
+            let decoy_trigger = if pocket_breached {
+                self.nearest_remote_player(stream, feet, 6.)
+                    .map(|(aid, aname, adist, apos, auuid)| {
+                        if !self.hostile_players.contains(&auuid) {
+                            self.hostile_players.push(auuid);
+                        }
+                        ("pocket_breached_within_6m", aid, aname, adist, apos, true)
+                    })
+            } else {
+                None
+            }
+            .or_else(|| {
+                self.player_attacker_within(stream, feet, 16.)
+                    .map(|(aid, aname, adist, apos)| {
+                        ("player_attacker_within_16m", aid, aname, adist, apos, false)
+                    })
+            });
+            if let Some((trigger, aid, aname, adist, apos, bypass_cooldown)) = decoy_trigger {
+                let on_cooldown = !bypass_cooldown
+                    && self
+                        .decoy_last_at
+                        .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(60));
+                if !on_cooldown {
+                    self.hide = Some((now, base[1] as f32, base[1] as f32));
+                    self.hide_at_floor = true;
+                    self.hide_sealed = true;
+                    self.hide_roof = Some(roof);
+                    self.hide_seal_column = Some([base[0], base[2]]);
+                    self.hide_last_cell = Some(base);
+                    self.hide_bend_steps = 0;
+                    self.hide_bend_from = None;
+                    self.remember_cut(base);
+                    self.remember_cut([base[0], base[1] + 1, base[2]]);
+                    if self.start_decoy_burrow_for(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        trigger,
+                        aid,
+                        &aname,
+                        adist,
+                        apos,
+                        bypass_cooldown,
+                    ) {
+                        // Stop resealing the first shaft: burrow 4 to 8 blocks sideways
+                        // away from the attacker and leave the first shaft as a decoy.
+                        self.dig_pocket_step = 0;
+                        self.dig_pocket_started_at = now;
+                        self.dig_pocket_sent_at = Duration::ZERO;
+                        self.pocket_state = "decoy_burrow";
+                        self.set_get_safe_step("decoy_burrow", feet);
+                        let _ = self.dig_in(stream, collisions, player, feet, now, true, true, true);
+                        return true;
+                    }
+                    if self
+                        .survival
+                        .decoy_unavailable_log_at
+                        .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))
+                    {
+                        self.survival.decoy_unavailable_log_at = Some(now);
+                        self.events.push(json!({
+                            "kind": "decoy_burrow_unavailable",
+                            "trigger": trigger,
+                            "actor": aname,
+                            "runtime_id": aid,
+                            "distance": adist,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            trigger,
+                            actor = %aname,
+                            runtime_id = aid,
+                            distance = adist,
+                            position = ?feet,
+                            "Decoy burrow triggered but no covered natural heading available"
+                        );
+                    }
+                }
+            }
             if !solid_block(roof) {
                 // Roof was broken or server rejected placement; re-seal immediately.
                 self.hide_sealed = false;
