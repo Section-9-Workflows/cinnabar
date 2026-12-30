@@ -5374,7 +5374,7 @@ impl Gear {
             } else {
                 "Flee owner: moving away from the threat"
             };
-            self.pathfind.start_go_to(goal, 1.5, now);
+            self.pathfind.start_flee_to(goal, 1.5, now);
             let outcome = self.tick_pathfind_drive(
                 stream,
                 collisions,

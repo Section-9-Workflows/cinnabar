@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub(in crate::play) enum Skill {
     GoTo { goal: [f32; 3], radius: f32 },
+    FleeTo { goal: [f32; 3], radius: f32 },
     Collect { kind: CollectKind, count: u32 },
     FleeToSafety,
     GoHome { home: [f32; 3], doorstep: bool },
@@ -206,7 +207,8 @@ impl Runner {
 
     /// True while a flight follows a planned route.
     pub fn fleeing_on_route(&self) -> bool {
-        matches!(self.skill, Some(Skill::FleeToSafety)) && self.plan.is_some()
+        matches!(self.skill, Some(Skill::FleeToSafety | Skill::FleeTo { .. }))
+            && self.plan.is_some()
     }
 
     /// True when the active step is a Bridge that clicks `face` of `against`.
@@ -294,6 +296,23 @@ impl Runner {
         }
         self.reset();
         self.skill = Some(Skill::GoTo { goal, radius });
+        self.started_at = Some(now);
+        self.last_progress_at = Some(now);
+    }
+
+    /// Walk to a committed flee goal on foot first, falling back to a dig route
+    /// only when no on-foot route gains ground.
+    pub fn start_flee_to(&mut self, goal: [f32; 3], radius: f32, now: Duration) {
+        if matches!(self.skill, Some(Skill::FleeTo { goal: g, radius: r }) if g == goal && r == radius)
+        {
+            return;
+        }
+        if matches!(self.skill, Some(Skill::FleeTo { .. })) {
+            self.skill = Some(Skill::FleeTo { goal, radius });
+            return;
+        }
+        self.reset();
+        self.skill = Some(Skill::FleeTo { goal, radius });
         self.started_at = Some(now);
         self.last_progress_at = Some(now);
     }
@@ -396,7 +415,7 @@ impl Runner {
             Skill::Collect { kind, count } => {
                 self.tick_collect(&world, stream, player, feet, now, gear, kind, count)
             }
-            Skill::GoTo { goal, radius } => {
+            Skill::GoTo { goal, radius } | Skill::FleeTo { goal, radius } => {
                 if horizontal(feet, goal) <= radius && (feet[1] - goal[1]).abs() <= 2. {
                     SkillOutcome::Succeeded {
                         detail: format!("arrived {:.1} {:.1} {:.1}", feet[0], feet[1], feet[2]),
@@ -1043,7 +1062,12 @@ impl Runner {
             let search_started = Instant::now();
             // A flight that dug and pillared let two mobs catch the player.
             // Run on foot whenever that gains ground, and dig only otherwise.
-            let on_foot = matches!(self.skill, Some(Skill::FleeToSafety))
+            let min_flee_y = if matches!(self.skill, Some(Skill::FleeTo { .. })) {
+                feet[1].min(goal[1]) - FLEE_DESCENT
+            } else {
+                goal[1] - FLEE_DESCENT
+            };
+            let on_foot = matches!(self.skill, Some(Skill::FleeToSafety | Skill::FleeTo { .. }))
                 .then(|| {
                     plan_on_foot(
                         world,
@@ -1055,7 +1079,7 @@ impl Runner {
                     )
                 })
                 .filter(|plan| {
-                    plan.steps.iter().all(|step| step.to[1] >= goal[1] - FLEE_DESCENT)
+                    plan.steps.iter().all(|step| step.to[1] >= min_flee_y)
                         && plan.steps.last().is_some_and(|step| {
                             plan.reached
                                 || horizontal(step.to, goal) + 3. <= horizontal(feet, goal)
