@@ -1647,6 +1647,11 @@ impl Game {
         }
         let Some(reason) = reason else { return };
         let original = self.gear.active_decision.take();
+        if original.as_ref().is_some_and(|a| {
+            matches!(a.choice.as_str(), "hunt_animals" | "forage_food")
+        }) {
+            self.gear.release_hunt_owner("superseded_by_survival_reflex", now);
+        }
         let proposal = original.as_ref().map(|a| json!({"choice":a.choice,"params":a.params,
             "decision_id":a.decision_id,"answered_observation_seq":a.answered_observation_seq}));
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -1690,6 +1695,33 @@ impl Game {
         feet: [f32; 3],
     ) {
         if choice == "continue" {
+            return;
+        }
+        // One hunt owner holds the tick from the entity-id target lock until
+        // the server-confirmed drops are picked up. Emergency choices and the
+        // dusk return still take the tick; the hunt owner logs the hold.
+        if self.gear.hunt_owner_holds_tick(now)
+            && !matches!(
+                choice,
+                "go_home"
+                    | "flee"
+                    | "fight"
+                    | "hide"
+                    | "heal"
+                    | "eat"
+                    | "rest"
+                    | "sleep_in_bed"
+                    | "self_preservation"
+                    | "unstuck"
+                    | "place_bed"
+                    | "dig_out"
+            )
+        {
+            self.gear.events.push(serde_json::json!({
+                "kind": "hunt_owner_hold",
+                "next_choice": choice,
+            }));
+            tracing::info!(next_choice = choice, "Holding hunt owner through a brain pick");
             return;
         }
         if let Some(active) = self.gear.active_decision.as_ref()
@@ -1791,6 +1823,9 @@ impl Game {
         if let Some(prev) = self.gear.active_decision.take()
             && prev.decision_id != decision_id
         {
+            if matches!(prev.choice.as_str(), "hunt_animals" | "forage_food") {
+                self.gear.release_hunt_owner(&format!("superseded_by_{choice}"), now);
+            }
             if prev.choice == "explore" {
                 // The brain record for a superseded explore has no end
                 // position or view; log both here so the run is readable.
