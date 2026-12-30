@@ -227,6 +227,54 @@ fn grounded_log_in_column(
     None
 }
 
+/// Whether harvesting this trunk base could touch another player's build.
+/// The wide `threatens_structure` volume protects cuts that hollow ground
+/// under a build; breaking one log cannot. Only a constructed block stacked
+/// in the trunk's own column, or one beside the base, is close enough to be
+/// affected. Own refuge cells are exempt, as with the other structure guards.
+fn log_harvest_guarded(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    cell: Cell,
+    own: &[Cell],
+) -> bool {
+    if terrain::constructed_near_exempt(stream, collisions, cell, 3, own) {
+        return true;
+    }
+    (cell[1] + 1..=cell[1] + 12).any(|y| {
+        let above = [cell[0], y, cell[2]];
+        !own.contains(&above)
+            && terrain::identifier_uncached(stream, collisions, above)
+                .is_some_and(|id| terrain::is_constructed(id))
+    })
+}
+
+/// Natural-tree evidence for a grounded log column: a natural support below
+/// and leaves in the canopy around the column. A placed log wall, beam or
+/// cabin log has no foliage and never passes, so relaxing the wide structure
+/// guard cannot admit another player's build as a wood source.
+fn natural_tree_evidence(
+    stream: &WorldStream,
+    collisions: &gameplay::movement::PhysicsCollisionRegistries,
+    cell: Cell,
+) -> Option<Cell> {
+    let below =
+        terrain::identifier_uncached(stream, collisions, [cell[0], cell[1] - 1, cell[2]])?;
+    if !terrain::natural_solid(below) {
+        return None;
+    }
+    (-2..=2).find_map(|dx| {
+        (-2..=2).find_map(|dz| {
+            (cell[1] + 2..=cell[1] + 8).find_map(|y| {
+                let leaf = [cell[0] + dx, y, cell[2] + dz];
+                terrain::identifier_uncached(stream, collisions, leaf)
+                    .is_some_and(|id| id.ends_with("_leaves"))
+                    .then_some(leaf)
+            })
+        })
+    })
+}
+
 fn scan_column(
     view: &View<'_>,
     gear: &Gear,
@@ -261,15 +309,21 @@ fn scan_column(
         }
         return;
     }
-    if terrain::constructed_near(view.stream, view.collisions, cell, 3)
-        || terrain::threatens_structure(view.stream, view.collisions, cell, &scan.own)
-    {
+    if log_harvest_guarded(view.stream, view.collisions, cell, &scan.own) {
         scan.near_build += 1;
         if scan.rejections.len() < 8 {
             scan.rejections.push((cell, "near_build"));
         }
         return;
     }
+    let Some(leaves) = natural_tree_evidence(view.stream, view.collisions, cell) else {
+        scan.near_build += 1;
+        if scan.rejections.len() < 8 {
+            scan.rejections.push((cell, "not_natural_tree"));
+        }
+        return;
+    };
+    tracing::info!(?cell, ?leaves, "Collect2 accepted a natural tree trunk");
     let feet = scan.origin_feet;
     let d = ((wx as f32 + 0.5 - feet[0]).powi(2) + (wz as f32 + 0.5 - feet[2]).powi(2)).sqrt();
     let home_dist = gear.distance_from_home(pos);
@@ -622,8 +676,8 @@ impl Gear {
                     return;
                 }
                 let own_cells = own.get_or_insert_with(|| self.own_structure_cells(dimension));
-                if terrain::constructed_near(stream, collisions, cell, 3)
-                    || terrain::threatens_structure(stream, collisions, cell, own_cells)
+                if log_harvest_guarded(stream, collisions, cell, own_cells)
+                    || natural_tree_evidence(stream, collisions, cell).is_none()
                 {
                     return;
                 }
