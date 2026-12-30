@@ -2030,6 +2030,30 @@ impl Gear {
         }
     }
 
+    /// A hostile stands in room 0's cavity or corridor, including the cell
+    /// above its feet. Used to keep an in-refuge craft from running while the
+    /// room is breached.
+    fn hostile_in_room(&self, site: &shelter::Shelter) -> bool {
+        let room_cells: Vec<[i32; 3]> = (0..=shelter::ROOM_DEPTH)
+            .flat_map(|d| (0..2).map(move |h| site.cell(d, h, 0)))
+            .collect();
+        self.menu_state.threats.iter().any(|t| {
+            let Some(pos) = t["position"].as_array() else {
+                return false;
+            };
+            let (Some(mx), Some(my), Some(mz)) = (
+                pos.first().and_then(|v| v.as_f64()),
+                pos.get(1).and_then(|v| v.as_f64()),
+                pos.get(2).and_then(|v| v.as_f64()),
+            ) else {
+                return false;
+            };
+            let cell = [mx.floor() as i32, my.floor() as i32, mz.floor() as i32];
+            room_cells.contains(&cell)
+                || room_cells.contains(&[cell[0], cell[1] + 1, cell[2]])
+        })
+    }
+
     /// A refuge is remembered and the home around it is not finished.
     fn home_unfinished(&self) -> bool {
         self.shelter.is_some() && self.campaign.home_done < 5
@@ -2478,6 +2502,62 @@ impl Gear {
                         }
                     }
                     hunt::FoodChoiceStep::Active => {}
+                }
+            }
+            // A served craft decision must also reach its executor while the
+            // closed home owns the tick, or the player stays unarmed behind a
+            // shut door with the planks and home table needed for a sword.
+            // Only a wooden sword may be crafted here, and only inside a
+            // verified closed refuge at an already reachable indoor table:
+            // the craft never opens the door, never stages a room entry and
+            // never sends a goal outside the room.
+            let craft_table = (self.doorway_breakout.is_none()
+                && !self.doorway_plug_active
+                && self.shelter_habitable)
+                .then(|| self.shelter.as_ref())
+                .flatten()
+                .filter(|site| {
+                    site.dimension == stream.current_dimension()
+                        && site.closed_door(stream, collisions)
+                        && site.intact_shell(stream, collisions)
+                })
+                .and_then(|site| {
+                    let table =
+                        self.known_crafting_table(stream, collisions, feet, self.menu_state.home, now)?;
+                    let reachable = site.contains([
+                        table[0] as f32 + 0.5,
+                        table[1] as f32,
+                        table[2] as f32 + 0.5,
+                    ]) && crafting::table::can_interact_block(stream, collisions, feet, table);
+                    (reachable && !self.hostile_in_room(site)).then_some(table)
+                });
+            if craft_table.is_some()
+                && self.goal.is_none()
+                && self.mine.is_none()
+                && self.use_block.is_none()
+                && let Some(active) = self.active_decision.clone()
+                && active.choice == "craft"
+                && active.params.get("item").and_then(|v| v.as_str())
+                    == Some("minecraft:wooden_sword")
+            {
+                match self.execute_craft_choice(
+                    stream, collisions, player, feet, &active, route_blocked, now,
+                ) {
+                    Ok(true) => {
+                        self.active_decision = None;
+                        let mut done = active;
+                        done.succeeded = true;
+                        self.menu_outcomes
+                            .push(self.decision_record(&done, "succeeded", None, player));
+                    }
+                    Ok(false) => {}
+                    Err(reason) => {
+                        if let menu::MenuOutcome::Finished(record) =
+                            self.finish_decision(reason, now, stream, player, feet)
+                        {
+                            self.menu_outcomes.push(record);
+                        }
+                    }
                 }
             }
             return;

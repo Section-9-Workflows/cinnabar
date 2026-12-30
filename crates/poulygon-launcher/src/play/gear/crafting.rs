@@ -639,7 +639,16 @@ impl Gear {
             && (axe_boards == 0 || boards >= axe_boards);
         let need_iron_sword = !saving_iron && !has_iron_or_better_sword && iron >= 2;
         let need_stone_sword = !has_stone_or_better_sword && !need_iron_sword && cobble >= 2;
-        let need_wooden_sword = !has_any_sword && sword_boards > 0 && !saving_home_wood;
+        // A wooden sword is worth its boards even while saving wood for the
+        // bed: it costs two planks and one stick, and the bed still needs only
+        // three planks. Without a sword the sealed player cannot take the
+        // armed daylight sortie, so hold back exactly the bed's planks and no more.
+        let sword_while_saving = !has_any_sword
+            && sword_id == "minecraft:wooden_sword"
+            && boards >= sword_boards + 3
+            && sticks >= 1;
+        let need_wooden_sword =
+            !has_any_sword && sword_boards > 0 && (!saving_home_wood || sword_while_saving);
         let need_iron_pick = !saving_iron && !has_iron_or_better_pick && iron >= 3;
         let need_stone_pick = !has_stone_or_better_pick && !need_iron_pick && cobble >= 3;
         let need_wooden_pick = !has_any_pick && pick_boards > 0 && !saving_home_wood;
