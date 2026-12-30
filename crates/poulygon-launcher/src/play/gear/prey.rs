@@ -72,7 +72,17 @@ impl Sightings {
         true
     }
 
+    /// Delete a sighting on the first visit that finds nothing there.
+    pub(super) fn forget_visited(&mut self, dimension: i32, position: [f32; 3]) {
+        self.seen.retain(|s| {
+            s.dimension != dimension || flat(s.position, position) > ARRIVED
+        });
+        self.approach = None;
+    }
+
     /// Nearest fresh sighting on natural open ground in the current dimension.
+    /// A sighting is a decaying hint for where to start a sweep, not a trip
+    /// destination.
     pub(super) fn nearest_sighting(
         &self,
         stream: &WorldStream,

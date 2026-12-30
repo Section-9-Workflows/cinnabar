@@ -442,7 +442,7 @@ fn open_grass_at(
 
 /// Nearest loaded grassland that the search has not visited lately. Sheep live
 /// on grass, so at least five of the eight samples around a place must be grass.
-fn open_grass_goal(
+pub(super) fn open_grass_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
     gear: &Gear,
@@ -606,8 +606,9 @@ pub(super) fn loaded_sheep_present(
     })
 }
 
-/// Walk goal when wool is needed and no matching sheep is loaded: the last
-/// sheep sighting, then open-grass sweep waypoints.
+/// Walk goal when wool is needed and no matching sheep is loaded: one bounded
+/// outward leg toward open grass. Remembered sheep ground is a decaying hint,
+/// never a trip destination.
 pub(super) fn wool_travel_goal(
     stream: &WorldStream,
     collisions: &PhysicsCollisionRegistries,
@@ -615,12 +616,6 @@ pub(super) fn wool_travel_goal(
     feet: [f32; 3],
     now: Duration,
 ) -> Option<[f32; 3]> {
-    if let Some(ground) = gear.hunt.sheep_ground(gear, now)
-        && (ground[1] - feet[1]).abs() <= 12.
-        && horizontal(feet, ground) > 8.
-    {
-        return Some(ground);
-    }
     let base = feet.map(|v| v.floor() as i32);
     if let Some((at, cell, found)) = gear.hunt.wool_scan.get()
         && now.saturating_sub(at) < Duration::from_secs(3)

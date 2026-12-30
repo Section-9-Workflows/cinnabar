@@ -2274,7 +2274,6 @@ impl Gear {
                 }
                 if self.repair.is_none()
                     && self.at_home(feet)
-                    && repair::fill_material_shell(player).is_some()
                     && !self.active_decision.as_ref().is_some_and(|a| {
                         matches!(
                             a.choice.as_str(),
