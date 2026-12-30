@@ -3942,11 +3942,13 @@ impl Gear {
                     .map(|site| {
                         let mut cells: std::collections::HashSet<[i32; 3]> =
                             site.cavity.iter().copied().collect();
-                        for d in 0..=super::shelter::ROOM_DEPTH {
+                        for d in 1..=super::shelter::ROOM_DEPTH {
                             for h in 0..2 {
                                 cells.insert(site.cell(d, h, 0));
                             }
                         }
+                        cells.remove(&mouth);
+                        cells.remove(&head);
                         cells
                     })
                     .unwrap_or_default();
@@ -5958,6 +5960,7 @@ impl Gear {
                 room.insert(site.cell(d, h, 0));
             }
         }
+        let has_pickaxe = super::count(player, |b| b.ends_with("_pickaxe")) > 0;
         let start = feet.map(|v| v.floor() as i32);
         let mut best_pre: std::collections::HashMap<[i32; 3], Option<[i32; 3]>> =
             std::collections::HashMap::new();
@@ -5982,7 +5985,10 @@ impl Gear {
                         best_pre.insert(step_up, pre);
                         queue.push_back((step_up, pre));
                     } else if pre.is_none()
-                        && breakout_soft_block(id(head))
+                        && (breakout_soft_block(id(head))
+                            || (has_pickaxe
+                                && id(head) == Some("minecraft:cobblestone")
+                                && own.binary_search(&head).is_ok()))
                         && super::terrain::first_constructed(stream, collisions, head, &own)
                             .is_none()
                     {
@@ -6014,7 +6020,6 @@ impl Gear {
                 ))
             })
             .collect();
-        let has_pickaxe = super::count(player, |b| b.ends_with("_pickaxe")) > 0;
         let mut best: Option<((u8, u8, u8, i32), super::DoorwayBreakout)> = None;
         for (inside_cell, pre_break) in best_pre {
             if inside_cell[1] != mouth[1] {

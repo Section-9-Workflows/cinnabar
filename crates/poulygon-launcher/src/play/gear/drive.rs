@@ -418,7 +418,10 @@ impl Gear {
                     bo.pre_break == Some(target) || bo.wall_lo == target || bo.wall_hi == target
                 })
             {
-                if own_cells.contains(&target) {
+                let own_shell = self.shelter.as_ref().is_some_and(|site| {
+                    site.dimension == dimension && site.shell_cells().contains(&target)
+                });
+                if own_cells.contains(&target) || own_shell {
                     Some("own_recorded_cell")
                 } else if target_id.is_some_and(|id| {
                     super::terrain::natural_solid(id) && !super::terrain::is_constructed(id)
