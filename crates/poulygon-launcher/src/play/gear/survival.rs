@@ -5190,8 +5190,9 @@ impl Gear {
     }
 
     /// One persistent execution owner for a served flee choice. Moves away from
-    /// the threat, preferring the home path when it leads away, and completes on
-    /// a server-confirmed position outside threat range or line of sight.
+    /// the threat, preferring the home path when it leads away without closing
+    /// on another known ranged hostile, and completes with release hysteresis
+    /// once the nearest threat is outside the release radius.
     pub(super) fn tick_flee_owner(
         &mut self,
         stream: &WorldStream,
@@ -5201,12 +5202,31 @@ impl Gear {
         now: Duration,
         alive: bool,
     ) -> bool {
+        const FLEE_ENTER_DIST: f64 = 16.0;
+        const FLEE_RELEASE_DIST: f64 = 22.0;
         if !alive
             || self.in_closed_refuge
             || self.doorway_breakout.is_some()
             || self.pocket_holding_sealed()
             || self.dig_pocket_step == 7
         {
+            if self.flee_owner_active {
+                let reason = if self.in_closed_refuge {
+                    "in_closed_refuge"
+                } else {
+                    "owner_yielded"
+                };
+                let handoff = if self.in_closed_refuge {
+                    "refuge"
+                } else {
+                    "other"
+                };
+                self.events.push(json!({
+                    "kind": "flee_owner_completed", "reason": reason,
+                    "handoff": handoff, "position": feet,
+                    "server_confirmed": player.inventory.ledger().pending_request_count() == 0,
+                }));
+            }
             self.flee_owner_active = false;
             self.flee_owner_goal = None;
             self.flee_owner_astar_since = None;
@@ -5232,20 +5252,71 @@ impl Gear {
             .as_ref()
             .filter(|active| active.choice == "flee")
             .cloned();
+        let threat_pos = self.menu_state.threats.iter().min_by(|a, b| {
+            a["distance"].as_f64().unwrap_or(f64::MAX)
+                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
+        }).and_then(|t| {
+            let pos = t["position"].as_array()?;
+            Some([
+                pos.first()?.as_f64()? as f32,
+                pos.get(1)?.as_f64()? as f32,
+                pos.get(2)?.as_f64()? as f32,
+            ])
+        });
+        let (threat_dist, threat_kind) = self.menu_state.threats.iter().min_by(|a, b| {
+            a["distance"].as_f64().unwrap_or(f64::MAX)
+                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
+        }).map(|t| (
+            t["distance"].as_f64().unwrap_or(f64::MAX),
+            t["kind"].as_str().unwrap_or("").to_owned(),
+        )).unwrap_or((f64::MAX, String::new()));
         let health = self.health_fraction.unwrap_or(1.);
-        let critical_flee = active_flee.is_none()
+        // Enter critical flee at the same 16 m (or exposed within 20 m)
+        // boundary where tick_home_route preempts, then hold the active flee
+        // through the 22 m release hysteresis band so the two owners do not
+        // thrash across 16 m.
+        let critical_enter = active_flee.is_none()
             && health <= 0.3
-            && self
-                .menu_state
-                .threats
-                .iter()
-                .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 24.);
+            && (threat_dist <= FLEE_ENTER_DIST || self.exposed_threat(stream, collisions, feet));
+        let critical_hold = active_flee.is_none()
+            && self.flee_owner_active
+            && health <= 0.3;
+        let critical_flee = critical_enter || critical_hold;
         if active_flee.is_none() && !critical_flee {
             if self.flee_owner_active {
                 self.flee_owner_active = false;
                 self.flee_owner_goal = None;
                 self.flee_owner_astar_since = None;
                 self.clear_stale_flee_home_route();
+                let handoff = if self.home_route_active
+                    || self.respawn_cave_until.is_some()
+                    || self
+                        .active_decision
+                        .as_ref()
+                        .is_some_and(|a| a.choice == "go_home")
+                    || self.dark
+                    || self.dusk_near
+                {
+                    "home_route"
+                } else {
+                    "idle"
+                };
+                self.events.push(json!({
+                    "kind": "flee_owner_completed", "reason": "health_recovered",
+                    "handoff": handoff, "position": feet, "threat_distance": threat_dist,
+                    "server_confirmed": player.inventory.ledger().pending_request_count() == 0,
+                }));
+                if handoff == "home_route" {
+                    if self.home_route_active {
+                        self.home_route_interrupted_at = None;
+                        self.home_route_reason = None;
+                    }
+                    self.events.push(json!({
+                        "kind": "flee_owner_handoff", "reason": "health_recovered",
+                        "to": "home_route", "position": feet,
+                        "threat_distance": threat_dist,
+                    }));
+                }
             }
             self.flee_owner_blocked = None;
             return false;
@@ -5271,28 +5342,8 @@ impl Gear {
         } else {
             Duration::ZERO
         };
-        let threat_pos = self.menu_state.threats.iter().min_by(|a, b| {
-            a["distance"].as_f64().unwrap_or(f64::MAX)
-                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
-        }).and_then(|t| {
-            let pos = t["position"].as_array()?;
-            Some([
-                pos.first()?.as_f64()? as f32,
-                pos.get(1)?.as_f64()? as f32,
-                pos.get(2)?.as_f64()? as f32,
-            ])
-        });
-        let (threat_dist, threat_kind) = self.menu_state.threats.iter().min_by(|a, b| {
-            a["distance"].as_f64().unwrap_or(f64::MAX)
-                .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
-        }).map(|t| (
-            t["distance"].as_f64().unwrap_or(f64::MAX),
-            t["kind"].as_str().unwrap_or("").to_owned(),
-        )).unwrap_or((f64::MAX, String::new()));
         let threat_kind = threat_kind.as_str();
-        let ranged = threat_kind.contains("skeleton")
-            || threat_kind.contains("stray")
-            || threat_kind.contains("pillager");
+        let ranged = is_ranged_hostile_kind(threat_kind);
         if critical_flee && now.saturating_sub(self.critical_health_log_at) >= Duration::from_secs(2) {
             self.critical_health_log_at = now;
             self.events.push(json!({
@@ -5323,13 +5374,7 @@ impl Gear {
             self.flee_owner_progress_at = now;
         }
         let stalled_for = now.saturating_sub(self.flee_owner_progress_at);
-        if threat_dist > 16. {
-            self.events.push(json!({
-                "kind": "flee_owner_completed", "reason": "threat_out_of_range",
-                "position": feet, "threat_distance": threat_dist,
-                "server_confirmed": player.inventory.ledger().pending_request_count() == 0,
-            }));
-            tracing::info!(position = ?feet, threat_dist, "Flee owner completed");
+        if threat_dist > FLEE_RELEASE_DIST {
             self.flee_owner_active = false;
             self.flee_owner_goal = None;
             self.flee_owner_astar_since = None;
@@ -5340,6 +5385,44 @@ impl Gear {
                 self.menu_outcomes.push(record);
                 self.active_decision = None;
             }
+            let handoff = if self.home_route_active
+                || self.respawn_cave_until.is_some()
+                || self
+                    .active_decision
+                    .as_ref()
+                    .is_some_and(|a| a.choice == "go_home")
+                || self.dark
+                || self.dusk_near
+            {
+                "home_route"
+            } else {
+                "idle"
+            };
+            if handoff == "home_route" && self.home_route_active {
+                self.home_route_interrupted_at = None;
+                self.home_route_reason = None;
+            }
+            self.events.push(json!({
+                "kind": "flee_owner_completed", "reason": "threat_out_of_range",
+                "position": feet, "threat_distance": threat_dist,
+                "release_distance": FLEE_RELEASE_DIST, "handoff": handoff,
+                "server_confirmed": player.inventory.ledger().pending_request_count() == 0,
+            }));
+            if handoff == "home_route" {
+                self.events.push(json!({
+                    "kind": "flee_owner_handoff", "reason": "threat_out_of_range",
+                    "to": "home_route", "position": feet,
+                    "threat_distance": threat_dist,
+                    "release_distance": FLEE_RELEASE_DIST,
+                }));
+            }
+            tracing::info!(
+                position = ?feet,
+                threat_dist,
+                release_distance = FLEE_RELEASE_DIST,
+                handoff,
+                "Flee owner completed"
+            );
             return false;
         }
         let blocked_reason = if stalled_for >= Duration::from_secs(10)
@@ -5379,13 +5462,49 @@ impl Gear {
             }
             return false;
         }
+        let nearby_threats: Vec<([f32; 3], bool)> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter_map(|t| {
+                let dist = t["distance"].as_f64().unwrap_or(f64::MAX);
+                let is_ranged = is_ranged_hostile_kind(t["kind"].as_str().unwrap_or(""));
+                if dist > if is_ranged { 24.0 } else { 16.0 } {
+                    return None;
+                }
+                let pos = t["position"].as_array()?;
+                Some((
+                    [
+                        pos.first()?.as_f64()? as f32,
+                        pos.get(1)?.as_f64()? as f32,
+                        pos.get(2)?.as_f64()? as f32,
+                    ],
+                    is_ranged,
+                ))
+            })
+            .collect();
         let home = self.home_center().or_else(|| self.home_entrance());
         let prefer_home = home.is_some_and(|h| {
             let to_home_x = h[0] - feet[0];
             let to_home_z = h[2] - feet[2];
+            let home_len = to_home_x.hypot(to_home_z).max(0.01);
+            let (hx, hz) = (to_home_x / home_len, to_home_z / home_len);
             let away_x = threat_pos.map_or(to_home_x, |p| feet[0] - p[0]);
             let away_z = threat_pos.map_or(to_home_z, |p| feet[2] - p[2]);
-            to_home_x * away_x + to_home_z * away_z > 0.
+            let away_from_primary = to_home_x * away_x + to_home_z * away_z > 0.;
+            let closes_on_ranged = nearby_threats.iter().any(|&(t, is_ranged)| {
+                if !is_ranged {
+                    return false;
+                }
+                let rx = t[0] - feet[0];
+                let rz = t[2] - feet[2];
+                let r_dist = rx.hypot(rz);
+                if r_dist > 20.0 || r_dist < 0.01 {
+                    return false;
+                }
+                (hx * rx + hz * rz) / r_dist > 0.25
+            });
+            away_from_primary && !closes_on_ranged
         });
         if prefer_home && !self.night_pocket_due(feet) {
             if let Some(h) = home.filter(|h| !self.home_route_reached(stream, feet, *h)) {
@@ -5413,20 +5532,6 @@ impl Gear {
         } else {
             None
         };
-        let nearby_threats: Vec<[f32; 3]> = self
-            .menu_state
-            .threats
-            .iter()
-            .filter(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.)
-            .filter_map(|t| {
-                let pos = t["position"].as_array()?;
-                Some([
-                    pos.first()?.as_f64()? as f32,
-                    pos.get(1)?.as_f64()? as f32,
-                    pos.get(2)?.as_f64()? as f32,
-                ])
-            })
-            .collect();
         // Keep an active A* flee commitment steady instead of letting mid-jump
         // height jitter re-enter GoTo and reset the planner every tick.
         if let Some(since) = self.flee_owner_astar_since {
@@ -5462,6 +5567,17 @@ impl Gear {
                 && stalled_for < Duration::from_secs(4)
                 && (feet[0] - g[0]).hypot(feet[2] - g[2]) > 2.0
                 && threat_pos.is_none_or(|tp| (g[0] - tp[0]).hypot(g[2] - tp[2]) >= 4.0)
+                && !nearby_threats.iter().any(|&(t, is_ranged)| {
+                    if !is_ranged
+                        || threat_pos
+                            .is_some_and(|tp| (t[0] - tp[0]).hypot(t[2] - tp[2]) <= 0.5)
+                    {
+                        return false;
+                    }
+                    let t_start = (feet[0] - t[0]).hypot(feet[2] - t[2]);
+                    let t_goal = (g[0] - t[0]).hypot(g[2] - t[2]);
+                    t_goal < 20.0 && t_goal + 0.5 < t_start
+                })
         });
         let committed = keep_goal.or_else(|| {
             let world = sim::PaletteWorld::for_movement(
@@ -6725,17 +6841,27 @@ fn breakout_hard_block(id: Option<&str>) -> bool {
     )
 }
 
+/// Returns true for ranged hostile mob kinds that attack from a distance.
+fn is_ranged_hostile_kind(kind: &str) -> bool {
+    kind.contains("skeleton")
+        || kind.contains("stray")
+        || kind.contains("pillager")
+        || kind.contains("witch")
+}
+
 /// Walk candidate flee rays away from `threat_pos` one block at a time,
 /// tracking the real terrain height at each intermediate cell via `stand_at`.
 /// Stops any ray before an unchecked drop or impassable wall. When `home` is
 /// set, scores every safe monotonic ray (`|angle| <= 90 deg`, which strictly
 /// increases distance to `threat_pos` at every step) so a threat standing
 /// between the player and home is flanked toward home rather than driving the
-/// player straight away from it, while staying clear of `nearby_threats`.
+/// player straight away from it, while refusing headings that close on any
+/// secondary melee threat (within 4.5 m) or secondary ranged hostile (within
+/// 20 m).
 fn probe_safe_flee_goal(
     feet: [f32; 3],
     threat_pos: [f32; 3],
-    nearby_threats: &[[f32; 3]],
+    nearby_threats: &[([f32; 3], bool)],
     home: Option<[f32; 3]>,
     mut stand_at: impl FnMut(f32, f32, f32) -> Option<f32>,
 ) -> Option<([f32; 3], bool)> {
@@ -6746,6 +6872,7 @@ fn probe_safe_flee_goal(
     let start_dist = (feet[0] - threat_pos[0]).hypot(feet[2] - threat_pos[2]);
     let start_home_dist = home.map(|h| (feet[0] - h[0]).hypot(feet[2] - h[2]));
     let mut best_home: Option<(f32, [f32; 3], bool)> = None;
+    let mut first_primary_clear: Option<[f32; 3]> = None;
     let mut first_primary: Option<[f32; 3]> = None;
     let mut fallback: Option<(u32, f32, [f32; 3])> = None;
     for angle in [
@@ -6765,11 +6892,16 @@ fn probe_safe_flee_goal(
                 break;
             };
             cur_y = next_y;
-            if secondary_clear && angle.abs() > 0.1 {
-                for &t in nearby_threats {
+            if secondary_clear {
+                for &(t, is_ranged) in nearby_threats {
+                    if (t[0] - threat_pos[0]).hypot(t[2] - threat_pos[2]) <= 0.5 {
+                        continue;
+                    }
                     let t_start = (feet[0] - t[0]).hypot(feet[2] - t[2]);
                     let t_now = (sx - t[0]).hypot(sz - t[2]);
-                    if t_now < 4.5 && t_now + 0.25 < t_start {
+                    let closes_melee = !is_ranged && t_now < 4.5 && t_now + 0.25 < t_start;
+                    let closes_ranged = is_ranged && t_now < 20.0 && t_now + 0.5 < t_start;
+                    if closes_melee || closes_ranged {
                         secondary_clear = false;
                         break;
                     }
@@ -6786,25 +6918,25 @@ fn probe_safe_flee_goal(
                 }
             }
         }
-        if let (Some(h), Some(home_d0)) = (home, start_home_dist)
-            && angle.abs() <= 1.58
-            && let Some((steps, gain, goal)) = furthest_clear
+        if let Some((steps, gain, goal)) = furthest_clear
             && steps >= 6
             && gain >= 2.0
         {
-            let home_d1 = (goal[0] - h[0]).hypot(goal[2] - h[2]);
-            let home_delta = home_d0 - home_d1;
-            let score = gain * 0.5 + home_delta * 1.5;
-            let flanking = angle.abs() > 0.1 && home_delta > 0.0;
-            if best_home.is_none_or(|(best_score, _, _)| score > best_score) {
-                best_home = Some((score, goal, flanking));
+            if let (Some(h), Some(home_d0)) = (home, start_home_dist)
+                && angle.abs() <= 1.58
+            {
+                let home_d1 = (goal[0] - h[0]).hypot(goal[2] - h[2]);
+                let home_delta = home_d0 - home_d1;
+                let score = gain * 0.5 + home_delta * 1.5;
+                let flanking = angle.abs() > 0.1 && home_delta > 0.0;
+                if best_home.is_none_or(|(best_score, _, _)| score > best_score) {
+                    best_home = Some((score, goal, flanking));
+                }
             }
+            first_primary_clear.get_or_insert(goal);
         }
         if let Some((steps, gain, goal)) = furthest {
             if steps >= 6 && gain >= 2.0 {
-                if home.is_none() {
-                    return Some((goal, false));
-                }
                 first_primary.get_or_insert(goal);
             }
             if fallback.is_none_or(|(best_steps, best_gain, _)| {
@@ -6816,6 +6948,9 @@ fn probe_safe_flee_goal(
     }
     if let Some((_, goal, flanking)) = best_home {
         return Some((goal, flanking));
+    }
+    if let Some(goal) = first_primary_clear {
+        return Some((goal, false));
     }
     if let Some(goal) = first_primary {
         return Some((goal, false));
