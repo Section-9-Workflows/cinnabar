@@ -1058,6 +1058,12 @@ pub fn run(
                         send_ms = send_started.elapsed().as_secs_f64() * 1000.;
                     }
                     game.maybe_keyframe(&resources.collisions, &life_snap, objective);
+                    game.gear.settle_fixture_placement(
+                        &game.stream,
+                        &resources.collisions,
+                        &mut game.player,
+                        started.elapsed(),
+                    );
                     game.emit_menu_outcomes(started.elapsed(), feet, alive);
                     // Drive-mode brain decisions apply from the next tick, only
                     // while alive and to a candidate the menu just offered.
@@ -1903,16 +1909,23 @@ impl Game {
             let record =
                 self.gear
                     .decision_record(&prev, "failed", Some("superseded".to_owned()), &self.player);
-            self.manders.telemetry_frame(
-                super::gear::contract_v3::skill_terminal_frame(
-                    &record,
-                    &self.player,
-                    None,
-                    self.gear.last_craft_ack.as_ref(),
-                    None,
-                ),
-            );
-            self.manders.outcome_message(record);
+            if prev.choice == "craft" && self.gear.fixture_placement_pending() {
+                // Hold this record until the placement it sent settles.
+                // Settlement pushes it into menu_outcomes for the normal
+                // terminal reporting path.
+                self.gear.hold_fixture_outcome(record);
+            } else {
+                self.manders.telemetry_frame(
+                    super::gear::contract_v3::skill_terminal_frame(
+                        &record,
+                        &self.player,
+                        None,
+                        self.gear.last_craft_ack.as_ref(),
+                        None,
+                    ),
+                );
+                self.manders.outcome_message(record);
+            }
         }
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1994,6 +2007,12 @@ impl Game {
                 .active_decision
                 .as_ref()
                 .is_some_and(|active| now.saturating_sub(active.started_at) > active.timeout);
+        // A craft that sent a fixture placement reports no outcome until
+        // that placement settles from terrain (settle runs each frame
+        // before this call and clears the pending record when it does).
+        if expired && self.gear.fixture_placement_pending() {
+            return;
+        }
         if expired {
             let Some(active) = self.gear.active_decision.take() else {
                 return;

@@ -6,7 +6,10 @@ use super::super::drive::{STEP_RADIUS, one_step_away};
 use super::super::home::FixtureSpot;
 use super::super::{Gear, close, equip, items, terrain};
 use super::table::{cell_center, horizontal_dist, is_interactive_ground, overlaps_player};
-use super::{CraftState, MAX_TABLE_PLACE_ATTEMPTS, TABLE_AIM_TIMEOUT, TABLE_PLACE_CONFIRM_TIMEOUT};
+use super::{
+    CraftState, FixturePending, MAX_TABLE_PLACE_ATTEMPTS, TABLE_AIM_TIMEOUT,
+    TABLE_PLACE_CONFIRM_TIMEOUT,
+};
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
@@ -245,6 +248,22 @@ impl Gear {
         mode: FixtureTarget,
         now: Duration,
     ) -> Result<bool, &'static str> {
+        if self.craft_state.fixture_pending.is_some() {
+            match self.settle_fixture_inner(stream, collisions, player, now, false) {
+                Some(true) => {
+                    close(player);
+                    self.craft_state = CraftState::default();
+                    self.note("Fixture placed at home");
+                    return Ok(true);
+                }
+                Some(false) => return Ok(false),
+                None => {
+                    self.goal = None;
+                    self.note("Waiting for server confirmation of the fixture");
+                    return Ok(false);
+                }
+            }
+        }
         if let Some(sent_at) = self.craft_state.place_sent_at
             && let Some((cell, _, _)) = self.craft_state.place_target
         {
@@ -408,6 +427,19 @@ impl Gear {
     /// The movement layer sent the click that places the fixture.
     pub(super) fn fixture_used(&mut self, block: &str, now: Duration) {
         self.craft_state.place_sent_at = Some(now);
+        if let Some((cell, ground, _)) = self.craft_state.place_target {
+            self.craft_state.fixture_pending = Some(FixturePending {
+                block: block.to_owned(),
+                cell,
+                ground,
+                face: self.use_face.unwrap_or(1),
+                sent_at: now,
+                decision_id: self
+                    .active_decision
+                    .as_ref()
+                    .and_then(|active| active.decision_id.clone()),
+            });
+        }
         self.events.push(json!({
             "kind": "fixture_place_requested",
             "block": block,
@@ -415,14 +447,177 @@ impl Gear {
         }));
     }
 
-    fn record_placed_fixture(&mut self, cell: [i32; 3], block: &'static str, dimension: i32) {
+    /// Whether a sent fixture placement still waits for terrain to settle it.
+    pub(in crate::play) fn fixture_placement_pending(&self) -> bool {
+        self.craft_state.fixture_pending.is_some()
+    }
+
+    /// Hold a terminal craft record until the placement it sent settles.
+    pub(in crate::play) fn hold_fixture_outcome(&mut self, record: serde_json::Value) {
+        self.craft_state.held_fixture_outcome = Some(record);
+    }
+
+    /// Settle a sent fixture placement from server terrain. This runs after
+    /// the craft decision ends, so the record at `fixture_used` is the only
+    /// thing the confirmation needs. `Some(true)` means the block stands and
+    /// is recorded as ours. `Some(false)` means the confirm window closed
+    /// without it. `None` means it is still inside the window.
+    pub(in crate::play) fn settle_fixture_placement(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        now: Duration,
+    ) -> Option<bool> {
+        self.settle_fixture_inner(stream, collisions, player, now, true)
+    }
+
+    fn settle_fixture_inner(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        now: Duration,
+        finish_active: bool,
+    ) -> Option<bool> {
+        self.reconcile_lost_chest(stream, collisions);
+        let pending = self.craft_state.fixture_pending.clone()?;
+        let waited = now.saturating_sub(pending.sent_at);
+        let observed = terrain::identifier(stream, collisions, pending.cell);
+        if observed == Some(pending.block.as_str()) && waited >= SETTLED {
+            self.craft_state.fixture_pending = None;
+            self.record_placed_fixture(pending.cell, &pending.block, stream.current_dimension());
+            tracing::info!(block = %pending.block, cell = ?pending.cell,
+                "Fixture placement confirmed from server terrain");
+            self.finish_held_fixture_outcome(player, pending.decision_id.as_deref(), true, finish_active);
+            if self.craft_state.place_target.map(|(cell, _, _)| cell) == Some(pending.cell) {
+                self.craft_state.place_target = None;
+                self.craft_state.place_sent_at = None;
+            }
+            return Some(true);
+        }
+        if waited < TABLE_PLACE_CONFIRM_TIMEOUT {
+            return None;
+        }
+        self.craft_state.fixture_pending = None;
+        let carried = super::super::count(player, |id| id == pending.block);
+        let (reason, detail) = match observed {
+            Some(actual) if actual != pending.block => {
+                ("wrong_block", serde_json::json!(actual))
+            }
+            _ if carried > 0 => ("refunded", serde_json::json!(carried)),
+            _ => ("not_seen", serde_json::Value::Null),
+        };
+        self.events.push(json!({
+            "kind": "fixture_place_failed",
+            "block": pending.block,
+            "position": pending.cell,
+            "ground": pending.ground,
+            "face": pending.face,
+            "reason": reason,
+            "observed": detail,
+        }));
+        tracing::info!(block = %pending.block, cell = ?pending.cell, reason,
+            "Fixture placement failed to settle from server terrain");
+        self.finish_held_fixture_outcome(player, pending.decision_id.as_deref(), false, finish_active);
+        if self.craft_state.place_target.map(|(cell, _, _)| cell) == Some(pending.cell) {
+            self.craft_state.place_target = None;
+            self.craft_state.place_sent_at = None;
+        }
+        Some(false)
+    }
+
+    /// Release a held craft record once its placement settles. A placement
+    /// that stands also finishes its still-active craft decision as
+    /// succeeded, because that decision only timed out while it waited.
+    fn finish_held_fixture_outcome(
+        &mut self,
+        player: &PlayerState,
+        pending_decision: Option<&str>,
+        placed: bool,
+        finish_active: bool,
+    ) {
+        if let Some(record) = self.craft_state.held_fixture_outcome.take() {
+            self.menu_outcomes.push(record);
+            return;
+        }
+        if !placed || !finish_active {
+            return;
+        }
+        let Some(active) = self.active_decision.clone() else {
+            return;
+        };
+        if active.decision_id.as_deref() != pending_decision {
+            return;
+        }
+        self.active_decision = None;
+        let mut done = active;
+        done.succeeded = true;
+        self.menu_outcomes
+            .push(self.decision_record(&done, "succeeded", None, player));
+    }
+
+    /// Read the chest target from the Dec 30 click once. The server took the
+    /// item with no refund, so a chest block standing there is ours. A loaded
+    /// cell with another block, or no block, changes nothing.
+    fn reconcile_lost_chest(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) {
+        const LOST_CHEST_CELL: [i32; 3] = [-107, 73, -83];
+        if self.craft_state.lost_chest_checked || stream.current_dimension() != 0 {
+            return;
+        }
+        if self
+            .camp
+            .owned
+            .iter()
+            .any(|(cell, kind)| *cell == LOST_CHEST_CELL && kind == CHEST)
+        {
+            self.craft_state.lost_chest_checked = true;
+            return;
+        }
+        let Some(observed) = terrain::identifier(stream, collisions, LOST_CHEST_CELL) else {
+            return;
+        };
+        self.craft_state.lost_chest_checked = true;
+        if observed == CHEST {
+            self.record_placed_fixture(LOST_CHEST_CELL, CHEST, stream.current_dimension());
+            self.events.push(json!({
+                "kind": "fixture_place_reconciled",
+                "block": CHEST,
+                "position": LOST_CHEST_CELL,
+                "reason": "recorded_target_standing",
+            }));
+            tracing::info!(cell = ?LOST_CHEST_CELL,
+                "Lost chest reconciled from server terrain at the recorded target");
+        } else {
+            self.events.push(json!({
+                "kind": "fixture_place_reconcile_missed",
+                "block": CHEST,
+                "position": LOST_CHEST_CELL,
+                "reason": "recorded_target_not_chest",
+                "observed": observed,
+            }));
+            tracing::info!(cell = ?LOST_CHEST_CELL, observed,
+                "Lost chest reconcile found no chest at the recorded target");
+        }
+    }
+
+    fn record_placed_fixture(&mut self, cell: [i32; 3], block: &str, dimension: i32) {
         self.camp.owned.retain(|(at, kind)| {
             *at != cell
                 && !(kind == CHEST && block == CHEST)
                 && !(kind == FURNACE && block == FURNACE)
         });
         self.camp.owned.push((cell, block.to_owned()));
-        self.last_placed_block = Some((cell, block));
+        self.last_placed_block = Some((cell, match block {
+            CHEST => CHEST,
+            FURNACE => FURNACE,
+            TORCH => TORCH,
+            _ => CHEST,
+        }));
         self.events.push(json!({
             "kind": "fixture_placed",
             "block": block,

@@ -100,6 +100,24 @@ pub(super) struct CraftState {
     /// True once this decision already dropped one clutter stack to make room
     /// for a full-inventory craft output.
     dropped_for_room: bool,
+    /// A sent fixture placement that must settle from server terrain even
+    /// after the craft decision that sent it ends.
+    pub(super) fixture_pending: Option<FixturePending>,
+    /// Terminal craft record held while `fixture_pending` settles.
+    pub(super) held_fixture_outcome: Option<serde_json::Value>,
+    /// The one-time read of the chest target recorded on Dec 30 is done.
+    pub(super) lost_chest_checked: bool,
+}
+
+/// One fixture click sent to the server, kept until terrain settles it.
+#[derive(Clone)]
+pub(super) struct FixturePending {
+    pub(super) block: String,
+    pub(super) cell: [i32; 3],
+    pub(super) ground: [i32; 3],
+    pub(super) face: u8,
+    pub(super) sent_at: Duration,
+    pub(super) decision_id: Option<String>,
 }
 
 /// One honest, currently executable crafting menu offer.
@@ -1229,9 +1247,24 @@ impl Gear {
         if self.craft_state.decision_id != active.decision_id
             || self.craft_state.phase_started.is_none()
         {
+            // A sent placement outlives this reset. Its record stays until
+            // terrain settles it, so a timed-out craft cannot lose a block
+            // the server already took.
+            let fixture_pending = self.craft_state.fixture_pending.take();
+            let held_fixture_outcome = self.craft_state.held_fixture_outcome.take();
+            let lost_chest_checked = self.craft_state.lost_chest_checked;
+            let place_target = self.craft_state.place_target;
+            let place_sent_at = self.craft_state.place_sent_at;
+            let place_attempts = self.craft_state.place_attempts;
             self.craft_state = CraftState {
                 decision_id: active.decision_id.clone(),
                 phase_started: Some(now),
+                fixture_pending,
+                held_fixture_outcome,
+                lost_chest_checked,
+                place_target,
+                place_sent_at,
+                place_attempts,
                 ..Default::default()
             };
             if let Some(craft) = &self.waiting_craft
