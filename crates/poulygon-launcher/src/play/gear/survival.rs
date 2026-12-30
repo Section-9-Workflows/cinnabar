@@ -1427,6 +1427,8 @@ impl Gear {
         if !alive {
             self.home_route_active = false;
             self.home_route_goal = None;
+            self.home_route_interrupted_at = None;
+            self.home_route_reason = None;
             return false;
         }
         // Night far from home (or an active pocket / dawn exit), the pocket
@@ -1533,6 +1535,13 @@ impl Gear {
                 self.home_route_leg_started_at = now;
             }
         } else {
+            // An interrupted timestamp only belongs to an active home route;
+            // clearing an orphaned timestamp here guarantees tick_get_safe
+            // cannot stay permanently locked out of tick_home_doorway_plug.
+            if self.home_route_interrupted_at.is_some() {
+                self.home_route_interrupted_at = None;
+                self.home_route_reason = None;
+            }
             let wants_home = self.respawn_cave_until.is_some()
                 || self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home");
             if !wants_home || self.doorway_plug_active {
@@ -1601,6 +1610,9 @@ impl Gear {
         }
         let Some(home) = self.home_center().or_else(|| self.home_entrance()) else {
             self.home_route_active = false;
+            self.home_route_goal = None;
+            self.home_route_interrupted_at = None;
+            self.home_route_reason = None;
             return false;
         };
         if self.hide.is_some() {
@@ -1628,6 +1640,7 @@ impl Gear {
             self.clear_pathfind_flags();
             self.home_route_active = false;
             self.home_route_goal = None;
+            self.home_route_interrupted_at = None;
             self.respawn_cave_until = None;
             self.get_safe.active = false;
             return false;
@@ -4460,6 +4473,8 @@ impl Gear {
         }
         self.home_route_active = false;
         self.home_route_goal = None;
+        self.home_route_interrupted_at = None;
+        self.home_route_reason = None;
     }
 
     /// One persistent execution owner for a served flee choice. Moves away from
