@@ -4738,13 +4738,36 @@ impl Gear {
             }
         }
         let base = feet.map(|v| v.floor() as i32);
+        let close_creeper = self.menu_state.threats.iter().any(|t| {
+            t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                && t["distance"].as_f64().unwrap_or(f64::MAX) <= 6.
+        });
+        let flee_home_bias = if !close_creeper && !self.night_pocket_due(feet) {
+            home.filter(|h| !self.home_route_reached(stream, feet, *h))
+        } else {
+            None
+        };
+        let nearby_threats: Vec<[f32; 3]> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.)
+            .filter_map(|t| {
+                let pos = t["position"].as_array()?;
+                Some([
+                    pos.first()?.as_f64()? as f32,
+                    pos.get(1)?.as_f64()? as f32,
+                    pos.get(2)?.as_f64()? as f32,
+                ])
+            })
+            .collect();
         let best = threat_pos.and_then(|p| {
             let world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            probe_safe_flee_goal(feet, p, |sx, sz, from_y| {
+            probe_safe_flee_goal(feet, p, &nearby_threats, flee_home_bias, |sx, sz, from_y| {
                 if let Some(landed) =
                     crate::play::observer::navigation::standing(&world, sx, sz, from_y)
                 {
@@ -4771,7 +4794,12 @@ impl Gear {
                 })
             })
         });
-        if let Some(goal) = best {
+        if let Some((goal, flanking_home)) = best {
+            let flee_reason = if flanking_home {
+                "Flee owner: flanking threat toward home"
+            } else {
+                "Flee owner: moving away from the threat"
+            };
             self.clear_pathfind_flags();
             self.pathfind.start_go_to(goal, 1.5, now);
             let outcome = self.tick_pathfind_drive(
@@ -4780,14 +4808,14 @@ impl Gear {
                 player,
                 feet,
                 now,
-                "Flee owner: moving away from the threat",
+                flee_reason,
             );
             if !matches!(
                 outcome,
                 crate::play::observer::pathfind::SkillOutcome::Failed { .. }
             ) && (self.goal.is_some() || self.mine.is_some())
             {
-                self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
+                self.pursue(Objective::Escape, flee_reason);
                 return true;
             }
         }
@@ -5415,19 +5443,26 @@ impl Gear {
 
 /// Walk candidate flee rays away from `threat_pos` one block at a time,
 /// tracking the real terrain height at each intermediate cell via `stand_at`.
-/// Stops any ray before an unchecked drop or impassable wall, returning the
-/// furthest safe endpoint (preferring rays that reach at least 6 blocks and
-/// widen the gap from the threat).
+/// Stops any ray before an unchecked drop or impassable wall. When `home` is
+/// set, scores every safe monotonic ray (`|angle| <= 90 deg`, which strictly
+/// increases distance to `threat_pos` at every step) so a threat standing
+/// between the player and home is flanked toward home rather than driving the
+/// player straight away from it, while staying clear of `nearby_threats`.
 fn probe_safe_flee_goal(
     feet: [f32; 3],
     threat_pos: [f32; 3],
+    nearby_threats: &[[f32; 3]],
+    home: Option<[f32; 3]>,
     mut stand_at: impl FnMut(f32, f32, f32) -> Option<f32>,
-) -> Option<[f32; 3]> {
+) -> Option<([f32; 3], bool)> {
     let dx = feet[0] - threat_pos[0];
     let dz = feet[2] - threat_pos[2];
     let len = dx.hypot(dz).max(0.01);
     let (ux, uz) = (dx / len, dz / len);
     let start_dist = (feet[0] - threat_pos[0]).hypot(feet[2] - threat_pos[2]);
+    let start_home_dist = home.map(|h| (feet[0] - h[0]).hypot(feet[2] - h[2]));
+    let mut best_home: Option<(f32, [f32; 3], bool)> = None;
+    let mut first_primary: Option<[f32; 3]> = None;
     let mut fallback: Option<(u32, f32, [f32; 3])> = None;
     for angle in [
         0.0_f32, 0.524, -0.524, 1.047, -1.047, 1.571, -1.571, 2.094, -2.094,
@@ -5437,6 +5472,8 @@ fn probe_safe_flee_goal(
         let dir_z = ux * sin_a + uz * cos_a;
         let mut cur_y = feet[1];
         let mut furthest: Option<(u32, f32, [f32; 3])> = None;
+        let mut furthest_clear: Option<(u32, f32, [f32; 3])> = None;
+        let mut secondary_clear = true;
         for step in 1u32..=16 {
             let sx = feet[0] + dir_x * step as f32;
             let sz = feet[2] + dir_z * step as f32;
@@ -5444,17 +5481,47 @@ fn probe_safe_flee_goal(
                 break;
             };
             cur_y = next_y;
+            if secondary_clear && angle.abs() > 0.1 {
+                for &t in nearby_threats {
+                    let t_start = (feet[0] - t[0]).hypot(feet[2] - t[2]);
+                    let t_now = (sx - t[0]).hypot(sz - t[2]);
+                    if t_now < 4.5 && t_now + 0.25 < t_start {
+                        secondary_clear = false;
+                        break;
+                    }
+                }
+            }
             if step >= 3 {
                 let end_dist = (sx - threat_pos[0]).hypot(sz - threat_pos[2]);
                 let gain = end_dist - start_dist;
                 if gain >= 0.5 || (angle.abs() >= 1.5 && gain >= -0.5) {
                     furthest = Some((step, gain, [sx, cur_y, sz]));
+                    if secondary_clear {
+                        furthest_clear = Some((step, gain, [sx, cur_y, sz]));
+                    }
                 }
+            }
+        }
+        if let (Some(h), Some(home_d0)) = (home, start_home_dist)
+            && angle.abs() <= 1.58
+            && let Some((steps, gain, goal)) = furthest_clear
+            && steps >= 6
+            && gain >= 2.0
+        {
+            let home_d1 = (goal[0] - h[0]).hypot(goal[2] - h[2]);
+            let home_delta = home_d0 - home_d1;
+            let score = gain * 0.5 + home_delta * 1.5;
+            let flanking = angle.abs() > 0.1 && home_delta > 0.0;
+            if best_home.is_none_or(|(best_score, _, _)| score > best_score) {
+                best_home = Some((score, goal, flanking));
             }
         }
         if let Some((steps, gain, goal)) = furthest {
             if steps >= 6 && gain >= 2.0 {
-                return Some(goal);
+                if home.is_none() {
+                    return Some((goal, false));
+                }
+                first_primary.get_or_insert(goal);
             }
             if fallback.is_none_or(|(best_steps, best_gain, _)| {
                 steps > best_steps || (steps == best_steps && gain > best_gain)
@@ -5463,5 +5530,11 @@ fn probe_safe_flee_goal(
             }
         }
     }
-    fallback.map(|(_, _, goal)| goal)
+    if let Some((_, goal, flanking)) = best_home {
+        return Some((goal, flanking));
+    }
+    if let Some(goal) = first_primary {
+        return Some((goal, false));
+    }
+    fallback.map(|(_, _, goal)| (goal, false))
 }
