@@ -1398,6 +1398,19 @@ impl Gear {
 }
 
 impl Gear {
+    /// Whether `feet` is already inside `tick_home_route`'s arrival zone
+    /// (either `home_reached` or the dusk/night roof handoff near home).
+    fn home_route_reached(&self, stream: &WorldStream, feet: [f32; 3], home: [f32; 3]) -> bool {
+        let roof_handoff = (self.dark || self.dusk_near)
+            && (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 8.
+            && (feet[1] - home[1]).abs() <= 6.
+            && self
+                .shelter
+                .as_ref()
+                .is_some_and(|site| site.dimension == stream.current_dimension());
+        crate::play::observer::pathfind::home_reached(feet, home) || roof_handoff
+    }
+
     /// One owned home route from the respawn point or a go_home leg.
     /// Only a close hostile or low health may interrupt it; the route
     /// resumes from the current feet without starting a new seal or pocket.
@@ -1596,13 +1609,7 @@ impl Gear {
             self.hide_seal_since = None;
             self.hide_seal_target = None;
         }
-        let roof_handoff = (self.dark || self.dusk_near)
-            && (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 8.
-            && (feet[1] - home[1]).abs() <= 6.
-            && self.shelter.as_ref().is_some_and(|site| {
-                site.dimension == stream.current_dimension()
-            });
-        if home_reached(feet, home) || roof_handoff {
+        if self.home_route_reached(stream, feet, home) {
             self.events.push(json!({
                 "kind": "home_route_arrived", "position": feet,
             }));
@@ -4502,7 +4509,7 @@ impl Gear {
             to_home_x * away_x + to_home_z * away_z > 0.
         });
         if prefer_home && !self.night_pocket_due(feet) {
-            if let Some(h) = home {
+            if let Some(h) = home.filter(|h| !self.home_route_reached(stream, feet, *h)) {
                 self.home_route_active = true;
                 self.home_route_goal = self.home_route_local_leg(feet, h);
                 self.home_route_leg_started_at = now;
