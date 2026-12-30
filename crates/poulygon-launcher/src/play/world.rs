@@ -1727,10 +1727,10 @@ impl Game {
         // the server-confirmed drops are picked up. Emergency choices and the
         // dusk return still take the tick; the hunt owner logs the hold.
         if self.gear.hunt_owner_holds_tick(now)
+            && !(choice == "go_home" && self.gear.go_home_is_urgent(now))
             && !matches!(
                 choice,
-                "go_home"
-                    | "flee"
+                "flee"
                     | "fight"
                     | "hide"
                     | "heal"
@@ -1762,10 +1762,15 @@ impl Game {
                 && now.saturating_sub(active.started_at) < Duration::from_secs(30)
         });
         if let Some(active) = held {
+            // A routine `go_home` in safe daylight no longer ends a held
+            // hunt by name. It takes the tick at once only when a return
+            // is urgent (night or dusk, the dusk return, low health, a
+            // hostile in reach, or a player attacker); otherwise the hold
+            // keeps the hunt and logs the pick it held back, and the
+            // served `go_home` runs when the hunt ends or its bound ends.
             let emergency = matches!(
                 choice,
-                "go_home"
-                    | "flee"
+                "flee"
                     | "fight"
                     | "hide"
                     | "heal"
@@ -1776,7 +1781,7 @@ impl Game {
                     | "unstuck"
                     | "place_bed"
                     | "dig_out"
-            );
+            ) || (choice == "go_home" && self.gear.go_home_is_urgent(now));
             if emergency {
                 self.gear.events.push(serde_json::json!({
                     "kind": "hunt_trip_hold_released",

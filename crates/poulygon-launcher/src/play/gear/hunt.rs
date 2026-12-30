@@ -1286,6 +1286,28 @@ impl Gear {
             .is_some_and(|a| matches!(a.choice.as_str(), "hunt_animals" | "forage_food"))
     }
 
+    /// Whether a served `go_home` must take the tick from a held hunt at
+    /// once. A routine return in safe daylight is not an emergency: night
+    /// or an approaching dusk, the active dusk return, health at or below
+    /// half, a hostile within 8 blocks, or a player attacker makes it one.
+    /// A player attacker counts at any listed distance and for 60 seconds
+    /// after the last damage from them, matching the threat memory the
+    /// retaliation reader keeps.
+    pub(in crate::play) fn go_home_is_urgent(&self, now: Duration) -> bool {
+        self.dark
+            || self.dusk_near
+            || self.dusk_return_active
+            || self.health_fraction.is_some_and(|h| h <= 0.5)
+            || self.menu_state.threats.iter().any(|t| {
+                t["kind"].as_str() == Some("player")
+                    || t["distance"].as_f64().unwrap_or(f64::MAX) <= 8.
+            })
+            || self.last_damage.as_ref().is_some_and(|(source, at)| {
+                source.as_deref().is_some_and(|name| !name.is_empty())
+                    && now.saturating_sub(*at) <= Duration::from_secs(60)
+            })
+    }
+
     /// One hunt owner holds the tick from the entity-id target lock until the
     /// server-confirmed drops are picked up. An emergency or the curfew ends
     /// the hold with a logged interruption.
