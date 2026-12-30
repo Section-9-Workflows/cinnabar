@@ -2563,6 +2563,22 @@ impl Gear {
             }
         }
         if alive
+            && self.health_fraction.unwrap_or(1.) <= 0.3
+            && self.active_decision.as_ref().is_some_and(|active| {
+                matches!(
+                    active.choice.as_str(),
+                    "gather_wood" | "explore" | "mine" | "work_on_monument"
+                )
+            })
+        {
+            self.clear_pathfind_flags();
+            if let menu::MenuOutcome::Finished(record) =
+                self.finish_decision("critical_health", now, stream, player, feet)
+            {
+                self.menu_outcomes.push(record);
+            }
+        }
+        if alive
             && self
                 .active_decision
                 .as_ref()

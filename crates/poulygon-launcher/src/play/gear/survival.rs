@@ -4379,7 +4379,7 @@ impl Gear {
                 .menu_state
                 .threats
                 .iter()
-                .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.);
+                .any(|t| t["distance"].as_f64().unwrap_or(f64::MAX) <= 24.);
         if active_flee.is_none() && !critical_flee {
             if self.flee_owner_active {
                 self.flee_owner_active = false;

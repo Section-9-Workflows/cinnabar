@@ -29,8 +29,8 @@ const SCAN_RADIUS: i32 = 48;
 /// Prefer wild trunks within this horizontal distance of home before wandering
 /// farther out within the material radius.
 const PREFERRED_HOME_WOOD_RADIUS: f32 = 30.0;
-const SKILL_TIMEOUT: Duration = Duration::from_secs(80);
-const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(25);
+const SKILL_TIMEOUT: Duration = Duration::from_secs(160);
+const EXPLORE_LEG_TIMEOUT: Duration = Duration::from_secs(60);
 const TARGET_LEG_TIMEOUT: Duration = Duration::from_secs(16);
 /// Reuse the live grounded-log offer result while the player stays nearby so
 /// `menu::offer` does not rescan 48-block rings on every world-loop tick.
