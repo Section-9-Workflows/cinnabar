@@ -872,6 +872,8 @@ impl MandersLink {
         }
     }
 
+    pub fn observer_scene(&self, dimension: i32) -> String { format!("{}:{dimension}", self.session) }
+
     fn outcome(&self, t: f64, label: &str, detail: serde_json::Value) -> bool {
         let mut msg = serde_json::json!({
             "v": PROTOCOL_VERSION,

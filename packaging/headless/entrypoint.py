@@ -37,6 +37,8 @@ STOP_AFTER = 22
 STOP_GRACE = 4
 HOLD_EXIT_CODE = 75
 
+os.environ.setdefault("POULYGON_OBSERVER_WORLD_PATH", "/tmp/observer-world.json")
+
 heartbeat = {"at": 0.0, "phase": "starting", "client_running": False}
 
 
@@ -237,6 +239,24 @@ def run_setup(env):
 
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/observer/world":
+            try:
+                path = Path(os.environ["POULYGON_OBSERVER_WORLD_PATH"])
+                if not heartbeat["client_running"] or time.time() - path.stat().st_mtime > 20:
+                    raise OSError("stale")
+                with path.open("rb") as stream:
+                    body = stream.read(262145)
+                if len(body) > 262144: raise OSError("oversize")
+            except OSError:
+                self.send_error(503)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         fresh = time.time() - heartbeat["at"] < 20
         ok = fresh and heartbeat["phase"] not in ("lease-lost", "fatal")
         body = json.dumps({"phase": heartbeat["phase"],

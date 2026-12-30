@@ -13,6 +13,7 @@ mod manders;
 mod mobs;
 mod movement;
 mod observer;
+mod observer_world;
 mod overlay;
 mod player_log;
 mod players;

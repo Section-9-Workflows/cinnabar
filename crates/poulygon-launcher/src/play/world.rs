@@ -204,6 +204,7 @@ pub fn run(
                         last_skill_outcome: None,
                         keyframer: super::keyframe::Keyframer::default(),
                         voxel_view: Default::default(),
+                        observer_world: Default::default(),
                         storage: Arc::clone(&storage),
                         keep_inventory_settled: false,
                         players: super::players::Players::new(Arc::clone(&actors)),
@@ -995,6 +996,8 @@ pub fn run(
                             serde_json::json!(executed.and_then(|_| timing.applied_at));
                         observation["action_applied_monotonic_ms"] =
                             serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
+                        game.observer_world.capture(&game.stream, &resources.collisions, feet,
+                            game.manders.observer_scene(dimension));
                         let voxel_started = std::time::Instant::now();
                         let (voxel, voxel_bytes) = game.voxel_view.build(
                             &game.stream,
@@ -1592,6 +1595,7 @@ struct Game {
     /// CPU-only, flag-gated keyframe capture of the client's own world state.
     keyframer: super::keyframe::Keyframer,
     voxel_view: super::voxel::VoxelView,
+    observer_world: super::observer_world::ObserverWorld,
     storage: Arc<crate::storage::StorageManager>,
     /// One keep-inventory command attempt per session, and whether the
     /// server's answer (rule broadcast or silence) has been journaled.

@@ -41,7 +41,7 @@ fn ends_with_any(id: &str, suffixes: &[&str]) -> bool {
 }
 
 /// Final class of one real block identifier, in the live hashed id mode.
-fn class_of(id: &str) -> u8 {
+pub(super) fn class_of(id: &str) -> u8 {
     use class::*;
     if matches!(id, "minecraft:air" | "minecraft:short_grass" | "minecraft:tallgrass"
         | "minecraft:tall_grass" | "minecraft:fern" | "minecraft:large_fern"
