@@ -38,6 +38,8 @@ pub(super) struct Survival {
     edge: Option<[f32; 3]>,
     reflex: Option<&'static str>,
     step: Option<[f32; 3]>,
+    executor_ran_frame: bool,
+    executor_ran_tick: Option<u64>,
     last_jump: Duration,
     light_scan: Duration,
     dark_floor: bool,
@@ -582,9 +584,42 @@ impl Gear {
             self.menu_outcomes.push(record);
             self.active_decision = None;
             self.survival.step = None;
+            self.survival.executor_ran_frame = false;
+            self.survival.executor_ran_tick = None;
             self.goal = None;
+        } else if matches!(choice, "unstuck" | "self_preservation") {
+            self.survival.executor_ran_frame = true;
+            self.survival.executor_ran_tick = self.last_tick;
         }
         true
+    }
+
+    /// Name the higher-priority owner holding the tick when a `self_preservation`
+    /// decision cannot reach the survival skill executor.
+    fn active_tick_owner_name(&self) -> &'static str {
+        if self.basin_escape_active {
+            "basin_escape"
+        } else if self.flee_owner_active {
+            "flee_owner"
+        } else if self.combat_owner_kind.is_some() {
+            "combat_owner"
+        } else if self.home_route_active {
+            "home_route"
+        } else if self.doorway_breakout.is_some() {
+            "doorway_breakout"
+        } else if self.doorway_plug_active {
+            "doorway_plug"
+        } else if self.pocket_holding_sealed() || self.dig_pocket_step != 0 {
+            "night_pocket"
+        } else if self.in_closed_refuge {
+            "closed_refuge"
+        } else if self.repair.is_some() || self.fill_gather_until.is_some() {
+            "shell_repair"
+        } else if self.hide.is_some() {
+            "hide_cover"
+        } else {
+            "other_owner"
+        }
     }
 
     /// Track attempted walking and apply only the selected action or an enabled reflex.
@@ -601,6 +636,55 @@ impl Gear {
         retreat_path: bool,
         input: &mut crate::play::input::Input,
     ) {
+        let executor_ran = std::mem::take(&mut self.survival.executor_ran_frame)
+            && self.survival.executor_ran_tick == self.last_tick;
+        if !executor_ran {
+            let release_elapsed = self
+                .active_decision
+                .as_ref()
+                .filter(|active| {
+                    active.choice == "self_preservation"
+                        && now.saturating_sub(active.started_at) >= Duration::from_secs(8)
+                })
+                .map(|active| now.saturating_sub(active.started_at));
+            if let Some(elapsed) = release_elapsed
+                && let Some(active) = self.active_decision.take()
+            {
+                let owner = self.active_tick_owner_name();
+                let unstarted = self.survival.action != Some(active.started_at);
+                let reason = if unstarted {
+                    format!("not_started_8s_held_by_{owner}")
+                } else {
+                    format!("preempted_8s_held_by_{owner}")
+                };
+                self.events.push(json!({
+                    "kind": "self_preservation_released",
+                    "reason": reason,
+                    "owner": owner,
+                    "started": !unstarted,
+                    "elapsed_seconds": elapsed.as_secs_f64(),
+                    "position": feet,
+                    "decision_id": active.decision_id,
+                }));
+                tracing::info!(
+                    reason = %reason,
+                    owner,
+                    started = !unstarted,
+                    elapsed_s = elapsed.as_secs_f64(),
+                    position = ?feet,
+                    "Released self_preservation held past 8 s by another owner"
+                );
+                let mut done = active;
+                done.succeeded = false;
+                done.failure_reason = Some(reason.clone());
+                let record = self.decision_record(&done, "failed", Some(reason), player);
+                self.menu_outcomes.push(record);
+                self.survival.step = None;
+                self.survival.edge = None;
+                self.survival.exposure = None;
+                self.survival.executor_ran_tick = None;
+            }
+        }
         let choice = self
             .active_decision
             .as_ref()
@@ -684,10 +768,14 @@ impl Gear {
         let backing = (choice == "fight")
             .then(|| creeper(stream, feet, false))
             .flatten();
-        if reason.is_some()
-            || backing.is_some()
-            || matches!(choice, "unstuck" | "self_preservation")
-        {
+        // Only mask movement for unstuck/self_preservation on a frame where the
+        // survival skill executor actually ran and holds a step or retreat path;
+        // otherwise a higher-priority owner owns the tick and must not have its
+        // movement inputs zeroed.
+        let skill_owns_input = matches!(choice, "unstuck" | "self_preservation")
+            && executor_ran
+            && (s.step.is_some() || retreat_path);
+        if reason.is_some() || backing.is_some() || skill_owns_input {
             let goal = if let Some(threat) = backing.or(fuse) {
                 backstep(stream, blocks, feet, threat)
             } else if reason.is_some() {
@@ -738,6 +826,15 @@ impl Gear {
                 }
                 input.jump.held |= matches!(danger, Some("submerged" | "lava"));
                 input.jump.pressed = input.jump.held && grounded;
+            }
+        } else if matches!(choice, "unstuck" | "self_preservation")
+            && executor_ran
+            && matches!(danger, Some("submerged" | "lava"))
+        {
+            s.yielded_to_retreat = false;
+            input.jump.held = true;
+            if grounded {
+                input.jump.pressed = true;
             }
         } else if choice == "fight" {
             s.yielded_to_retreat = false;
