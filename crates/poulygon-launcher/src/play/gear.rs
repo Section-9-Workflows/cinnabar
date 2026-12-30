@@ -2405,7 +2405,7 @@ impl Gear {
             && alive
             && self.tick_combat_owner(player, feet, now, alive)
             && !self.shelter.as_ref().is_some_and(|site| {
-                (self.dark || self.dusk_near)
+                (self.dark || self.dusk_near || self.in_closed_refuge)
                     && site.dimension == stream.current_dimension()
                     && (feet[0] - (site.mouth[0] as f32 + 0.5))
                         .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))

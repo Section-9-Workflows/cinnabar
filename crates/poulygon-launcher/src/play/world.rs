@@ -1725,6 +1725,43 @@ impl Game {
             tracing::info!(next_choice = choice, "Holding hunt owner through a brain pick");
             return;
         }
+        // A served food trip needs one tick to reach its executor. The brain
+        // re-serves craft within a fraction of a second, so without this hold
+        // every forage_food or food hunt_animals decision dies as superseded.
+        // Emergencies and the dusk return still take the tick.
+        if self
+            .gear
+            .active_decision
+            .as_ref()
+            .is_some_and(|active| {
+                (active.choice == "forage_food"
+                    || (active.choice == "hunt_animals"
+                        && active.params.get("kind").and_then(|v| v.as_str()) == Some("food")))
+                    && now.saturating_sub(active.started_at) < Duration::from_secs(30)
+            })
+            && !matches!(
+                choice,
+                "go_home"
+                    | "flee"
+                    | "fight"
+                    | "hide"
+                    | "heal"
+                    | "eat"
+                    | "rest"
+                    | "sleep_in_bed"
+                    | "self_preservation"
+                    | "unstuck"
+                    | "place_bed"
+                    | "dig_out"
+            )
+        {
+            self.gear.events.push(serde_json::json!({
+                "kind": "food_trip_hold",
+                "next_choice": choice,
+            }));
+            tracing::info!(next_choice = choice, "Holding a served food trip through a brain pick");
+            return;
+        }
         if let Some(active) = self.gear.active_decision.as_ref()
             && active.choice == "go_home"
             && self.gear.dusk_return_active
