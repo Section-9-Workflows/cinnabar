@@ -3500,16 +3500,28 @@ impl Gear {
             })
         };
         if !self.dark && !self.dusk_near {
-            if has_door && inside_now && door_open == Some(false) {
-                // A ranged hostile that survived the night can shoot through an
-                // opened door, so hold inside only when it has unobstructed
-                // line of sight to the doorway mouth, the front doorstep, or
-                // the player. A mob inside a neighbouring building or behind a
-                // wall must not trap room 0 across daylight.
+            let plugged_from_inside = inside_now
+                && !has_door
+                && !self.home_adopted_now()
+                && [head, mouth]
+                    .into_iter()
+                    .any(|c| self.own_home_mouth_plug(stream, collisions, c));
+            if inside_now && ((has_door && door_open == Some(false)) || plugged_from_inside) {
+                // Keep a closed room 0 sealed at daylight while:
+                // - a ranged hostile within 12 m has doorway line of sight,
+                // - a melee hostile has doorway line of sight within 8 m or is
+                //   within reach of the front doorstep (<= 4.5 m), or
+                // - health is critical (<= 0.3) and any hostile is within 8 m.
+                // Mobs behind walls in neighbouring buildings stay ignored.
                 let world = sim::PaletteWorld::for_movement(
                     stream.collision_store(),
                     collisions.registry(stream.network_id_mode()),
                     stream.current_dimension(),
+                );
+                let approach_center = sim::Vec3::new(
+                    f64::from(approach[0]) + 0.5,
+                    f64::from(approach[1]) + 0.5,
+                    f64::from(approach[2]) + 0.5,
                 );
                 let targets = [
                     sim::Vec3::new(
@@ -3533,27 +3545,8 @@ impl Gear {
                         f64::from(feet[2]),
                     ),
                 ];
-                let ranged_at_door = self.menu_state.threats.iter().any(|t| {
-                    let is_ranged = t["kind"].as_str().is_some_and(|k| {
-                        k.contains("skeleton")
-                            || k.contains("stray")
-                            || k.contains("pillager")
-                            || k.contains("witch")
-                    });
-                    if !is_ranged || !t["distance"].as_f64().is_some_and(|d| d <= 12.) {
-                        return false;
-                    }
-                    let Some(pos) = t["position"].as_array() else {
-                        return false;
-                    };
-                    let (Some(mx), Some(my), Some(mz)) = (
-                        pos.first().and_then(|v| v.as_f64()),
-                        pos.get(1).and_then(|v| v.as_f64()),
-                        pos.get(2).and_then(|v| v.as_f64()),
-                    ) else {
-                        return false;
-                    };
-                    let mob_eye = sim::Vec3::new(mx, my + 1.5, mz);
+                let critical_health = self.health_fraction.is_some_and(|h| h <= 0.3);
+                let has_los = |mob_eye: sim::Vec3| -> bool {
                     targets.iter().any(|&target| {
                         let delta = target - mob_eye;
                         let dist = delta.length_squared().sqrt();
@@ -3570,13 +3563,54 @@ impl Gear {
                             Err(_) => false,
                         }
                     })
-                });
-                if ranged_at_door {
+                };
+                let mut hold_reason: Option<&'static str> = None;
+                for t in &self.menu_state.threats {
+                    let Some(kind) = t["kind"].as_str() else {
+                        continue;
+                    };
+                    let Some(dist) = t["distance"].as_f64() else {
+                        continue;
+                    };
+                    let Some(pos) = t["position"].as_array() else {
+                        continue;
+                    };
+                    let (Some(mx), Some(my), Some(mz)) = (
+                        pos.first().and_then(|v| v.as_f64()),
+                        pos.get(1).and_then(|v| v.as_f64()),
+                        pos.get(2).and_then(|v| v.as_f64()),
+                    ) else {
+                        continue;
+                    };
+                    let is_ranged = kind.contains("skeleton")
+                        || kind.contains("stray")
+                        || kind.contains("pillager")
+                        || kind.contains("witch");
+                    let mob_pos = sim::Vec3::new(mx, my + 0.5, mz);
+                    let door_dist = (mob_pos - approach_center).length_squared().sqrt();
+                    let dy = (my - f64::from(mouth[1])).abs();
+                    let eye_offset = if kind.contains("spider") { 0.65 } else { 1.5 };
+                    let mob_eye = sim::Vec3::new(mx, my + eye_offset, mz);
+                    if is_ranged && dist <= 12. && has_los(mob_eye) {
+                        hold_reason = Some("Holding inside: ranged hostile at the doorway");
+                        break;
+                    }
+                    if !is_ranged
+                        && ((door_dist <= 4.5 && dy <= 3.0)
+                            || ((dist <= 8. || door_dist <= 8.) && has_los(mob_eye)))
+                    {
+                        hold_reason = Some("Holding inside: melee hostile at the doorway");
+                        break;
+                    }
+                    if critical_health && (dist <= 8. || door_dist <= 8.) && dy <= 5.0 {
+                        hold_reason =
+                            Some("Holding inside: critical health with hostiles near the doorway");
+                        break;
+                    }
+                }
+                if let Some(reason) = hold_reason {
                     self.goal = None;
-                    self.pursue(
-                        Objective::SecureShelter,
-                        "Holding inside: ranged hostile at the doorway",
-                    );
+                    self.pursue(Objective::SecureShelter, reason);
                     return true;
                 }
             }
