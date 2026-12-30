@@ -1671,6 +1671,19 @@ impl Gear {
                     return Ok(false);
                 }
                 self.craft_state.aim_wait_since = None;
+                if self.cell_inside_home(table, stream.current_dimension())
+                    && self.stage_room0_entry(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Staging at home door to reach indoor crafting table",
+                    )
+                {
+                    self.craft_state.route_blocked_since = None;
+                    return Ok(false);
+                }
                 let stand = stand_near_table(stream, collisions, table, feet)
                     .unwrap_or_else(|| cell_center(table));
                 let close_to_stand = horizontal_dist(feet, stand) <= 0.85
