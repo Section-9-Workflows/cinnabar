@@ -1041,7 +1041,15 @@ impl Navigator {
                             .cmp(&b_step)
                             .then_with(|| horizontal(*a, feet).total_cmp(&horizontal(*b, feet)))
                     });
-                    if let Some(step) = escape_step {
+                    // Take the corner step once. If the feet are still
+                    // not standing on the next plan, that step did not
+                    // free them (the R97 to R99 hillside failures looped
+                    // corner steps and blocked waypoints for minutes):
+                    // fall through to the thin-cover origin search below
+                    // and route from the feet as they are.
+                    if self.corner_steps == 0
+                        && let Some(step) = escape_step
+                    {
                         self.last_wait = None;
                         self.no_route = false;
                         self.corner_steps += 1;
