@@ -1,6 +1,6 @@
 //! Bounded live effects capture. Existing game audio assets stay on the client.
 use base64::Engine as _;
-use client_audio::{AudioDevice, named_audio::CaptureMixer};
+use client_audio::AudioDevice;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 pub struct Capture { stop: Arc<AtomicBool> }
@@ -20,7 +20,7 @@ impl Capture {
 }
 impl Drop for Capture { fn drop(&mut self) { self.stop.store(true, Ordering::Release); } }
 fn stamp() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() }
-fn publish(mut mixer: CaptureMixer, dir: PathBuf, stop: &AtomicBool) -> std::io::Result<()> {
+fn publish(mut mixer: impl Iterator<Item = f32>, dir: PathBuf, stop: &AtomicBool) -> std::io::Result<()> {
     let epoch = format!("{}-{}", std::process::id(), stamp());
     let rate = client_audio::audio::OUTPUT_RATE;
     let mut deadline = Instant::now();
