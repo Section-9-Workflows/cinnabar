@@ -55,9 +55,11 @@ pub(crate) fn last_resort_food(id: &str) -> bool {
     id == "minecraft:spider_eye"
 }
 
-/// Any food item that the eating controller is permitted to consume when requested.
+/// Food that can end a starvation trip. A last-resort item is excluded: the
+/// eating controller only accepts it under a narrow sealed-cover gate, so it
+/// must not count as food carried for the food-trip and hold overrides.
 pub(crate) fn edible_food(id: &str) -> bool {
-    safe_food(id) || emergency_food(id) || last_resort_food(id)
+    safe_food(id) || emergency_food(id)
 }
 
 /// Reserve targets exclude raw meat even when it is safe to eat in an emergency.
