@@ -103,7 +103,14 @@ impl Gear {
                 continue;
             }
             if open && !crosses && distance > 1.2 {
-                if self.securing_refuge || self.recovering() || owned_job {
+                // `tick_home_doorway_plug` keeps the shelter door open in clear
+                // daylight; closing it here fights that owner for 3 s until
+                // `door_close_given_up` fires.
+                if self.securing_refuge
+                    || self.recovering()
+                    || owned_job
+                    || (site.is_some() && !self.dark && !self.dusk_near && !self.after_dawn)
+                {
                     continue;
                 }
                 if self.door_close_wait.iter().any(|(cell, until)| *cell == p && now < *until) {

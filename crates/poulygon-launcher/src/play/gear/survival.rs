@@ -5900,6 +5900,7 @@ impl Gear {
                 }
             }
         }
+        let refuge_shell = self.refuge_shell(stream.current_dimension());
         let mut natural = None;
         let mut placed = None;
         for &cell in &ordered {
@@ -5907,7 +5908,8 @@ impl Gear {
             if block == "minecraft:air" || block == "minecraft:water" || block == "minecraft:flowing_water" {
                 continue;
             }
-            if !super::terrain::natural_solid(block)
+            if refuge_shell.contains(&cell)
+                || !super::terrain::natural_solid(block)
                 || super::terrain::first_constructed(stream, collisions, cell, &own).is_some()
             {
                 continue;
@@ -5918,7 +5920,8 @@ impl Gear {
         if natural.is_none() {
             for &cell in &ordered {
                 let Some(block) = id(cell) else { continue };
-                if !super::terrain::is_constructed(block)
+                if refuge_shell.contains(&cell)
+                    || !super::terrain::is_constructed(block)
                     || own.contains(&cell)
                     || is_protected_container(block)
                     || self.basin_escape_breaks.contains(&cell)
