@@ -21,7 +21,7 @@ pub struct ObserverWorld {
 fn stamp() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() }
 impl ObserverWorld {
     pub fn capture(&mut self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries,
-                   feet: [f32; 3], scene: String) {
+                   feet: [f32; 3], scene: String, day: Option<f32>, rain: f32) {
         if !self.initialized {
             self.initialized = true;
             let Some(path) = std::env::var_os("POULYGON_OBSERVER_WORLD_PATH") else { return; };
@@ -61,7 +61,14 @@ impl ObserverWorld {
             let cell = [self.origin[0]+x as i32, self.origin[1]+y as i32, self.origin[2]+z as i32];
             if let Some(id) = super::gear::terrain::runtime_id(stream, cell) {
                 let class = self.ids.entry(id).or_insert_with(|| collisions.block_identifier(mode, id)
-                    .map(super::voxel::class_of).unwrap_or(1));
+                    .map(|name| {
+                        let base = super::voxel::class_of(name);
+                        // Keep decorative plants in observer data without changing brain classes.
+                        if base != 0 || name == "minecraft:air" { base }
+                        else if name == "minecraft:snow_layer" { 21 }
+                        else if name.contains("flower") || name.ends_with("poppy") || name.ends_with("dandelion") || name.ends_with("petals") { 20 }
+                        else { 19 }
+                    }).unwrap_or(1));
                 self.classes[i] = *class;
             }
             self.cursor += 1;
@@ -78,11 +85,12 @@ impl ObserverWorld {
                 distance(a.position).total_cmp(&distance(b.position))
             });
             let entities: Vec<_> = actors.into_iter().take(32).map(|a| json!({
-                "runtime_id":a.runtime_id, "position":a.position,
+                "runtime_id":a.runtime_id, "position":a.position, "yaw":a.yaw,
                 "kind":a.entity_fact.native_class.identifier().unwrap_or("unknown")
             })).collect();
             let _ = sender.try_send(json!({"v":1, "scene":self.scene, "started_at":self.started,
-                "captured_at":stamp(), "entities":entities, "dims":DIMS, "origin":self.origin,
+                "captured_at":stamp(), "entities":entities,
+                "environment":{"day":day, "rain":rain, "dimension":stream.current_dimension()}, "dims":DIMS, "origin":self.origin,
                 "classes":base64::engine::general_purpose::STANDARD.encode(&self.classes)}));
             self.cursor = 0;
         }

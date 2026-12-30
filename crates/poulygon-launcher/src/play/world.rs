@@ -1002,7 +1002,8 @@ pub fn run(
                         observation["action_applied_monotonic_ms"] =
                             serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
                         game.observer_world.capture(&game.stream, &resources.collisions, feet,
-                            game.manders.observer_scene(dimension));
+                            game.manders.observer_scene(dimension),
+                            game.environment.time_of_day(dimension), game.environment.rain);
                         let voxel_started = std::time::Instant::now();
                         let (voxel, voxel_bytes) = game.voxel_view.build(
                             &game.stream,
