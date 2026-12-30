@@ -4528,6 +4528,17 @@ impl Gear {
                 self.flee_owner_active = false;
                 self.clear_stale_flee_home_route();
             }
+            self.flee_owner_blocked = None;
+            return false;
+        }
+        // After a no_escape_path block with no model flee decision, back off
+        // briefly so critical_flee does not re-start and re-block every tick
+        // in place while another owner can move or take cover.
+        if active_flee.is_none()
+            && !self.flee_owner_active
+            && self.flee_owner_blocked.as_deref() == Some("no_escape_path")
+            && now.saturating_sub(self.flee_owner_started_at) < Duration::from_secs(3)
+        {
             return false;
         }
         let started_at = active_flee
@@ -4657,66 +4668,43 @@ impl Gear {
             }
         }
         let base = feet.map(|v| v.floor() as i32);
-        let mut best: Option<[f32; 3]> = None;
-        if let Some(p) = threat_pos {
-            let dx = feet[0] - p[0];
-            let dz = feet[2] - p[2];
-            let len = dx.hypot(dz).max(0.01);
-            let (ux, uz) = (dx / len, dz / len);
+        let best = threat_pos.and_then(|p| {
             let world = sim::PaletteWorld::for_movement(
                 stream.collision_store(),
                 collisions.registry(stream.network_id_mode()),
                 stream.current_dimension(),
             );
-            'escape_dir: for angle in [0.0_f32, 0.785, -0.785, 1.571, -1.571] {
-                let (sin_a, cos_a) = angle.sin_cos();
-                let dir_x = ux * cos_a - uz * sin_a;
-                let dir_z = ux * sin_a + uz * cos_a;
-                for dist in [16., 10., 6.] {
-                    let candidate = [feet[0] + dir_x * dist, feet[1], feet[2] + dir_z * dist];
-                    // Never flee over a drop deeper than a safe fall (about 3
-                    // blocks) unless water is below: a flee at the basin rim
-                    // took an 11-block drop and killed the player.
-                    let cell = candidate.map(|v| v.floor() as i32);
-                    let safe_landing = crate::play::observer::navigation::standing(
-                        &world,
-                        candidate[0],
-                        candidate[2],
-                        candidate[1],
-                    )
-                    .is_some()
-                        || (0..=12).any(|down| {
-                            super::terrain::identifier(
-                                stream,
-                                collisions,
-                                [cell[0], cell[1] - down, cell[2]],
-                            )
-                            .is_some_and(|id| id == "minecraft:water" || id == "minecraft:flowing_water")
-                        });
-                    if !safe_landing {
-                        continue;
-                    }
-                    if crate::play::observer::navigation::leg_cost(
-                        |_, to| {
-                            super::terrain::identifier(stream, collisions, to.map(|v| v.floor() as i32))
-                                .map(|id| id == "minecraft:air")
-                        },
-                        feet,
-                        candidate,
-                        0.,
-                    )
-                    .is_some()
-                    {
-                        best = Some(candidate);
-                        break 'escape_dir;
-                    }
+            probe_safe_flee_goal(feet, p, |sx, sz, from_y| {
+                if let Some(landed) =
+                    crate::play::observer::navigation::standing(&world, sx, sz, from_y)
+                {
+                    return Some(landed[1]);
                 }
-            }
-        }
+                let cell_x = sx.floor() as i32;
+                let cell_y = from_y.floor() as i32;
+                let cell_z = sz.floor() as i32;
+                (0..=3).find_map(|down| {
+                    let y = cell_y - down;
+                    let water =
+                        super::terrain::identifier(stream, collisions, [cell_x, y, cell_z])
+                            .is_some_and(|id| {
+                                id == "minecraft:water" || id == "minecraft:flowing_water"
+                            });
+                    let clear_above =
+                        super::terrain::identifier(stream, collisions, [cell_x, y + 1, cell_z])
+                            .is_some_and(|id| {
+                                id == "minecraft:air"
+                                    || id == "minecraft:water"
+                                    || id == "minecraft:flowing_water"
+                            });
+                    (water && clear_above).then_some(y as f32)
+                })
+            })
+        });
         if let Some(goal) = best {
             self.clear_pathfind_flags();
             self.pathfind.start_go_to(goal, 1.5, now);
-            let _ = self.tick_pathfind_drive(
+            let outcome = self.tick_pathfind_drive(
                 stream,
                 collisions,
                 player,
@@ -4724,17 +4712,120 @@ impl Gear {
                 now,
                 "Flee owner: moving away from the threat",
             );
-            if self.goal.is_none() && self.mine.is_none() {
-                self.goal = Some(goal);
+            if !matches!(
+                outcome,
+                crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+            ) && (self.goal.is_some() || self.mine.is_some())
+            {
+                self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
+                return true;
             }
+        }
+        // Fallback to A* flee search (which checks terrain drops and climbs)
+        // without ever falling back to raw straight-line steering over an
+        // unchecked drop.
+        self.clear_pathfind_flags();
+        self.pathfind.start_flee(now);
+        let flee_outcome = self.tick_pathfind_drive(
+            stream,
+            collisions,
+            player,
+            feet,
+            now,
+            "Flee owner: moving away from the threat",
+        );
+        if !matches!(
+            flee_outcome,
+            crate::play::observer::pathfind::SkillOutcome::Failed { .. }
+        ) && (self.goal.is_some() || self.mine.is_some())
+        {
             self.pursue(Objective::Escape, "Flee owner: moving away from the threat");
+            return true;
+        }
+        // No safe surface flee route exists: hand over with a named reason to
+        // an alternative owner (home route or dig-in cover) instead of
+        // re-blocking in place.
+        if !prefer_home && !self.night_pocket_due(feet) {
+            if let Some(h) = home.filter(|h| !self.home_route_reached(stream, feet, *h)) {
+                self.home_route_active = true;
+                self.home_route_goal = self.home_route_local_leg(feet, h);
+                self.home_route_leg_started_at = now;
+                self.home_route_progress_at = now;
+                if self.tick_home_route(stream, collisions, player, feet, now, alive) {
+                    self.events.push(json!({
+                        "kind": "flee_owner_handoff", "reason": "no_escape_path",
+                        "to": "home_route", "cell": base, "position": feet,
+                        "threat_distance": threat_dist,
+                    }));
+                    tracing::info!(
+                        to = "home_route",
+                        cell = ?base,
+                        threat_dist,
+                        "Flee owner handed over after no_escape_path"
+                    );
+                    self.flee_owner_blocked = Some("no_escape_path".to_owned());
+                    self.flee_owner_started_at = now;
+                    self.flee_owner_active = false;
+                    if let Some(active) = active_flee {
+                        let record = self.decision_record(
+                            &active,
+                            "failed",
+                            Some("no_escape_path_handoff_home".to_owned()),
+                            player,
+                        );
+                        self.menu_outcomes.push(record);
+                        self.active_decision = None;
+                    }
+                    self.pursue(
+                        Objective::Escape,
+                        "Flee blocked: handing over to home route",
+                    );
+                    return true;
+                }
+                self.clear_stale_flee_home_route();
+            }
+        }
+        let close_creeper = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                && t["kind"].as_str().unwrap_or_default().contains("creeper")
+        });
+        if !close_creeper && self.dig_in(stream, collisions, player, feet, now, true, true, true) {
+            self.events.push(json!({
+                "kind": "flee_owner_handoff", "reason": "no_escape_path",
+                "to": "dig_cover", "cell": base, "position": feet,
+                "threat_distance": threat_dist,
+            }));
+            tracing::info!(
+                to = "dig_cover",
+                cell = ?base,
+                threat_dist,
+                "Flee owner handed over after no_escape_path"
+            );
+            self.flee_owner_blocked = Some("no_escape_path".to_owned());
+            self.flee_owner_started_at = now;
+            self.flee_owner_active = false;
+            self.clear_stale_flee_home_route();
+            if let Some(active) = active_flee {
+                let record = self.decision_record(
+                    &active,
+                    "failed",
+                    Some("no_escape_path_handoff_cover".to_owned()),
+                    player,
+                );
+                self.menu_outcomes.push(record);
+                self.active_decision = None;
+            }
+            self.pursue(Objective::Escape, "Flee blocked: digging cover");
             return true;
         }
         self.events.push(json!({
             "kind": "flee_owner_blocked", "reason": "no_escape_path",
             "cell": base, "position": feet, "threat_distance": threat_dist,
         }));
+        self.flee_owner_blocked = Some("no_escape_path".to_owned());
+        self.flee_owner_started_at = now;
         self.flee_owner_active = false;
+        self.clear_stale_flee_home_route();
         if let Some(active) = active_flee {
             let record = self.decision_record(&active, "failed", Some("no_escape_path".to_owned()), player);
             self.menu_outcomes.push(record);
@@ -5247,5 +5338,115 @@ impl Gear {
         }
         self.pursue(Objective::Escape, "Digging out of the player-built basin");
         true
+    }
+}
+
+/// Walk candidate flee rays away from `threat_pos` one block at a time,
+/// tracking the real terrain height at each intermediate cell via `stand_at`.
+/// Stops any ray before an unchecked drop or impassable wall, returning the
+/// furthest safe endpoint (preferring rays that reach at least 6 blocks and
+/// widen the gap from the threat).
+fn probe_safe_flee_goal(
+    feet: [f32; 3],
+    threat_pos: [f32; 3],
+    mut stand_at: impl FnMut(f32, f32, f32) -> Option<f32>,
+) -> Option<[f32; 3]> {
+    let dx = feet[0] - threat_pos[0];
+    let dz = feet[2] - threat_pos[2];
+    let len = dx.hypot(dz).max(0.01);
+    let (ux, uz) = (dx / len, dz / len);
+    let start_dist = (feet[0] - threat_pos[0]).hypot(feet[2] - threat_pos[2]);
+    let mut fallback: Option<(u32, f32, [f32; 3])> = None;
+    for angle in [
+        0.0_f32, 0.524, -0.524, 1.047, -1.047, 1.571, -1.571, 2.094, -2.094,
+    ] {
+        let (sin_a, cos_a) = angle.sin_cos();
+        let dir_x = ux * cos_a - uz * sin_a;
+        let dir_z = ux * sin_a + uz * cos_a;
+        let mut cur_y = feet[1];
+        let mut furthest: Option<(u32, f32, [f32; 3])> = None;
+        for step in 1u32..=16 {
+            let sx = feet[0] + dir_x * step as f32;
+            let sz = feet[2] + dir_z * step as f32;
+            let Some(next_y) = stand_at(sx, sz, cur_y) else {
+                break;
+            };
+            cur_y = next_y;
+            if step >= 3 {
+                let end_dist = (sx - threat_pos[0]).hypot(sz - threat_pos[2]);
+                let gain = end_dist - start_dist;
+                if gain >= 0.5 || (angle.abs() >= 1.5 && gain >= -0.5) {
+                    furthest = Some((step, gain, [sx, cur_y, sz]));
+                }
+            }
+        }
+        if let Some((steps, gain, goal)) = furthest {
+            if steps >= 6 && gain >= 2.0 {
+                return Some(goal);
+            }
+            if fallback.is_none_or(|(best_steps, best_gain, _)| {
+                steps > best_steps || (steps == best_steps && gain > best_gain)
+            }) {
+                fallback = Some((steps, gain, goal));
+            }
+        }
+    }
+    fallback.map(|(_, _, goal)| goal)
+}
+
+#[cfg(test)]
+mod flee_probe_tests {
+    use super::probe_safe_flee_goal;
+
+    #[test]
+    fn probe_follows_uphill_and_downhill_slopes() {
+        let feet = [0.0, 64.0, 0.0];
+        let threat = [-4.0, 64.0, 0.0];
+        // +1 block per step uphill along +X: the old fixed-Y probe rejected all
+        // endpoints at 6..16 blocks because ground was 6..16 blocks above feet[1].
+        let uphill = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
+            let ground = 64.0 + x.max(0.0).floor();
+            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
+        })
+        .expect("uphill slope should produce a flee goal");
+        assert!(uphill[0] >= 15.0, "expected full uphill stride, got {uphill:?}");
+        assert!((uphill[1] - 80.0).abs() <= 1.0, "expected real terrain height, got {uphill:?}");
+
+        // -1 block per step downhill along +X (zero fall damage per step).
+        let downhill = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
+            let ground = 64.0 - x.max(0.0).floor();
+            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
+        })
+        .expect("gentle downhill slope should produce a flee goal");
+        assert!(downhill[0] >= 15.0, "expected full downhill stride, got {downhill:?}");
+        assert!((downhill[1] - 48.0).abs() <= 1.0, "expected real terrain height, got {downhill:?}");
+    }
+
+    #[test]
+    fn probe_rejects_intermediate_cliff_and_routes_along_rim() {
+        let feet = [0.0, 65.0, 0.0];
+        let threat = [-4.0, 65.0, 0.0];
+        // A 5-block dry cliff at x >= 2 (y = 60.0), with flat safe rim along ±Z
+        // (x < 2). Even if x >= 6 rose back to y = 65, the intermediate cliff
+        // at x = 2 must reject the +X ray and steer laterally along the rim.
+        let goal = probe_safe_flee_goal(feet, threat, |x, _z, from_y| {
+            let ground = if (2.0..6.0).contains(&x) { 60.0 } else { 65.0 };
+            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
+        })
+        .expect("safe rim along +-Z should be selected");
+        assert!(goal[0] < 2.0, "must not cross the intermediate cliff at x=2, got {goal:?}");
+        assert!(goal[2].abs() >= 6.0, "should flee laterally along the rim, got {goal:?}");
+    }
+
+    #[test]
+    fn probe_returns_none_when_surrounded_by_cliffs() {
+        let feet = [0.0, 65.0, 0.0];
+        let threat = [-4.0, 65.0, 0.0];
+        // Isolated 2-block pillar surrounded by a 6-block drop on all sides.
+        let goal = probe_safe_flee_goal(feet, threat, |x, z, from_y| {
+            let ground = if x.hypot(z) <= 1.5 { 65.0 } else { 59.0 };
+            (ground <= from_y + 1.01 && ground >= from_y - 3.01).then_some(ground)
+        });
+        assert!(goal.is_none(), "pillar surrounded by 6-block drop must return None, got {goal:?}");
     }
 }
