@@ -2666,6 +2666,30 @@ impl Gear {
                 } else {
                     self.home_route_goal = Some(goal);
                 }
+                // When the leg planner has failed the doorstep leg twice,
+                // it has no route from the player's ground (the R99 legs
+                // failed no_route three times from the east basin, then
+                // leg_stalled with the doorstep waypoint rejected). Walk
+                // the doorstep directly instead: the movement layer steps
+                // and jumps single blocks, which is the ground the leg
+                // searches kept rejecting.
+                if !at_doorstep && self.home_route_stall_streak >= 2 {
+                    if self.home_route_stall_streak == 2 {
+                        self.events.push(serde_json::json!({
+                            "kind": "dusk_return_direct_step",
+                            "position": feet,
+                            "doorstep": goal,
+                            "stall_streak": self.home_route_stall_streak,
+                        }));
+                        tracing::info!(
+                            position = ?feet,
+                            doorstep = ?goal,
+                            "Dusk return walking the doorstep directly after leg failures"
+                        );
+                    }
+                    self.goal = Some(goal);
+                    return;
+                }
             }
             if self.tick_home_route(stream, collisions, player, feet, now, alive) {
                 return;
