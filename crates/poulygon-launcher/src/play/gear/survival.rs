@@ -1449,9 +1449,14 @@ impl Gear {
             }
             return false;
         }
+        // A hostile within combat range, or any exposed hostile with a line of
+        // sight within 20 m. The latter keeps a ranged attacker (skeleton at
+        // 17-18 m shooting arrows) from being treated as out of range while it
+        // still owns the tick; exposed_threat needs a live visible actor, so
+        // remembered-only threats cannot restart the 30 Hz preempt loop.
         let close_hostile = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
-        });
+        }) || self.exposed_threat(stream, collisions, feet);
         let low_health = self.health_fraction.is_some_and(|h| h <= 0.25);
         let daylight_clear = !self.dark && !close_hostile && !low_health;
         if self.home_route_active {
@@ -1463,8 +1468,8 @@ impl Gear {
                 && self.menu_state.threats.iter().any(|t| {
                     t["distance"].as_f64().unwrap_or(f64::MAX) <= 3.
                 });
-            // Only preempt go_home for critical health when a hostile is within
-            // combat range (16 m); otherwise tick_combat_owner immediately
+            // Only preempt go_home for critical health when a close or exposed
+            // hostile is present; otherwise tick_combat_owner immediately
             // releases with hostile_lost and the two owners thrash at 30 Hz
             // while Explorer wanders away with gear.goal == None.
             let preempt_reason = if low_health && close_hostile {
@@ -4280,6 +4285,8 @@ impl Gear {
     /// on a named preemption and logs each switch with cell and position.
     pub(super) fn tick_combat_owner(
         &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
         player: &PlayerState,
         feet: [f32; 3],
         now: Duration,
@@ -4308,9 +4315,12 @@ impl Gear {
             self.preempt_night_pocket("creeper_fuse", feet, now);
         }
         let health = self.health_fraction.unwrap_or(1.);
+        // Match tick_home_route's close_hostile so a live exposed hostile in
+        // 16-20 m keeps the combat owner instead of the owner releasing with
+        // hostile_lost on the next tick and the two owners thrashing at 30 Hz.
         let close_threat = self.menu_state.threats.iter().any(|t| {
             t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
-        });
+        }) || self.exposed_threat(stream, collisions, feet);
         if health <= 0.3 && close_threat {
             if now.saturating_sub(self.critical_health_log_at) >= Duration::from_secs(2) {
                 self.critical_health_log_at = now;
@@ -4369,6 +4379,14 @@ impl Gear {
             (dist <= 16.).then_some((dist, t))
         });
         let Some((dist, threat)) = hostile else {
+            // A live exposed hostile in 16-20 m has no entry in
+            // menu_state.threats within 16 m. Keep the combat owner so the
+            // low-health flee response is not released on the next tick;
+            // health <= 0.3 is handled by the critical-health branch above.
+            if health <= 0.3 && self.exposed_threat(stream, collisions, feet) {
+                self.pursue(Objective::Escape, "Get safe: critical health flee");
+                return true;
+            }
             if let Some(kind) = self.combat_owner_kind.take() {
                 self.events.push(json!({
                     "kind": "combat_owner_released", "reason": "hostile_lost",
