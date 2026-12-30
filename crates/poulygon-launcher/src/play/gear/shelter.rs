@@ -1173,6 +1173,20 @@ impl Gear {
         if !self.enabled || self.home_adopted_now() {
             return;
         }
+        let Some(site) = self.shelter.as_ref() else {
+            blocked(self, "no_refuge", now);
+            return;
+        };
+        if site.dimension != stream.current_dimension() {
+            blocked(self, "wrong_dimension", now);
+            return;
+        }
+        // Only treat carried doors as a door-craft blocker while the refuge
+        // doorway still lacks a door; spare doors from a 3-door craft must not
+        // log door_carried once the door is installed.
+        if site.has_door(stream, collisions) {
+            return;
+        }
         if count(player, door) > 0 {
             blocked(self, "door_carried", now);
             return;
@@ -1188,18 +1202,6 @@ impl Gear {
                 blocked(self, "active_decision", now);
                 return;
             }
-        }
-        let Some(site) = self.shelter.as_ref() else {
-            blocked(self, "no_refuge", now);
-            return;
-        };
-        if site.dimension != stream.current_dimension() {
-            blocked(self, "wrong_dimension", now);
-            return;
-        }
-        if site.has_door(stream, collisions) {
-            blocked(self, "door_already_present", now);
-            return;
         }
         let table = self
             .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
@@ -1771,7 +1773,6 @@ impl Gear {
             || self.dark
             || self.dusk_near
             || self.home_adopted_now()
-            || count(player, door) > 0
             || self.camp.bed_registered
             || self
                 .last_wood_mission_at
@@ -1784,6 +1785,12 @@ impl Gear {
                 .shelter
                 .as_ref()
                 .is_some_and(|site| site.has_door(stream, collisions));
+        // Spare carried doors only defer wood gathering while room 0 still
+        // needs a door placed; once the doorway has its door, continue
+        // gathering wood for the chest and bed.
+        if !has_door && count(player, door) > 0 {
+            return;
+        }
         let needs_chest = self.needs_home_chest(stream, collisions)
             && count(player, |id| id == "minecraft:chest") == 0;
         let has_table = self
