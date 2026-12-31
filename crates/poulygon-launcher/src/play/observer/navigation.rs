@@ -409,6 +409,7 @@ fn dig_candidate(
     dz: i32,
     cache: &mut Search,
     refused: &VecDeque<Cell>,
+    own_refuge: &[Cell],
 ) -> Option<([f32; 3], Vec<Cell>)> {
     use sim::CollisionWorld;
     let nx = point[0].floor() as i32 + dx;
@@ -494,11 +495,16 @@ fn dig_candidate(
             *hit
         } else {
             cache.cache_misses += 1;
-            let hit = super::super::gear::terrain::constructed_near(
+            // The player's own refuge must not veto a step beside
+            // itself: the mined cells are checked against the refuge
+            // list by the caller, so a natural face next to the room
+            // can be cut while every other build keeps the full guard.
+            let hit = super::super::gear::terrain::constructed_near_exempt(
                 stream,
                 collisions,
                 guard_cell,
                 2,
+                own_refuge,
             );
             cache.constructed_cache.insert(guard_cell, hit);
             hit
@@ -1327,6 +1333,7 @@ impl Navigator {
                         dz,
                         search,
                         &refused_digs,
+                        &self.own_refuge,
                     )
                     .filter(|(_, breaks)| {
                         !breaks
