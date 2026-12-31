@@ -1,8 +1,11 @@
 //! Dawn exit hold for a sealed pocket or a plugged doorway.
 //!
-//! A listed hostile within 16 m that can see the opening keeps the
-//! enclosure shut. The wait is bounded so the expedition still has
-//! most of the day. Damage during an opening puts the fill back.
+//! A listed hostile that can see the opening keeps the enclosure shut.
+//! Melee and other listed hostiles count within 16 m. Skeleton, stray,
+//! bogged and pillager count within 24 m. An enderman counts only when
+//! it is angry or targeting the player. The wait is bounded so the
+//! expedition still has most of the day. Damage during an opening puts
+//! the fill back.
 
 use super::super::{Gear, Objective};
 use chunk_pipeline::WorldStream;
@@ -12,6 +15,8 @@ use std::time::Duration;
 
 /// Hostiles named for the dawn opening check.
 const EXIT_RANGE: f32 = 16.0;
+/// Skeleton, stray, bogged and pillager can shoot from farther out.
+const RANGED_EXIT_RANGE: f32 = 24.0;
 /// Recheck and log cadence while the opening stays shut.
 const RECHECK: Duration = Duration::from_secs(3);
 /// Extra hold after the after-dawn window. Daylight is about 11 minutes,
@@ -32,10 +37,96 @@ pub(in crate::play::gear) fn listed_exit_hostile(kind: &str) -> bool {
         || kind.contains("zombie")
         || kind.contains("creeper")
         || kind.contains("spider")
+        || kind.contains("bogged")
+        || kind.contains("stray")
+        || kind.contains("husk")
+        || kind.contains("drowned")
+        || kind.contains("pillager")
+        || kind.contains("vindicator")
+        || kind.contains("slime")
+}
+
+/// Skeleton, stray, bogged and pillager use the wider opening range.
+pub(in crate::play::gear) fn ranged_exit_shooter(kind: &str) -> bool {
+    kind.contains("skeleton")
+        || kind.contains("stray")
+        || kind.contains("bogged")
+        || kind.contains("pillager")
+}
+
+/// Range for a listed opening hostile. Ranged shooters use 24 m.
+pub(in crate::play::gear) fn exit_hold_range(kind: &str) -> f32 {
+    if ranged_exit_shooter(kind) {
+        RANGED_EXIT_RANGE
+    } else {
+        EXIT_RANGE
+    }
+}
+
+fn actor_has_flag(actor: &client_world::ActorSnapshot, bit: protocol_ids::ActorFlag) -> bool {
+    use protocol_ids::ActorDataKey;
+    matches!(
+        actor.metadata.get(&ActorDataKey::Flags.wire_value()),
+        Some(
+            protocol::ActorMetadataValue::Flags(flags)
+                | protocol::ActorMetadataValue::FlagsExtended(flags)
+        ) if flags & (1_u64 << bit.wire_value()) != 0
+    )
+}
+
+/// True when this enderman is angry or targeting the local player.
+pub(in crate::play::gear) fn angry_or_aggro_enderman(
+    actor: &client_world::ActorSnapshot,
+    local_player_unique_id: i64,
+) -> bool {
+    let protocol::ActorKind::Entity { identifier } = &actor.kind else {
+        return false;
+    };
+    identifier.as_ref() == "minecraft:enderman"
+        && !actor.life().dead
+        && (actor_has_flag(actor, protocol_ids::ActorFlag::Angry)
+            || actor.target_unique_id() == Some(local_player_unique_id))
+}
+
+/// True when this actor should hold a dawn opening.
+pub(in crate::play::gear) fn exit_hold_actor(
+    actor: &client_world::ActorSnapshot,
+    local_player_unique_id: i64,
+) -> bool {
+    if angry_or_aggro_enderman(actor, local_player_unique_id) {
+        return true;
+    }
+    if !crate::play::observer::hostile(actor) {
+        return false;
+    }
+    let protocol::ActorKind::Entity { identifier } = &actor.kind else {
+        return false;
+    };
+    listed_exit_hostile(identifier.as_ref())
+}
+
+/// Doorway threats carry a kind and runtime id. Endermen need the live actor.
+pub(in crate::play::gear) fn threat_holds_exit(
+    stream: &WorldStream,
+    kind: &str,
+    runtime_id: Option<u64>,
+) -> bool {
+    if listed_exit_hostile(kind) {
+        return true;
+    }
+    if !kind.contains("enderman") {
+        return false;
+    }
+    let Some(runtime_id) = runtime_id else {
+        return false;
+    };
+    stream.authority().actor(runtime_id).is_some_and(|actor| {
+        angry_or_aggro_enderman(actor, stream.authority().local_player_unique_id())
+    })
 }
 
 impl Gear {
-    /// Closest listed hostile within 16 m that has line of sight to `opening`.
+    /// Closest listed hostile in range that has line of sight to `opening`.
     pub(in crate::play::gear) fn opening_threat(
         &self,
         stream: &WorldStream,
@@ -53,18 +144,16 @@ impl Gear {
             f64::from(opening[1]) + 0.5,
             f64::from(opening[2]) + 0.5,
         );
+        let local_id = stream.authority().local_player_unique_id();
         let mut best: Option<ExitThreat> = None;
         for actor in stream.authority().remote_actors() {
-            if !crate::play::observer::hostile(actor) {
+            if !exit_hold_actor(actor, local_id) {
                 continue;
             }
             let protocol::ActorKind::Entity { identifier } = &actor.kind else {
                 continue;
             };
             let kind = identifier.as_ref();
-            if !listed_exit_hostile(kind) {
-                continue;
-            }
             let pos = actor.position;
             let dist = (pos[0] - feet[0])
                 .hypot(pos[2] - feet[2])
@@ -73,7 +162,7 @@ impl Gear {
                 .hypot(pos[2] - (opening[2] as f32 + 0.5))
                 .hypot(pos[1] - (opening[1] as f32 + 0.5));
             let distance = dist.min(open_dist);
-            if distance > EXIT_RANGE {
+            if distance > exit_hold_range(kind) {
                 continue;
             }
             let eye_offset = if kind.contains("spider") { 0.65 } else { 1.5 };

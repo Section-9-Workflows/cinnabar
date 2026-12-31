@@ -5604,8 +5604,11 @@ impl Gear {
                             hold_reason = Some(
                                 "Holding inside: critical health with hostiles near the doorway",
                             );
-                        } else if super::shelter::listed_exit_hostile(kind)
-                            && dist <= 16.
+                        } else if super::shelter::threat_holds_exit(
+                            stream,
+                            kind,
+                            t["runtime_id"].as_u64(),
+                        ) && dist <= f64::from(super::shelter::exit_hold_range(kind))
                             && has_los(mob_eye)
                         {
                             hold_reason = Some(
