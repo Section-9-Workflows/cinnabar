@@ -1317,6 +1317,33 @@ impl Gear {
         {
             return true;
         }
+        // In the 15 s pocket window Gear.dark is still false, so the pocket
+        // would otherwise yield and a brain go_home choice would walk toward
+        // room 0. Map that choice to the night pocket where the player stands.
+        if alive
+            && self.expedition_room0_abandoned()
+            && !self.expedition_wants_tick()
+        {
+            let go_home = self
+                .active_decision
+                .as_ref()
+                .is_some_and(|a| a.choice == "go_home");
+            if (go_home || self.expedition_dusk_pocket_due(feet))
+                && !self
+                    .pocket_preempt_flee_until
+                    .is_some_and(|until| now < until)
+                && self.tick_night_pocket(stream, collisions, player, feet, now, alive)
+            {
+                return true;
+            }
+            if go_home {
+                self.pursue(
+                    Objective::Escape,
+                    "Holding for the night pocket while the expedition is open",
+                );
+                return true;
+            }
+        }
         if !self.get_safe.active {
             let should_start = (self.dark
                 && !self.camp.bed_registered
@@ -2447,6 +2474,9 @@ impl Gear {
         {
             return true;
         }
+        if self.expedition_dusk_pocket_due(feet) && !self.in_closed_refuge {
+            return true;
+        }
         self.dark
             && !self.in_closed_refuge
             && !self.doorway_plug_active
@@ -2483,7 +2513,11 @@ impl Gear {
         if self.dig_pocket_step != 0 || self.in_closed_refuge {
             return false;
         }
-        if !(self.dark || self.dusk_near || self.after_dawn) {
+        if !(self.dark
+            || self.dusk_near
+            || self.after_dawn
+            || self.expedition_pocket_window())
+        {
             return false;
         }
         let base = feet.map(|v| v.floor() as i32);
@@ -2743,7 +2777,11 @@ impl Gear {
             }
             return true;
         }
-        if !self.dark && !(self.after_dawn && (self.pocket_holding_sealed() || self.covered())) {
+        let dusk_pocket = self.expedition_dusk_pocket_due(feet);
+        if !self.dark
+            && !dusk_pocket
+            && !(self.after_dawn && (self.pocket_holding_sealed() || self.covered()))
+        {
             let below_surface = self
                 .dig_pocket_target
                 .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
@@ -2815,6 +2853,7 @@ impl Gear {
         }
         if !self.far_from_home(feet)
             && !self.expedition_pocket_away(feet)
+            && !self.expedition_dusk_pocket_due(feet)
             && self.dig_pocket_step == 0
             && self.pocket_origin.is_none()
         {
@@ -3327,7 +3366,8 @@ impl Gear {
                         && (feet[0] - (site.mouth[0] as f32 + 0.5))
                             .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                             <= 25.
-                }) && !self.expedition_pocket_away(feet)))
+                }) && !self.expedition_pocket_away(feet)
+                    && !self.expedition_dusk_pocket_due(feet)))
         {
             if self.dig_pocket_step != 0 {
                 self.reset_night_pocket_state();

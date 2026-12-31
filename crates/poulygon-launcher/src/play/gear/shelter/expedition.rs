@@ -88,6 +88,9 @@ pub(in crate::play::gear) struct Expedition {
     returning: bool,
     farthest: Option<[f32; 3]>,
     farthest_dist: f32,
+    /// Start of the current walk back to the farthest point.
+    recover_from: Option<[f32; 3]>,
+    recover_gap: f32,
 }
 
 impl Default for Expedition {
@@ -107,6 +110,8 @@ impl Default for Expedition {
             returning: false,
             farthest: None,
             farthest_dist: 0.0,
+            recover_from: None,
+            recover_gap: 0.0,
         }
     }
 }
@@ -193,7 +198,7 @@ impl Gear {
         }
     }
 
-    fn expedition_pocket_window(&self) -> bool {
+    pub(in crate::play::gear) fn expedition_pocket_window(&self) -> bool {
         let night_or_storm = self.dark && !self.dusk_near && !self.after_dawn;
         night_or_storm
             || self.seconds_until_dusk.is_none()
@@ -298,6 +303,8 @@ impl Gear {
         self.survival.expedition.leg_from = feet;
         self.survival.expedition.leg_at = now;
         self.survival.expedition.returning = false;
+        self.survival.expedition.recover_from = None;
+        self.survival.expedition.recover_gap = 0.0;
         self.survival.expedition.farthest = Some(feet);
         self.survival.expedition.farthest_dist = Self::home_span(feet);
         self.save_expedition_progress();
@@ -332,6 +339,8 @@ impl Gear {
             (feet[0] - at[0]).hypot(feet[2] - at[2]) > LEG
         });
         self.survival.expedition.returning = far;
+        self.survival.expedition.recover_from = None;
+        self.survival.expedition.recover_gap = 0.0;
         self.events.push(json!({
             "kind": "expedition_restored",
             "position": feet,
@@ -449,6 +458,24 @@ impl Gear {
             if let Some(far) = self.survival.expedition.farthest {
                 let gap = (feet[0] - far[0]).hypot(feet[2] - far[2]);
                 if gap > LEG {
+                    if self.survival.expedition.recover_from.is_none() {
+                        self.survival.expedition.recover_from = Some(feet);
+                        self.survival.expedition.recover_gap = gap;
+                        self.events.push(json!({
+                            "kind": "expedition_recover",
+                            "phase": "start",
+                            "start": feet,
+                            "farthest": far,
+                            "gap": gap,
+                            "direction": self.survival.expedition.dir,
+                        }));
+                        tracing::info!(
+                            position = ?feet,
+                            farthest = ?far,
+                            gap,
+                            "Expedition heading recovery started"
+                        );
+                    }
                     self.pathfind.start_go_to(far, 1.2, now);
                     let _ = self.tick_pathfind_drive(
                         stream,
@@ -465,7 +492,34 @@ impl Gear {
                     return true;
                 }
             }
+            if let Some(start) = self.survival.expedition.recover_from {
+                let closed = (self.survival.expedition.recover_gap
+                    - self
+                        .survival
+                        .expedition
+                        .farthest
+                        .map(|far| (feet[0] - far[0]).hypot(feet[2] - far[2]))
+                        .unwrap_or(0.0))
+                .max(0.0);
+                self.events.push(json!({
+                    "kind": "expedition_recover",
+                    "phase": "end",
+                    "start": start,
+                    "end": feet,
+                    "farthest": self.survival.expedition.farthest,
+                    "distance_closed": closed,
+                    "direction": self.survival.expedition.dir,
+                }));
+                tracing::info!(
+                    start = ?start,
+                    end = ?feet,
+                    distance_closed = closed,
+                    "Expedition heading recovery finished"
+                );
+            }
             self.survival.expedition.returning = false;
+            self.survival.expedition.recover_from = None;
+            self.survival.expedition.recover_gap = 0.0;
             self.survival.expedition.leg_from = feet;
             self.survival.expedition.leg_at = now;
             self.events.push(json!({
@@ -672,6 +726,20 @@ impl Gear {
     /// After a pocket-time yield away from room 0, dusk cover is the night pocket.
     pub(in crate::play::gear) fn expedition_pocket_away(&self, feet: [f32; 3]) -> bool {
         if !self.survival.expedition.yielded || !self.expedition_left_room0() {
+            return false;
+        }
+        self.home_center()
+            .or_else(|| self.home_entrance())
+            .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > DUSK_POCKET_DIST)
+    }
+
+    /// In the 15 s pocket window, dusk cover is the night pocket where the
+    /// player stands, even before dusk_near makes Gear.dark true.
+    pub(in crate::play::gear) fn expedition_dusk_pocket_due(&self, feet: [f32; 3]) -> bool {
+        if !self.expedition_room0_abandoned() || !self.expedition_left_room0() {
+            return false;
+        }
+        if !self.expedition_pocket_window() {
             return false;
         }
         self.home_center()
