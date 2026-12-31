@@ -47,8 +47,12 @@ const MISSING_GRACE: Duration = Duration::from_secs(5);
 const RETARGET_DISTANCE: f32 = 6.0;
 /// A hostile this close interrupts a bite before it finishes.
 const EAT_THREAT_DISTANCE: f32 = 5.0;
-/// Melee range where hunt stops pathfind and attacks.
-const MELEE_RANGE: f32 = 3.5;
+/// Melee range where hunt stops pathfind and attacks. Kept inside
+/// the survival attack reach (3.0 m from the eye to the hitbox, less
+/// the pick bias): at 3.5 the hunt counted an animal as in reach
+/// while every swing read block or misses, and locked sheep, chicken
+/// and cow were dropped at 3.1 to 3.5 m on R116 and R117.
+const MELEE_RANGE: f32 = 2.8;
 /// This close to an animal the hunt stands still to swing.
 const STAND_AND_SWING: f32 = 1.2;
 /// An animal in reach this long without being hurt is left alone.
