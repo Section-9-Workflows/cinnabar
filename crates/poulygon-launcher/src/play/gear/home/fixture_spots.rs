@@ -76,6 +76,7 @@ impl Gear {
             let cavity = site.cavity.clone();
             let mut wall: Option<(f32, FixtureSpot)> = None;
             let mut beside: Option<(f32, FixtureSpot)> = None;
+            let (chest_spot, furnace_spot, reserved) = self.blueprint_fixture_spots();
             for cell in &cavity {
                 let cell = *cell;
                 if cell[1] != mouth[1]
@@ -105,14 +106,26 @@ impl Gear {
                     continue;
                 };
                 let mouth_dist = horizontal_dist(cell_center(cell), cell_center(mouth));
-                let wall_cost = -2. * solid_walls as f32 - mouth_dist * 0.5;
-                if solid_walls > 0 && wall.is_none_or(|(least, _)| wall_cost < least) {
+                // The blueprint's alcove first, its other reserved cells last.
+                let bias = |own: Option<[i32; 3]>| {
+                    if own == Some(cell) {
+                        -1000.
+                    } else if reserved.contains(&cell) {
+                        1000.
+                    } else {
+                        0.
+                    }
+                };
+                let wall_cost = -2. * solid_walls as f32 - mouth_dist * 0.5 + bias(chest_spot);
+                if (solid_walls > 0 || chest_spot == Some(cell))
+                    && wall.is_none_or(|(least, _)| wall_cost < least)
+                {
                     wall = Some((wall_cost, spot));
                 }
                 if let Some(table) = table
-                    && near(table, cell, TABLE_REACH)
+                    && (near(table, cell, TABLE_REACH) || furnace_spot == Some(cell))
                 {
-                    let cost = horizontal_dist(cell_center(cell), cell_center(table));
+                    let cost = horizontal_dist(cell_center(cell), cell_center(table)) + bias(furnace_spot);
                     if beside.is_none_or(|(least, _)| cost < least) {
                         beside = Some((cost, spot));
                     }

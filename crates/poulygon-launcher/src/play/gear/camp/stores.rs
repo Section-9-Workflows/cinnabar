@@ -1,7 +1,105 @@
 use super::*;
 use inventory::inventory_ledger::InventoryTarget;
 
+/// Cobblestone carried on a trip, enough for a furnace or a few tools.
+const TRIP_COBBLE: u32 = 8;
+/// Cobblestone taken back out at home for building.
+const HOME_COBBLE: u32 = 64;
+const BANK_LIMIT: Duration = Duration::from_secs(30);
+
+/// When the chest is visited and why.
+#[derive(Default)]
+pub(super) struct Bank {
+    /// The risky trip whose kit was already banked.
+    trip: Option<Duration>,
+    /// Start of the current visit and its last tick.
+    visit: Option<(Duration, Duration)>,
+    blocked_until: Duration,
+    /// Kit went into the chest for a trip and hasn't come back out.
+    banked: bool,
+}
+
+fn tool_kind(id: &str) -> Option<&'static str> {
+    ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe"]
+        .into_iter()
+        .find(|k| id.ends_with(k))
+}
+
+fn is_wool(id: &str) -> bool {
+    id.ends_with("_wool") || id == "minecraft:wool"
+}
+
+fn is_cobble(id: &str) -> bool {
+    matches!(id, "minecraft:cobblestone" | "minecraft:cobbled_deepslate")
+}
+
+fn is_valuable(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:iron_ingot"
+            | "minecraft:gold_ingot"
+            | "minecraft:copper_ingot"
+            | "minecraft:raw_iron"
+            | "minecraft:raw_gold"
+            | "minecraft:raw_copper"
+            | "minecraft:diamond"
+            | "minecraft:emerald"
+            | "minecraft:lapis_lazuli"
+            | "minecraft:redstone"
+    )
+}
+
+fn risky_trip(choice: &str) -> bool {
+    matches!(
+        choice,
+        "hunt_animals" | "forage_food" | "explore" | "mine" | "gather_wood" | "collect_drops" | "follow_route"
+    )
+}
+
+/// The best tier of each tool kind among `ids`.
+fn best_tools<'a>(ids: impl Iterator<Item = &'a str>) -> BTreeMap<&'static str, u8> {
+    let mut best = BTreeMap::new();
+    for id in ids {
+        if let Some(kind) = tool_kind(id) {
+            let t = best.entry(kind).or_insert(0u8);
+            *t = (*t).max(super::super::tool_tier(id));
+        }
+    }
+    best
+}
+
+/// Whether `id` is a tool worth carrying, given the best of its kind.
+fn tool_in_use(id: &str, best: &BTreeMap<&'static str, u8>) -> bool {
+    tool_kind(id).is_some_and(|k| best.get(k).is_none_or(|&t| super::super::tool_tier(id) >= t))
+}
+
+fn free_slot(player: &PlayerState) -> Option<u8> {
+    (0..protocol::PLAYER_INVENTORY_SLOTS).find(|s| player.inventory.ledger().backing_stack(*s).is_none())
+}
+
+/// Whether something carried is worth banking before a trip.
+fn spare_kit(player: &PlayerState) -> bool {
+    let best = best_tools(items(player).map(|(_, id, _)| id));
+    let mut kinds = Vec::new();
+    items(player).any(|(_, id, _)| {
+        if let Some(kind) = tool_kind(id) {
+            if !tool_in_use(id, &best) || kinds.contains(&kind) {
+                return true;
+            }
+            kinds.push(kind);
+        }
+        is_wool(id) || is_valuable(id)
+    }) || super::super::count(player, is_cobble) > TRIP_COBBLE
+}
+
 impl Gear {
+    fn bank_trip(&self) -> Option<Duration> {
+        self.active_decision
+            .as_ref()
+            .filter(|a| risky_trip(&a.choice))
+            .map(|a| a.started_at)
+    }
+
     fn open_owned(&mut self, player: &mut PlayerState, p: [i32; 3], message: &str) -> bool {
         if player.inventory.ledger().window_position() == Some(p)
             && player.inventory.ledger().screen_accepts_gestures()
@@ -33,7 +131,19 @@ impl Gear {
                 doors += count;
             }
         }
-        wool_counts.values().copied().sum::<u32>() > 0 || planks >= 6 || doors > 2 || logs > 32
+        let bank = &self.camp.bank;
+        let trip = self.bank_trip();
+        let fresh_trip = trip.is_some_and(|t| bank.trip != Some(t));
+        (fresh_trip && spare_kit(player))
+            // Finish a visit that this check began, and take the kit back
+            // as soon as the trip is over.
+            || (bank.visit.is_some() && (fresh_trip || bank.banked))
+            || (bank.banked && trip.is_none() && self.active_decision.as_ref().is_none_or(|a| a.choice != "go_home"))
+            || (wool_counts.values().copied().sum::<u32>() > 0
+                && (self.camp.bed_registered || wool_counts.values().all(|&n| n < 3)))
+            || planks >= 6
+            || doors > 2
+            || logs > 32
     }
 
     pub(in crate::play::gear) fn manage_stores(
@@ -77,6 +187,31 @@ impl Gear {
         if self.camp.deposit_done && now < self.camp.store_due {
             return false;
         }
+        // Sealed work looks after the chest while it owns a hold.
+        if self.sealed_work_owns_stores(now) || now < self.camp.bank.blocked_until {
+            return false;
+        }
+        let trip = self.bank_trip();
+        // At low health a hunt or home return must not wait behind a
+        // chest visit: banking is for leaving with margin, and the
+        // hunt rules already send this player home.
+        if trip.is_some()
+            && self.health_fraction.is_some_and(|h| h <= 0.35)
+            && self.camp.bank.visit.is_none()
+        {
+            return false;
+        }
+        let began = match self.camp.bank.visit {
+            Some((began, last)) if now.saturating_sub(last) < Duration::from_secs(5) => began,
+            _ => now,
+        };
+        if now.saturating_sub(began) > BANK_LIMIT {
+            self.camp.bank = Bank { trip, visit: None, blocked_until: now + Duration::from_secs(60), banked: false };
+            self.events.push(json!({"kind": "kit_bank_given_up", "position": p}));
+            close(player);
+            return false;
+        }
+        self.camp.bank.visit = Some((began, now));
         let stash_for_night = self.dark || self.dusk_near;
         // Room 0 without its door changes what storage may stash: the
         // one carried door is the room's only way to close for the
@@ -392,7 +527,53 @@ impl Gear {
             }
         }
         let main_wool = wool_counts.values().copied().max().unwrap_or(0);
+        // The hunt and the menu only see carried wool, so a full bed set
+        // stays in hand until the bed exists.
+        let full_set = bed_wool_key.clone().filter(|_| {
+            !self.camp.bed_registered
+                && super::super::count(player, super::super::crafting::is_bed) == 0
+        });
+        if !stash_for_night
+            && let Some(key) = &full_set
+        {
+            let have_wool = wool_counts.get(key).copied().unwrap_or(0);
+            if have_wool < 3
+                && let Some((slot, _, count, _)) = stacks
+                    .iter()
+                    .find(|(_, id, _, meta)| *meta == key.1 && id == &key.0)
+                    .cloned()
+                && let Some(dest) = free_slot(player)
+            {
+                let amount = (3 - have_wool).min(u32::from(count)) as u16;
+                self.transfer(player, InventoryTarget::Storage(slot), InventoryTarget::Player(dest), amount, now);
+                return true;
+            }
+        }
+        let before_trip = trip.is_some() && !stash_for_night;
+        // On the way back the kit stays put until the player is home.
+        let returning = !before_trip
+            && !stash_for_night
+            && self.camp.bank.banked
+            && self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home");
+        let best = best_tools(
+            items(player).map(|(_, id, _)| id).chain(stored.keys().map(String::as_str)),
+        );
         let reserve = |id: &str| -> u32 {
+            if tool_kind(id).is_some() {
+                return u32::from(tool_in_use(id, &best));
+            }
+            if is_wool(id) && !stash_for_night {
+                return if full_set.as_ref().is_some_and(|(k, _)| k == id) { 3 } else { 0 };
+            }
+            if is_cobble(id) {
+                return if before_trip || returning { TRIP_COBBLE } else { HOME_COBBLE };
+            }
+            if is_valuable(id) {
+                return if before_trip || returning { 0 } else { 24 };
+            }
+            if before_trip && matches!(id, "minecraft:coal" | "minecraft:charcoal") {
+                return 4;
+            }
             if stash_for_night && home_doorless && super::super::door(id) {
                 // Keep one door carried while home cannot close.
                 1
@@ -508,6 +689,14 @@ impl Gear {
                     keep = keep.max(job.required_count);
                 }
             }
+            // What the trip itself gathers stays carried until it ends.
+            if (before_trip || returning) && (is_cobble(&id) || is_valuable(&id)) {
+                if returning || self.camp.bank.trip == trip {
+                    keep = keep.max(have.min(if is_cobble(&id) { HOME_COBBLE } else { 24 }));
+                } else if let Some(a) = self.active_decision.as_ref() {
+                    keep = keep.max(have.saturating_sub(a.before_inventory.get(&id).copied().unwrap_or(0)));
+                }
+            }
             if have <= keep {
                 continue;
             }
@@ -518,7 +707,8 @@ impl Gear {
                 Ok(request) => {
                     self.continuity.pending = Some((p, id.clone(), stored.get(&id).copied().unwrap_or(0), have, true));
                     self.events.push(
-                        serde_json::json!({"kind":"storage_transfer_requested","request":request}),
+                        serde_json::json!({"kind":"storage_transfer_requested","request":request,
+                            "item": id, "before_trip": before_trip}),
                     );
                     self.note("Waiting for server-confirmed storage deposit");
                     self.camp.next_action = now + Duration::from_millis(500);
@@ -532,6 +722,145 @@ impl Gear {
         close(player);
         self.camp.deposit_done = true;
         self.camp.store_due = now + Duration::from_secs(30);
+        self.camp.bank.visit = None;
+        if trip.is_some() {
+            self.camp.bank.trip = trip;
+        }
+        if before_trip {
+            self.camp.bank.banked = stored.iter().any(|(id, &n)| {
+                (is_valuable(id) && n > 0) || (is_cobble(id) && super::super::count(player, |o| o == id) < HOME_COBBLE)
+            });
+        } else if !returning {
+            self.camp.bank.banked = false;
+        }
+        false
+    }
+
+    /// One tick at our chest `p` during sealed work. `take` brings out what
+    /// the work can use. Otherwise spares go in and `keep_cobble` stays out.
+    /// True while a transfer is under way.
+    pub(in crate::play::gear) fn sealed_bank_step(
+        &mut self,
+        player: &mut PlayerState,
+        p: [i32; 3],
+        take: bool,
+        keep_cobble: u32,
+        now: Duration,
+    ) -> bool {
+        let ledger = player.inventory.ledger();
+        if ledger.window_position() != Some(p)
+            || !ledger.screen_accepts_gestures()
+            || ledger.pending_request_count() != 0
+            || ledger.resync_required()
+            || now < self.camp.next_action
+        {
+            return true;
+        }
+        let Some(n) = ledger.storage_slot_count() else {
+            return true;
+        };
+        let mut stored: BTreeMap<String, u32> = BTreeMap::new();
+        let mut stacks: Vec<(u16, String, u32)> = Vec::new();
+        for slot in 0..n {
+            if let Some(stack) = ledger.storage_stack(slot as u16)
+                && let Some(item) = ledger.negotiated_item_entry(stack.network_id)
+            {
+                let id = item.identifier.to_string();
+                *stored.entry(id.clone()).or_insert(0) += u32::from(stack.count);
+                stacks.push((slot as u16, id, u32::from(stack.count)));
+            }
+        }
+        if self.continuity.chest != Some(p) {
+            self.continuity.chest = Some(p);
+            self.continuity.deposit = None;
+            self.continuity.withdrawal = None;
+            self.continuity.pending = None;
+        }
+        let at = crate::play::progress::stamp();
+        if let Some((chest, item, before, carried, deposit)) = self.continuity.pending.take()
+            && chest == p
+        {
+            let after = stored.get(&item).copied().unwrap_or(0);
+            let have = super::super::count(player, |id| id == item);
+            if after != before && (after > before) == deposit
+                && i64::from(after) - i64::from(before) == i64::from(carried) - i64::from(have)
+            {
+                if deposit {
+                    self.continuity.deposit = Some(at);
+                } else {
+                    self.continuity.withdrawal = Some(at);
+                }
+                self.events.push(json!({"kind": "storage_transfer_confirmed", "owner": "sealed_work",
+                    "position": p, "item": item, "deposit": deposit, "before": before, "after": after, "at": at}));
+            }
+        }
+        if self.camp.stored != stored {
+            self.events.push(json!({"kind": "stored_supplies_observed", "position": p, "items": stored}));
+            self.camp.stored = stored.clone();
+        }
+        self.camp.storage_verified = Some(at);
+        self.camp.bank.banked = false;
+        let best = best_tools(items(player).map(|(_, id, _)| id).chain(stored.keys().map(String::as_str)));
+        let wool_total = |id: &str| {
+            super::super::count(player, |o| o == id) + stored.get(id).copied().unwrap_or(0)
+        };
+        let bed_open = !self.camp.bed_registered
+            && super::super::count(player, super::super::crafting::is_bed) == 0;
+        let want = |id: &str| -> Option<u32> {
+            if tool_kind(id).is_some() {
+                Some(u32::from(tool_in_use(id, &best)))
+            } else if is_wool(id) {
+                Some(if bed_open && wool_total(id) >= 3 { 3 } else { 0 })
+            } else if is_cobble(id) {
+                Some(if take { HOME_COBBLE } else { keep_cobble })
+            } else if is_valuable(id) {
+                Some(if take { 24 } else { 0 })
+            } else if !take {
+                None
+            } else if super::super::planks(id) || super::super::crafting::is_log(id) {
+                Some(16)
+            } else if matches!(id, "minecraft:stick" | "minecraft:coal" | "minecraft:charcoal") {
+                Some(8)
+            } else if super::super::door(id) {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        if take {
+            let Some(dest) = free_slot(player) else {
+                return false;
+            };
+            let pick = stacks.iter().find_map(|(slot, id, n)| {
+                let have = super::super::count(player, |o| o == id);
+                let w = want(id)?;
+                (have < w).then(|| (*slot, (w - have).min(*n) as u16))
+            });
+            let Some((slot, amount)) = pick else {
+                return false;
+            };
+            self.transfer(player, InventoryTarget::Storage(slot), InventoryTarget::Player(dest), amount, now);
+            return true;
+        }
+        let moves: Vec<(u8, String, u32, u32)> = items(player)
+            .filter_map(|(slot, id, n)| {
+                let have = super::super::count(player, |o| o == id);
+                let w = want(id)?;
+                (have > w).then(|| (slot, id.to_owned(), n.min(have - w), have))
+            })
+            .collect();
+        for (slot, id, amount, have) in moves {
+            if let Ok(request) = player
+                .inventory_commands()
+                .begin_deposit_count(InventoryTarget::Player(slot), amount as u16)
+            {
+                self.continuity.pending = Some((p, id.clone(), stored.get(&id).copied().unwrap_or(0), have, true));
+                self.events.push(json!({"kind": "storage_transfer_requested", "request": request,
+                    "item": id, "owner": "sealed_work"}));
+                self.camp.next_action = now + Duration::from_millis(500);
+                return true;
+            }
+        }
         false
     }
     fn transfer(

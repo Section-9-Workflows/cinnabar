@@ -687,11 +687,13 @@ impl Gear {
 
         let need_own_chest = self.needs_home_chest(stream, collisions);
         let chests_carried = count(player, |id| id == "minecraft:chest");
+        // The chest ranks beside the door. Wood for a missing door and for a
+        // bed whose wool is carried stays back, nothing else does.
+        let chest_held_back = u32::from(need_door) * 6 + u32::from(need_bed) * 3;
         let need_chest = need_own_chest
             && !need_wooden_sword
-            && !saving_home_wood
             && chests_carried == 0
-            && boards + logs * 4 >= CHEST_BOARDS;
+            && boards + logs * 4 >= CHEST_BOARDS + chest_held_back;
 
         let raw_iron = count(player, |id| id == "minecraft:raw_iron") > 0;
         let need_own_furnace = self.needs_home_furnace(stream, collisions)
@@ -869,9 +871,9 @@ impl Gear {
         // 3b. Boards for the home chest once no tool is missing. They need no table,
         // so neither a spare table nor the furnace may hide them.
         if need_chest
-            && !(need_pick || need_sword || need_axe)
+            && !(need_pick || need_sword)
             && logs > 0
-            && boards < CHEST_BOARDS
+            && boards < CHEST_BOARDS + chest_held_back
             && find_craftable_recipe(player, "minecraft:planks", allow_drop).is_some()
         {
             return Some((CraftStep::Planks, None));
@@ -972,12 +974,12 @@ impl Gear {
                 need_base_pick && sticks >= 2 && (pick_boards == 0 || boards >= pick_boards),
                 CraftStep::Tool(base_pick_id),
             ),
+            (need_door && boards >= 6, CraftStep::Door),
+            (need_chest && boards >= CHEST_BOARDS + chest_held_back, CraftStep::Chest),
             (
                 need_axe && sticks >= 2 && (axe_boards == 0 || boards >= axe_boards),
                 CraftStep::Tool(axe_id),
             ),
-            (need_door && boards >= 6, CraftStep::Door),
-            (need_chest && boards >= CHEST_BOARDS, CraftStep::Chest),
             (need_furnace && (food_furnace || need_own_furnace), CraftStep::Furnace),
             (
                 iron_outfit.is_some(),
@@ -2067,5 +2069,86 @@ pub(super) fn recipe_station(item: &str) -> Option<&'static str> {
         CraftStep::Smelt(_) => Some(FURNACE_ITEM),
         step if step.needs_workbench() => Some("minecraft:crafting_table"),
         _ => None,
+    }
+}
+
+/// Whether carried items cover `item` and the recipe can be submitted.
+pub(super) fn sealed_craft_ready(player: &PlayerState, item: &str) -> bool {
+    let step = CraftStep::from_item(item);
+    // A free slot keeps the executor from dropping clutter in the room.
+    has_materials(player, step)
+        && (0..protocol::PLAYER_INVENTORY_SLOTS)
+            .any(|s| player.inventory.ledger().backing_stack(s).is_none())
+        && step_recipe_ready(player, step, false)
+}
+
+pub(super) fn sealed_craft_needs_table(item: &str) -> bool {
+    CraftStep::from_item(item).needs_workbench()
+}
+
+impl Gear {
+    fn reset_sealed_craft(&mut self, phase_started: Option<Duration>) {
+        self.craft_state = CraftState {
+            decision_id: Some("sealed_work".to_owned()),
+            phase_started,
+            fixture_pending: self.craft_state.fixture_pending.take(),
+            held_fixture_outcome: self.craft_state.held_fixture_outcome.take(),
+            lost_chest_checked: self.craft_state.lost_chest_checked,
+            place_target: self.craft_state.place_target,
+            place_sent_at: self.craft_state.place_sent_at,
+            place_attempts: self.craft_state.place_attempts,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn begin_sealed_recipe(&mut self, now: Duration) {
+        self.reset_sealed_craft(Some(now));
+        self.table_use_attempts = 0;
+    }
+
+    /// One tick of a recipe from where the player stands. Workbench recipes
+    /// run only at `table` while it is in reach, so this never walks off.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sealed_recipe_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        item: &str,
+        table: Option<[i32; 3]>,
+        now: Duration,
+    ) -> Result<bool, &'static str> {
+        let step = CraftStep::from_item(item);
+        if step.needs_workbench() {
+            let Some(table) = table else {
+                return Err("no_crafting_table");
+            };
+            if terrain::identifier(stream, collisions, table) != Some("minecraft:crafting_table") {
+                return Err("crafting_table_missing");
+            }
+            self.table = Some(table);
+            self.table_dimension = Some(stream.current_dimension());
+            let settled = self.waiting_craft.is_some()
+                || self.craft_state.equip_output.is_some()
+                || player.inventory.ledger().window_kind() == Some(protocol::WindowKind::Workbench);
+            if !settled
+                && (self.known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+                    != Some(table)
+                    || !can_interact_block(stream, collisions, feet, table))
+            {
+                return Err("table_unreachable");
+            }
+        }
+        let result = self.execute_recipe_craft(stream, collisions, player, feet, step, false, now);
+        self.goal = None;
+        self.craft_state.stepping_to_stand = false;
+        result
+    }
+
+    pub(super) fn end_sealed_recipe(&mut self, player: &mut PlayerState) {
+        self.waiting_craft = None;
+        self.reset_sealed_craft(None);
+        close(player);
     }
 }

@@ -39,6 +39,13 @@ const START_RANGE: f32 = 10.;
 const MAX_WALK_CELLS: usize = 900;
 const WALKING: &str = "Walking to a spot that sees under our home doorway";
 const FILLING: &str = "Filling the floor under our home doorway";
+/// Outside cells of the home blueprint.
+const BLUEPRINT: &str = "blueprint_outside";
+/// Blocks kept back when filling those.
+const BLUEPRINT_RESERVE: u32 = 8;
+const BLUEPRINT_RECHECK: Duration = Duration::from_secs(60);
+const BLUEPRINT_BACKOFF: Duration = Duration::from_secs(300);
+const BLUEPRINT_TRIES: usize = 4;
 
 /// Stone first, so the dirt stays free for the doorway plug.
 const MATERIALS: [&str; 4] = [
@@ -65,6 +72,10 @@ pub(in crate::play::gear) struct LandingFill {
     retry_dusk: bool,
     blocked_log: Option<(&'static str, Duration)>,
     failed: Vec<([i32; 3], Duration)>,
+    /// No blueprint cell is looked for before this.
+    blueprint_after: Duration,
+    /// Blueprint cells that failed, skipped until the given time.
+    blueprint_failed: Vec<([i32; 3], Duration)>,
     /// Input for this frame, applied after the drive.
     steer: Option<(Steer, Duration)>,
 }
@@ -456,6 +467,10 @@ impl Gear {
         state.attempt = None;
         state.retry_after = now + if attempt.dusk { DUSK_RETRY } else { RETRY_SPACING };
         state.retry_dusk = attempt.dusk;
+        if attempt.gap.part == BLUEPRINT {
+            state.blueprint_failed.push((attempt.gap.cell, now + BLUEPRINT_BACKOFF));
+            state.blueprint_after = now + BLUEPRINT_RECHECK;
+        }
         state.failed.push((attempt.stance, now + FAILED_STANCE_MEMORY));
         self.landing_event(reason, attempt.gap, attempt.dusk, Some(attempt.stance), feet, now);
         false
@@ -581,7 +596,13 @@ impl Gear {
             return false;
         };
         // Cheap exit for the usual case of a whole floor.
+        let blueprint_due = !dusk
+            && may_walk
+            && now >= state.blueprint_after
+            && !self.camp.blueprint.is_null()
+            && material_count(player) > BLUEPRINT_RESERVE;
         if state.attempt.is_none()
+            && !blueprint_due
             && (-2..=1).all(|d| {
                 terrain::identifier(stream, collisions, site.cell(d, -1, 0)) != Some(AIR)
             })
@@ -619,7 +640,13 @@ impl Gear {
                 let carried = material_count(player);
                 gaps.retain(|gap| gap.part != "outer_step" || carried >= spare);
                 let Some(&first) = gaps.first() else {
-                    return false;
+                    if !blueprint_due {
+                        return false;
+                    }
+                    let Some(attempt) = self.plan_blueprint_fill(&view, feet, now) else {
+                        return false;
+                    };
+                    return self.start_blueprint_fill(attempt, feet, now);
                 };
                 if stock.is_none() {
                     return self.landing_blocked("no_fill_material", first, dusk, feet, now);
@@ -813,6 +840,56 @@ impl Gear {
         true
     }
 
+    /// Picks one outside cell of the home blueprint to fill by day.
+    fn plan_blueprint_fill(&mut self, view: &View<'_>, feet: [f32; 3], now: Duration) -> Option<Attempt> {
+        let state = &mut self.survival.landing_fill;
+        state.blueprint_after = now + BLUEPRINT_RECHECK;
+        state.blueprint_failed.retain(|(_, until)| now < *until);
+        let site = self.shelter.as_ref()?;
+        let here = view.footing(feet)?;
+        // These cells are outside, so wait until the player is too.
+        if site.in_doorway_or_room(here) {
+            self.survival.landing_fill.blueprint_after = now + Duration::from_secs(5);
+            return None;
+        }
+        let failed = &self.survival.landing_fill.blueprint_failed;
+        let mut targets: Vec<Gap> = super::night_work::outside_fill(&self.camp.blueprint, site.mouth)
+            .into_iter()
+            .filter(|&c| {
+                view.air(c)
+                    && !site.in_doorway_or_room(c)
+                    && !failed.iter().any(|(f, _)| *f == c)
+                    && !view.supports(c).is_empty()
+            })
+            .map(|cell| Gap { cell, part: BLUEPRINT })
+            .collect();
+        // Low cells first, then the nearest.
+        targets.sort_by_key(|g| (g.cell[1], (g.cell[0] - here[0]).abs() + (g.cell[2] - here[2]).abs()));
+        targets.truncate(BLUEPRINT_TRIES);
+        if targets.is_empty() {
+            return None;
+        }
+        let attempt = self.plan_landing_fill(view, &targets, feet, now, false, true);
+        let state = &mut self.survival.landing_fill;
+        if attempt.is_some() {
+            state.blueprint_after = now;
+        } else {
+            state
+                .blueprint_failed
+                .extend(targets.iter().map(|g| (g.cell, now + BLUEPRINT_BACKOFF)));
+        }
+        attempt
+    }
+
+    fn start_blueprint_fill(&mut self, attempt: Attempt, feet: [f32; 3], now: Duration) -> bool {
+        self.landing_hold();
+        self.landing_event("walking_to_stance", attempt.gap, false, Some(attempt.stance), feet, now);
+        self.pursue(Objective::SecureShelter, WALKING);
+        self.note(WALKING);
+        self.survival.landing_fill.attempt = Some(attempt);
+        true
+    }
+
     fn plan_landing_fill(
         &self,
         view: &View<'_>,
@@ -887,7 +964,7 @@ impl Gear {
                 }
             }
         }
-        if dusk || inside {
+        if dusk || inside || targets.iter().any(|gap| gap.part == BLUEPRINT) {
             return None;
         }
         // No plain walk. Let pathfind try a nearby stance.

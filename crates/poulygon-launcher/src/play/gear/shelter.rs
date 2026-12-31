@@ -14,10 +14,12 @@ use std::time::Duration;
 mod door_restore;
 mod excavation;
 mod landing_fill;
+mod night_work;
 mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
 pub(super) use landing_fill::{LandingFill, carries_landing_fill};
+pub(super) use night_work::NightWork;
 pub(super) use passage::{TableMove, TableMover};
 use excavation::SITE_PATIENCE;
 
@@ -320,12 +322,13 @@ impl Shelter {
         if !found {
             return None;
         }
-        // Refine d_min to where the room reaches full width (`a_min..=a_max`).
+        // Refine d_min to where the room widens past the neck. A room grown
+        // unevenly may reach its full width only further in.
         let wide_d_min = self
             .cavity
             .iter()
             .map(|&p| self.local_coords(p))
-            .filter(|&(_, h, a)| h == 0 && (a == a_min || a == a_max) && a_max > a_min)
+            .filter(|&(d, h, a)| d >= 2 && h == 0 && a != 0 && a_max > a_min)
             .map(|(d, _, _)| d)
             .min()
             .unwrap_or(d_min);
@@ -981,14 +984,20 @@ impl Gear {
         } else {
             None
         };
-        serde_json::json!({"key":super::super::progress::location(site.dimension,site.mouth),
+        let mut snapshot = serde_json::json!({"key":super::super::progress::location(site.dimension,site.mouth),
             "dimension":site.dimension,"mouth":site.mouth,"inward":site.inward,
             "established":site.established || has_door,
             "cavity":site.cavity,"rooms_planned":site.rooms_planned,"exit":site.exit,
             "cells":cells,"clear_cells":clear,"required_cells":required,"known_cells":known,
             "shell_verified":shell,"door_present":has_door,"door_open":open,
             "adopted":self.home_adopted,
-            "complete":known==required && clear==required && shell && has_door && open==Some(false)})
+            "complete":known==required && clear==required && shell && has_door && open==Some(false)});
+        if !self.home_adopted
+            && let Some(plan) = night_work::drawn_blueprint(&self.camp.blueprint, site.mouth)
+        {
+            snapshot["blueprint"] = plan;
+        }
+        snapshot
     }
 
     pub(in crate::play::gear) fn home_shell_repair_if_due(

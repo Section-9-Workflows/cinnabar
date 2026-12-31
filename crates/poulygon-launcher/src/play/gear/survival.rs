@@ -51,6 +51,7 @@ pub(super) struct Survival {
     pub(super) door_restore: super::shelter::DoorRestore,
     pub(super) table_mover: super::shelter::TableMover,
     pub(super) landing_fill: super::shelter::LandingFill,
+    pub(super) night_work: super::shelter::NightWork,
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,
@@ -450,6 +451,9 @@ impl Gear {
                 add("torch_placing", "Unlit home floor or yard", None);
             }
         }
+        if let Some(offer) = self.sealed_work_offer(feet, now) {
+            out.push(offer);
+        }
     }
 
     /// Seal the only opening of a natural one-by-two alcove from inside.
@@ -543,6 +547,10 @@ impl Gear {
         now: Duration,
         blocked: bool,
     ) -> bool {
+        // Sealed work only runs inside a hold. Out here its hold is over.
+        if self.release_sealed_choice(player) {
+            return true;
+        }
         let Some(active) = self.active_decision.as_ref() else {
             return false;
         };
@@ -1068,6 +1076,7 @@ pub(in crate::play) fn score_survival(menu: &mut Vec<Value>) {
         ("dig_out", &["follow_route", "flee"][..]),
         ("unstuck", &["follow_route", "flee"][..]),
         ("torch_placing", &["craft", "build_shelter"][..]),
+        ("sealed_work", &["build_shelter"][..]),
     ] {
         let Some(i) = menu.iter().position(|c| c["id"] == skill) else {
             continue;
@@ -1083,7 +1092,7 @@ pub(in crate::play) fn score_survival(menu: &mut Vec<Value>) {
             // targeted crafts, flight from a hostile and other survival offers.
             let replacement = match skill {
                 "self_preservation" => "heal",
-                "torch_placing" => "build_shelter",
+                "torch_placing" | "sealed_work" => "build_shelter",
                 _ => "follow_route",
             };
             let Some(index) = menu
@@ -1178,8 +1187,13 @@ impl Offers {
             && let (Some(skill), Some(fields)) = (v["survival_skill"].as_str(), v.as_object())
         {
             *params = fields.clone().into_iter().collect();
+            // Sealed work keeps the head's name and is known by its params.
+            if skill == "sealed_work" {
+                return head.to_owned();
+            }
             return skill.to_owned();
         }
+        params.remove("sealed_work");
         head.to_owned()
     }
 }
@@ -1203,7 +1217,7 @@ pub(in crate::play) fn receipt(frame: &mut Value) {
     } else {
         "skill"
     };
-    if frame[key] != skill {
+    if frame[key] != skill && !(skill == "sealed_work" && frame[key] == head) {
         return;
     }
     frame[key] = json!(head);
@@ -1241,6 +1255,7 @@ impl Gear {
             self.get_safe.active = false;
             return false;
         }
+        self.settle_night_work(stream, collisions, player, feet, now);
         // Night far from home (or an active pocket / dawn exit), the pocket
         // owns the tick. An active pocket episode is never displaced by a
         // re-served home route; it releases at dawn after exiting to surface.
@@ -2987,7 +3002,7 @@ impl Gear {
 
 /// Whether a block identifier is a solid barrier (non-air, non-fluid, non-plant)
 /// suitable as a pocket wall, floor, or roof.
-fn pocket_solid_id(id: &str) -> bool {
+pub(super) fn pocket_solid_id(id: &str) -> bool {
     !matches!(
         id,
         "minecraft:air"
@@ -4181,6 +4196,7 @@ impl Gear {
 
         // STEP 6: Hold sealed inside the verified 6-side pocket until dawn.
         if self.dig_pocket_step == 6 {
+            let base = self.pocket_work_base(base);
             let roof = [base[0], base[1] + 2, base[2]];
             // Step 6 shuts out the flee and combat owners, so a mob that got
             // in after the seal has to end the hold here.
@@ -4193,10 +4209,15 @@ impl Gear {
             if self.pocket_seal_refused("hold", held, stream, collisions, feet, now) {
                 return true;
             }
-            let wall_breached = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-                !solid_block([base[0] + dx, base[1], base[2] + dz])
-                    || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
-            });
+            let widened = self.pocket_work_cell(base);
+            let wall_breached = if widened {
+                !self.pocket_work_closed(stream, collisions, base)
+            } else {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                    !solid_block([base[0] + dx, base[1], base[2] + dz])
+                        || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
+                })
+            };
             let pocket_breached = !solid_block(roof) || wall_breached;
             let decoy_trigger = if pocket_breached {
                 self.nearest_remote_player(stream, feet, 6.)
@@ -4305,6 +4326,9 @@ impl Gear {
             self.use_block = None;
             self.use_face = None;
             self.holding_now = true;
+            if self.pocket_night_work(stream, collisions, player, feet, base, now) {
+                return true;
+            }
             self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
             self.note(super::escape::HIDING);
             return true;
@@ -4647,7 +4671,11 @@ impl Gear {
                     }
                 }
             }
-            best.unwrap_or(vestibule)
+            // The blueprint's spot is out of sight through the doorway.
+            self.blueprint_rest()
+                .filter(|c| visited.contains(c))
+                .or(best)
+                .unwrap_or(vestibule)
         });
         let inside_pos = [
             deep_cell[0] as f32 + 0.5,
@@ -4851,6 +4879,13 @@ impl Gear {
                         );
                     }
                     self.doorway_breakout = None;
+                    let deep = (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) <= 0.9
+                        && (feet[1] - inside_pos[1]).abs() <= 1.0;
+                    if (deep || self.night_work_away())
+                        && self.home_night_work(stream, collisions, player, feet, now)
+                    {
+                        return true;
+                    }
                     if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
                         || (feet[1] - inside_pos[1]).abs() > 1.0
                     {
@@ -5357,6 +5392,10 @@ impl Gear {
                     f64::from(approach[1]) + 0.5,
                     f64::from(approach[2]) + 0.5,
                 );
+                // Judge from where the hold began, so a walk for sealed
+                // work inside the room doesn't end it.
+                let held_at = self.sealed_hold_spot();
+                let eye_at = held_at.unwrap_or(feet);
                 let targets = [
                     sim::Vec3::new(
                         f64::from(approach[0]) + 0.5,
@@ -5374,9 +5413,9 @@ impl Gear {
                         f64::from(mouth[2]) + 0.5,
                     ),
                     sim::Vec3::new(
-                        f64::from(feet[0]),
-                        f64::from(feet[1]) + 1.62,
-                        f64::from(feet[2]),
+                        f64::from(eye_at[0]),
+                        f64::from(eye_at[1]) + 1.62,
+                        f64::from(eye_at[2]),
                     ),
                 ];
                 let critical_health = self.health_fraction.is_some_and(|h| h <= 0.3);
@@ -5419,6 +5458,10 @@ impl Gear {
                     ) else {
                         continue;
                     };
+                    let dist = held_at.map_or(dist, |at| {
+                        let (dx, dy, dz) = (mx - f64::from(at[0]), my - f64::from(at[1]), mz - f64::from(at[2]));
+                        dist.min((dx * dx + dy * dy + dz * dz).sqrt())
+                    });
                     let is_ranged = kind.contains("skeleton")
                         || kind.contains("stray")
                         || kind.contains("pillager")
@@ -5538,6 +5581,9 @@ impl Gear {
                             );
                             return true;
                         }
+                        if self.home_night_work(stream, collisions, player, feet, now) {
+                            return true;
+                        }
                         self.goal = None;
                         self.pursue(Objective::SecureShelter, reason);
                         return true;
@@ -5567,6 +5613,13 @@ impl Gear {
                 }
             } else {
                 self.doorway_hold_since = None;
+            }
+            if inside_now
+                && !hostile_in_room_now
+                && ((has_door && door_open == Some(false)) || plugged_from_inside)
+                && self.sealed_way_out(stream, collisions, player, feet, now)
+            {
+                return true;
             }
             if has_door && inside_now && door_open == Some(false) && home_dist <= 8. {
                 self.doorway_plug_active = true;
@@ -5858,6 +5911,13 @@ impl Gear {
                     self.end_repair(&job, "deferred_until_daylight");
                 }
                 // Hold deep in room 0, not at the vestibule by the door.
+                let deep = (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) <= 0.9
+                    && (feet[1] - inside_pos[1]).abs() <= 1.0;
+                if (deep || self.night_work_away())
+                    && self.home_night_work(stream, collisions, player, feet, now)
+                {
+                    return true;
+                }
                 if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
                     || (feet[1] - inside_pos[1]).abs() > 1.0
                 {
@@ -6051,6 +6111,9 @@ impl Gear {
                 eprintln!("Home doorway plugged cells={door_cells:?} pos={feet:?}");
             }
             self.doorway_plug_active = false;
+            if self.home_night_work(stream, collisions, player, feet, now) {
+                return true;
+            }
             self.clear_pathfind_flags();
             self.pathfind.reset();
             self.goal = None;
@@ -7129,6 +7192,7 @@ impl Gear {
             || self.active_decision.is_some()
             || self.home_route_active
             || self.doorway_approach_under_way(now)
+            || self.night_work_under_way(now)
             || self.night_pocket_due(feet)
         {
             return false;
