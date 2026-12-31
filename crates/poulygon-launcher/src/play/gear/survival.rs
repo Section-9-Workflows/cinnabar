@@ -2389,6 +2389,45 @@ impl Gear {
         self.clear_pathfind_flags();
     }
 
+    /// Whether a flee or combat owner may take the tick from an
+    /// unsealed pocket dig (steps 1 to 5), preempting the pocket when
+    /// it may. The pocket keeps the tick only while the player is
+    /// below the surface with no mob inside: a model flee served
+    /// while the player still stands on the surface wins (R104: the
+    /// flee at 9:01:03 PM EST was recorded and never carried out at
+    /// full health), and a mob inside the shaft wins at any depth.
+    fn pocket_dig_allows_owner(&mut self, feet: [f32; 3], now: Duration) -> bool {
+        if !matches!(self.dig_pocket_step, 1..=5) {
+            return true;
+        }
+        let creeper_fuse = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
+                && t["kind"].as_str().unwrap_or_default().contains("creeper")
+        });
+        let mob_in_shaft = self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 2.5
+        });
+        let below_surface = self
+            .dig_pocket_target
+            .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
+        let model_flee = self
+            .active_decision
+            .as_ref()
+            .is_some_and(|active| active.choice == "flee");
+        if creeper_fuse {
+            self.preempt_night_pocket("creeper_fuse", feet, now);
+            true
+        } else if mob_in_shaft {
+            self.preempt_night_pocket("mob_in_shaft", feet, now);
+            true
+        } else if !below_surface && model_flee {
+            self.preempt_night_pocket("model_flee_on_surface", feet, now);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Record an explicit emergency preemption of an unsealed night pocket
     /// (such as a fusing creeper within 5 blocks) and hand off cleanly.
     fn preempt_night_pocket(&mut self, reason: &str, feet: [f32; 3], _now: Duration) {
@@ -6173,15 +6212,8 @@ impl Gear {
             self.combat_owner_kind = None;
             return false;
         }
-        if matches!(self.dig_pocket_step, 1..=5) {
-            let creeper_fuse = self.menu_state.threats.iter().any(|t| {
-                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
-                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
-            });
-            if !creeper_fuse {
-                return false;
-            }
-            self.preempt_night_pocket("creeper_fuse", feet, now);
+        if !self.pocket_dig_allows_owner(feet, now) {
+            return false;
         }
         let health = self.health_fraction.unwrap_or(1.);
         // Match tick_home_route's close_hostile so a live exposed hostile in
@@ -6454,19 +6486,12 @@ impl Gear {
             self.clear_stale_flee_home_route();
             return false;
         }
-        if matches!(self.dig_pocket_step, 1..=5) {
-            let creeper_fuse = self.menu_state.threats.iter().any(|t| {
-                t["distance"].as_f64().unwrap_or(f64::MAX) <= 5.
-                    && t["kind"].as_str().unwrap_or_default().contains("creeper")
-            });
-            if !creeper_fuse {
-                self.flee_owner_active = false;
-                self.flee_owner_goal = None;
-                self.flee_owner_astar_since = None;
-                self.clear_stale_flee_home_route();
-                return false;
-            }
-            self.preempt_night_pocket("creeper_fuse", feet, now);
+        if !self.pocket_dig_allows_owner(feet, now) {
+            self.flee_owner_active = false;
+            self.flee_owner_goal = None;
+            self.flee_owner_astar_since = None;
+            self.clear_stale_flee_home_route();
+            return false;
         }
         let active_flee = self
             .active_decision
