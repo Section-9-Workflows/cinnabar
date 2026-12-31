@@ -81,6 +81,64 @@ pub(super) fn fill_material_shell_reserved(
     None
 }
 
+/// Carried blocks a roof may use, in fill order. Sand and gravel fall out of
+/// a roof, and the doorway reserve stays untouched. Returns `(slot, id, count)`.
+fn roof_stock(player: &PlayerState, plug_reserve: usize) -> Vec<(u8, &'static str, usize)> {
+    let (_, plug_count) = fill_counts(player);
+    let mut spare_plugs = plug_count.saturating_sub(plug_reserve);
+    let carried: Vec<(u8, &str, u32)> = items(player).filter(|(_, _, n)| *n > 0).collect();
+    let mut stock = Vec::new();
+    for &wanted in FILL_PRIORITY {
+        if !terrain::shelter_shell_solid(wanted) {
+            continue;
+        }
+        for &(slot, id, n) in &carried {
+            if id != wanted {
+                continue;
+            }
+            let mut usable = n as usize;
+            if is_plug_fill(wanted) {
+                usable = usable.min(spare_plugs);
+                spare_plugs -= usable;
+            }
+            if usable > 0 {
+                stock.push((slot, wanted, usable));
+            }
+        }
+    }
+    stock
+}
+
+pub(super) fn roof_material(player: &PlayerState, plug_reserve: usize) -> Option<u8> {
+    roof_stock(player, plug_reserve).first().map(|(slot, _, _)| *slot)
+}
+
+pub(super) fn roof_material_count(player: &PlayerState, plug_reserve: usize) -> usize {
+    roof_stock(player, plug_reserve).iter().map(|(_, _, n)| n).sum()
+}
+
+/// Blocks for a temporary pillar that come out again quickly and that the
+/// digging guard accepts as our own.
+fn pillar_stock(player: &PlayerState, plug_reserve: usize) -> Vec<(u8, &'static str, usize)> {
+    let pickaxe = items(player).any(|(_, id, n)| n > 0 && id.ends_with("_pickaxe"));
+    let mut stock: Vec<_> = roof_stock(player, plug_reserve)
+        .into_iter()
+        .filter(|(_, id, _)| {
+            super::super::escape::is_own_plug_block(id) && (pickaxe || *id == "minecraft:dirt")
+        })
+        .collect();
+    stock.sort_by_key(|(_, id, _)| *id != "minecraft:dirt");
+    stock
+}
+
+pub(super) fn pillar_material(player: &PlayerState, plug_reserve: usize) -> Option<u8> {
+    pillar_stock(player, plug_reserve).first().map(|(slot, _, _)| *slot)
+}
+
+pub(super) fn pillar_material_count(player: &PlayerState, plug_reserve: usize) -> usize {
+    pillar_stock(player, plug_reserve).iter().map(|(_, _, n)| n).sum()
+}
+
 pub(in crate::play::gear) fn fill_material_shell(player: &PlayerState) -> Option<(u8, String)> {
     fill_material_shell_reserved(player, 0)
 }

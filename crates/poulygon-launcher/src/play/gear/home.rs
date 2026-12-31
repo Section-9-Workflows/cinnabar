@@ -623,7 +623,7 @@ impl Gear {
             && self.active_decision.as_ref().is_none_or(|active| {
                 matches!(active.choice.as_str(), "go_home" | "heal" | "rest" | "flee")
             });
-        if staying {
+        if staying || self.roof_work_active() {
             return;
         }
         // The roof and then the head height come out first.

@@ -222,7 +222,7 @@ impl Shelter {
     }
 
     /// Whether a player can stand in floor cell `c` of this refuge.
-    fn walkable(
+    pub(in crate::play::gear) fn walkable(
         &self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -561,7 +561,7 @@ impl Gear {
 
     /// Walks one cell toward the nearest reachable indoor cell that `goal`
     /// accepts. Returns false when there is none.
-    fn step_indoors(
+    pub(in crate::play::gear) fn step_indoors(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
@@ -798,7 +798,7 @@ impl Gear {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_for_table(
+    pub(in crate::play::gear) fn walk_for_table(
         &mut self,
         stream: &WorldStream,
         collisions: &PhysicsCollisionRegistries,
