@@ -346,6 +346,34 @@ impl Gear {
         self.survival.expedition.returning = far;
         self.survival.expedition.recover_from = None;
         self.survival.expedition.recover_gap = 0.0;
+        // After a death, the kit is gone and a farthest point over a
+        // thousand metres behind cannot be walked back to on five minute
+        // days. Re-anchor the trip at the respawn, on the same heading,
+        // so outward legs count from here. A plain join keeps its anchor.
+        let died = std::mem::take(&mut self.expedition_death_seen);
+        if died && far {
+            if let Some(old) = saved.farthest {
+                self.survival.expedition.farthest = Some(feet);
+                self.survival.expedition.farthest_dist = Self::home_span(feet);
+                self.survival.expedition.returning = false;
+                self.survival.expedition.leg_from = feet;
+                self.save_expedition_progress();
+                self.events.push(json!({
+                    "kind": "expedition_reanchored",
+                    "reason": "death_respawn",
+                    "old_anchor": old,
+                    "new_anchor": feet,
+                    "direction": saved.dir,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    old_anchor = ?old,
+                    new_anchor = ?feet,
+                    direction = ?saved.dir,
+                    "Expedition re-anchored at the respawn after death"
+                );
+            }
+        }
         self.events.push(json!({
             "kind": "expedition_restored",
             "position": feet,
