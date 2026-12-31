@@ -840,6 +840,7 @@ impl Gear {
             .iter()
             .find(|(c, k)| k == CHEST && room.contains(c) && view.id(*c) == Some(CHEST))
             .map(|(c, _)| *c);
+        let mut finished = None;
         let choice = 'pick: {
             // 1. Defend.
             let mut holes = s.holes.clone();
@@ -983,7 +984,7 @@ impl Gear {
                 }
             }
             let stage = s.stage.filter(|i| !plan.finished.contains_key(STAGES[*i]));
-            let built = |i: usize| plan.finished.contains_key(STAGES[i]) || stage == Some(i);
+            let built = |i: usize| plan_ref.finished.contains_key(STAGES[i]) || stage == Some(i);
             let bench = craft::Bench {
                 table,
                 can_set_table: table_spot.is_some(),
@@ -1086,14 +1087,9 @@ impl Gear {
                     || (held_up == "no_stone" && gallery_spent(plan_ref, &sc.room, player, sc.l))
                 {
                     plan.finished.insert(STAGES[i].to_owned(), crate::play::progress::stamp());
-                    self.save_plan(plan);
-                    self.work_event("sealed_work_stage_done", "home", feet,
-                        json!({"stage": STAGES[i], "left": held_up, "done": s.done}));
+                    finished = Some((i, held_up));
                 }
             }
-            let Some(site) = self.shelter.as_ref() else {
-                return Choice::Idle("no_room_layout");
-            };
             if built(2) && slot_of(player, TORCH).is_some() {
                 for e in &plan_ref.torches {
                     if room.contains(&e.cell)
@@ -1128,6 +1124,11 @@ impl Gear {
             }
             (choice, _) => choice,
         };
+        if let Some((i, held_up)) = finished {
+            self.save_plan(plan);
+            self.work_event("sealed_work_stage_done", "home", feet,
+                json!({"stage": STAGES[i], "left": held_up, "done": s.done}));
+        }
         for (c, why) in sc.refused {
             self.skip_cell(s, c, why, feet);
         }
@@ -1212,8 +1213,8 @@ impl Gear {
             return true;
         }
 
-        self.work_still();
         let mouth = site.mouth;
+        self.work_still();
         let mut issued = false;
         let what = match job.act {
             Act::Carve | Act::Strip => {
@@ -1358,7 +1359,7 @@ impl Gear {
     }
 
     /// The blueprint's open cell for the table.
-    pub(super) fn blueprint_table_cell(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> Option<Cell> {
+    pub(in crate::play::gear) fn blueprint_table_cell(&self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries) -> Option<Cell> {
         let plan = self.saved_plan()?;
         let site = self.shelter.as_ref()?;
         let c = *plan.alcove(TABLE)?.cells.first()?;

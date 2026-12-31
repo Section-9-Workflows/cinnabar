@@ -468,7 +468,7 @@ impl Ground<'_, '_, '_> {
             let mut edge: Vec<Cell> = edge.into_iter().filter(|c| !skipped.contains_key(c)).collect();
             edge.sort_by_key(|&c| {
                 let (d, a) = self.key(c);
-                let touch = beside(c).iter().filter(|q| floor.contains(q)).count();
+                let touch = beside(c).into_iter().filter(|q| floor.contains(q)).count();
                 (Reverse(touch), (2 * d - cd).abs() + (2 * a - ca).abs(), d, a)
             });
             let mut grew = false;
@@ -780,7 +780,7 @@ pub(super) fn generate(site: &Shelter, guard: &Guard<'_, '_>, seen: &[Cell]) -> 
         }
         // No recess fits, so the fixture stands against a wall of the room.
         let mut spots = g.sorted(&free);
-        let walls = |c: Cell| beside(c).iter().filter(|q| !free.contains(q)).count();
+        let walls = |c: Cell| beside(c).into_iter().filter(|q| !free.contains(q)).count();
         // A fixture in front of floor still to be carved would wall it off.
         let blocks_growth = |c: Cell| base.contains(&c) && beside(c).iter().any(|q| floor.contains(q) && !base.contains(q));
         spots.sort_by_key(|&c| {
@@ -847,7 +847,7 @@ pub(super) fn generate(site: &Shelter, guard: &Guard<'_, '_>, seen: &[Cell]) -> 
             && !g.open.contains(&c)
             && stony(c)
             && stony(up(c, 1))
-            && beside(c).iter().filter(|q| g.open.contains(q)).count() == 1
+            && beside(c).into_iter().filter(|q| g.open.contains(q)).count() == 1
             && g.column(c, 2, l.defense.shell).is_ok()
         {
             g.open.insert(c);
@@ -956,7 +956,7 @@ pub(super) fn generate(site: &Shelter, guard: &Guard<'_, '_>, seen: &[Cell]) -> 
         .into_iter()
         .filter(|&c| Some(c) != rest && c != door_in)
         .collect();
-    spots.sort_by_key(|&c| (Reverse(beside(c).iter().filter(|q| !free.contains(q)).count()), g.key(c)));
+    spots.sort_by_key(|&c| (Reverse(beside(c).into_iter().filter(|q| !free.contains(q)).count()), g.key(c)));
     while lit.len() < l.decoration.torches {
         let pick = if lit.is_empty() {
             spots.first().copied()
