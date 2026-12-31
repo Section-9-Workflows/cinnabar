@@ -2519,6 +2519,19 @@ impl Gear {
                     now.saturating_sub(*at) <= Duration::from_secs(5)
                 }) {
                     Some("recent_damage")
+                } else if (self.dusk_near || self.dark)
+                    && !self.in_closed_refuge
+                    && self.shelter.is_some()
+                    && self.home_center().is_some_and(|home| {
+                        (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 20.
+                    })
+                {
+                    // Beside the room at dusk, storage and the dusk
+                    // return share the at-home ring, and storage runs
+                    // first (R102: "Returning to home storage" on all
+                    // 458 dusk observations while the return never
+                    // armed). Yield so the return takes the tick.
+                    Some("dusk_return")
                 } else {
                     None
                 };
@@ -2666,7 +2679,6 @@ impl Gear {
             && alive
             && (self.dusk_near || self.dark)
             && !self.in_closed_refuge
-            && !self.at_home(feet)
             && self.shelter.is_some()
             && self.home_center().is_some_and(|home| {
                 (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 20.
