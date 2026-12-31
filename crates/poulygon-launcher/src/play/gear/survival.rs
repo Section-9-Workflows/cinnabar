@@ -66,6 +66,14 @@ pub(super) struct Survival {
     pub(super) inside_fill: super::shelter::InsideFill,
     /// Daylight relocation away from room 0.
     pub(super) expedition: super::shelter::Expedition,
+    /// When a dawn opening first held for a hostile with line of sight.
+    pocket_exit_hold_since: Option<Duration>,
+    pocket_exit_hold_log_at: Option<Duration>,
+    /// Health and start time of the current pocket dawn exit.
+    pocket_exit_health: Option<f32>,
+    pocket_exit_started_at: Option<Duration>,
+    /// Stair side chosen away from the last opening threat.
+    pocket_exit_away: Option<(i32, i32)>,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -2431,6 +2439,11 @@ impl Gear {
         self.survival.pocket_roof = None;
         self.survival.pocket_hide_fallback = false;
         self.survival.pocket_gate.reset();
+        self.survival.pocket_exit_hold_since = None;
+        self.survival.pocket_exit_hold_log_at = None;
+        self.survival.pocket_exit_health = None;
+        self.survival.pocket_exit_started_at = None;
+        self.survival.pocket_exit_away = None;
         self.dig_pocket_step = 0;
         self.dig_pocket_target = None;
         self.dig_pocket_goal = None;
@@ -2604,18 +2617,31 @@ impl Gear {
             let below_surface = self
                 .dig_pocket_target
                 .is_some_and(|anchor| feet[1] < anchor[1] as f32 - 0.5);
+            if self.pocket_state == "reseal_after_exit_damage" {
+                return self.tick_dig_down_pocket(stream, collisions, player, feet, now);
+            }
             if self.dig_pocket_step == 6
                 || (matches!(self.dig_pocket_step, 1..=5) && below_surface)
             {
+                let opening = self.hide_roof.unwrap_or_else(|| {
+                    let cell = feet.map(|v| v.floor() as i32);
+                    [cell[0], cell[1] + 2, cell[2]]
+                });
+                if self.hold_pocket_exit_for_threat(stream, collisions, feet, now, opening) {
+                    return true;
+                }
                 self.events.push(json!({
                     "kind": "get_safe_pocket_release", "reason": "dawn",
                     "position": feet, "state": "dawn_exit",
+                    "exit_side": self.survival.pocket_exit_away,
                 }));
                 tracing::info!(reason = "dawn", position = ?feet, "Night pocket dawn exit started");
                 eprintln!("Night pocket dawn exit started pos={feet:?}");
                 self.dig_pocket_step = 7;
                 self.dig_pocket_started_at = now;
                 self.dig_pocket_sent_at = Duration::ZERO;
+                self.survival.pocket_exit_health = self.health_fraction;
+                self.survival.pocket_exit_started_at = Some(now);
                 self.hide = None;
                 self.hide_sealed = false;
                 self.hide_roof = None;
@@ -4408,6 +4434,14 @@ impl Gear {
         if self.dig_pocket_step == 7 {
             self.set_get_safe_step("dawn_exit", feet);
             self.note("Exiting night pocket at dawn");
+            let roof = [base[0], base[1] + 2, base[2]];
+            if self.pocket_exit_drew_damage(now) {
+                let fill = self.place_fill_inventory(player).is_some();
+                self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
+                if fill {
+                    return true;
+                }
+            }
             let at_surface = feet[1] >= cy as f32 - 0.25
                 && standable_open([base[0], base[1] + 1, base[2]])
                 && standable_open([base[0], base[1] + 2, base[2]]);
@@ -4473,7 +4507,12 @@ impl Gear {
                             .any(|(dx, dz)| is_fluid([p[0] + dx, p[1], p[2] + dz]))
                         && !is_fluid([p[0], p[1] + 1, p[2]]))
             };
-            let chosen_dir = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().find(|&(dx, dz)| {
+            let away = self.survival.pocket_exit_away;
+            let mut stair_dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            if let Some(prefer) = away {
+                stair_dirs.sort_by_key(|&dir| if dir == prefer { 0 } else { 1 });
+            }
+            let chosen_dir = stair_dirs.into_iter().find(|&(dx, dz)| {
                 let step_floor = [base[0] + dx, base[1], base[2] + dz];
                 let a1 = [base[0] + dx, base[1] + 1, base[2] + dz];
                 let a2 = [base[0] + dx, base[1] + 2, base[2] + dz];
@@ -5562,6 +5601,13 @@ impl Gear {
                             hold_reason = Some(
                                 "Holding inside: critical health with hostiles near the doorway",
                             );
+                        } else if super::shelter::listed_exit_hostile(kind)
+                            && dist <= 16.
+                            && has_los(mob_eye)
+                        {
+                            hold_reason = Some(
+                                "Holding inside: hostile with line of sight to the opening",
+                            );
                         }
                     }
                 }
@@ -5756,6 +5802,38 @@ impl Gear {
                     .into_iter()
                     .find(|&c| self.own_home_mouth_plug(stream, collisions, c))
             {
+                if let Some(threat) = self.opening_threat(stream, collisions, cell, feet) {
+                    let held_since = *self.doorway_hold_since.get_or_insert(now);
+                    if now.saturating_sub(held_since) < Duration::from_secs(90) {
+                        let due = self
+                            .survival
+                            .pocket_exit_hold_log_at
+                            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(3));
+                        if due {
+                            self.survival.pocket_exit_hold_log_at = Some(now);
+                            self.events.push(json!({
+                                "kind": "home_door_exit_hold",
+                                "reason": "hostile_los_to_opening",
+                                "hostile": threat.kind,
+                                "distance": threat.distance,
+                                "opening": threat.opening,
+                                "position": feet,
+                            }));
+                            tracing::info!(
+                                reason = "hostile_los_to_opening",
+                                hostile = %threat.kind,
+                                distance = threat.distance,
+                                position = ?feet,
+                                "Holding the plugged doorway: hostile has line of sight to the opening"
+                            );
+                        }
+                        self.pursue(
+                            Objective::SecureShelter,
+                            "Holding inside: hostile with line of sight to the opening",
+                        );
+                        return true;
+                    }
+                }
                 if !cell_visible(cell) {
                     let stand = if inside_now { vestibule_pos } else { approach_pos };
                     self.pathfind.start_go_to(stand, 0.9, now);

@@ -61,6 +61,9 @@ pub struct Camp {
     pub deposit_done: bool,
     #[serde(skip)]
     pub store_due: Duration,
+    /// Heading, farthest point, and counted sites. Death resets Survival,
+    /// so the respawn walk reads this copy.
+    pub(super) expedition: super::shelter::ExpeditionProgress,
 }
 
 /// Farthest a camp placement lies from its refuge, in blocks.

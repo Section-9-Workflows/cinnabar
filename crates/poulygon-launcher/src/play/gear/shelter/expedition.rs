@@ -9,6 +9,7 @@ use super::Shelter;
 use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
@@ -37,12 +38,37 @@ enum Phase {
     Done,
 }
 
-#[derive(Clone)]
-struct Counted {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::play::gear) struct Counted {
     mouth: Cell,
     inward: [i32; 2],
     score: i32,
     feet: [f32; 3],
+}
+
+impl Default for Counted {
+    fn default() -> Self {
+        Self {
+            mouth: [0; 3],
+            inward: [0, -1],
+            score: 0,
+            feet: [0.0; 3],
+        }
+    }
+}
+
+/// Camp copy of the trip. Survival resets on death, so this is what
+/// the respawn walk reads.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::play::gear) struct ExpeditionProgress {
+    pub started: bool,
+    pub dir: [f32; 2],
+    pub farthest: Option<[f32; 3]>,
+    pub farthest_dist: f32,
+    pub counted: Vec<Counted>,
+    pub left_room0: bool,
 }
 
 /// Runtime state for one relocation expedition.
@@ -58,6 +84,10 @@ pub(in crate::play::gear) struct Expedition {
     started: bool,
     yielded: bool,
     left_room0: bool,
+    /// After a death, walk back to the farthest point before new legs.
+    returning: bool,
+    farthest: Option<[f32; 3]>,
+    farthest_dist: f32,
 }
 
 impl Default for Expedition {
@@ -74,6 +104,9 @@ impl Default for Expedition {
             started: false,
             yielded: false,
             left_room0: false,
+            returning: false,
+            farthest: None,
+            farthest_dist: 0.0,
         }
     }
 }
@@ -119,10 +152,24 @@ impl Gear {
             .as_ref()
             .is_some_and(|site| site.mouth == ROOM0);
         if !self.survival.expedition.started {
-            if !room0_home || self.home_adopted {
+            if self.camp.expedition.started {
+                self.restore_expedition(feet, now);
+            } else if !room0_home || self.home_adopted {
                 return false;
+            } else {
+                self.begin_expedition(feet, now);
             }
-            self.begin_expedition(feet, now);
+        }
+        // After the after-dawn hold, a sealed pocket or a dawn exit stays
+        // with the expedition, the same way room 0 unplug does. R112 left
+        // the join pocket sealed because travel started from inside it.
+        if self.pocket_holding_sealed()
+            || self.dig_pocket_step > 0
+            || self.pocket_state == "reseal_after_exit_damage"
+        {
+            if self.tick_night_pocket(stream, collisions, player, feet, now, alive) {
+                return true;
+            }
         }
         if !self.survival.expedition.under_way() {
             return false;
@@ -152,6 +199,9 @@ impl Gear {
     fn expedition_can_resume(&self) -> bool {
         if self.dig_pocket_step > 0 || self.pocket_holding_sealed() || self.in_closed_refuge {
             return false;
+        }
+        if self.camp.expedition.started && !self.survival.expedition.started {
+            return true;
         }
         if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
             return false;
@@ -192,6 +242,10 @@ impl Gear {
         self.survival.expedition.room0 = self.shelter.clone();
         self.survival.expedition.leg_from = feet;
         self.survival.expedition.leg_at = now;
+        self.survival.expedition.returning = false;
+        self.survival.expedition.farthest = Some(feet);
+        self.survival.expedition.farthest_dist = Self::home_span(feet);
+        self.save_expedition_progress();
         self.events.push(json!({
             "kind": "expedition_started",
             "position": feet,
@@ -200,6 +254,72 @@ impl Gear {
             "home": ROOM0,
         }));
         tracing::info!(position = ?feet, direction = ?dir, "Expedition leaving room 0");
+    }
+
+    fn restore_expedition(&mut self, feet: [f32; 3], now: Duration) {
+        let saved = self.camp.expedition.clone();
+        self.survival.expedition.started = true;
+        self.survival.expedition.yielded = false;
+        self.survival.expedition.left_room0 = saved.left_room0;
+        self.survival.expedition.phase = if saved.left_room0 {
+            Phase::Travel
+        } else {
+            Phase::Leave
+        };
+        self.survival.expedition.dir = saved.dir;
+        self.survival.expedition.counted = saved.counted;
+        self.survival.expedition.room0 = self.shelter.clone();
+        self.survival.expedition.leg_from = feet;
+        self.survival.expedition.leg_at = now;
+        self.survival.expedition.farthest = saved.farthest;
+        self.survival.expedition.farthest_dist = saved.farthest_dist;
+        let far = saved.farthest.is_some_and(|at| {
+            (feet[0] - at[0]).hypot(feet[2] - at[2]) > LEG
+        });
+        self.survival.expedition.returning = far;
+        self.events.push(json!({
+            "kind": "expedition_restored",
+            "position": feet,
+            "direction": saved.dir,
+            "farthest": saved.farthest,
+            "counted": self.survival.expedition.counted.len(),
+            "returning": far,
+        }));
+        tracing::info!(
+            position = ?feet,
+            direction = ?saved.dir,
+            farthest = ?saved.farthest,
+            counted = self.survival.expedition.counted.len(),
+            returning = far,
+            "Expedition restored after respawn"
+        );
+    }
+
+    fn save_expedition_progress(&mut self) {
+        if !self.survival.expedition.started {
+            return;
+        }
+        self.camp.expedition = ExpeditionProgress {
+            started: true,
+            dir: self.survival.expedition.dir,
+            farthest: self.survival.expedition.farthest,
+            farthest_dist: self.survival.expedition.farthest_dist,
+            counted: self.survival.expedition.counted.clone(),
+            left_room0: self.survival.expedition.left_room0,
+        };
+    }
+
+    fn note_expedition_farthest(&mut self, feet: [f32; 3]) {
+        let dist = Self::home_span(feet);
+        if dist > self.survival.expedition.farthest_dist {
+            self.survival.expedition.farthest = Some(feet);
+            self.survival.expedition.farthest_dist = dist;
+            self.save_expedition_progress();
+        }
+    }
+
+    fn home_span(feet: [f32; 3]) -> f32 {
+        (feet[0] - ROOM0[0] as f32).hypot(feet[2] - ROOM0[2] as f32)
     }
 
     fn expedition_leave(
@@ -235,6 +355,7 @@ impl Gear {
             self.survival.expedition.left_room0 = true;
             self.survival.expedition.leg_from = feet;
             self.survival.expedition.leg_at = now;
+            self.save_expedition_progress();
             return self.expedition_travel(stream, collisions, player, feet, now);
         }
         let goal = self.shelter.as_ref().map(|site| {
@@ -268,6 +389,42 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        self.note_expedition_farthest(feet);
+        if self.survival.expedition.returning {
+            if let Some(far) = self.survival.expedition.farthest {
+                let gap = (feet[0] - far[0]).hypot(feet[2] - far[2]);
+                if gap > LEG {
+                    self.pathfind.start_go_to(far, 1.2, now);
+                    let _ = self.tick_pathfind_drive(
+                        stream,
+                        collisions,
+                        player,
+                        feet,
+                        now,
+                        "Walking back to the farthest expedition point",
+                    );
+                    self.pursue(
+                        Objective::SecureShelter,
+                        "Walking back to the farthest expedition point",
+                    );
+                    return true;
+                }
+            }
+            self.survival.expedition.returning = false;
+            self.survival.expedition.leg_from = feet;
+            self.survival.expedition.leg_at = now;
+            self.events.push(json!({
+                "kind": "expedition_return_done",
+                "position": feet,
+                "farthest": self.survival.expedition.farthest,
+                "direction": self.survival.expedition.dir,
+            }));
+            tracing::info!(
+                position = ?feet,
+                farthest = ?self.survival.expedition.farthest,
+                "Reached the farthest expedition point after respawn"
+            );
+        }
         if now.saturating_sub(self.survival.expedition.scored_at) >= SCORE_EVERY {
             self.survival.expedition.scored_at = now;
             if let Some(site) = score_loaded_site(stream, collisions, feet) {
@@ -336,6 +493,7 @@ impl Gear {
         if far_enough {
             tracing::info!(mouth = ?site.mouth, score = site.score, "Counted expedition site");
             self.survival.expedition.counted.push(site);
+            self.save_expedition_progress();
         }
     }
 
@@ -384,6 +542,7 @@ impl Gear {
                 site.established = true;
             }
             self.survival.expedition.phase = Phase::Done;
+            self.camp.expedition = ExpeditionProgress::default();
             self.events.push(json!({
                 "kind": "expedition_home_registered",
                 "mouth": chosen.mouth,
@@ -433,6 +592,7 @@ impl Gear {
             return false;
         }
         self.survival.expedition.under_way()
+            || self.camp.expedition.started
             || self
                 .shelter
                 .as_ref()
@@ -441,8 +601,8 @@ impl Gear {
 
     /// True after the expedition has walked out of room 0 and has not settled.
     pub(in crate::play::gear) fn expedition_left_room0(&self) -> bool {
-        self.survival.expedition.started
-            && self.survival.expedition.left_room0
+        (self.survival.expedition.started && self.survival.expedition.left_room0
+            || self.camp.expedition.started && self.camp.expedition.left_room0)
             && self.survival.expedition.phase != Phase::Done
     }
 
