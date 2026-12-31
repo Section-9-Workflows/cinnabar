@@ -11,8 +11,10 @@ use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
 
+mod door_restore;
 mod excavation;
 mod shell;
+pub(super) use door_restore::DoorRestore;
 use excavation::SITE_PATIENCE;
 
 pub(super) const ROOM_DEPTH: i32 = 2;
@@ -1944,6 +1946,7 @@ impl Gear {
         {
             return false;
         }
+        self.confirm_door_restore(stream, collisions, feet, now);
         let Some(site) = self.shelter.as_ref() else {
             return false;
         };
@@ -2049,43 +2052,9 @@ impl Gear {
                 self.harden_shell_step(stream, collisions, player, feet, now);
                 return false;
             };
-            let door_pos = [
-                door_cell[0] as f32 + 0.5,
-                door_cell[1] as f32 + 1.0,
-                door_cell[2] as f32 + 0.5,
-            ];
-            let door_dist = (feet[0] - door_pos[0]).hypot(feet[2] - door_pos[2]);
-            let door_dy = (feet[1] - door_pos[1]).abs();
-            let on_mouth = feet[0].floor() as i32 == mouth[0] && feet[2].floor() as i32 == mouth[2];
-            if door_dist > 3.5 || door_dy > 1.5 || on_mouth {
-                self.pathfind.start_go_to(approach, 1.2, now);
-                let _ = self.tick_pathfind_drive(
-                    stream,
-                    collisions,
-                    player,
-                    feet,
-                    now,
-                    "Walking to the doorway to place our home door",
-                );
-                self.note("Walking to the doorway to place our home door");
+            if self.restore_door_step(stream, collisions, player, slot, feet, now) {
                 return true;
             }
-            if equip(player, slot, stream.local_player_runtime_id()) {
-                super::close(player);
-                self.goal = None;
-                self.use_block = Some((door_cell, true));
-                self.use_face = Some(1);
-                self.home_bed_diagnostic(
-                    "home_door_replaced",
-                    serde_json::Value::Null,
-                    serde_json::json!({"mouth": mouth}),
-                    "daylight_home_restore",
-                    Some(feet),
-                    now,
-                );
-                self.note("Replacing our home door by day");
-            }
-            return true;
         }
         self.shelter_torch_step(stream, collisions, player, feet, now);
         self.harden_shell_step(stream, collisions, player, feet, now);
