@@ -190,6 +190,9 @@ pub(super) struct HuntState {
     travel_anchor: Option<([f32; 3], Duration)>,
     /// Committed step-down off a stuck cell: (goal, deadline).
     step_down: Option<([f32; 3], Duration)>,
+    /// The dusk gate skip for this expedition day already logged, so a
+    /// shut gate logs once a day instead of once a tick.
+    expedition_gate_skip_logged: bool,
 }
 
 impl HuntState {
@@ -272,6 +275,7 @@ impl HuntState {
             searched: std::mem::take(&mut self.searched),
             lost: self.lost.take(),
             recover: std::mem::take(&mut self.recover),
+            expedition_gate_skip_logged: self.expedition_gate_skip_logged,
             ..Self::default()
         }
     }
@@ -460,9 +464,12 @@ impl Gear {
 
     /// Whether the expedition should yield to a bounded food hunt:
     /// travelling, hungry, daylight with margin before the dusk
-    /// pocket, and a live food animal within about 24 m. On R113
-    /// sheep came within 3 to 24 m of the line at least 12 times
-    /// while the expedition held the tick and no food choice ran.
+    /// pocket, and a live food animal within the search radius
+    /// (24 m, growing under hunger 0.3 with the daylight left). On
+    /// R113 sheep came within 3 to 24 m of the line at least 12
+    /// times while the expedition held the tick and no food choice
+    /// ran. On R119 the old 240 s dusk gate shut for almost the
+    /// whole short day and no hunt ran at all.
     pub(in crate::play::gear) fn tick_expedition_hunt(
         &mut self,
         stream: &WorldStream,
@@ -596,22 +603,68 @@ impl Gear {
                 }
             };
         }
-        if !self.survival.expedition.under_way()
-            || self.dark
-            || self.dusk_near
-            || self
-                .seconds_until_dusk
-                .is_some_and(|left| left <= 240.)
+        // The gate is sized from the real cost, not a round number:
+        // the 45 s hunt bound, the worst measured dig-and-seal of a
+        // night pocket (69.7 s on R119 day 1; 4.0 and 9.5 s on the
+        // other R119 dusks, 5.8 and 6.0 s on R118), and a 15 s margin
+        // comes to 130 s. The pocket is dug where the player stands,
+        // so no return travel is owed. On R119 the old 240 s gate
+        // closed before the dawn exit on day 1 and 19 s after it on
+        // day 2, and no hunt ran on either day.
+        const EXPEDITION_HUNT_DUSK_GATE_SECONDS: f32 = 130.;
+        let hunger_frac = player
+            .facts
+            .hunger()
+            .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.));
+        // Under hunger 0.3 the search radius grows with the daylight
+        // left over the gate, at a 4 m/s terrain walk: the extra
+        // seconds can be spent walking to a farther animal, and the
+        // pocket is still dug where the hunt ends. Loaded actors
+        // bound how far that can reach in practice.
+        let search_radius = if hunger_frac.is_some_and(|hf| hf < 0.3) {
+            24. + (self.seconds_until_dusk.unwrap_or(EXPEDITION_HUNT_DUSK_GATE_SECONDS)
+                - EXPEDITION_HUNT_DUSK_GATE_SECONDS)
+                .max(0.)
+                * 4.
+        } else {
+            24.
+        };
+        if !self.survival.expedition.under_way() || self.dark {
+            return false;
+        }
+        if self
+            .seconds_until_dusk
+            .is_some_and(|left| left <= EXPEDITION_HUNT_DUSK_GATE_SECONDS)
         {
+            if !self.hunt.expedition_gate_skip_logged
+                && hunger_frac.is_some_and(|hf| hf < 0.6)
+            {
+                self.hunt.expedition_gate_skip_logged = true;
+                self.events.push(serde_json::json!({
+                    "kind": "expedition_hunt",
+                    "phase": "skipped_gate",
+                    "gate_seconds": EXPEDITION_HUNT_DUSK_GATE_SECONDS,
+                    "seconds_until_dusk": self.seconds_until_dusk,
+                    "search_radius": search_radius,
+                    "position": feet,
+                }));
+                tracing::info!(
+                    gate_seconds = EXPEDITION_HUNT_DUSK_GATE_SECONDS,
+                    seconds_until_dusk = ?self.seconds_until_dusk,
+                    search_radius,
+                    position = ?feet,
+                    "Expedition hunt skipped: not enough daylight left for the hunt and the pocket"
+                );
+            }
+            return false;
+        }
+        self.hunt.expedition_gate_skip_logged = false;
+        if self.dusk_near {
             return false;
         }
         // Healing: natural regeneration needs hunger at 0.9 or more, so
         // under health 0.6 the hunt keeps eating to 0.9, not 0.6. On
         // R116 health sat at 0.41 while hunger topped out at 0.75.
-        let hunger_frac = player
-            .facts
-            .hunger()
-            .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.));
         let healing = self.health_fraction.is_some_and(|hp| hp < 0.6);
         let hungry = hunger_frac.is_some_and(|hf| hf < 0.6 || (healing && hf < 0.9));
         if !hungry || self.hunt_hostile_close() {
@@ -623,7 +676,7 @@ impl Gear {
             matches!(
                 scan::actor_kind_str(actor),
                 "minecraft:sheep" | "minecraft:cow" | "minecraft:pig" | "minecraft:chicken"
-            ) && horizontal(feet, actor.position) <= 24.
+            ) && horizontal(feet, actor.position) <= search_radius
         });
         if !animal_near {
             // Hungry but nothing to hunt here: make tools while the
@@ -656,9 +709,18 @@ impl Gear {
         self.events.push(serde_json::json!({
             "kind": "expedition_hunt",
             "phase": "started",
+            "gate_seconds": EXPEDITION_HUNT_DUSK_GATE_SECONDS,
+            "seconds_until_dusk": self.seconds_until_dusk,
+            "search_radius": search_radius,
             "position": feet,
         }));
-        tracing::info!(position = ?feet, "Expedition yielded to a food hunt");
+        tracing::info!(
+            gate_seconds = EXPEDITION_HUNT_DUSK_GATE_SECONDS,
+            seconds_until_dusk = ?self.seconds_until_dusk,
+            search_radius,
+            position = ?feet,
+            "Expedition yielded to a food hunt"
+        );
         true
     }
 
