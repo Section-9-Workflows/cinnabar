@@ -2660,6 +2660,7 @@ impl Gear {
         if self.enabled
             && alive
             && !enter_home_now
+            && !self.in_closed_refuge
             && self.tick_flee_owner(stream, collisions, player, feet, now, alive)
         {
             return;
@@ -2671,6 +2672,7 @@ impl Gear {
         }
         if self.enabled
             && alive
+            && !self.in_closed_refuge
             && self.tick_combat_owner(stream, collisions, player, feet, now, alive)
             && !self.shelter.as_ref().is_some_and(|site| {
                 (self.dark || self.dusk_near || self.in_closed_refuge)
