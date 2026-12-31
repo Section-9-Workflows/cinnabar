@@ -337,15 +337,29 @@ impl Gear {
             let d_mid = (d_min + 1).min(d_max);
             let d_far = (d_min + 2).min(d_max);
             let (row, lights) = super::shelter::Shelter::fixture_sides(a_min, a_max);
-            let chest = site.cell(d_mid, 0, row);
-            let furnace = site.cell(d_far, 0, row);
+            let spot = |cell, kind, taken: &[[i32; 3]]| {
+                self.camp_fixture_cell(stream, collisions, cell, kind, taken)
+            };
+            let chest = spot(site.cell(d_mid, 0, row), "minecraft:chest", &[]);
+            let furnace = spot(site.cell(d_far, 0, row), "minecraft:furnace", &[chest]);
+            let table = self.camp_table_cell(
+                stream,
+                collisions,
+                site.cell(d_min, 0, row),
+                &[chest, furnace],
+            );
+            let mut taken = vec![chest, furnace];
+            taken.extend(table);
+            let near = spot(site.cell(d_min, 0, lights), "minecraft:torch", &taken);
+            taken.push(near);
+            let far = spot(site.cell(d_max, 0, lights), "minecraft:torch", &taken);
             (
-                self.camp_table_cell(stream, collisions, site.cell(d_min, 0, row), &[chest, furnace]),
+                table,
                 chest,
                 [
                     (furnace, "minecraft:furnace"),
-                    (site.cell(d_min, 0, lights), "minecraft:torch"),
-                    (site.cell(d_max, 0, lights), "minecraft:torch"),
+                    (near, "minecraft:torch"),
+                    (far, "minecraft:torch"),
                 ],
             )
         };
@@ -937,7 +951,7 @@ impl Gear {
         let inside = self.shelter.as_ref().is_some_and(|site| {
             let cell = feet.map(|v| v.floor() as i32);
             let (d, h, a) = site.local_coords(cell);
-            d >= 0 && (0..=2).contains(&h) && a.abs() <= 3
+            d >= 0 && (0..=2).contains(&h) && (a.abs() <= 3 || site.cavity.contains(&cell))
         });
         let interior = self
             .shelter
@@ -1045,7 +1059,8 @@ impl Gear {
         // in the same cavity row, so a room at least three deep holds both.
         let d = (d_max - 1).max(2);
         let a = (a_min + a_max) / 2;
-        let p = site.cell(d, 0, a);
+        let p = self.camp_bed_cell(stream, collisions, site.cell(d, 0, a));
+        let (d, _, a) = site.local_coords(p);
         let neighbours = [
             site.cell(d.saturating_sub(1), 0, a),
             site.cell(d + 1, 0, a),

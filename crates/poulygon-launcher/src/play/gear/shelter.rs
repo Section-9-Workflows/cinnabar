@@ -14,10 +14,12 @@ use std::time::Duration;
 mod door_restore;
 mod excavation;
 mod landing_fill;
+mod night_work;
 mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
 pub(super) use landing_fill::{LandingFill, carries_landing_fill};
+pub(super) use night_work::NightWork;
 pub(super) use passage::{TableMove, TableMover};
 use excavation::SITE_PATIENCE;
 
@@ -320,12 +322,13 @@ impl Shelter {
         if !found {
             return None;
         }
-        // Refine d_min to where the room reaches full width (`a_min..=a_max`).
+        // Refine d_min to where the room widens past the neck. A room grown
+        // unevenly may reach its full width only further in.
         let wide_d_min = self
             .cavity
             .iter()
             .map(|&p| self.local_coords(p))
-            .filter(|&(_, h, a)| h == 0 && (a == a_min || a == a_max) && a_max > a_min)
+            .filter(|&(d, h, a)| d >= 2 && h == 0 && a != 0 && a_max > a_min)
             .map(|(d, _, _)| d)
             .min()
             .unwrap_or(d_min);

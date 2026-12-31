@@ -50,6 +50,7 @@ pub(super) struct Survival {
     pub(super) door_restore: super::shelter::DoorRestore,
     pub(super) table_mover: super::shelter::TableMover,
     pub(super) landing_fill: super::shelter::LandingFill,
+    pub(super) night_work: super::shelter::NightWork,
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,
@@ -1237,6 +1238,7 @@ impl Gear {
             self.get_safe.active = false;
             return false;
         }
+        self.settle_night_work(stream, collisions, feet, now);
         // Night far from home (or an active pocket / dawn exit), the pocket
         // owns the tick. An active pocket episode is never displaced by a
         // re-served home route; it releases at dawn after exiting to surface.
@@ -2974,7 +2976,7 @@ impl Gear {
 
 /// Whether a block identifier is a solid barrier (non-air, non-fluid, non-plant)
 /// suitable as a pocket wall, floor, or roof.
-fn pocket_solid_id(id: &str) -> bool {
+pub(super) fn pocket_solid_id(id: &str) -> bool {
     !matches!(
         id,
         "minecraft:air"
@@ -4117,11 +4119,17 @@ impl Gear {
 
         // STEP 6: Hold sealed inside the verified 6-side pocket until dawn.
         if self.dig_pocket_step == 6 {
+            let base = self.pocket_work_base(base);
             let roof = [base[0], base[1] + 2, base[2]];
-            let wall_breached = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
-                !solid_block([base[0] + dx, base[1], base[2] + dz])
-                    || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
-            });
+            let widened = self.pocket_work_cell(base);
+            let wall_breached = if widened {
+                !self.pocket_work_closed(stream, collisions, base)
+            } else {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
+                    !solid_block([base[0] + dx, base[1], base[2] + dz])
+                        || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
+                })
+            };
             let pocket_breached = !solid_block(roof) || wall_breached;
             let decoy_trigger = if pocket_breached {
                 self.nearest_remote_player(stream, feet, 6.)
@@ -4230,6 +4238,9 @@ impl Gear {
             self.use_block = None;
             self.use_face = None;
             self.holding_now = true;
+            if self.pocket_night_work(stream, collisions, player, feet, base, now) {
+                return true;
+            }
             self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
             self.note(super::escape::HIDING);
             return true;
@@ -5783,6 +5794,13 @@ impl Gear {
                     self.end_repair(&job, "deferred_until_daylight");
                 }
                 // Hold deep in room 0, not at the vestibule by the door.
+                let deep = (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) <= 0.9
+                    && (feet[1] - inside_pos[1]).abs() <= 1.0;
+                if (deep || self.night_work_away())
+                    && self.home_night_work(stream, collisions, player, feet, now)
+                {
+                    return true;
+                }
                 if (feet[0] - inside_pos[0]).hypot(feet[2] - inside_pos[2]) > 0.9
                     || (feet[1] - inside_pos[1]).abs() > 1.0
                 {
@@ -5976,6 +5994,9 @@ impl Gear {
                 eprintln!("Home doorway plugged cells={door_cells:?} pos={feet:?}");
             }
             self.doorway_plug_active = false;
+            if self.home_night_work(stream, collisions, player, feet, now) {
+                return true;
+            }
             self.clear_pathfind_flags();
             self.pathfind.reset();
             self.goal = None;
@@ -7054,6 +7075,7 @@ impl Gear {
             || self.active_decision.is_some()
             || self.home_route_active
             || self.doorway_approach_under_way(now)
+            || self.night_work_under_way(now)
             || self.night_pocket_due(feet)
         {
             return false;

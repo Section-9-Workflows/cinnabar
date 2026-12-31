@@ -40,7 +40,7 @@ impl Gear {
     /// dig target is pending either way.
     pub fn adopt_dig_request(&mut self, target: Option<[i32; 3]>) -> bool {
         // Waiting in a finished dig-in is not a trip; no route may cut out of it.
-        if self.status == super::escape::HIDING {
+        if self.status == super::escape::HIDING || self.night_work_drives() {
             return false;
         }
         // The route only asks for a cut while the trunk is still out of reach,
@@ -95,6 +95,28 @@ impl Gear {
             input.buttons = Default::default();
             input.look = [0.; 2];
             input.jump = Default::default();
+        }
+        // Night work moves only between indoor cells it checked.
+        if !waving && self.night_work_drives() {
+            input.movement = [0.; 2];
+            input.buttons = Default::default();
+            input.jump = Default::default();
+            input.sprint = Default::default();
+            if self.mine.is_none() {
+                input.look = [0.; 2];
+                if let Some(goal) = self.goal {
+                    let (dx, dz) = (goal[0] - eye[0], goal[2] - eye[2]);
+                    let yaw = (-dx).atan2(dz).to_degrees();
+                    let (sin, cos) = (yaw - rotation[1]).to_radians().sin_cos();
+                    let speed = (dx.hypot(dz) * 2.).clamp(0.25, 0.7);
+                    input.movement = [sin * speed, cos * speed];
+                    input.buttons.forward = input.movement[1] > 0.1;
+                    input.buttons.backward = input.movement[1] < -0.1;
+                    input.buttons.right = input.movement[0] > 0.1;
+                    input.buttons.left = input.movement[0] < -0.1;
+                }
+                return;
+            }
         }
         // Back off from the gap without turning away from it. The walker counts
         // a goal 0.7 blocks away as reached, so it would not move at all.
@@ -342,6 +364,7 @@ impl Gear {
             ) || self.own_home_wall(stream, collisions, target)
                 || self.own_home_mouth_plug(stream, collisions, target)
                 || self.moving_own_table(stream, collisions, target)
+                || self.night_work_cut(stream, collisions, target)
                 || self
                     .own_home_approach_blocker_at(stream, collisions, target)
                     .is_some();
@@ -752,6 +775,9 @@ impl Gear {
             // observer waits for the dig, the dig waits for a clear
             // aim, and neither moves. Walk up to the block so the
             // ray can reach it, as a player would.
+            if self.night_work_drives() {
+                return;
+            }
             let is_dig_request = dig_request.is_some() && self.mine == dig_request;
             let pathfind_cut = self.pathfind_placed_cut || self.pathfind_natural_cut;
             if !is_dig_request && route_active && !pathfind_cut {
