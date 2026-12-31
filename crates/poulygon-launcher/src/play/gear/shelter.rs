@@ -13,9 +13,11 @@ use std::time::Duration;
 
 mod door_restore;
 mod excavation;
+mod landing_fill;
 mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
+pub(super) use landing_fill::{LandingFill, carries_landing_fill};
 pub(super) use passage::{TableMove, TableMover};
 use excavation::SITE_PATIENCE;
 
@@ -1978,6 +1980,14 @@ impl Gear {
         {
             return false;
         }
+        // The floor under the entry isn't covered by `shell_holes`, and the
+        // spot to fill it from can lie outside the approach ring.
+        if self.landing_fill_by_day(stream, collisions, player, feet, now) {
+            return true;
+        }
+        let Some(site) = self.shelter.as_ref() else {
+            return false;
+        };
         if !site.contains(feet) && !at_approach && !(carrying_door && self.at_home(feet)) {
             return self.move_table_step(stream, collisions, player, feet, now);
         }
