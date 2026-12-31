@@ -246,10 +246,10 @@ impl Gear {
                 Some("minecraft:wheat") => {
                     // Bone meal from the bones skeletons drop speeds
                     // one crop instead of waiting out the growth.
-                    if let Some(slot) = items(player)
+                    let meal = items(player)
                         .find(|(_, id, _)| *id == "minecraft:bone_meal")
-                        .map(|(s, _, _)| s)
-                    {
+                        .map(|(s, _, _)| s);
+                    if let Some(slot) = meal {
                         if equip(player, slot, stream.local_player_runtime_id()) {
                             self.goal = Some(crop.map(|v| v as f32 + 0.5));
                             self.use_block = Some((crop, true));
