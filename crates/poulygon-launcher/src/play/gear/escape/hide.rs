@@ -1178,6 +1178,11 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        // The dig-down pocket moves and aims by itself. An observer route
+        // here turned the camera away from the roof and tried to climb out.
+        if self.pocket_owns_controls(now) {
+            return true;
+        }
         if !self.enabled
             || self.goal.is_some()
             || self.mine.is_some()
