@@ -7378,6 +7378,12 @@ impl Gear {
             && self.flee_owner_active
             && health <= 0.3;
         let critical_flee = critical_enter || critical_hold;
+        // While the expedition is open, room 0 is abandoned. A critical
+        // flee, and the completion that follows it when health or range
+        // recovers, must never route there. It flees to a safe dry cell,
+        // and digs cover where the player stands when no route exists.
+        let expedition_open = self.expedition_room0_abandoned();
+        let critical_no_home = critical_flee && expedition_open;
         let pocket_emergency = self
             .pocket_preempt_flee_until
             .is_some_and(|until| now < until)
@@ -7388,14 +7394,15 @@ impl Gear {
                 self.flee_owner_goal = None;
                 self.flee_owner_astar_since = None;
                 self.clear_stale_flee_home_route();
-                let handoff = if self.home_route_active
-                    || self.respawn_cave_until.is_some()
-                    || self
-                        .active_decision
-                        .as_ref()
-                        .is_some_and(|a| a.choice == "go_home")
-                    || self.dark
-                    || self.dusk_near
+                let handoff = if !expedition_open
+                    && (self.home_route_active
+                        || self.respawn_cave_until.is_some()
+                        || self
+                            .active_decision
+                            .as_ref()
+                            .is_some_and(|a| a.choice == "go_home")
+                        || self.dark
+                        || self.dusk_near)
                 {
                     "home_route"
                 } else {
@@ -7465,6 +7472,9 @@ impl Gear {
             self.events.push(json!({
                 "kind": "flee_owner_started", "position": feet,
                 "threat_distance": threat_dist, "threat": threat_kind,
+                "critical_health": critical_flee,
+                "expedition_open": expedition_open,
+                "route": if critical_no_home { "safe_cell" } else { "standard" },
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner started");
         }
@@ -7516,14 +7526,15 @@ impl Gear {
                 self.menu_outcomes.push(record);
                 self.active_decision = None;
             }
-            let handoff = if self.home_route_active
-                || self.respawn_cave_until.is_some()
-                || self
-                    .active_decision
-                    .as_ref()
-                    .is_some_and(|a| a.choice == "go_home")
-                || self.dark
-                || self.dusk_near
+            let handoff = if !expedition_open
+                && (self.home_route_active
+                    || self.respawn_cave_until.is_some()
+                    || self
+                        .active_decision
+                        .as_ref()
+                        .is_some_and(|a| a.choice == "go_home")
+                    || self.dark
+                    || self.dusk_near)
             {
                 "home_route"
             } else {
@@ -7661,7 +7672,7 @@ impl Gear {
             });
             away_from_primary && !closes_on_ranged
         });
-        if prefer_home && !self.night_pocket_due(feet) {
+        if prefer_home && !critical_no_home && !self.night_pocket_due(feet) {
             if let Some(h) = home.filter(|h| !self.home_route_reached(stream, feet, *h)) {
                 self.home_route_active = true;
                 self.home_route_goal = self.home_route_local_leg(feet, h);
@@ -7682,7 +7693,7 @@ impl Gear {
             t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
                 && t["distance"].as_f64().unwrap_or(f64::MAX) <= 6.
         });
-        let flee_home_bias = if !close_creeper && !self.night_pocket_due(feet) {
+        let flee_home_bias = if !critical_no_home && !close_creeper && !self.night_pocket_due(feet) {
             home.filter(|h| !self.home_route_reached(stream, feet, *h))
         } else {
             None
@@ -7815,7 +7826,7 @@ impl Gear {
         // No safe surface flee route exists: hand over with a named reason to
         // an alternative owner (home route or dig-in cover) instead of
         // re-blocking in place.
-        if !prefer_home && !self.night_pocket_due(feet) {
+        if !prefer_home && !critical_no_home && !self.night_pocket_due(feet) {
             if let Some(h) = home.filter(|h| !self.home_route_reached(stream, feet, *h)) {
                 self.home_route_active = true;
                 self.home_route_goal = self.home_route_local_leg(feet, h);
