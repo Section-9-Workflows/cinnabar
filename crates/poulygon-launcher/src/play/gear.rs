@@ -2699,6 +2699,7 @@ impl Gear {
             && (self.dusk_near || self.dark)
             && !self.in_closed_refuge
             && !self.landing_fill_under_way(now)
+            && !self.doorway_approach_under_way(now)
             && self.shelter.is_some()
             && self.home_center().is_some_and(|home| {
                 (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 20.

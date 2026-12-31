@@ -1254,6 +1254,7 @@ impl Gear {
             }
         } else if (self.home_route_active || self.home_route_interrupted_at.is_some())
             && !self.landing_fill_under_way(now)
+            && !self.doorway_approach_under_way(now)
         {
             if self.get_safe.active {
                 self.get_safe.active = false;
@@ -1710,6 +1711,19 @@ impl Gear {
     /// One owned home route from the respawn point or a go_home leg.
     /// Only a close hostile or low health may interrupt it; the route
     /// resumes from the current feet without starting a new seal or pocket.
+    /// Whether the doorway owner is inside its bounded approach at
+    /// dusk or dark: plug active and inside its 45 s limit. While this
+    /// holds, shared arbitration leaves the tick with the doorway
+    /// owner even when its walking path leaves the 3.5 m arrival zone
+    /// (R105: the 12-leg path around the crater left the circle on its
+    /// first steps, the route took the tick back, and 709 arrivals in
+    /// about 2 min starved the approach).
+    pub(super) fn doorway_approach_under_way(&self, now: Duration) -> bool {
+        (self.dark || self.dusk_near)
+            && self.doorway_plug_active
+            && now.saturating_sub(self.doorway_plug_started_at) < Duration::from_secs(45)
+    }
+
     pub(super) fn tick_home_route(
         &mut self,
         stream: &WorldStream,
@@ -1743,6 +1757,11 @@ impl Gear {
                 self.home_route_interrupted_at = None;
                 self.clear_pathfind_flags();
             }
+            return false;
+        }
+        // The doorway owner keeps the tick for its whole bounded
+        // approach once the route has handed over at dusk.
+        if self.doorway_approach_under_way(now) {
             return false;
         }
         // While a dusk landing fill is walking or placing (bounded by
@@ -7018,7 +7037,12 @@ impl Gear {
         // the doorway approach between brain picks (R104 night 2: the
         // idle hold flipped in 541 times at one hillside cell and kept
         // wiping the route the dusk return had just re-armed).
-        if !alive || self.active_decision.is_some() || self.home_route_active || self.night_pocket_due(feet) {
+        if !alive
+            || self.active_decision.is_some()
+            || self.home_route_active
+            || self.doorway_approach_under_way(now)
+            || self.night_pocket_due(feet)
+        {
             return false;
         }
         let hostile_close = self.menu_state.threats.iter().any(|t| {
