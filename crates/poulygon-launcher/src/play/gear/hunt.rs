@@ -707,11 +707,23 @@ impl Gear {
             return !self.hunt_hostile_close()
                 && self.start_expedition_tools(stream, collisions, player, feet, now, hunger_frac);
         }
+        // At critical health a hunt may only start on an animal it
+        // can reach inside the 45 s bound: 30 m at a terrain walk,
+        // with the hostile gate (16 m) still applied separately.
+        // On R121 every start locked a sheep 45 to 90 m away and
+        // failed within a tick, because the far-target guard below
+        // measured the animal from home, hundreds of metres away
+        // on an expedition, so no animal could ever pass it.
+        let start_radius = if self.low_health_hunting() {
+            search_radius.min(30.)
+        } else {
+            search_radius
+        };
         let animal_near = stream.authority().remote_actors().any(|actor| {
             matches!(
                 scan::actor_kind_str(actor),
                 "minecraft:sheep" | "minecraft:cow" | "minecraft:pig" | "minecraft:chicken"
-            ) && horizontal(feet, actor.position) <= search_radius
+            ) && horizontal(feet, actor.position) <= start_radius
         });
         if !animal_near {
             // Hungry but nothing to hunt here: make tools while the
@@ -755,13 +767,13 @@ impl Gear {
             "phase": "started",
             "gate_seconds": EXPEDITION_HUNT_DUSK_GATE_SECONDS,
             "seconds_until_dusk": self.seconds_until_dusk,
-            "search_radius": search_radius,
+            "search_radius": start_radius,
             "position": feet,
         }));
         tracing::info!(
             gate_seconds = EXPEDITION_HUNT_DUSK_GATE_SECONDS,
             seconds_until_dusk = ?self.seconds_until_dusk,
-            search_radius,
+            search_radius = start_radius,
             position = ?feet,
             "Expedition yielded to a food hunt"
         );
@@ -2866,15 +2878,25 @@ impl Gear {
                 && let Some(animal) =
                     pick_live_animal(stream, collisions, self, player, feet, home, now, want_wool)
             {
-                if self.low_health_hunting()
-                    && self
-                        .distance_from_home(animal.position)
+                // Near home the guard measures from home, where
+                // the hunt must return. On an expedition home is
+                // hundreds of metres away and the pocket is dug
+                // where the hunt ends, so the reach that matters
+                // is from the player: 30 m inside the 45 s bound.
+                // On R121 this guard, measured from home, failed
+                // every expedition hunt within a tick.
+                let too_far = if self.survival.expedition.under_way() {
+                    horizontal(feet, animal.position) > 30.
+                } else {
+                    self.distance_from_home(animal.position)
                         .is_some_and(|d| d > 24.)
-                {
+                };
+                if self.low_health_hunting() && too_far {
                     tracing::info!(
                         actor = animal.runtime_id,
                         position = ?animal.position,
-                        "Low-health hunt: animal too far from home"
+                        distance = horizontal(feet, animal.position),
+                        "Low-health hunt: animal too far to reach"
                     );
                     return FoodChoiceStep::Failed("low_health_far_target");
                 }
