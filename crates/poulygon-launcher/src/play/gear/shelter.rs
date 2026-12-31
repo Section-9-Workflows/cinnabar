@@ -1845,6 +1845,29 @@ impl Gear {
                     let p = [cell[0] as f32 + 0.5, cell[1] as f32, cell[2] as f32 + 0.5];
                     horizontal_dist(p, home) <= 40. || horizontal_dist(p, feet) <= 24.
                 })
+                // Only name a tree the gather executor would accept:
+                // a trunk base on natural solid ground with leaves in
+                // its canopy. A bare log sighting (a canopy log, a
+                // placed log, a roof beam) sends gather_wood out with
+                // known=true and it fails collect2_no_log in the same
+                // second, while the grounded scan around home finds
+                // no trunk at all (R103: 9,409 columns, all no_log).
+                .filter(|cell| {
+                    terrain::identifier(stream, collisions, [cell[0], cell[1] - 1, cell[2]])
+                        .is_some_and(|id| terrain::natural_solid(id))
+                        && (-2..=2).any(|dx| {
+                            (-2..=2).any(|dz| {
+                                (cell[1] + 2..=cell[1] + 8).any(|y| {
+                                    terrain::identifier(
+                                        stream,
+                                        collisions,
+                                        [cell[0] + dx, y, cell[2] + dz],
+                                    )
+                                    .is_some_and(|id| id.ends_with("_leaves"))
+                                })
+                            })
+                        })
+                })
                 .min_by(|a, b| {
                     let pa = [a[0] as f32 + 0.5, a[1] as f32, a[2] as f32 + 0.5];
                     let pb = [b[0] as f32 + 0.5, b[1] as f32, b[2] as f32 + 0.5];
