@@ -637,6 +637,11 @@ pub struct Gear {
     pub(in crate::play) home_route_progress_at: Duration,
     pub(in crate::play) home_route_last_feet: Option<[f32; 3]>,
     pub(in crate::play) home_route_interrupted_at: Option<Duration>,
+    /// Last tick a near-home critical-health preempt was held, for one
+    /// log per episode.
+    pub(in crate::play) go_home_preempt_held_at: Option<Duration>,
+    /// When the current dusk-return direct-step episode began.
+    pub(in crate::play) dusk_direct_step_since: Option<Duration>,
     pub(in crate::play) home_route_repath_at: Duration,
     pub(in crate::play) home_route_started_at: Duration,
     pub(in crate::play) home_route_id: u32,
@@ -2746,21 +2751,46 @@ impl Gear {
                 // and jumps single blocks, which is the ground the leg
                 // searches kept rejecting.
                 if !at_doorstep && self.home_route_stall_streak >= 2 {
-                    if self.home_route_stall_streak == 2 {
+                    // One direct-step episode gets 20 seconds. On R104
+                    // night 2 this branch returned every tick for 95 s
+                    // (2,203 events) while the player wandered under
+                    // the landing, and the doorway owner's 45 s timer
+                    // never ran because the route kept the tick. On
+                    // timeout the legs and the doorway owner get the
+                    // tick back.
+                    let since = *self.dusk_direct_step_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= Duration::from_secs(20) {
                         self.events.push(serde_json::json!({
-                            "kind": "dusk_return_direct_step",
+                            "kind": "dusk_return_direct_step_timeout",
                             "position": feet,
                             "doorstep": goal,
-                            "stall_streak": self.home_route_stall_streak,
+                            "seconds": now.saturating_sub(since).as_secs(),
                         }));
                         tracing::info!(
                             position = ?feet,
-                            doorstep = ?goal,
-                            "Dusk return walking the doorstep directly after leg failures"
+                            "Dusk return direct step timed out: legs and doorway owner resume"
                         );
+                        self.dusk_direct_step_since = None;
+                        self.home_route_stall_streak = 0;
+                    } else {
+                        if self.home_route_stall_streak == 2 && self.dusk_direct_step_since == Some(now) {
+                            self.events.push(serde_json::json!({
+                                "kind": "dusk_return_direct_step",
+                                "position": feet,
+                                "doorstep": goal,
+                                "stall_streak": self.home_route_stall_streak,
+                            }));
+                            tracing::info!(
+                                position = ?feet,
+                                doorstep = ?goal,
+                                "Dusk return walking the doorstep directly after leg failures"
+                            );
+                        }
+                        self.goal = Some(goal);
+                        return;
                     }
-                    self.goal = Some(goal);
-                    return;
+                } else {
+                    self.dusk_direct_step_since = None;
                 }
             }
             if self.tick_home_route(stream, collisions, player, feet, now, alive) {
