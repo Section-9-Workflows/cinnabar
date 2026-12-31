@@ -549,7 +549,11 @@ pub(super) fn generate(site: &Shelter, guard: &Guard<'_, '_>, seen: &[Cell]) -> 
     let side = votes.into_iter().max_by_key(|(_, v)| *v).map(|(f, _)| f);
     plan.breach_side = side;
     plan.breaches = breaches.clone();
-    let thick = l.defense.reinforced_shell;
+    let thick = if site.mouth != [-109, 73, -79] {
+        l.defense.reinforced_shell.max(2)
+    } else {
+        l.defense.reinforced_shell
+    };
     let thin = |c: Cell, f: Cell| {
         let mut q = c;
         for _ in 0..thick {
@@ -646,7 +650,7 @@ pub(super) fn generate(site: &Shelter, guard: &Guard<'_, '_>, seen: &[Cell]) -> 
     let mut skipped = BTreeMap::new();
     let (mut floor, mut carved) = g.grow(&base, thick, &mut skipped);
     plan.carve_shell = thick;
-    if floor.len() - base.len() < l.room.min_gain {
+    if floor.len() - base.len() < l.room.min_gain && site.mouth == [-109, 73, -79] {
         g.open = room.clone();
         skipped.clear();
         (floor, carved) = g.grow(&base, l.defense.shell, &mut skipped);

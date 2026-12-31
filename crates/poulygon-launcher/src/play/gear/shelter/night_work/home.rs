@@ -259,6 +259,7 @@ impl Gear {
             own_shell,
             foreign,
             monument,
+            thick: self.shell_keep_thick(),
         };
         let Some((plan, cavity)) = self.shelter.as_ref().and_then(|site| {
             let plan = generate(site, &guard, &holes)?;
@@ -486,6 +487,7 @@ impl Gear {
                     own_shell: s.own_shell.clone(),
                     foreign: s.foreign.clone(),
                     monument: self.monument_cells(),
+                    thick: self.shell_keep_thick(),
                 };
                 let Some(plan) = generate(site, &guard, &s.holes) else {
                     return false;
@@ -838,7 +840,7 @@ impl Gear {
         let snapshot = plan.clone();
         let mut sc = Scene {
             view,
-            guard: Guard { view, own_shell: s.own_shell.clone(), foreign: s.foreign.clone(), monument: self.monument_cells() },
+            guard: Guard { view, own_shell: s.own_shell.clone(), foreign: s.foreign.clone(), monument: self.monument_cells(), thick: self.shell_keep_thick() },
             plan: &snapshot,
             l,
             room: site.enclosed(),
@@ -1194,7 +1196,7 @@ impl Gear {
         let cell = job.cell;
         let cutting = matches!(job.act, Act::Carve | Act::Strip);
         if cutting && !view.air(cell) {
-            let guard = Guard { view, own_shell: s.own_shell.clone(), foreign: s.foreign.clone(), monument: self.monument_cells() };
+            let guard = Guard { view, own_shell: s.own_shell.clone(), foreign: s.foreign.clone(), monument: self.monument_cells(), thick: self.shell_keep_thick() };
             let all = site.enclosed();
             let checked = if job.act == Act::Carve {
                 carve_check(&guard, site, &all, player, cell, pick_tier(player), s.picked)

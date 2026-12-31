@@ -147,6 +147,7 @@ impl Gear {
             own_shell: HashSet::new(),
             foreign: Vec::new(),
             monument: self.monument_cells(),
+            thick: self.shell_keep_thick(),
         };
         let tier = pick_tier(player);
         let cobble = count(player, is_cobble);

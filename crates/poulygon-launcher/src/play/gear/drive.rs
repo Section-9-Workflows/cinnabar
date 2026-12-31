@@ -363,7 +363,14 @@ impl Gear {
         // shelter cells are exempt, as in the planning checks.
         if self.mine == Some(target) {
             let dimension = stream.current_dimension();
-            let own_cells = self.own_structure_cells(dimension);
+            let mut own_cells = self.own_structure_cells(dimension);
+            if let Some(site) = self
+                .shelter
+                .as_ref()
+                .filter(|site| site.dimension == dimension)
+            {
+                own_cells.extend(site.placed_shell_cells(stream, collisions));
+            }
             let plug_allowed = super::escape::own_plug_reopen(
                 stream,
                 collisions,

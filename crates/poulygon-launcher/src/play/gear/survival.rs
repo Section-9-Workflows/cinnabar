@@ -64,6 +64,8 @@ pub(super) struct Survival {
     pocket_gate: pocket_gate::PocketGate,
     /// Fill mined from inside the shell when a plug, reserve or pocket seal is short.
     pub(super) inside_fill: super::shelter::InsideFill,
+    /// Daylight relocation away from room 0.
+    pub(super) expedition: super::shelter::Expedition,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -1276,11 +1278,15 @@ impl Gear {
         } else if (self.home_route_active || self.home_route_interrupted_at.is_some())
             && !self.landing_fill_under_way(now)
             && !self.doorway_approach_under_way(now)
+            && !self.expedition_wants_tick()
         {
             if self.get_safe.active {
                 self.get_safe.active = false;
             }
             return false;
+        }
+        if self.tick_expedition(stream, collisions, player, feet, now) {
+            return true;
         }
         if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
             return true;
@@ -1782,6 +1788,9 @@ impl Gear {
                 self.home_route_interrupted_at = None;
                 self.clear_pathfind_flags();
             }
+            return false;
+        }
+        if self.expedition_wants_tick() {
             return false;
         }
         // The doorway owner keeps the tick for its whole bounded
@@ -7267,6 +7276,7 @@ impl Gear {
             || self.doorway_approach_under_way(now)
             || self.night_work_under_way(now)
             || self.night_pocket_due(feet)
+            || self.survival.expedition.under_way()
         {
             return false;
         }

@@ -218,6 +218,12 @@ impl Gear {
         if seen == Some("minecraft:air") || seen == Some("minecraft:cave_air") {
             if job.broken_at.is_none() {
                 job.broken_at = Some(now);
+                if matches!(
+                    need,
+                    InsideFillNeed::Doorway { .. } | InsideFillNeed::DirtReserve { .. }
+                ) {
+                    self.register_inside_cut(job.cell);
+                }
             }
             let carried = plug_fill_carried(player);
             if carried > job.carried_before || carried >= need.needed() {
@@ -282,6 +288,25 @@ impl Gear {
             );
             self.survival.inside_fill.job = Some(job);
             return true;
+        }
+        if let Some(site) = self.shelter.as_ref()
+            && matches!(need, InsideFillNeed::Doorway { .. } | InsideFillNeed::DirtReserve { .. })
+            && !cut_keeps_shell(
+                site,
+                stream,
+                collisions,
+                job.cell,
+                self.shell_keep_thick(),
+            )
+        {
+            self.survival
+                .inside_fill
+                .rejected
+                .push((job.cell, now + REJECT));
+            self.survival.inside_fill.job = None;
+            self.mine = None;
+            self.mine_exact = false;
+            return false;
         }
         if now.saturating_sub(job.started) >= CUT_LIMIT {
             self.survival
@@ -437,7 +462,8 @@ impl Gear {
         if site.dimension != stream.current_dimension() {
             return None;
         }
-        let (carve, thick) = planned_carve(&self.camp.blueprint, site.mouth);
+        let (carve, planned_thick) = planned_carve(&self.camp.blueprint, site.mouth);
+        let thick = planned_thick.max(self.shell_keep_thick());
         let interior = room_interior(site);
         for cell in carve {
             if self.forbidden_room_cell(site, cell, true) {
@@ -450,6 +476,9 @@ impl Gear {
                 continue;
             }
             if !outer_solid(stream, collisions, cell, &interior, thick) {
+                continue;
+            }
+            if !cut_keeps_shell(site, stream, collisions, cell, thick) {
                 continue;
             }
             return Some((cell, block, "blueprint_carve"));
@@ -467,6 +496,9 @@ impl Gear {
                 continue;
             }
             if !outer_solid(stream, collisions, cell, &interior, thick) {
+                continue;
+            }
+            if !cut_keeps_shell(site, stream, collisions, cell, thick) {
                 continue;
             }
             let (_, height, _) = site.local_coords(cell);
@@ -517,7 +549,7 @@ impl Gear {
             let Some(block) = usable(cell) else {
                 continue;
             };
-            if !outer_solid(stream, collisions, cell, &interior, 1) {
+            if !outer_solid(stream, collisions, cell, &interior, self.shell_keep_thick()) {
                 continue;
             }
             walls.push((cell, block));
@@ -534,7 +566,7 @@ impl Gear {
         if floor != roof
             && usable(floor).is_some()
             && terrain::identifier(stream, collisions, below).is_some_and(terrain::shelter_shell_solid)
-            && outer_solid(stream, collisions, floor, &interior, 1)
+            && outer_solid(stream, collisions, floor, &interior, self.shell_keep_thick())
         {
             return usable(floor).map(|block| (floor, block, "floor"));
         }
@@ -649,6 +681,19 @@ impl Gear {
         })
     }
 
+    /// A finished inside cut becomes part of the room, so the intact-shell
+    /// check follows the new shape instead of counting the old wall as a hole.
+    fn register_inside_cut(&mut self, cell: Cell) {
+        let Some(site) = self.shelter.as_mut() else {
+            return;
+        };
+        if site.cavity.contains(&cell) {
+            return;
+        }
+        site.cavity.push(cell);
+        site.cavity.sort_unstable();
+    }
+
     /// Lets the digging guard pass the natural cell this inside cut chose.
     pub(in crate::play::gear) fn inside_fill_cut(
         &self,
@@ -730,6 +775,55 @@ fn exposed(
                 Some("minecraft:air" | "minecraft:cave_air")
             )
     })
+}
+
+/// True when opening `cell` leaves the required solid shell between the new
+/// room and outside air, water or lava. The opened cell is counted as room.
+fn cut_keeps_shell(
+    site: &Shelter,
+    stream: &WorldStream,
+    collisions: &PhysicsCollisionRegistries,
+    cell: Cell,
+    thick: i32,
+) -> bool {
+    let mut room: Vec<Cell> = room_interior(site);
+    if !room.contains(&cell) {
+        room.push(cell);
+    }
+    let mouth = site.mouth;
+    let openings = [
+        mouth,
+        [mouth[0], mouth[1] + 1, mouth[2]],
+        site.cell(-1, 0, 0),
+        site.cell(-1, 1, 0),
+    ];
+    let thick = thick.max(1);
+    // Judge this cut only. An older hole elsewhere is a repair job, and it
+    // must not block a cut that itself leaves the shell closed.
+    for face in FACES {
+        let mut q = add(cell, face);
+        if room.contains(&q) || openings.contains(&q) {
+            continue;
+        }
+        for step in 0..thick {
+            if step > 0 {
+                q = add(q, face);
+                if room.contains(&q) || openings.contains(&q) {
+                    break;
+                }
+            }
+            let Some(id) = terrain::identifier(stream, collisions, q) else {
+                return false;
+            };
+            if id.contains("water") || id.contains("lava") {
+                return false;
+            }
+            if !terrain::shelter_shell_solid(id) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn outer_solid(

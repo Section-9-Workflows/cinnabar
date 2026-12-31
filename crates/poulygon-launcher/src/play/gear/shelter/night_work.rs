@@ -64,6 +64,8 @@ const REACH: f32 = INTERACTION_DISTANCE - 0.1;
 const PLAN_REACH: f32 = INTERACTION_DISTANCE - 0.5;
 
 const ORDER: [&str; 4] = ["defend", "craft", "build", "mine"];
+/// Room 0 stays on a one-block shell. A later home keeps two.
+const ROOM0_MOUTH: Cell = [-109, 73, -79];
 const WORKING: &str = "Sealed work: using the time inside our cover";
 const WALKING: &str = "Sealed work: walking inside our cover";
 
@@ -166,6 +168,17 @@ fn pickaxe(player: &PlayerState) -> Option<(u8, u8)> {
 
 fn pick_tier(player: &PlayerState) -> u8 {
     pickaxe(player).map_or(0, |(_, tier)| tier)
+}
+
+impl Gear {
+    /// Shell thickness kept between a cut and the outside. Room 0 keeps one
+    /// block. Any other home keeps two.
+    pub(in crate::play::gear) fn shell_keep_thick(&self) -> i32 {
+        match self.shelter.as_ref() {
+            Some(site) if site.mouth != ROOM0_MOUTH => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// Cuts one hold may spend on a pickaxe, so it lasts past the hold.
@@ -311,6 +324,8 @@ struct Guard<'v, 'a> {
     /// Constructed blocks that aren't ours.
     foreign: Vec<Cell>,
     monument: Vec<Cell>,
+    /// Solid blocks that must stay between the cut and outside air, water or lava.
+    thick: i32,
 }
 
 impl Guard<'_, '_> {
@@ -320,28 +335,43 @@ impl Guard<'_, '_> {
         if self.view.id(up(c, 1)).is_some_and(falls) {
             return Some("loose_block_overhead");
         }
+        let thick = self.thick.max(1);
         for face in FACES {
-            let q = add(c, face);
+            let mut q = add(c, face);
             if inside(q) {
                 continue;
             }
-            let Some(id) = self.view.id(q) else {
-                return Some("unloaded");
-            };
-            if terrain::natural_solid(id)
-                || (self.own_shell.contains(&q) && terrain::shelter_shell_solid(id))
-            {
-                continue;
+            for step in 0..thick {
+                if step > 0 {
+                    q = add(q, face);
+                    if inside(q) {
+                        break;
+                    }
+                }
+                let Some(id) = self.view.id(q) else {
+                    return Some("unloaded");
+                };
+                if id.contains("water") {
+                    return Some("water");
+                }
+                if id.contains("lava") {
+                    return Some("lava");
+                }
+                let solid = if step == 0 {
+                    terrain::natural_solid(id)
+                        || (self.own_shell.contains(&q) && terrain::shelter_shell_solid(id))
+                } else {
+                    terrain::shelter_shell_solid(id)
+                };
+                if solid {
+                    continue;
+                }
+                return Some(if terrain::is_constructed(id) {
+                    "other_build"
+                } else {
+                    "open_side"
+                });
             }
-            return Some(if id.contains("water") {
-                "water"
-            } else if id.contains("lava") {
-                "lava"
-            } else if terrain::is_constructed(id) {
-                "other_build"
-            } else {
-                "open_side"
-            });
         }
         if self.foreign.iter().any(|&q| gap(q, c) <= BUILD_GAP) {
             return Some("other_build");

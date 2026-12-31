@@ -13,12 +13,14 @@ use std::time::Duration;
 
 mod door_restore;
 mod excavation;
+mod expedition;
 mod inside_fill;
 mod landing_fill;
 mod night_work;
 mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
+pub(super) use expedition::Expedition;
 pub(super) use inside_fill::{InsideFill, InsideFillNeed};
 pub(super) use landing_fill::{LandingFill, carries_landing_fill};
 pub(super) use night_work::NightWork;
@@ -46,6 +48,7 @@ const LIVING_AREA_SEARCH_RADIUS: i32 = 36;
 /// Status while walking straight in through the open door.
 pub(super) const ENTERING: &str = "Stepping through the open shelter doorway";
 
+#[derive(Clone)]
 pub(super) struct Shelter {
     pub dimension: i32,
     /// A confirmed home stays ours even if the entrance is destroyed.
@@ -170,6 +173,44 @@ impl Shelter {
             .filter(|p| self.local_coords(*p).0 >= 0)
             .chain([self.cell(-1, -1, 0), self.cell(-2, -1, 0)])
             .chain(self.protected_approach_cells())
+            .collect();
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    }
+
+    /// Constructed blocks that now sit on this refuge's shell faces.
+    /// Repair and lining place these, and the intact-shell check already
+    /// counts them as solid. The digging guard has to treat them as ours.
+    pub(in crate::play::gear) fn placed_shell_cells(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> Vec<[i32; 3]> {
+        let mut room: std::collections::HashSet<_> = self.cavity.iter().copied().collect();
+        for d in 0..ROOM_DEPTH {
+            for h in 0..2 {
+                room.insert(self.cell(d, h, 0));
+            }
+        }
+        let mut cells: Vec<_> = room
+            .iter()
+            .flat_map(|p| {
+                [
+                    [1, 0, 0],
+                    [-1, 0, 0],
+                    [0, 1, 0],
+                    [0, -1, 0],
+                    [0, 0, 1],
+                    [0, 0, -1],
+                ]
+                .map(|v| [p[0] + v[0], p[1] + v[1], p[2] + v[2]])
+            })
+            .filter(|q| {
+                !room.contains(q)
+                    && terrain::identifier(stream, collisions, *q)
+                        .is_some_and(terrain::is_constructed)
+            })
             .collect();
         cells.sort_unstable();
         cells.dedup();
@@ -648,7 +689,10 @@ impl Gear {
         let Some(site) = self.shelter.as_ref() else {
             return;
         };
-        if site.established || !self.is_far_unexpanded_refuge(site.dimension, site.mouth, self.home_adopted) {
+        if site.established
+            || self.expedition_holds_site()
+            || !self.is_far_unexpanded_refuge(site.dimension, site.mouth, self.home_adopted)
+        {
             return;
         }
         let mouth = site.mouth;
