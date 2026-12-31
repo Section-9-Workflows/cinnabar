@@ -49,6 +49,7 @@ pub(super) struct Survival {
     door_approach_log_at: Option<Duration>,
     pub(super) door_restore: super::shelter::DoorRestore,
     pub(super) table_mover: super::shelter::TableMover,
+    pub(super) landing_fill: super::shelter::LandingFill,
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,
@@ -1010,6 +1011,8 @@ impl Gear {
         } else {
             s.yielded_to_retreat = false;
         }
+        let yield_input = retreat_path || reason.is_some() || backing.is_some() || skill_owns_input;
+        self.landing_fill_input(feet, rotation, now, yield_input, input);
         // Sneak while holding a sealed pocket or closed room 0 whenever any
         // remote player is within tracking range, hiding the Bedrock gamertag
         // behind solid blocks without suppressing active block interactions.
@@ -1677,7 +1680,7 @@ impl Gear {
 impl Gear {
     /// Whether `feet` is already inside `tick_home_route`'s arrival zone
     /// (either `home_reached` or the dusk/night roof handoff near home).
-    fn home_route_reached(&self, stream: &WorldStream, feet: [f32; 3], home: [f32; 3]) -> bool {
+    pub(super) fn home_route_reached(&self, stream: &WorldStream, feet: [f32; 3], home: [f32; 3]) -> bool {
         // The roof handoff hands a player at room level (on the roof
         // or at the floor) to the room entry. The basin below the room
         // also sits within 8 across and 6 down, and counting it as
@@ -5558,7 +5561,22 @@ impl Gear {
         // into a pit, fill it with one carried block before staging entry so
         // the player can step up onto `approach_pos` at `mouth[1]`.
         let approach_floor = [approach[0], approach[1] - 1, approach[2]];
-        if !inside_now
+        let own_fill = self.owns_landing_fill(dimension)
+            && (super::shelter::carries_landing_fill(player)
+                || self.place_fill_inventory(player).is_none());
+        if own_fill
+            && !inside_now
+            && self.landing_fill_at_dusk(stream, collisions, player, feet, now)
+        {
+            // Lets the drive keep this walk while the observer sees a threat.
+            if !self.doorway_plug_active {
+                self.doorway_plug_active = true;
+                self.doorway_plug_started_at = now;
+            }
+            return true;
+        }
+        if !own_fill
+            && !inside_now
             && !solid(approach_floor)
             && id(approach_floor) == Some("minecraft:air")
             && approach_dist <= 4.5
