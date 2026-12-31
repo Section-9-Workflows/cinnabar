@@ -510,6 +510,33 @@ impl Gear {
                 } else {
                     "no_kill_within_bound"
                 };
+                if reason == "no_kill_within_bound"
+                    && let Some(target) = &self.hunt.target
+                {
+                    // Skip an animal the hunt could not kill in its
+                    // bound for the avoid TTL, so the next hunt does
+                    // not spend another bound on the same target.
+                    // On R122 three hunts chased chickens to this
+                    // end with no kill and only one eat in the day.
+                    let skipped_id = target.runtime_id;
+                    let skipped_kind = target.kind.clone();
+                    self.hunt.avoid(skipped_id, now);
+                    self.events.push(serde_json::json!({
+                        "kind": "expedition_hunt",
+                        "phase": "skipped_target",
+                        "actor": skipped_id,
+                        "kind_name": skipped_kind,
+                        "skip_seconds": 180,
+                        "position": feet,
+                    }));
+                    tracing::info!(
+                        actor = skipped_id,
+                        kind = skipped_kind.as_str(),
+                        skip_seconds = 180,
+                        position = ?feet,
+                        "Expedition hunt skips an animal it could not kill"
+                    );
+                }
                 self.expedition_hunt = None;
                 self.expedition_hunt_last_target = None;
                 self.hunt.release_owner(reason, now);
@@ -1503,6 +1530,93 @@ impl Gear {
 
     pub(in crate::play::gear) fn food_animal_avoided(&self, id: u64, now: Duration) -> bool {
         self.hunt.is_avoided(id, now)
+    }
+
+    /// The target cap for an expedition hunt, matching the start
+    /// radius in `tick_expedition_hunt`: 30 m at critical health,
+    /// 24 m normally, growing under hunger 0.3 with the daylight
+    /// left over the dusk gate.
+    fn expedition_pick_cap(&self, player: &PlayerState) -> f32 {
+        if self.low_health_hunting() {
+            return 30.;
+        }
+        let hunger_frac = player
+            .facts
+            .hunger()
+            .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.));
+        if hunger_frac.is_some_and(|hf| hf < 0.3) {
+            24. + (self.seconds_until_dusk.unwrap_or(130.) - 130.).max(0.) * 4.
+        } else {
+            24.
+        }
+    }
+
+    /// Pick an expedition hunt target inside the active cap, with
+    /// sheep, cow and pig ahead of chicken and rabbit when both
+    /// are in range. On R122 target picking chose chicken 20250
+    /// at 33.6 m over an animal inside 30 m, because the standing
+    /// cell rank ran before distance, and three hunts then spent
+    /// their 45 s bounds on chickens with no kill. Returns the
+    /// animal, the candidate list and the reason for the pick.
+    fn pick_expedition_target<'a>(
+        &self,
+        stream: &'a WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        home: Option<[f32; 3]>,
+        now: Duration,
+    ) -> Option<(&'a client_world::ActorSnapshot, String, &'static str)> {
+        let cap = self.expedition_pick_cap(player);
+        let dy_limit = scan::animal_vertical_limit(home, feet);
+        let mut best: Option<(u8, f32, &'a client_world::ActorSnapshot)> = None;
+        let mut candidates: Vec<String> = Vec::new();
+        for actor in stream.authority().remote_actors() {
+            let kind = scan::actor_kind_str(actor);
+            let tier = match kind {
+                "minecraft:sheep" | "minecraft:cow" | "minecraft:mooshroom"
+                | "minecraft:pig" => 0u8,
+                "minecraft:chicken" | "minecraft:rabbit" => 1u8,
+                _ => continue,
+            };
+            let roaming =
+                self.hunt.seen_wild(actor.runtime_id) && scan::still_roaming(stream, collisions, actor);
+            if !roaming && !scan::wild_animal_allowed(stream, collisions, actor) {
+                continue;
+            }
+            if self.food_animal_avoided(actor.runtime_id, now) {
+                continue;
+            }
+            let hdist = horizontal(feet, actor.position);
+            if hdist > cap || (actor.position[1] - feet[1]).abs() > dy_limit {
+                continue;
+            }
+            candidates.push(format!(
+                "{} {}@{:.1}m",
+                kind.trim_start_matches("minecraft:"),
+                actor.runtime_id,
+                hdist
+            ));
+            if best.is_none_or(|(t, d, _)| (tier, hdist) < (t, d)) {
+                best = Some((tier, hdist, actor));
+            }
+        }
+        best.map(|(tier, _, actor)| {
+            let reason = if tier == 0 {
+                "nearest sheep, cow or pig inside the cap"
+            } else {
+                "only chicken or rabbit inside the cap"
+            };
+            let candidates = candidates.join(", ");
+            tracing::info!(
+                candidates,
+                reason,
+                cap,
+                actor = actor.runtime_id,
+                "Expedition hunt candidates"
+            );
+            (actor, candidates, reason)
+        })
     }
 
     /// Whether a wool hunt would go for this sheep now. Logs each one it skips.
@@ -2875,8 +2989,12 @@ impl Gear {
                 }
             }
             if self.hunt.target.is_none()
-                && let Some(animal) =
+                && let Some(animal) = if self.expedition_hunt.is_some() && !want_wool {
+                    self.pick_expedition_target(stream, collisions, player, feet, home, now)
+                        .map(|(animal, _, _)| animal)
+                } else {
                     pick_live_animal(stream, collisions, self, player, feet, home, now, want_wool)
+                }
             {
                 // Near home the guard measures from home, where
                 // the hunt must return. On an expedition home is
