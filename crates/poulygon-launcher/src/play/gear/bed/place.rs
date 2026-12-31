@@ -944,7 +944,7 @@ impl Gear {
                 return false;
             }
         }
-        true
+        !self.blocks_home_entry(stream, collisions, &[foot, head])
     }
 
     /// Finds a valid two-block interior bed placement `(foot, head, foot_ground, stand)`

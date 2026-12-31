@@ -521,7 +521,7 @@ impl Gear {
         Ok(false)
     }
 
-    fn record_placed_table(&mut self, dest: [i32; 3], dimension: i32) {
+    pub(in crate::play::gear) fn record_placed_table(&mut self, dest: [i32; 3], dimension: i32) {
         self.table = Some(dest);
         self.table_dimension = Some(dimension);
         self.last_placed_block = Some((dest, "minecraft:crafting_table"));
@@ -561,7 +561,9 @@ impl Gear {
             collisions.registry(stream.network_id_mode()),
             stream.current_dimension(),
         );
-        if !replaceable_for_table(stream, collisions, &world, dest) {
+        if !replaceable_for_table(stream, collisions, &world, dest)
+            || self.closes_home_passage(stream, collisions, &[dest])
+        {
             return false;
         }
         let Some(ground_id) = terrain::identifier(stream, collisions, ground) else {
@@ -590,7 +592,7 @@ impl Gear {
     ) -> Option<([i32; 3], [i32; 3], [f32; 3])> {
         let base_cell = feet.map(|v| v.floor() as i32);
         let shelter_mouth = self.shelter.as_ref().map(|s| s.mouth);
-        let shelter_vestibule = self.shelter.as_ref().map(|s| s.cell(0, 0, 0));
+        let shelter_vestibule = self.shelter.as_ref().map(|s| s.cell(1, 0, 0));
         let mut best: Option<((u8, i32), [i32; 3], [i32; 3], [f32; 3])> = None;
 
         let mut candidates: Vec<[i32; 3]> = Vec::new();

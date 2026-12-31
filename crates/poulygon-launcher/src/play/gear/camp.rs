@@ -23,6 +23,7 @@ pub struct Camp {
     pub rooms: usize,
     pub owned: Vec<([i32; 3], String)>,
     pub pending_place: Option<([i32; 3], String)>,
+    pub(super) table_move: Option<super::shelter::TableMove>,
     #[serde(skip)]
     pub pending_since: Option<Duration>,
     pub stored: BTreeMap<String, u32>,
@@ -335,57 +336,62 @@ impl Gear {
             // leaving a clear central aisle from the entrance into the chamber.
             let d_mid = (d_min + 1).min(d_max);
             let d_far = (d_min + 2).min(d_max);
+            let (row, lights) = super::shelter::Shelter::fixture_sides(a_min, a_max);
+            let chest = site.cell(d_mid, 0, row);
+            let furnace = site.cell(d_far, 0, row);
             (
-                site.cell(d_min, 0, a_min),
-                site.cell(d_mid, 0, a_min),
+                self.camp_table_cell(stream, collisions, site.cell(d_min, 0, row), &[chest, furnace]),
+                chest,
                 [
-                    (site.cell(d_far, 0, a_min), "minecraft:furnace"),
-                    (site.cell(d_min, 0, a_max), "minecraft:torch"),
-                    (site.cell(d_max, 0, a_max), "minecraft:torch"),
+                    (furnace, "minecraft:furnace"),
+                    (site.cell(d_min, 0, lights), "minecraft:torch"),
+                    (site.cell(d_max, 0, lights), "minecraft:torch"),
                 ],
             )
         };
         // Chapter 2: Sanctuary Anchor — workbench, chest, and early Bed Respawn Anchor.
-        let table_ready = self
-            .camp
-            .owned
-            .iter()
-            .any(|(q, kind)| *q == table_pos && kind == "minecraft:crafting_table")
-            && terrain::identifier(stream, collisions, table_pos)
-                == Some("minecraft:crafting_table");
-        if table_ready {
-            self.table = Some(table_pos);
-            self.table_dimension = Some(stream.current_dimension());
-        } else {
-            self.camp.stage = self.camp.owned.len();
-            if !self.ensure_supply(
-                stream,
-                collisions,
-                player,
-                feet,
-                now,
-                "minecraft:crafting_table",
-                1,
-                &mut Vec::new(),
-            ) {
+        if let Some(table_pos) = table_pos {
+            let table_ready = self
+                .camp
+                .owned
+                .iter()
+                .any(|(q, kind)| *q == table_pos && kind == "minecraft:crafting_table")
+                && terrain::identifier(stream, collisions, table_pos)
+                    == Some("minecraft:crafting_table");
+            if table_ready {
+                self.table = Some(table_pos);
+                self.table_dimension = Some(stream.current_dimension());
+            } else {
+                self.camp.stage = self.camp.owned.len();
+                if !self.ensure_supply(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "minecraft:crafting_table",
+                    1,
+                    &mut Vec::new(),
+                ) {
+                    return true;
+                }
+                if self.clear_fixture_cell(stream, collisions, player, table_pos) {
+                    return true;
+                }
+                if self.clear_fixture_stand(stream, collisions, player, table_pos) {
+                    return true;
+                }
+                self.place_owned(
+                    stream,
+                    collisions,
+                    player,
+                    table_pos,
+                    feet,
+                    "minecraft:crafting_table",
+                    now,
+                );
                 return true;
             }
-            if self.clear_fixture_cell(stream, collisions, player, table_pos) {
-                return true;
-            }
-            if self.clear_fixture_stand(stream, collisions, player, table_pos) {
-                return true;
-            }
-            self.place_owned(
-                stream,
-                collisions,
-                player,
-                table_pos,
-                feet,
-                "minecraft:crafting_table",
-                now,
-            );
-            return true;
         }
         if !self.camp.bed_registered && self.prepare_bed(stream, collisions, player, feet, now) {
             return true;
