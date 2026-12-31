@@ -133,7 +133,7 @@ impl Gear {
         }
         if self.survival.expedition.yielded {
             if self.expedition_can_resume() {
-                self.survival.expedition.yielded = false;
+                self.clear_expedition_yield(feet, "dawn_or_daylight");
             } else {
                 return false;
             }
@@ -207,12 +207,61 @@ impl Gear {
             return false;
         }
         if self.camp.expedition.started && !self.survival.expedition.started {
-            return true;
+            return !self.expedition_pocket_window();
         }
         if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
             return false;
         }
         !self.expedition_pocket_window()
+    }
+
+    /// After a pocket or plug dawn exit, drop a dusk, join, or
+    /// night_far_from_home yield so legs and the food hunt can run.
+    pub(in crate::play::gear) fn resume_expedition_after_dawn(
+        &mut self,
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self.home_adopted || self.survival.expedition.phase == Phase::Done {
+            return;
+        }
+        if !self.expedition_can_resume() {
+            return;
+        }
+        if !self.survival.expedition.started && self.camp.expedition.started {
+            self.restore_expedition(feet, now);
+        }
+        if self.survival.expedition.yielded {
+            self.clear_expedition_yield(feet, "dawn_exit");
+        }
+    }
+
+    fn clear_expedition_yield(&mut self, feet: [f32; 3], reason: &str) {
+        if !self.survival.expedition.yielded {
+            return;
+        }
+        self.survival.expedition.yielded = false;
+        self.events.push(json!({
+            "kind": "expedition_resumed",
+            "reason": reason,
+            "position": feet,
+            "direction": self.survival.expedition.dir,
+            "counted": self.survival.expedition.counted.len(),
+        }));
+        tracing::info!(
+            position = ?feet,
+            reason,
+            "Expedition cleared its yield after the dawn exit"
+        );
+    }
+
+    /// Camp still has an open trip and no new home is registered, so
+    /// room 0 is abandoned.
+    pub(in crate::play::gear) fn expedition_room0_abandoned(&self) -> bool {
+        if self.home_adopted || self.survival.expedition.phase == Phase::Done {
+            return false;
+        }
+        self.survival.expedition.started || self.camp.expedition.started
     }
 
     fn yield_expedition_for_pocket(&mut self, feet: [f32; 3], now: Duration) {
@@ -591,11 +640,19 @@ impl Gear {
         if self.home_adopted || self.survival.expedition.phase == Phase::Done {
             return false;
         }
-        if self.survival.expedition.yielded || self.expedition_pocket_window() {
+        if self.expedition_pocket_window() {
             return false;
         }
         if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
             return false;
+        }
+        if self.dig_pocket_step > 0 {
+            return false;
+        }
+        // A dusk, join, or night_far_from_home yield must not hand daylight
+        // back to room 0 while the trip is still open.
+        if self.survival.expedition.yielded {
+            return self.expedition_room0_abandoned();
         }
         self.survival.expedition.under_way()
             || self.camp.expedition.started

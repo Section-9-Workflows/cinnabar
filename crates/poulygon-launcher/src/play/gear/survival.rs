@@ -1268,6 +1268,11 @@ impl Gear {
             return false;
         }
         self.settle_night_work(stream, collisions, player, feet, now);
+        // A night join inside a closed cavity must adopt that pocket
+        // before the expedition or a home route can walk out of it.
+        if alive && self.adopt_closed_cavity_if_due(stream, collisions, feet, now) {
+            return true;
+        }
         // Night far from home (or an active pocket / dawn exit), the pocket
         // owns the tick. An active pocket episode is never displaced by a
         // re-served home route; it releases at dawn after exiting to surface.
@@ -1292,6 +1297,9 @@ impl Gear {
                 self.get_safe.active = false;
             }
             return false;
+        }
+        if alive {
+            self.resume_expedition_after_dawn(feet, now);
         }
         if self.tick_expedition_hunt(stream, collisions, player, feet, now) {
             return true;
@@ -1382,6 +1390,7 @@ impl Gear {
             }
             if self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home")
                 && now >= self.get_safe_handoff_blocked_until
+                && !self.expedition_room0_abandoned()
             {
                 self.get_safe_handoff_blocked_until = now + Duration::from_secs(2);
                 self.events.push(json!({
@@ -1462,6 +1471,10 @@ impl Gear {
             return true;
         }
         if daylight_clear || now < self.get_safe.no_seal_until {
+            if self.expedition_room0_abandoned() {
+                self.get_safe.active = false;
+                return false;
+            }
             self.set_get_safe_step("walk_home", feet);
             if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
                 let note = if now < self.get_safe.no_seal_until && !daylight_clear {
@@ -1518,6 +1531,10 @@ impl Gear {
             self.pursue(Objective::Escape, "Get safe: seeking natural cover");
             return true;
         }
+        if self.expedition_room0_abandoned() {
+            self.get_safe.active = false;
+            return false;
+        }
         if let Some(home) = self.home_center().or_else(|| self.home_entrance()) {
             return self.get_safe_walk_home(
                 stream,
@@ -1546,6 +1563,10 @@ impl Gear {
         note: &'static str,
     ) -> bool {
         use crate::play::observer::pathfind::home_reached;
+        if self.expedition_room0_abandoned() {
+            self.get_safe.active = false;
+            return false;
+        }
         if home_reached(feet, home) {
             self.events.push(json!({
                 "kind": "route_leg_arrived", "leg_index": self.get_safe.leg_index,
@@ -1801,7 +1822,18 @@ impl Gear {
             }
             return false;
         }
-        if self.expedition_wants_tick() {
+        if self.expedition_wants_tick() || self.expedition_room0_abandoned() {
+            if self.home_route_active || self.home_route_interrupted_at.is_some() {
+                self.events.push(json!({
+                    "kind": "home_route_released", "reason": "expedition_active",
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Home route yielded to the open expedition");
+                self.home_route_active = false;
+                self.home_route_goal = None;
+                self.home_route_interrupted_at = None;
+                self.clear_pathfind_flags();
+            }
             return false;
         }
         // The doorway owner keeps the tick for its whole bounded
@@ -2438,6 +2470,98 @@ impl Gear {
         self.dig_pocket_step == 6 && self.hide_sealed
     }
 
+    /// On a night join, keep a closed cavity instead of digging a new pocket.
+    /// Feet and head must be air, and every face of the 1x2 cell must be solid
+    /// in the loaded voxel grid.
+    fn adopt_closed_cavity_if_due(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.dig_pocket_step != 0 || self.in_closed_refuge {
+            return false;
+        }
+        if !(self.dark || self.dusk_near || self.after_dawn) {
+            return false;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let air = |cell: [i32; 3]| {
+            terrain::identifier(stream, collisions, cell).is_some_and(pocket_air_id)
+        };
+        if !air(base) || !air([base[0], base[1] + 1, base[2]]) {
+            return false;
+        }
+        let (sides, solid_flags, all_solid) = verify_cavity_six_sides(stream, collisions, base);
+        if !all_solid {
+            return false;
+        }
+        let roof = [base[0], base[1] + 2, base[2]];
+        let mut surface_y = roof[1] + 1;
+        for y in (roof[1] + 1)..=(roof[1] + 8) {
+            let stand = [base[0], y, base[2]];
+            let head = [base[0], y + 1, base[2]];
+            let floor = [base[0], y - 1, base[2]];
+            let floor_solid = terrain::identifier(stream, collisions, floor)
+                .is_some_and(pocket_solid_id);
+            if air(stand) && air(head) && floor_solid {
+                surface_y = y;
+                break;
+            }
+        }
+        self.dig_pocket_step = 6;
+        self.dig_pocket_target = Some([base[0], surface_y, base[2]]);
+        self.dig_pocket_goal = None;
+        self.dig_pocket_started_at = now;
+        self.dig_pocket_sent_at = Duration::ZERO;
+        self.pocket_origin = Some(feet);
+        self.pocket_started_at = now;
+        self.pocket_state = "sealed_verified";
+        self.hide = Some((now, base[1] as f32, base[1] as f32));
+        self.hide_sealed = true;
+        self.hide_at_floor = true;
+        self.hide_roof = Some(roof);
+        self.hide_seal_target = Some(roof);
+        self.hide_seal_column = Some([base[0], base[2]]);
+        self.goal = None;
+        self.mine = None;
+        self.use_block = None;
+        self.holding_now = true;
+        self.set_get_safe_step("hold_pocket", feet);
+        self.events.push(json!({
+            "kind": "dig_pocket_adopted",
+            "reason": "night_join_closed_cavity",
+            "cell": base,
+            "roof": roof,
+            "surface_y": surface_y,
+            "position": feet,
+            "sides": sides,
+            "solid": solid_flags,
+            "all_solid": true,
+        }));
+        self.events.push(json!({
+            "kind": "get_safe_pocket_sealed_verified",
+            "cell": base,
+            "roof": roof,
+            "position": feet,
+            "sides": sides,
+            "solid": solid_flags,
+            "all_solid": true,
+            "reason": "night_join_closed_cavity",
+        }));
+        tracing::info!(
+            cell = ?base,
+            roof = ?roof,
+            surface_y,
+            position = ?feet,
+            "Adopted the closed cavity as the sealed night pocket"
+        );
+        self.pursue(Objective::Escape, "Get safe: holding sealed pocket until dawn");
+        self.note(super::escape::HIDING);
+        true
+    }
+
     fn reset_night_pocket_state(&mut self) {
         self.survival.pocket_roof = None;
         self.survival.pocket_hide_fallback = false;
@@ -2559,6 +2683,9 @@ impl Gear {
             }
             self.reset_night_pocket_state();
             return false;
+        }
+        if self.adopt_closed_cavity_if_due(stream, collisions, feet, now) {
+            return true;
         }
         // Deliberate dawn exit runs to completion even after self.dark flips false.
         if self.dig_pocket_step == 7 {
@@ -3132,6 +3259,13 @@ fn verify_cavity_six_sides(
     ];
     let all_solid = ok.iter().all(|s| *s);
     (sides, ok, all_solid)
+}
+
+fn pocket_air_id(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
 }
 
 fn static_fill_id(id: &str) -> &'static str {
