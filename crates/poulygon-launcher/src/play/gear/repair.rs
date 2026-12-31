@@ -17,7 +17,7 @@ use super::{Gear, equip, terrain};
 use crate::play::observer::pathfind::SkillOutcome;
 use chunk_pipeline::WorldStream;
 use fill::{fill_counts, fill_material_shell_reserved};
-pub(super) use fill::{fill_material, fill_material_shell, placeable_count};
+pub(super) use fill::{fill_material, fill_material_shell, placeable_count, plug_fill_carried};
 pub(super) use roof::CENTERING as ROOF_CENTERING;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;

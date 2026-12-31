@@ -62,6 +62,8 @@ pub(super) struct Survival {
     /// the older hide fallback in `tick_night_pocket` keeps this episode.
     pocket_hide_fallback: bool,
     pocket_gate: pocket_gate::PocketGate,
+    /// Fill mined from inside the shell when a plug, reserve or pocket seal is short.
+    pub(super) inside_fill: super::shelter::InsideFill,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -2948,6 +2950,29 @@ impl Gear {
                 stage(cell, block, "builds_guard", "constructed_or_own_structure");
                 continue;
             }
+            // Keep the pocket closed: every neighbour that is not the pocket
+            // itself has to stay solid, including the block under a floor cut.
+            let pocket = [base, [base[0], base[1] + 1, base[2]]];
+            let opens = [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+                [0, 1, 0],
+                [0, -1, 0],
+            ]
+            .iter()
+            .any(|&[dx, dy, dz]| {
+                let next = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
+                if pocket.contains(&next) {
+                    return false;
+                }
+                !id(next).is_some_and(super::terrain::shelter_shell_solid)
+            });
+            if opens || cell[1] >= base[1] + 2 {
+                stage(cell, block, "shell_rule", "outer_neighbour_open");
+                continue;
+            }
             let eye = sim::Vec3::new(feet[0].into(), f64::from(feet[1]) + 1.62, feet[2].into());
             let mut visible = false;
             let mut last_dist = 0.;
@@ -2982,8 +3007,16 @@ impl Gear {
             stage(cell, block, "reach_and_ray", "accepted");
             self.clear_pathfind_flags();
             super::close(player);
-            super::select_tool(player, "_pickaxe");
-            stage(cell, block, "tool", "_pickaxe");
+            let tool = if matches!(
+                block,
+                "minecraft:stone" | "minecraft:deepslate" | "minecraft:cobblestone"
+            ) {
+                "_pickaxe"
+            } else {
+                "_shovel"
+            };
+            super::select_tool(player, tool);
+            stage(cell, block, "tool", tool);
             self.mine = Some(cell);
             self.mine_exact = true;
             self.home_route_unstuck_target = Some(cell);
@@ -3758,6 +3791,17 @@ impl Gear {
                 self.dig_pocket_started_at = now;
                 return true;
             }
+            let roof = [base[0], base[1] + 2, base[2]];
+            if self.tick_inside_fill(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                super::shelter::InsideFillNeed::PocketSeal { base, roof },
+            ) {
+                return true;
+            }
             if now.saturating_sub(self.dig_pocket_sent_at) >= Duration::from_secs(3) {
                 self.events.push(json!({
                     "kind": "dig_pocket_aborted", "reason": "no_fill_after_dig",
@@ -3971,6 +4015,18 @@ impl Gear {
                 return true;
             }
             let fill = self.place_fill_inventory(player);
+            if fill.is_none()
+                && self.tick_inside_fill(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    super::shelter::InsideFillNeed::PocketSeal { base, roof },
+                )
+            {
+                return true;
+            }
             if let Some(mut r) = night {
                 let lift = feet[1] - base[1] as f32;
                 // A later reseal round tries anyway from a low stand that
@@ -6204,6 +6260,20 @@ impl Gear {
                 self.pathfind_close = true;
             }
             self.pursue(Objective::Escape, "Entering room 0 to plug the doorway");
+            return true;
+        }
+        let open_plugs = door_cells.iter().filter(|&&cell| !solid(cell)).count();
+        if super::repair::plug_fill_carried(player) < open_plugs
+            && self.tick_inside_fill(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                super::shelter::InsideFillNeed::Doorway { needed: open_plugs },
+            )
+        {
+            self.doorway_plug_active = true;
             return true;
         }
         if self.place_fill_inventory(player).is_none() {

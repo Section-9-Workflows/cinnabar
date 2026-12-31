@@ -13,11 +13,13 @@ use std::time::Duration;
 
 mod door_restore;
 mod excavation;
+mod inside_fill;
 mod landing_fill;
 mod night_work;
 mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
+pub(super) use inside_fill::{InsideFill, InsideFillNeed};
 pub(super) use landing_fill::{LandingFill, carries_landing_fill};
 pub(super) use night_work::NightWork;
 pub(super) use passage::{TableMove, TableMover};

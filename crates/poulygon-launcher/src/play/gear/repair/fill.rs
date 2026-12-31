@@ -41,6 +41,11 @@ fn is_plug_fill(id: &str) -> bool {
     )
 }
 
+/// Blocks the doorway plug and the pocket roof can place.
+pub(in crate::play::gear) fn plug_fill_carried(player: &PlayerState) -> usize {
+    fill_counts(player).1
+}
+
 /// Carried `(shell_fill, doorway_plug_fill)` block totals.
 pub(super) fn fill_counts(player: &PlayerState) -> (usize, usize) {
     let mut shell = 0;
@@ -230,6 +235,25 @@ impl Gear {
             self.fill_gather_until = None;
         }
         let (shell_carried, plug_carried) = fill_counts(player);
+        let inside_home = self.shelter.as_ref().is_some_and(|site| {
+            site.dimension == stream.current_dimension() && site.contains(feet)
+        });
+        if inside_home
+            && plug_reserve > 0
+            && plug_carried < plug_reserve
+            && self.tick_inside_fill(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                super::super::shelter::InsideFillNeed::DirtReserve {
+                    needed: plug_reserve,
+                },
+            )
+        {
+            return true;
+        }
         if self.fill_gather_until.is_none()
             || (shell_carried >= target_fill && plug_carried >= plug_reserve)
             || self.repair.is_some()
