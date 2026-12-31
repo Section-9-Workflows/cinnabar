@@ -478,14 +478,14 @@ impl Gear {
                 }));
                 return false;
             }
-            return match self.execute_hunt_or_forage(
+            return match self.execute_food_choice(
+                &active,
                 stream,
                 collisions,
                 player,
                 feet,
                 now,
-                &active,
-                "hunt_animals",
+                false,
             ) {
                 FoodChoiceStep::Active => true,
                 FoodChoiceStep::Succeeded => {
