@@ -98,7 +98,12 @@ impl Gear {
         }
         // Back off from the gap without turning away from it. The walker counts
         // a goal 0.7 blocks away as reached, so it would not move at all.
-        if self.status == super::escape::SEALING || self.status == super::home::NIGHT_WALL {
+        if self.status == super::escape::SEALING
+            || self.status == super::home::NIGHT_WALL
+            || (self.status == super::repair::ROOF_CENTERING
+                && self.mine.is_none()
+                && self.use_block.is_none())
+        {
             input.movement = [0.; 2];
             input.buttons = Default::default();
             input.jump = Default::default();

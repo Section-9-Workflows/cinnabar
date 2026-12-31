@@ -10,6 +10,7 @@
 //! owner can see where it happened and whether it was sealed.
 
 mod fill;
+mod roof;
 
 use super::strategy::Objective;
 use super::{Gear, equip, terrain};
@@ -17,6 +18,7 @@ use crate::play::observer::pathfind::SkillOutcome;
 use chunk_pipeline::WorldStream;
 use fill::{fill_counts, fill_material_shell_reserved};
 pub(super) use fill::{fill_material, fill_material_shell, placeable_count};
+pub(super) use roof::CENTERING as ROOF_CENTERING;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use std::time::Duration;
@@ -43,6 +45,8 @@ pub(crate) struct Repair {
     pub plan: Option<([i32; 3], [i32; 3], u8, [f32; 3])>,
     /// Alternative stances tried for the current target after unreachable timeouts.
     pub stance_retries: u8,
+    /// Indoor roof repair for a shell job whose remaining holes are all overhead.
+    roof: roof::RoofWork,
 }
 
 /// Horizontal distance from a fill cell inside which a cell that takes no
@@ -91,6 +95,7 @@ impl Gear {
             shell: false,
             plan: None,
             stance_retries: 0,
+            roof: roof::RoofWork::Idle,
         });
     }
 
@@ -121,6 +126,7 @@ impl Gear {
             shell: true,
             plan: None,
             stance_retries: 0,
+            roof: roof::RoofWork::Idle,
         });
     }
 
@@ -200,14 +206,21 @@ impl Gear {
         job.cells
             .retain(|c| terrain::identifier(stream, collisions, *c) == Some("minecraft:air"));
         if job.cells.is_empty() {
+            self.roof_closed(&job, feet, now);
             self.end_repair(&job, "sealed");
             return false;
+        }
+        if job.shell && self.roof_repair_step(&mut job, stream, collisions, player, feet, now) {
+            self.repair = Some(job);
+            return true;
         }
         // When room 0 has no door, keep 2 plug-compatible blocks reserved for
         // mouth and head at dusk instead of spending carried fill down to 0,
         // and gather enough in one batch for the open holes plus that reserve.
         let (target_fill, plug_reserve) = if job.shell {
-            self.shell_fill_demand(stream, collisions, Some(job.cells.len()))
+            let (target, reserve) =
+                self.shell_fill_demand(stream, collisions, Some(job.cells.len()));
+            (target + self.roof_extra_fill(stream, collisions, &job), reserve)
         } else {
             (job.cells.len(), 0)
         };
