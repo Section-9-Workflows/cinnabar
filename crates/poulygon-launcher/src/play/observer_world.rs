@@ -19,9 +19,74 @@ pub struct ObserverWorld {
     started: f64,
 }
 fn stamp() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() }
+
+/// One equipped slot for `self`: the item ID when a stack is present,
+/// null when the slot is known empty, and no field when the slot has
+/// not been observed or its item cannot be named.
+fn gear_field(
+    ledger: &inventory::PlayerInventoryLedger,
+    state: Option<inventory::PlayerInventorySlot<'_>>,
+) -> Option<serde_json::Value> {
+    use inventory::PlayerInventorySlot;
+    match state {
+        Some(PlayerInventorySlot::Present(stack)) => ledger
+            .negotiated_item_entry(stack.network_id)
+            .map(|entry| serde_json::Value::String(entry.identifier.to_ascii_lowercase())),
+        Some(PlayerInventorySlot::Empty) => Some(serde_json::Value::Null),
+        Some(PlayerInventorySlot::Unknown) | None => None,
+    }
+}
+
+/// The local player's own snapshot for the Dreamglass reader. Only
+/// server-observed inventory and equipment states are reported; a
+/// slot the client has not observed is omitted, never guessed. No
+/// distinct local body yaw is tracked (the physics sample derives
+/// head yaw from the same camera yaw), so `body_yaw` is omitted
+/// rather than relabelled. Only mining carries a real progress
+/// value; attack, place and use are start/finish events in this
+/// client, so they stay null instead of borrowing a swing curve.
+fn self_snapshot(
+    player: &player_state::PlayerState,
+    feet: [f32; 3],
+    mining_progress: Option<u8>,
+) -> serde_json::Value {
+    use inventory::inventory_ledger::InventoryTarget;
+    let ledger = player.inventory.ledger();
+    let mut object = serde_json::Map::new();
+    object.insert("v".into(), json!(1));
+    object.insert("position".into(), json!(feet));
+    if let Some(value) = gear_field(
+        ledger,
+        player.selected_stack_snapshot().map(|snapshot| snapshot.state),
+    ) {
+        object.insert("main_hand".into(), value);
+    }
+    for (field, target) in [
+        ("off_hand", InventoryTarget::Offhand),
+        ("chest", InventoryTarget::Armor(1)),
+        ("legs", InventoryTarget::Armor(2)),
+        ("feet", InventoryTarget::Armor(3)),
+    ] {
+        if let Some(value) = gear_field(ledger, ledger.gear_slot_state(target)) {
+            object.insert(field.into(), value);
+        }
+    }
+    let action = match mining_progress {
+        Some(percent) => json!({
+            "hand": "main",
+            "kind": "mine",
+            "progress": f32::from(percent.min(100)) / 100.0,
+        }),
+        None => serde_json::Value::Null,
+    };
+    object.insert("action".into(), action);
+    serde_json::Value::Object(object)
+}
+
 impl ObserverWorld {
     pub fn capture(&mut self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries,
-                   feet: [f32; 3], scene: String, day: Option<f32>, rain: f32) {
+                   feet: [f32; 3], scene: String, day: Option<f32>, rain: f32,
+                   player: &player_state::PlayerState, mining_progress: Option<u8>) {
         if !self.initialized {
             self.initialized = true;
             let Some(path) = std::env::var_os("POULYGON_OBSERVER_WORLD_PATH") else { return; };
@@ -93,6 +158,7 @@ impl ObserverWorld {
             })).collect();
             let _ = sender.try_send(json!({"v":1, "scene":self.scene, "started_at":self.started,
                 "captured_at":stamp(), "entities":entities,
+                "self":self_snapshot(player, feet, mining_progress),
                 "environment":{"day":day, "rain":rain, "dimension":stream.current_dimension()}, "dims":DIMS, "origin":self.origin,
                 "classes":base64::engine::general_purpose::STANDARD.encode(&self.classes)}));
             self.cursor = 0;

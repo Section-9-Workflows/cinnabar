@@ -1021,7 +1021,8 @@ pub fn run(
                             serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
                         game.observer_world.capture(&game.stream, &resources.collisions, feet,
                             game.manders.observer_scene(dimension),
-                            game.environment.time_of_day(dimension), game.environment.rain);
+                            game.environment.time_of_day(dimension), game.environment.rain,
+                            &game.player, game.movement.mining_progress());
                         let voxel_started = std::time::Instant::now();
                         let (voxel, voxel_bytes) = game.voxel_view.build(
                             &game.stream,
