@@ -67,13 +67,13 @@ pub(super) struct Survival {
     /// Daylight relocation away from room 0.
     pub(super) expedition: super::shelter::Expedition,
     /// When a dawn opening first held for a hostile with line of sight.
-    pocket_exit_hold_since: Option<Duration>,
-    pocket_exit_hold_log_at: Option<Duration>,
+    pub(super) pocket_exit_hold_since: Option<Duration>,
+    pub(super) pocket_exit_hold_log_at: Option<Duration>,
     /// Health and start time of the current pocket dawn exit.
-    pocket_exit_health: Option<f32>,
-    pocket_exit_started_at: Option<Duration>,
+    pub(super) pocket_exit_health: Option<f32>,
+    pub(super) pocket_exit_started_at: Option<Duration>,
     /// Stair side chosen away from the last opening threat.
-    pocket_exit_away: Option<(i32, i32)>,
+    pub(super) pocket_exit_away: Option<(i32, i32)>,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
