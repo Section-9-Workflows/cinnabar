@@ -77,6 +77,9 @@ pub(super) struct Survival {
     /// Hostile still near when the dawn hold bound expired. The exit then
     /// leaves by the far side and does not start a second hold.
     pub(super) pocket_exit_bound_threat: Option<super::shelter::ExitThreat>,
+    /// Last other player seen inside the dawn-exit player range: name,
+    /// distance, position and when it was seen.
+    pub(super) pocket_exit_player_seen: Option<(String, f32, [f32; 3], Duration)>,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -2612,6 +2615,7 @@ impl Gear {
         self.survival.pocket_exit_started_at = None;
         self.survival.pocket_exit_away = None;
         self.survival.pocket_exit_bound_threat = None;
+        self.survival.pocket_exit_player_seen = None;
         self.dig_pocket_step = 0;
         self.dig_pocket_target = None;
         self.dig_pocket_goal = None;

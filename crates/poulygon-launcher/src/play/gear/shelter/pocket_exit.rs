@@ -15,6 +15,10 @@
 //! It cuts the stair on the side farthest from the hostile, tunnels
 //! at least one cell away underground, and surfaces there. The exit
 //! event names that side and the hostile distance at the bound.
+//! Another player within 32 m gates the same hold with reason
+//! `player_near`, and so does a player seen inside 32 m in the last
+//! 20 s. The local player never gates it. When the bound expires with
+//! a player still near, the far side is chosen away from that player.
 
 use super::super::{Gear, Objective};
 use chunk_pipeline::WorldStream;
@@ -28,6 +32,14 @@ const EXIT_RANGE: f32 = 16.0;
 const RANGED_EXIT_RANGE: f32 = 24.0;
 /// Recheck and log cadence while the opening stays shut.
 const RECHECK: Duration = Duration::from_secs(3);
+/// Other players gate the dawn exit inside this range. It sits past
+/// the 24 m ranged mob range, since a player can close that gap in
+/// the seconds an exit takes.
+const PLAYER_NEAR_RANGE: f32 = 32.0;
+/// A player seen inside the range still gates the exit for this long
+/// after the sighting, so a player who steps out of view at the
+/// opening does not clear it at once.
+const PLAYER_SEEN_WINDOW: Duration = Duration::from_secs(20);
 /// Extra hold after the after-dawn window. Daylight is about 11 minutes,
 /// so this still leaves most of the day for the expedition.
 const HOLD_LIMIT: Duration = Duration::from_secs(90);
@@ -277,6 +289,53 @@ impl Gear {
         }
     }
 
+    /// The nearest other player inside the exit range, or one seen
+    /// inside it in the last 20 s. The local player is never returned,
+    /// since the actor scan drops the local runtime id.
+    fn exit_player_near(
+        &mut self,
+        stream: &WorldStream,
+        feet: [f32; 3],
+        now: Duration,
+        opening: [i32; 3],
+    ) -> Option<(ExitThreat, String, f32)> {
+        if let Some((_id, name, distance, position, _uuid)) =
+            self.nearest_remote_player(stream, feet, PLAYER_NEAR_RANGE)
+        {
+            self.survival.pocket_exit_player_seen =
+                Some((name.clone(), distance, position, now));
+            return Some((
+                ExitThreat {
+                    kind: "minecraft:player".to_owned(),
+                    distance,
+                    position,
+                    opening,
+                },
+                name,
+                0.0,
+            ));
+        }
+        if let Some((name, distance, position, seen_at)) =
+            self.survival.pocket_exit_player_seen.clone()
+        {
+            let age = now.saturating_sub(seen_at);
+            if age <= PLAYER_SEEN_WINDOW {
+                return Some((
+                    ExitThreat {
+                        kind: "minecraft:player".to_owned(),
+                        distance,
+                        position,
+                        opening,
+                    },
+                    name,
+                    age.as_secs_f32(),
+                ));
+            }
+            self.survival.pocket_exit_player_seen = None;
+        }
+        None
+    }
+
     /// Keep a sealed pocket shut while a listed hostile can see the roof.
     /// Returns true while the hold owns the tick.
     pub(in crate::play::gear) fn hold_pocket_exit_for_threat(
@@ -296,6 +355,13 @@ impl Gear {
             (Some(threat), _) => (Some(threat), "hostile_present"),
             (None, Some(threat)) => (Some(threat), "hostile_los_to_opening"),
             (None, None) => (None, "opening_clear"),
+        };
+        // A nearby player outranks the mob check for the side choice,
+        // since the exit leaves away from whoever can reach it first.
+        let player = self.exit_player_near(stream, feet, now, opening);
+        let (threat, reason, player_name, seen_ago) = match player {
+            Some((threat, name, ago)) => (Some(threat), "player_near", Some(name), ago),
+            None => (threat, reason, None, 0.0),
         };
         if let Some(threat) = threat.as_ref() {
             let held_since = *self.survival.pocket_exit_hold_since.get_or_insert(now);
@@ -318,6 +384,8 @@ impl Gear {
                         "hold_limit_seconds": HOLD_LIMIT_SECS,
                         "undead_burn": self.undead_burn,
                         "position": feet,
+                        "player": player_name,
+                        "seen_seconds_ago": seen_ago,
                     }));
                     tracing::info!(
                         reason,
@@ -338,7 +406,11 @@ impl Gear {
                 self.holding_now = true;
                 self.pursue(
                     Objective::Escape,
-                    "Get safe: holding sealed pocket, hostile at the opening",
+                    if player_name.is_some() {
+                        "Get safe: holding sealed pocket, player near the opening"
+                    } else {
+                        "Get safe: holding sealed pocket, hostile at the opening"
+                    },
                 );
                 return true;
             }
@@ -353,6 +425,9 @@ impl Gear {
                 "hold_limit_seconds": HOLD_LIMIT_SECS,
                 "undead_burn": self.undead_burn,
                 "position": feet,
+                "player": player_name,
+                "bound_reason": reason,
+                "seen_seconds_ago": seen_ago,
             }));
             tracing::info!(
                 reason = "hold_limit",
