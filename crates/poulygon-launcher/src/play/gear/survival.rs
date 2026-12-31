@@ -1293,6 +1293,9 @@ impl Gear {
             }
             return false;
         }
+        if self.tick_expedition_hunt(stream, collisions, player, feet, now) {
+            return true;
+        }
         if self.tick_expedition(stream, collisions, player, feet, now, alive) {
             return true;
         }

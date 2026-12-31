@@ -453,6 +453,118 @@ impl Gear {
         })
     }
 
+    /// Whether the expedition should yield to a bounded food hunt:
+    /// travelling, hungry, daylight with margin before the dusk
+    /// pocket, and a live food animal within about 24 m. On R113
+    /// sheep came within 3 to 24 m of the line at least 12 times
+    /// while the expedition held the tick and no food choice ran.
+    pub(in crate::play::gear) fn tick_expedition_hunt(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if let Some(active) = self.expedition_hunt.clone() {
+            if now.saturating_sub(active.started_at) > Duration::from_secs(120) {
+                self.expedition_hunt = None;
+                self.hunt.release_owner("expedition_hunt_timeout", now);
+                self.hunt.target = None;
+                self.events.push(serde_json::json!({
+                    "kind": "expedition_hunt",
+                    "phase": "timeout",
+                    "position": feet,
+                }));
+                return false;
+            }
+            return match self.execute_hunt_or_forage(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                &active,
+                "hunt_animals",
+            ) {
+                FoodChoiceStep::Active => true,
+                FoodChoiceStep::Succeeded => {
+                    self.expedition_hunt = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "expedition_hunt",
+                        "phase": "succeeded",
+                        "position": feet,
+                    }));
+                    tracing::info!(position = ?feet, "Expedition hunt done; resuming the heading");
+                    true
+                }
+                FoodChoiceStep::Failed(reason) => {
+                    self.expedition_hunt = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "expedition_hunt",
+                        "phase": "failed",
+                        "reason": reason,
+                        "position": feet,
+                    }));
+                    false
+                }
+            };
+        }
+        if !self.survival.expedition.under_way()
+            || self.dark
+            || self.dusk_near
+            || self
+                .seconds_until_dusk
+                .is_some_and(|left| left <= 240.)
+        {
+            return false;
+        }
+        let hungry = player.facts.hunger().is_some_and(|h| {
+            u32::from(h.current()) * 5 < u32::from(h.maximum()).max(1) * 3
+        });
+        if !hungry || self.hunt_hostile_close() {
+            return false;
+        }
+        let animal_near = stream.authority().remote_actors().any(|actor| {
+            matches!(
+                scan::actor_kind_str(actor),
+                "minecraft:sheep" | "minecraft:cow" | "minecraft:pig" | "minecraft:chicken"
+            ) && horizontal(feet, actor.position) <= 24.
+        });
+        if !animal_near {
+            return false;
+        }
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("kind".to_owned(), serde_json::json!("food"));
+        self.expedition_hunt = Some(menu::ActiveDecision {
+            choice: "hunt_animals".to_owned(),
+            params,
+            decision_id: Some("expedition_hunt".to_owned()),
+            answered_observation_seq: None,
+            started_epoch: 0.,
+            started_at: now,
+            timeout: Duration::from_secs(300),
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player.facts.hunger().map(|h| {
+                h.current() as f32 / h.maximum().max(1) as f32
+            }),
+            before_inventory: menu::inventory_snapshot(player),
+            before_monument_placed: 0,
+            pinned_target: None,
+            started_emitted: true,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.events.push(serde_json::json!({
+            "kind": "expedition_hunt",
+            "phase": "started",
+            "position": feet,
+        }));
+        tracing::info!(position = ?feet, "Expedition yielded to a food hunt");
+        true
+    }
+
     /// Start the home route after a hunt abort or a low-health kill,
     /// logging what displaced the hunt.
     pub(super) fn hunt_home_return(&mut self, feet: [f32; 3], now: Duration, reason: &str) {
