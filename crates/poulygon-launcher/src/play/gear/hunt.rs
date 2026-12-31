@@ -8,7 +8,8 @@ mod scan;
 pub(super) use scan::{observe_animals, wild_animal_allowed};
 
 use super::{
-    Gear, Objective, close, equip, health, items, menu, select_tool, terrain,
+    Gear, Objective, close, count, equip, health, items, menu, planks, select_tool, sword,
+    terrain,
 };
 use crate::play::observer::pathfind::{scaffold_item, tool_suffix_for, SkillDrive, SkillOutcome};
 use chunk_pipeline::WorldStream;
@@ -467,8 +468,48 @@ impl Gear {
         now: Duration,
     ) -> bool {
         if let Some(active) = self.expedition_hunt.clone() {
+            // Bounded search: a hunt that holds no live target and no
+            // kill site for 20 s, or that gains no food in 45 s, ends so
+            // the leg resumes. On R116 the hunt locked sheep, chicken
+            // and pig in turn from 3:12:21 AM EST, stood in reach without
+            // a hit, and still ran the full 120 s to timeout at
+            // 3:14:21 AM with no kill, while hunger fell to 0.30.
+            if self.hunt.target.is_some() || self.hunt.kill_site.is_some() {
+                self.expedition_hunt_last_target = Some(now);
+            }
+            let last_target = self
+                .expedition_hunt_last_target
+                .unwrap_or(active.started_at);
+            let no_target = now.saturating_sub(last_target) > Duration::from_secs(20);
+            let gained = gained_matching(
+                &menu::inventory_snapshot(player),
+                &active.before_inventory,
+                is_forage_gain,
+            );
+            let no_gain = !gained
+                && now.saturating_sub(active.started_at) > Duration::from_secs(45);
+            if no_target || no_gain {
+                let reason = if no_target {
+                    "no_live_target"
+                } else {
+                    "no_kill_within_bound"
+                };
+                self.expedition_hunt = None;
+                self.expedition_hunt_last_target = None;
+                self.hunt.release_owner(reason, now);
+                self.hunt.target = None;
+                self.events.push(serde_json::json!({
+                    "kind": "expedition_hunt",
+                    "phase": "failed",
+                    "reason": reason,
+                    "position": feet,
+                }));
+                tracing::info!(reason, position = ?feet, "Expedition hunt ended; resuming the heading");
+                return false;
+            }
             if now.saturating_sub(active.started_at) > Duration::from_secs(120) {
                 self.expedition_hunt = None;
+                self.expedition_hunt_last_target = None;
                 self.hunt.release_owner("expedition_hunt_timeout", now);
                 self.hunt.target = None;
                 self.events.push(serde_json::json!({
@@ -490,6 +531,7 @@ impl Gear {
                 FoodChoiceStep::Active => true,
                 FoodChoiceStep::Succeeded => {
                     self.expedition_hunt = None;
+                    self.expedition_hunt_last_target = None;
                     self.events.push(serde_json::json!({
                         "kind": "expedition_hunt",
                         "phase": "succeeded",
@@ -500,12 +542,52 @@ impl Gear {
                 }
                 FoodChoiceStep::Failed(reason) => {
                     self.expedition_hunt = None;
+                    self.expedition_hunt_last_target = None;
                     self.events.push(serde_json::json!({
                         "kind": "expedition_hunt",
                         "phase": "failed",
                         "reason": reason,
                         "position": feet,
                     }));
+                    false
+                }
+            };
+        }
+        // Tools: a carried table, pickaxe and sword come from the same
+        // craft flow, in daylight, when no hunt is running. The table
+        // stays placed where it was used: the craft flow never breaks
+        // placed blocks, so there is no pick-up to run.
+        if let Some(active) = self.expedition_tools.clone() {
+            return match self.execute_craft_choice(
+                stream,
+                collisions,
+                player,
+                feet,
+                &active,
+                false,
+                now,
+            ) {
+                Ok(true) => {
+                    self.expedition_tools = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "expedition_tools",
+                        "phase": "item_done",
+                        "item": active.params.get("item").cloned().unwrap_or(serde_json::Value::Null),
+                        "position": feet,
+                    }));
+                    tracing::info!(position = ?feet, "Expedition tool step done");
+                    true
+                }
+                Ok(false) => true,
+                Err(reason) => {
+                    self.expedition_tools = None;
+                    self.events.push(serde_json::json!({
+                        "kind": "expedition_tools",
+                        "phase": "failed",
+                        "reason": reason,
+                        "position": feet,
+                    }));
+                    tracing::info!(reason, position = ?feet, "Expedition tool craft failed; resuming the heading");
                     false
                 }
             };
@@ -519,11 +601,19 @@ impl Gear {
         {
             return false;
         }
-        let hungry = player.facts.hunger().is_some_and(|h| {
-            u32::from(h.current()) * 5 < u32::from(h.maximum()).max(1) * 3
-        });
+        // Healing: natural regeneration needs hunger at 0.9 or more, so
+        // under health 0.6 the hunt keeps eating to 0.9, not 0.6. On
+        // R116 health sat at 0.41 while hunger topped out at 0.75.
+        let hunger_frac = player
+            .facts
+            .hunger()
+            .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.));
+        let healing = self.health_fraction.is_some_and(|hp| hp < 0.6);
+        let hungry = hunger_frac.is_some_and(|hf| hf < 0.6 || (healing && hf < 0.9));
         if !hungry || self.hunt_hostile_close() {
-            return false;
+            // No hunt runs, so the day can make tools instead.
+            return !self.hunt_hostile_close()
+                && self.start_expedition_tools(stream, collisions, player, feet, now, hunger_frac);
         }
         let animal_near = stream.authority().remote_actors().any(|actor| {
             matches!(
@@ -532,7 +622,9 @@ impl Gear {
             ) && horizontal(feet, actor.position) <= 24.
         });
         if !animal_near {
-            return false;
+            // Hungry but nothing to hunt here: make tools while the
+            // day lasts instead of holding the leg for a hunt.
+            return self.start_expedition_tools(stream, collisions, player, feet, now, hunger_frac);
         }
         let mut params = std::collections::BTreeMap::new();
         params.insert("kind".to_owned(), serde_json::json!("food"));
@@ -556,12 +648,133 @@ impl Gear {
             succeeded: false,
             failure_reason: None,
         });
+        self.expedition_hunt_last_target = Some(now);
         self.events.push(serde_json::json!({
             "kind": "expedition_hunt",
             "phase": "started",
             "position": feet,
         }));
         tracing::info!(position = ?feet, "Expedition yielded to a food hunt");
+        true
+    }
+
+    /// The next expedition tool item to craft, in table, pickaxe,
+    /// sword order, or None when both tools are carried or the
+    /// materials for the next step are not. Stone replaces wood once
+    /// cobblestone is carried.
+    fn expedition_tool_item(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<&'static str> {
+        let has_pick = count(player, |id| id.ends_with("_pickaxe")) > 0;
+        let has_sword = count(player, sword) > 0;
+        if has_pick && has_sword {
+            return None;
+        }
+        let boards = count(player, planks);
+        let logs = count(player, super::crafting::is_log);
+        let sticks = count(player, |id| id == "minecraft:stick");
+        let cobble = count(player, |id| id == "minecraft:cobblestone");
+        let placed = self.known_crafting_table(stream, collisions, feet, self.menu_state.home, now);
+        if placed.is_none() {
+            if count(player, |id| id == "minecraft:crafting_table") > 0 {
+                return Some(super::crafting::PLACE_TABLE_ITEM);
+            }
+            if boards >= 4 {
+                return Some("minecraft:crafting_table");
+            }
+            if logs > 0 {
+                return Some("minecraft:planks");
+            }
+            return None;
+        }
+        if !has_pick {
+            if cobble >= 3 && sticks >= 2 {
+                return Some("minecraft:stone_pickaxe");
+            }
+            if sticks < 2 {
+                if boards >= 2 {
+                    return Some("minecraft:stick");
+                }
+                if logs > 0 {
+                    return Some("minecraft:planks");
+                }
+                return None;
+            }
+            if boards >= 3 {
+                return Some("minecraft:wooden_pickaxe");
+            }
+            if logs > 0 {
+                return Some("minecraft:planks");
+            }
+            return None;
+        }
+        if cobble >= 2 && sticks >= 1 {
+            return Some("minecraft:stone_sword");
+        }
+        if sticks < 1 {
+            if boards >= 2 {
+                return Some("minecraft:stick");
+            }
+            if logs > 0 {
+                return Some("minecraft:planks");
+            }
+            return None;
+        }
+        if boards >= 2 {
+            return Some("minecraft:wooden_sword");
+        }
+        if logs > 0 {
+            return Some("minecraft:planks");
+        }
+        None
+    }
+
+    /// Start one expedition tool craft decision. Returns true when a
+    /// craft started, so the survival tick holds for it.
+    fn start_expedition_tools(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+        hunger_frac: Option<f32>,
+    ) -> bool {
+        let Some(item) = self.expedition_tool_item(stream, collisions, player, feet, now) else {
+            return false;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), serde_json::json!(item));
+        self.expedition_tools = Some(menu::ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: Some(format!("expedition_tools:{item}")),
+            answered_observation_seq: None,
+            started_epoch: 0.,
+            started_at: now,
+            timeout: Duration::from_secs(300),
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: hunger_frac,
+            before_inventory: menu::inventory_snapshot(player),
+            before_monument_placed: 0,
+            pinned_target: None,
+            started_emitted: true,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.events.push(serde_json::json!({
+            "kind": "expedition_tools",
+            "phase": "started",
+            "item": item,
+            "position": feet,
+        }));
+        tracing::info!(item, position = ?feet, "Expedition yielded to tool crafting");
         true
     }
 
@@ -1862,9 +2075,19 @@ impl Gear {
             .filter(|(id, _)| is_wool(id))
             .map(|(_, n)| *n)
             .sum();
+        // No bank trip while an expedition is open and no new home is
+        // registered: the bank target is room 0's chest, far behind the
+        // line, so the start failed its target check and restarted
+        // every tick (166 starts in 5 s on R114, 370 in 12 s on R115,
+        // for one wool each, with no chest transfer). Carry the wool
+        // for the bed instead. One start per pickup: a bank already
+        // recorded does not start again until stores records its
+        // terminal result.
         if hunt_mode
             && !self.dark
             && !self.camp.bed_registered
+            && !self.survival.expedition.under_way()
+            && self.hunt.wool_bank.is_none()
             && wool_gained
             && carried_wool > 0
             && health::wool_of_one_colour(player) < 3

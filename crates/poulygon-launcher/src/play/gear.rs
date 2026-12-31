@@ -608,6 +608,10 @@ pub struct Gear {
     pub(super) active_decision: Option<menu::ActiveDecision>,
     /// Food hunt the expedition yielded to, run from the survival tick.
     pub(super) expedition_hunt: Option<menu::ActiveDecision>,
+    /// Last time the expedition hunt held a live target or a kill site.
+    pub(super) expedition_hunt_last_target: Option<Duration>,
+    /// Tool craft the expedition yielded to, run from the survival tick.
+    pub(super) expedition_tools: Option<menu::ActiveDecision>,
     /// Moving a tool from the backpack to the hotbar during a brain choice.
     hotbar_move: hotbar::HotbarMove,
     /// Equipping carried armor or offhand upgrades beneath the active choice.
