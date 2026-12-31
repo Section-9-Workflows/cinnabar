@@ -2,10 +2,14 @@
 //!
 //! A listed hostile that can see the opening keeps the enclosure shut.
 //! Melee and other listed hostiles count within 16 m. Skeleton, stray,
-//! bogged and pillager count within 24 m. An enderman counts only when
-//! it is angry or targeting the player. The wait is bounded so the
-//! expedition still has most of the day. Damage during an opening puts
-//! the fill back.
+//! bogged and pillager count within 24 m. A creeper also counts within
+//! 24 m. Ranged and explosive hostiles are read from the live entity
+//! list, not the observation voxel window. The pocket hold rechecks
+//! before the roof breaks and again at exit completion. While rain or
+//! thunder keeps undead from burning, a nearby shooter or creeper keeps
+//! the pocket shut. An enderman counts only when it is angry or
+//! targeting the player. The wait is bounded so the expedition still
+//! has most of the day. Damage during an opening puts the fill back.
 
 use super::super::{Gear, Objective};
 use chunk_pipeline::WorldStream;
@@ -22,6 +26,8 @@ const RECHECK: Duration = Duration::from_secs(3);
 /// Extra hold after the after-dawn window. Daylight is about 11 minutes,
 /// so this still leaves most of the day for the expedition.
 const HOLD_LIMIT: Duration = Duration::from_secs(90);
+/// Logged with every pocket dawn-exit hold so the live bound is visible.
+const HOLD_LIMIT_SECS: u64 = 90;
 
 #[derive(Clone)]
 pub(in crate::play::gear) struct ExitThreat {
@@ -52,6 +58,21 @@ pub(in crate::play::gear) fn ranged_exit_shooter(kind: &str) -> bool {
         || kind.contains("stray")
         || kind.contains("bogged")
         || kind.contains("pillager")
+}
+
+/// Creeper is the explosive hostile that can kill at the opening.
+pub(in crate::play::gear) fn explosive_exit_hostile(kind: &str) -> bool {
+    kind.contains("creeper")
+}
+
+/// Undead that burn in clear daylight. Rain or thunder keeps them alive.
+pub(in crate::play::gear) fn undead_exit_hostile(kind: &str) -> bool {
+    kind.contains("skeleton")
+        || kind.contains("stray")
+        || kind.contains("bogged")
+        || kind.contains("zombie")
+        || kind.contains("husk")
+        || kind.contains("drowned")
 }
 
 /// Range for a listed opening hostile. Ranged shooters use 24 m.
@@ -186,6 +207,54 @@ impl Gear {
         best
     }
 
+    /// Closest ranged or explosive hostile within 24 m on the live entity
+    /// list. This does not use the observation voxel window or a line of
+    /// sight ray. A shooter that the sky is burning does not hold.
+    pub(in crate::play::gear) fn dawn_exit_presence_threat(
+        &self,
+        stream: &WorldStream,
+        opening: [i32; 3],
+        feet: [f32; 3],
+    ) -> Option<ExitThreat> {
+        let local_id = stream.authority().local_player_unique_id();
+        let mut best: Option<ExitThreat> = None;
+        for actor in stream.authority().remote_actors() {
+            if !exit_hold_actor(actor, local_id) {
+                continue;
+            }
+            let protocol::ActorKind::Entity { identifier } = &actor.kind else {
+                continue;
+            };
+            let kind = identifier.as_ref();
+            if !ranged_exit_shooter(kind) && !explosive_exit_hostile(kind) {
+                continue;
+            }
+            if undead_exit_hostile(kind) && self.undead_burn {
+                continue;
+            }
+            let pos = actor.position;
+            let dist = (pos[0] - feet[0])
+                .hypot(pos[2] - feet[2])
+                .hypot(pos[1] - feet[1]);
+            let open_dist = (pos[0] - (opening[0] as f32 + 0.5))
+                .hypot(pos[2] - (opening[2] as f32 + 0.5))
+                .hypot(pos[1] - (opening[1] as f32 + 0.5));
+            let distance = dist.min(open_dist);
+            if distance > RANGED_EXIT_RANGE {
+                continue;
+            }
+            if best.as_ref().is_none_or(|seen| distance < seen.distance) {
+                best = Some(ExitThreat {
+                    kind: kind.to_owned(),
+                    distance,
+                    position: pos,
+                    opening,
+                });
+            }
+        }
+        best
+    }
+
     /// Stair direction opposite the threat, or the first open side.
     pub(in crate::play::gear) fn exit_side_away(
         feet: [f32; 3],
@@ -213,7 +282,16 @@ impl Gear {
         now: Duration,
         opening: [i32; 3],
     ) -> bool {
-        let threat = self.opening_threat(stream, collisions, opening, feet);
+        let presence = self.dawn_exit_presence_threat(stream, opening, feet);
+        let los = self.opening_threat(stream, collisions, opening, feet);
+        let los = los.filter(|threat| {
+            !(undead_exit_hostile(&threat.kind) && self.undead_burn)
+        });
+        let (threat, reason) = match (presence, los) {
+            (Some(threat), _) => (Some(threat), "hostile_present"),
+            (None, Some(threat)) => (Some(threat), "hostile_los_to_opening"),
+            (None, None) => (None, "opening_clear"),
+        };
         if let Some(threat) = threat.as_ref() {
             let held_since = *self.survival.pocket_exit_hold_since.get_or_insert(now);
             let held = now.saturating_sub(held_since);
@@ -226,22 +304,26 @@ impl Gear {
                     self.survival.pocket_exit_hold_log_at = Some(now);
                     self.events.push(json!({
                         "kind": "pocket_exit_hold",
-                        "reason": "hostile_los_to_opening",
+                        "reason": reason,
                         "hostile": threat.kind,
                         "distance": threat.distance,
                         "hostile_position": threat.position,
                         "opening": threat.opening,
                         "held_seconds": held.as_secs_f32(),
+                        "hold_limit_seconds": HOLD_LIMIT_SECS,
+                        "undead_burn": self.undead_burn,
                         "position": feet,
                     }));
                     tracing::info!(
-                        reason = "hostile_los_to_opening",
+                        reason,
                         hostile = %threat.kind,
                         distance = threat.distance,
                         opening = ?threat.opening,
                         held_seconds = held.as_secs_f32(),
+                        hold_limit_seconds = HOLD_LIMIT_SECS,
+                        undead_burn = self.undead_burn,
                         position = ?feet,
-                        "Holding the sealed pocket: hostile has line of sight to the opening"
+                        "Holding the sealed pocket for a dawn-exit hostile"
                     );
                 }
                 self.survival.pocket_exit_away =
@@ -262,12 +344,15 @@ impl Gear {
                 "distance": threat.distance,
                 "opening": threat.opening,
                 "held_seconds": held.as_secs_f32(),
+                "hold_limit_seconds": HOLD_LIMIT_SECS,
+                "undead_burn": self.undead_burn,
                 "position": feet,
             }));
             tracing::info!(
                 reason = "hold_limit",
                 hostile = %threat.kind,
                 distance = threat.distance,
+                hold_limit_seconds = HOLD_LIMIT_SECS,
                 position = ?feet,
                 "Pocket dawn exit hold reached its limit"
             );
@@ -278,6 +363,8 @@ impl Gear {
                 "reason": "opening_clear",
                 "position": feet,
                 "opening": opening,
+                "hold_limit_seconds": HOLD_LIMIT_SECS,
+                "undead_burn": self.undead_burn,
             }));
             tracing::info!(
                 reason = "opening_clear",

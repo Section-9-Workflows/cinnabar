@@ -476,7 +476,41 @@ impl Gear {
                             "Expedition heading recovery started"
                         );
                     }
-                    self.pathfind.start_go_to(far, 1.2, now);
+                    self.clear_wood_trip_for_choice("expedition_recover");
+                    let recover_goal = if self.player_in_water(stream, collisions, feet) {
+                        self.nearest_standable_dry_cell(stream, collisions, feet)
+                            .unwrap_or(far)
+                    } else {
+                        far
+                    };
+                    if self.goal_cell_is_water(stream, collisions, recover_goal) {
+                        if let Some(dry) =
+                            self.nearest_standable_dry_cell(stream, collisions, feet)
+                        {
+                            self.pathfind.start_go_to(dry, 1.2, now);
+                            let _ = self.tick_pathfind_drive(
+                                stream,
+                                collisions,
+                                player,
+                                feet,
+                                now,
+                                "Walking back to the farthest expedition point",
+                            );
+                            self.keep_goal_out_of_water(stream, collisions, feet, dry);
+                            self.events.push(json!({
+                                "kind": "expedition_recover_dry_goal",
+                                "goal": dry,
+                                "farthest": far,
+                                "position": feet,
+                            }));
+                            self.pursue(
+                                Objective::SecureShelter,
+                                "Leaving water for dry ground before the recovery walk",
+                            );
+                            return true;
+                        }
+                    }
+                    self.pathfind.start_go_to(recover_goal, 1.2, now);
                     let _ = self.tick_pathfind_drive(
                         stream,
                         collisions,
@@ -485,6 +519,15 @@ impl Gear {
                         now,
                         "Walking back to the farthest expedition point",
                     );
+                    self.keep_goal_out_of_water(stream, collisions, feet, recover_goal);
+                    if recover_goal != far {
+                        self.events.push(json!({
+                            "kind": "expedition_recover_dry_goal",
+                            "goal": recover_goal,
+                            "farthest": far,
+                            "position": feet,
+                        }));
+                    }
                     self.pursue(
                         Objective::SecureShelter,
                         "Walking back to the farthest expedition point",

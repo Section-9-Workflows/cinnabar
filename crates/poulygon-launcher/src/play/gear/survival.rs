@@ -1328,6 +1328,9 @@ impl Gear {
                 .active_decision
                 .as_ref()
                 .is_some_and(|a| a.choice == "go_home");
+            if go_home {
+                self.clear_wood_trip_for_choice("go_home");
+            }
             if (go_home || self.expedition_dusk_pocket_due(feet))
                 && !self
                     .pocket_preempt_flee_until
@@ -2618,6 +2621,134 @@ impl Gear {
         self.clear_pathfind_flags();
     }
 
+    /// Drop a leftover gather_wood trip so its goal cannot survive into
+    /// go_home or flee.
+    pub(in crate::play::gear) fn clear_wood_trip_for_choice(&mut self, choice: &str) {
+        let Some((dest, leg, _)) = self.wood_trip else {
+            return;
+        };
+        if self.goal == Some(dest) || self.goal == Some(leg) {
+            self.goal = None;
+        }
+        self.wood_trip = None;
+        self.events.push(json!({
+            "kind": "wood_trip_cleared",
+            "reason": choice,
+            "destination": dest,
+            "leg": leg,
+        }));
+        tracing::info!(choice, destination = ?dest, "Cleared a leftover wood trip goal");
+    }
+
+    fn water_block(id: Option<&str>) -> bool {
+        matches!(id, Some("minecraft:water" | "minecraft:flowing_water"))
+    }
+
+    pub(in crate::play::gear) fn player_in_water(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+    ) -> bool {
+        let cell = feet.map(|v| v.floor() as i32);
+        Self::water_block(terrain::identifier(stream, collisions, cell))
+            || Self::water_block(terrain::identifier(
+                stream,
+                collisions,
+                [cell[0], cell[1] + 1, cell[2]],
+            ))
+    }
+
+    pub(in crate::play::gear) fn goal_cell_is_water(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        goal: [f32; 3],
+    ) -> bool {
+        let cell = goal.map(|v| v.floor() as i32);
+        Self::water_block(terrain::identifier(stream, collisions, cell))
+            || Self::water_block(terrain::identifier(
+                stream,
+                collisions,
+                [cell[0], cell[1] - 1, cell[2]],
+            ))
+    }
+
+    /// Nearest standable dry cell around a player in water.
+    pub(in crate::play::gear) fn nearest_standable_dry_cell(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let base = feet.map(|v| v.floor() as i32);
+        for radius in 1..=16_i32 {
+            let mut best: Option<([i32; 3], f32)> = None;
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs() != radius && dz.abs() != radius {
+                        continue;
+                    }
+                    for dy in -4..=4 {
+                        let p = [base[0] + dx, base[1] + dy, base[2] + dz];
+                        let floor = terrain::identifier(
+                            stream,
+                            collisions,
+                            [p[0], p[1] - 1, p[2]],
+                        );
+                        let feet_id = terrain::identifier(stream, collisions, p);
+                        let head_id = terrain::identifier(
+                            stream,
+                            collisions,
+                            [p[0], p[1] + 1, p[2]],
+                        );
+                        if floor.is_some_and(terrain::natural_solid)
+                            && feet_id == Some("minecraft:air")
+                            && head_id == Some("minecraft:air")
+                        {
+                            let d = (p[0] as f32 + 0.5 - feet[0])
+                                .hypot(p[2] as f32 + 0.5 - feet[2]);
+                            if best.is_none_or(|(_, bd)| d < bd) {
+                                best = Some((p, d));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((p, _)) = best {
+                return Some([p[0] as f32 + 0.5, p[1] as f32, p[2] as f32 + 0.5]);
+            }
+        }
+        None
+    }
+
+    /// If the current goal sits in water, replace it with a dry stand.
+    pub(in crate::play::gear) fn keep_goal_out_of_water(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+        fallback: [f32; 3],
+    ) {
+        let Some(goal) = self.goal else {
+            if self.player_in_water(stream, collisions, feet) {
+                self.goal = Some(fallback);
+                self.pathfind_close = true;
+            }
+            return;
+        };
+        if self.goal_cell_is_water(stream, collisions, goal) {
+            let dry = if self.goal_cell_is_water(stream, collisions, fallback) {
+                self.nearest_standable_dry_cell(stream, collisions, feet)
+                    .unwrap_or(fallback)
+            } else {
+                fallback
+            };
+            self.goal = Some(dry);
+            self.pathfind_close = true;
+        }
+    }
+
     /// Whether a flee or combat owner may take the tick from an
     /// unsealed pocket dig (steps 1 to 5), preempting the pocket when
     /// it may. The pocket keeps the tick only while the player is
@@ -2812,7 +2943,8 @@ impl Gear {
                 self.survival.pocket_exit_started_at = Some(now);
                 self.hide = None;
                 self.hide_sealed = false;
-                self.hide_roof = None;
+                // Keep hide_roof through the climb so the dawn-exit hold
+                // still names the opening after the player starts to leave.
                 self.hide_seal_target = None;
                 self.pocket_state = "dawn_exit";
                 self.note("Exiting night pocket at dawn");
@@ -3527,10 +3659,34 @@ impl Gear {
             }
             let under = [base[0], base[1] - 1, base[2]];
             let on_ground = (feet[1] - base[1] as f32).abs() <= 0.3;
+            let dusk_here = self.expedition_dusk_pocket_due(feet);
             let standing_ok = on_ground
                 && !rejected_cells.contains(&under)
                 && (eligible_column(base[0], base[1], base[2], false)
                     || eligible_column(base[0], base[1], base[2], true));
+            // After a respawn the dusk pocket should start where the player
+            // stands. A short wait for the feet to settle beats a walk toward
+            // room 0 while the stand is only a little off the floor.
+            if dusk_here
+                && !on_ground
+                && (feet[1] - base[1] as f32).abs() <= 0.6
+                && eligible_column(base[0], base[1], base[2], true)
+            {
+                if self.pocket_started_at == Duration::ZERO {
+                    self.pocket_started_at = now;
+                }
+                if now.saturating_sub(self.pocket_started_at) < Duration::from_secs(2) {
+                    self.set_get_safe_step("hold_pocket", feet);
+                    self.goal = None;
+                    self.mine = None;
+                    self.holding_now = true;
+                    self.pursue(
+                        Objective::Escape,
+                        "Get safe: waiting to start the night pocket where we stand",
+                    );
+                    return true;
+                }
+            }
             let active_attacker = self.player_attacker_within(stream, feet, 64.);
             let attacker_world = active_attacker.as_ref().map(|_| {
                 sim::PaletteWorld::for_movement(
@@ -3698,6 +3854,8 @@ impl Gear {
                             return None;
                         }
                     }
+                    let home = self.home_center().or_else(|| self.home_entrance());
+                    let home_now = home.map(|h| (feet[0] - h[0]).hypot(feet[2] - h[2]));
                     for allow_hard_third in [false, true] {
                         for radius in 1i32..=24 {
                             for dx in -radius..=radius {
@@ -3710,12 +3868,23 @@ impl Gear {
                                     for &dy in &dy_order {
                                         let y = base[1] + dy;
                                         let cu = [x, y - 1, z];
-                                        if !rejected_cells.contains(&cu)
-                                            && eligible_column(x, y, z, allow_hard_third)
-                                            && mob_free(x, y, z)
+                                        if rejected_cells.contains(&cu)
+                                            || !eligible_column(x, y, z, allow_hard_third)
+                                            || !mob_free(x, y, z)
                                         {
-                                            return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                                            continue;
                                         }
+                                        let cand = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+                                        if dusk_here
+                                            && let (Some(h), Some(now_d)) = (home, home_now)
+                                        {
+                                            let cand_d =
+                                                (cand[0] - h[0]).hypot(cand[2] - h[2]);
+                                            if cand_d + 1.0 < now_d {
+                                                continue;
+                                            }
+                                        }
+                                        return Some(cand);
                                     }
                                 }
                             }
@@ -3741,7 +3910,17 @@ impl Gear {
                                             && eligible_column(x, y, z, allow_hard_third)
                                             && mob_free(x, y, z)
                                         {
-                                            return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
+                                            let cand = [x as f32 + 0.5, y as f32, z as f32 + 0.5];
+                                            if dusk_here
+                                                && let (Some(h), Some(now_d)) = (home, home_now)
+                                            {
+                                                let cand_d =
+                                                    (cand[0] - h[0]).hypot(cand[2] - h[2]);
+                                                if cand_d + 1.0 < now_d {
+                                                    continue;
+                                                }
+                                            }
+                                            return Some(cand);
                                         }
                                     }
                                 }
@@ -4611,7 +4790,9 @@ impl Gear {
         if self.dig_pocket_step == 7 {
             self.set_get_safe_step("dawn_exit", feet);
             self.note("Exiting night pocket at dawn");
-            let roof = [base[0], base[1] + 2, base[2]];
+            let roof = self
+                .hide_roof
+                .unwrap_or([base[0], base[1] + 2, base[2]]);
             if self.pocket_exit_drew_damage(now) {
                 let fill = self.place_fill_inventory(player).is_some();
                 self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
@@ -4619,10 +4800,28 @@ impl Gear {
                     return true;
                 }
             }
+            // Recheck live ranged and explosive hostiles before the roof
+            // breaks, while climbing, and again at exit completion.
+            if self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
+                if !standable_open(roof) {
+                    return true;
+                }
+                let fill = self.place_fill_inventory(player).is_some();
+                self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
+                if fill {
+                    return true;
+                }
+                return true;
+            }
             let at_surface = feet[1] >= cy as f32 - 0.25
                 && standable_open([base[0], base[1] + 1, base[2]])
                 && standable_open([base[0], base[1] + 2, base[2]]);
             if at_surface {
+                if self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
+                    let fill = self.place_fill_inventory(player).is_some();
+                    self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
+                    return true;
+                }
                 self.events.push(json!({
                     "kind": "dig_pocket_exited", "reason": "dawn",
                     "position": feet, "surface_y": cy,
@@ -4654,6 +4853,11 @@ impl Gear {
             }
             // Phase 7a: Break any block directly above our head first.
             let overhead = [base[0], base[1] + 2, base[2]];
+            if !standable_open(overhead)
+                && self.hold_pocket_exit_for_threat(stream, collisions, feet, now, overhead)
+            {
+                return true;
+            }
             if !standable_open(overhead)
                 && (no_other_build(overhead)
                     || super::escape::own_plug_reopen(
@@ -7122,11 +7326,42 @@ impl Gear {
             self.flee_owner_goal = None;
             self.flee_owner_astar_since = None;
             self.flee_owner_blocked = None;
+            self.clear_wood_trip_for_choice("flee");
             self.events.push(json!({
                 "kind": "flee_owner_started", "position": feet,
                 "threat_distance": threat_dist, "threat": threat_kind,
             }));
             tracing::info!(position = ?feet, threat_dist, "Flee owner started");
+        }
+        if self.player_in_water(stream, collisions, feet) {
+            let hostile_near = threat_dist <= 24.0;
+            if hostile_near
+                && let Some(dry) = self.nearest_standable_dry_cell(stream, collisions, feet)
+            {
+                self.flee_owner_goal = Some((dry, false, now));
+                self.pathfind.start_go_to(dry, 1.2, now);
+                let _ = self.tick_pathfind_drive(
+                    stream,
+                    collisions,
+                    player,
+                    feet,
+                    now,
+                    "Flee owner: leaving water for dry ground",
+                );
+                self.keep_goal_out_of_water(stream, collisions, feet, dry);
+                self.events.push(json!({
+                    "kind": "flee_water_dry_goal",
+                    "goal": dry,
+                    "position": feet,
+                    "threat_distance": threat_dist,
+                    "threat": threat_kind,
+                }));
+                self.pursue(
+                    Objective::Escape,
+                    "Flee owner: leaving water for the nearest dry cell",
+                );
+                return true;
+            }
         }
         let anchor = *self.flee_owner_last_feet.get_or_insert(feet);
         let moved_from_anchor = (feet[0] - anchor[0]).hypot(feet[2] - anchor[2]);
@@ -7309,6 +7544,9 @@ impl Gear {
                     now,
                     "Flee owner: moving away from the threat",
                 );
+                if let Some(dry) = self.nearest_standable_dry_cell(stream, collisions, feet) {
+                    self.keep_goal_out_of_water(stream, collisions, feet, dry);
+                }
                 if matches!(
                     flee_outcome,
                     crate::play::observer::pathfind::SkillOutcome::Active
@@ -7350,39 +7588,19 @@ impl Gear {
             threat_pos
                 .and_then(|p| {
                     probe_safe_flee_goal(feet, p, &nearby_threats, flee_home_bias, |sx, sz, from_y| {
-                        if let Some(landed) =
-                            crate::play::observer::navigation::standing(&world, sx, sz, from_y)
-                        {
-                            return Some(landed[1]);
-                        }
-                        let cell_x = sx.floor() as i32;
-                        let cell_y = from_y.floor() as i32;
-                        let cell_z = sz.floor() as i32;
-                        (0..=3).find_map(|down| {
-                            let y = cell_y - down;
-                            let water = super::terrain::identifier(
-                                stream,
-                                collisions,
-                                [cell_x, y, cell_z],
-                            )
-                            .is_some_and(|id| {
-                                id == "minecraft:water" || id == "minecraft:flowing_water"
-                            });
-                            let clear_above = super::terrain::identifier(
-                                stream,
-                                collisions,
-                                [cell_x, y + 1, cell_z],
-                            )
-                            .is_some_and(|id| {
-                                id == "minecraft:air"
-                                    || id == "minecraft:water"
-                                    || id == "minecraft:flowing_water"
-                            });
-                            (water && clear_above).then_some(y as f32)
-                        })
+                        crate::play::observer::navigation::standing(&world, sx, sz, from_y)
+                            .map(|landed| landed[1])
                     })
                 })
                 .map(|(goal, flanking)| (goal, flanking, now))
+        });
+        let committed = committed.and_then(|(goal, flanking, since)| {
+            if self.goal_cell_is_water(stream, collisions, goal) {
+                self.nearest_standable_dry_cell(stream, collisions, feet)
+                    .map(|dry| (dry, flanking, since))
+            } else {
+                Some((goal, flanking, since))
+            }
         });
         self.flee_owner_goal = committed;
         if let Some((goal, flanking_home, _)) = committed {
@@ -7400,6 +7618,7 @@ impl Gear {
                 now,
                 flee_reason,
             );
+            self.keep_goal_out_of_water(stream, collisions, feet, goal);
             if matches!(
                 outcome,
                 crate::play::observer::pathfind::SkillOutcome::Active
@@ -7422,6 +7641,9 @@ impl Gear {
             now,
             "Flee owner: moving away from the threat",
         );
+        if let Some(dry) = self.nearest_standable_dry_cell(stream, collisions, feet) {
+            self.keep_goal_out_of_water(stream, collisions, feet, dry);
+        }
         if matches!(
             flee_outcome,
             crate::play::observer::pathfind::SkillOutcome::Active
