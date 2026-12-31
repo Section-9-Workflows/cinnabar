@@ -63,6 +63,14 @@ pub(super) struct BedState {
     notice_seq_at_click: u64,
     /// Rate limit for withholding/refusal diagnostics so logs stay readable.
     pub(super) last_refusal_log: Option<(&'static str, Duration)>,
+    /// Bed-checkpoint craft decision running ahead of the expedition leg.
+    checkpoint_craft: Option<ActiveDecision>,
+    /// Bed-checkpoint placement decision inside a sealed night pocket.
+    checkpoint_place: Option<ActiveDecision>,
+    /// Annex cell beside the pocket shaft mined out to fit a bed.
+    checkpoint_annex: Option<[i32; 3]>,
+    checkpoint_kit_logged: bool,
+    checkpoint_done_logged: bool,
 }
 
 /// Whether `at` is near enough to both halves for the server to allow sleep.
@@ -354,6 +362,395 @@ impl Gear {
             && is_bed_block(stream, collisions, bed) == Some(false)
         {
             self.clear_missing_bed(stream, collisions, bed, feet, now);
+        }
+    }
+
+    /// Checkpoint spawn validity from server evidence only: the bed
+    /// blocks stand and the server personal spawn matches an owned
+    /// half. Unlike `live_bed_binding` this is not gated on a home
+    /// cell, so a sealed pocket bed anywhere counts.
+    pub(super) fn checkpoint_spawn_valid(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+    ) -> bool {
+        let Some(bed) = self.camp.bed_cell() else {
+            return false;
+        };
+        if stream.current_dimension() != 0
+            || is_bed_block(stream, collisions, bed) != Some(true)
+        {
+            return false;
+        }
+        stream.authority().personal_spawn().is_some()
+            && place::spawn_matches_bed(
+                stream,
+                &self.owned_bed_halves(stream, collisions, bed),
+            )
+            .is_some()
+    }
+
+    fn wool_by_colour(&self, player: &PlayerState) -> Value {
+        let mut colours = serde_json::Map::new();
+        for colour in [
+            "white", "black", "gray", "light_gray", "brown", "red", "orange", "yellow",
+            "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink",
+        ] {
+            let want = format!("minecraft:{colour}_wool");
+            let n = count(player, |id| id == want.as_str());
+            if n > 0 {
+                colours.insert(colour.to_owned(), json!(n));
+            }
+        }
+        Value::Object(colours)
+    }
+
+    /// The next bed-kit craft item, mirroring `auto_bed_mission`:
+    /// planks from a log first, then the bed itself. Mixed wool never
+    /// crafts, so the count is one colour only.
+    fn bed_kit_craft_item(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<&'static str> {
+        if super::health::wool_of_one_colour(player) < 3 {
+            return None;
+        }
+        let planks = count(player, super::planks);
+        let boards = planks + count(player, super::crafting::is_log) * 4;
+        let has_table = self
+            .known_crafting_table(stream, collisions, feet, self.menu_state.home, now)
+            .is_some()
+            || count(player, |id| id == "minecraft:crafting_table") > 0;
+        let needed = if has_table { 3 } else { 7 };
+        if planks >= needed {
+            Some("minecraft:bed")
+        } else if boards >= needed {
+            Some("minecraft:planks")
+        } else {
+            None
+        }
+    }
+
+    fn start_bed_kit_craft(&mut self, item: &'static str, player: &PlayerState, feet: [f32; 3], now: Duration) {
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("item".to_owned(), json!(item));
+        self.bed_state.checkpoint_craft = Some(ActiveDecision {
+            choice: "craft".to_owned(),
+            params,
+            decision_id: Some(format!("bed_checkpoint:{item}")),
+            answered_observation_seq: None,
+            started_epoch: 0.,
+            started_at: now,
+            timeout: Duration::from_secs(300),
+            started_feet: feet,
+            before_health: self.health_fraction,
+            before_hunger: player
+                .facts
+                .hunger()
+                .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+            before_inventory: super::menu::inventory_snapshot(player),
+            before_monument_placed: 0,
+            pinned_target: None,
+            started_emitted: true,
+            succeeded: false,
+            failure_reason: None,
+        });
+        self.events.push(json!({
+            "kind": "bed_checkpoint",
+            "phase": "craft_started",
+            "item": item,
+            "wool_by_colour": self.wool_by_colour(player),
+            "position": feet,
+        }));
+        tracing::info!(item, position = ?feet, "Bed checkpoint kit craft started");
+    }
+
+    /// Bed-first checkpoint owner for the expedition. With no valid
+    /// bed spawn this is the top non-emergency priority: gather the
+    /// same-colour wool kit, craft the bed, and place it in the next
+    /// sealed night pocket. Emergencies still run first in
+    /// `Gear::update`; this runs inside `tick_get_safe` ahead of the
+    /// expedition hunt and leg.
+    pub(super) fn tick_bed_checkpoint(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if !self.survival.expedition.under_way() {
+            return false;
+        }
+        let has_bed = count(player, is_bed) > 0;
+        if has_bed && self.pocket_holding_sealed() {
+            return self.tick_checkpoint_place(stream, collisions, player, feet, now);
+        }
+        if self.checkpoint_spawn_valid(stream, collisions) {
+            // Spawn set: collect the next kit along the way. Craft as
+            // soon as a kit completes so the next night can checkpoint.
+            if !has_bed && self.bed_state.checkpoint_craft.is_none() {
+                if let Some(item) = self.bed_kit_craft_item(stream, collisions, player, feet, now) {
+                    self.start_bed_kit_craft(item, player, feet, now);
+                }
+            }
+            return self.tick_bed_kit_craft(stream, collisions, player, feet, now);
+        }
+        self.bed_state.checkpoint_done_logged = false;
+        if has_bed {
+            if !self.bed_state.checkpoint_kit_logged {
+                self.bed_state.checkpoint_kit_logged = true;
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "bed_ready",
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Bed carried; checkpoint at the next sealed pocket");
+            }
+            return false;
+        }
+        if self.tick_bed_kit_craft(stream, collisions, player, feet, now) {
+            return true;
+        }
+        if self.bed_state.checkpoint_craft.is_none() {
+            if let Some(item) = self.bed_kit_craft_item(stream, collisions, player, feet, now) {
+                self.start_bed_kit_craft(item, player, feet, now);
+                return true;
+            }
+        }
+        // Wool: hunt sheep by live entity inside the same gates as the
+        // expedition food hunt (daylight, the 130 s dusk gate sized
+        // from the hunt bound plus dig-and-seal, hostiles within
+        // 16 m). The live actor carries no wool colour, so the hunt
+        // takes sheep and the kit counts colour from the drops; the
+        // colour held most is the target colour in the log.
+        if self.expedition_hunt.is_some() {
+            return false;
+        }
+        let sheep_near = stream.authority().remote_actors().any(|actor| {
+            matches!(&actor.kind, protocol::ActorKind::Entity { identifier } if identifier.as_ref() == "minecraft:sheep")
+                && (feet[0] - actor.position[0]).hypot(feet[2] - actor.position[2]) <= 30.
+        });
+        if !self.dark
+            && !self.dusk_near
+            && !self
+                .seconds_until_dusk
+                .is_some_and(|left| left <= 130.)
+            && sheep_near
+            && !self.hunt_hostile_close()
+            && !self.expedition_hunt_backed_off(now)
+        {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("kind".to_owned(), json!("bed_wool"));
+            self.expedition_hunt = Some(ActiveDecision {
+                choice: "hunt_animals".to_owned(),
+                params,
+                decision_id: Some("expedition_bed_wool".to_owned()),
+                answered_observation_seq: None,
+                started_epoch: 0.,
+                started_at: now,
+                timeout: Duration::from_secs(300),
+                started_feet: feet,
+                before_health: self.health_fraction,
+                before_hunger: player
+                    .facts
+                    .hunger()
+                    .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+                before_inventory: super::menu::inventory_snapshot(player),
+                before_monument_placed: 0,
+                pinned_target: None,
+                started_emitted: true,
+                succeeded: false,
+                failure_reason: None,
+            });
+            self.expedition_hunt_last_target = Some(now);
+            self.events.push(json!({
+                "kind": "bed_checkpoint",
+                "phase": "wool_hunt_started",
+                "wool_by_colour": self.wool_by_colour(player),
+                "position": feet,
+            }));
+            tracing::info!(position = ?feet, "Bed checkpoint yielded the leg to a wool hunt");
+            return true;
+        }
+        if !self.bed_state.checkpoint_kit_logged {
+            self.bed_state.checkpoint_kit_logged = true;
+            self.events.push(json!({
+                "kind": "bed_checkpoint",
+                "phase": "kit_needed",
+                "wool_by_colour": self.wool_by_colour(player),
+                "logs": count(player, super::crafting::is_log),
+                "position": feet,
+            }));
+            tracing::info!(position = ?feet, "Bed checkpoint kit needed: same-colour wool and a log");
+        }
+        false
+    }
+
+    fn tick_bed_kit_craft(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        let Some(active) = self.bed_state.checkpoint_craft.clone() else {
+            return false;
+        };
+        match self.execute_craft_choice(stream, collisions, player, feet, &active, false, now) {
+            Ok(true) => {
+                self.bed_state.checkpoint_craft = None;
+                self.bed_state.checkpoint_kit_logged = false;
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "craft_done",
+                    "item": active.params.get("item").cloned().unwrap_or(Value::Null),
+                    "wool_by_colour": self.wool_by_colour(player),
+                    "position": feet,
+                }));
+                tracing::info!(position = ?feet, "Bed checkpoint craft step done");
+                true
+            }
+            Ok(false) => true,
+            Err(reason) => {
+                self.bed_state.checkpoint_craft = None;
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "craft_failed",
+                    "reason": reason,
+                    "position": feet,
+                }));
+                tracing::info!(reason, position = ?feet, "Bed checkpoint craft failed; resuming the leg");
+                false
+            }
+        }
+    }
+
+    /// Place and tap the carried bed inside the sealed pocket. The
+    /// pocket shaft is one cell wide, so a one-cell annex is mined
+    /// beside it at floor height; the bed fits there, enclosed on all
+    /// sides by the pocket walls and the ground above. The bed is
+    /// never mined back out: at dawn the pocket exit leaves it in
+    /// place, and the next checkpoint uses a new bed.
+    fn tick_checkpoint_place(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
+        if self.checkpoint_spawn_valid(stream, collisions) {
+            if !self.bed_state.checkpoint_done_logged {
+                self.bed_state.checkpoint_done_logged = true;
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "spawn_confirmed",
+                    "bed": self.camp.bed_cell(),
+                    "sealed": true,
+                    "position": feet,
+                }));
+                tracing::info!(bed = ?self.camp.bed_cell(), position = ?feet, "Bed checkpoint spawn confirmed by the server; pocket sealed with the bed inside");
+            }
+            self.bed_state.checkpoint_place = None;
+            self.bed_state.checkpoint_annex = None;
+            return true;
+        }
+        let base = feet.map(|v| v.floor() as i32);
+        let annex = match self.bed_state.checkpoint_annex {
+            Some(cell) => cell,
+            None => {
+                let Some(dir) = CARDINAL_DIRS.iter().find(|[dx, dz]| {
+                    let lower = [base[0] + dx, base[1], base[2] + dz];
+                    let upper = [lower[0], lower[1] + 1, lower[2]];
+                    terrain::identifier(stream, collisions, lower).is_some_and(|id| id != "minecraft:air")
+                        && terrain::identifier(stream, collisions, upper).is_some_and(|id| id != "minecraft:air")
+                }) else {
+                    self.events.push(json!({
+                        "kind": "bed_checkpoint",
+                        "phase": "no_annex_wall",
+                        "position": feet,
+                    }));
+                    return false;
+                };
+                let cell = [base[0] + dir[0], base[1], base[2] + dir[1]];
+                self.bed_state.checkpoint_annex = Some(cell);
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "annex_started",
+                    "annex": cell,
+                    "position": feet,
+                }));
+                cell
+            }
+        };
+        // The bed needs two cells in a line: the annex cell and the
+        // one beyond it, with the player standing in the shaft.
+        let dir = [annex[0] - base[0], annex[2] - base[2]];
+        let beyond = [annex[0] + dir[0], annex[1], annex[2] + dir[1]];
+        for cell in [
+            [beyond[0], beyond[1] + 1, beyond[2]],
+            beyond,
+            [annex[0], annex[1] + 1, annex[2]],
+            annex,
+        ] {
+            if terrain::identifier(stream, collisions, cell).is_some_and(|id| id != "minecraft:air") {
+                self.goal = None;
+                self.mine = Some(cell);
+                self.mine_exact = true;
+                self.pursue(Objective::Escape, "Digging a bed annex inside the sealed pocket");
+                return true;
+            }
+        }
+        if self.bed_state.checkpoint_place.is_none() {
+            self.bed_state.checkpoint_place = Some(ActiveDecision {
+                choice: "place_bed".to_owned(),
+                params: std::collections::BTreeMap::new(),
+                decision_id: Some("bed_checkpoint_place".to_owned()),
+                answered_observation_seq: None,
+                started_epoch: 0.,
+                started_at: now,
+                timeout: Duration::from_secs(180),
+                started_feet: feet,
+                before_health: self.health_fraction,
+                before_hunger: player
+                    .facts
+                    .hunger()
+                    .map(|h| f32::from(h.current()) / f32::from(h.maximum()).max(1.)),
+                before_inventory: super::menu::inventory_snapshot(player),
+                before_monument_placed: 0,
+                pinned_target: None,
+                started_emitted: true,
+                succeeded: false,
+                failure_reason: None,
+            });
+            self.events.push(json!({
+                "kind": "bed_checkpoint",
+                "phase": "place_started",
+                "annex": annex,
+                "position": feet,
+            }));
+        }
+        let active = self.bed_state.checkpoint_place.clone().unwrap();
+        match self.execute_place_bed(stream, collisions, player, feet, &active, false, now) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.events.push(json!({
+                    "kind": "bed_checkpoint",
+                    "phase": "place_failed",
+                    "reason": reason,
+                    "position": feet,
+                }));
+                tracing::info!(reason, position = ?feet, "Bed checkpoint placement failed; the pocket holds without a bed");
+                self.bed_state.checkpoint_place = None;
+                self.bed_state.checkpoint_annex = None;
+                false
+            }
         }
     }
 

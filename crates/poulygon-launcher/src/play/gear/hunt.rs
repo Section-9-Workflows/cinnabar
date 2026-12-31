@@ -458,6 +458,14 @@ impl Gear {
         self.health_fraction.is_some_and(|h| h <= 0.35)
     }
 
+    /// Whether the instant-failure backoff from the last expedition
+    /// hunt is still running.
+    pub(super) fn expedition_hunt_backed_off(&self, now: Duration) -> bool {
+        self.hunt
+            .expedition_backoff_until
+            .is_some_and(|until| now < until)
+    }
+
     /// A listed hostile inside this distance ends or blocks a hunt.
     /// The R106 cycle ran on a creeper listed at 6.7 to 9.3 m while
     /// the hunt kept re-approaching its ground.

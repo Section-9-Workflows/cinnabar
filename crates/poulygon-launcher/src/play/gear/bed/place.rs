@@ -410,7 +410,11 @@ impl Gear {
             .shelter
             .as_ref()
             .is_some_and(|site| site.room_clear(stream, collisions) && !site.cavity.is_empty());
-        if !self.home_adopted_now() && !self.in_closed_refuge && !room_ready {
+        if !self.home_adopted_now()
+            && !self.in_closed_refuge
+            && !room_ready
+            && !self.pocket_holding_sealed()
+        {
             if !self.build_shelter(stream, collisions, player, feet, now) {
                 return Err("no_refuge");
             }
@@ -507,7 +511,13 @@ impl Gear {
             return Err("missing_bed");
         };
 
-        let Some(home) = self.craft_home_anchor(self.menu_state.home) else {
+        // A sealed night pocket is its own refuge: the checkpoint bed
+        // goes in beside the player, not back at room 0.
+        let checkpoint = self.pocket_holding_sealed();
+        let Some(home) = self
+            .craft_home_anchor(self.menu_state.home)
+            .or_else(|| checkpoint.then_some(feet))
+        else {
             close(player);
             self.events.push(json!({
                 "kind": "bed_place_failed",
@@ -516,11 +526,10 @@ impl Gear {
             }));
             return Err("no_home");
         };
-
         let inside_home_band = self.at_home(feet)
             && horizontal_dist(feet, home) <= HOME_BED_DIST
             && (feet[1] - home[1]).abs() <= HOME_BED_DY;
-        if !inside_home_band {
+        if !inside_home_band && !checkpoint {
             let target_home = self.home_entrance().unwrap_or(home);
             let dist = horizontal_dist(feet, target_home) + (feet[1] - target_home[1]).abs();
             if self
@@ -561,24 +570,34 @@ impl Gear {
             return Ok(false);
         }
 
-        if self.stage_room0_entry(
-            stream,
-            collisions,
-            player,
-            feet,
-            now,
-            "Entering room 0 through the doorway to place our bed",
-        ) {
+        if !checkpoint
+            && self.stage_room0_entry(
+                stream,
+                collisions,
+                player,
+                feet,
+                now,
+                "Entering room 0 through the doorway to place our bed",
+            )
+        {
             return Ok(false);
         }
 
-        let target = self
-            .bed_state
-            .place_target
-            .filter(|(foot, head, ground, _)| {
-                self.bed_spot_still_valid(stream, collisions, *foot, *head, *ground, now)
-            })
-            .or_else(|| self.find_bed_placement(stream, collisions, feet, home, now));
+        let target = if checkpoint {
+            self.bed_state
+                .place_target
+                .filter(|(foot, _, _, _)| {
+                    is_bed_block(stream, collisions, *foot) != Some(false)
+                })
+                .or_else(|| self.find_checkpoint_bed_placement(stream, collisions, feet, now))
+        } else {
+            self.bed_state
+                .place_target
+                .filter(|(foot, head, ground, _)| {
+                    self.bed_spot_still_valid(stream, collisions, *foot, *head, *ground, now)
+                })
+                .or_else(|| self.find_bed_placement(stream, collisions, feet, home, now))
+        };
         let Some((foot, head, ground, stand)) = target else {
             close(player);
             if self.room_needs_digging(stream, collisions) && self.camp.blocked.is_none() {
@@ -945,6 +964,96 @@ impl Gear {
             }
         }
         !self.blocks_home_entry(stream, collisions, &[foot, head])
+    }
+
+    /// Finds a two-block bed placement beside the player inside a
+    /// sealed night pocket: solid ground with a top face, both cells
+    /// and the space above them replaceable, and a stance that sees
+    /// the ground top. No home anchor is involved.
+    fn find_checkpoint_bed_placement(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> Option<([i32; 3], [i32; 3], [i32; 3], [f32; 3])> {
+        use sim::CollisionWorld;
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let base = feet.map(|v| v.floor() as i32);
+        for dy in -1_i32..=1 {
+            for dx in -2_i32..=2 {
+                for dz in -2_i32..=2 {
+                    let foot = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let ground = [foot[0], foot[1] - 1, foot[2]];
+                    if self
+                        .rejected
+                        .iter()
+                        .any(|(c, until)| *c == foot && *until > now)
+                    {
+                        continue;
+                    }
+                    let Some(ground_id) = terrain::identifier(stream, collisions, ground) else {
+                        continue;
+                    };
+                    if is_interactive_ground(ground_id)
+                        || terrain::top_face(&world, ground).is_none()
+                    {
+                        continue;
+                    }
+                    if world
+                        .block_physics(ground)
+                        .is_ok_and(|s| s.layers.iter().any(|l| l.fluid_height_blocks > 0.))
+                    {
+                        continue;
+                    }
+                    for [dir_x, dir_z] in CARDINAL_DIRS {
+                        let head = [foot[0] + dir_x, foot[1], foot[2] + dir_z];
+                        let head_ground = [head[0], head[1] - 1, head[2]];
+                        if terrain::identifier(stream, collisions, head_ground)
+                            .is_none_or(|id| is_interactive_ground(id))
+                            || terrain::top_face(&world, head_ground).is_none()
+                        {
+                            continue;
+                        }
+                        if ![(foot, ground), (head, head_ground)].iter().all(|(cell, _)| {
+                            replaceable_for_table(stream, collisions, &world, *cell)
+                                && replaceable_for_table(
+                                    stream,
+                                    collisions,
+                                    &world,
+                                    [cell[0], cell[1] + 1, cell[2]],
+                                )
+                        }) {
+                            continue;
+                        }
+                        let stand = [1_i32, 2].into_iter().find_map(|back| {
+                            let stand_cell =
+                                [foot[0] - dir_x * back, foot[1], foot[2] - dir_z * back];
+                            let stand = super::super::super::observer::navigation::standing(
+                                &world,
+                                stand_cell[0] as f32 + 0.5,
+                                stand_cell[2] as f32 + 0.5,
+                                foot[1] as f32 + 0.35,
+                            )?;
+                            ((stand[1] - foot[1] as f32).abs() <= 0.5
+                                && !overlaps_player(stand, foot)
+                                && !overlaps_player(stand, head)
+                                && Self::sees_top(stream, collisions, ground, stand).0
+                                && facing_aligns_for_bed(stand, foot, head))
+                            .then_some(stand)
+                        });
+                        if let Some(stand) = stand {
+                            return Some((foot, head, ground, stand));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Finds a valid two-block interior bed placement `(foot, head, foot_ground, stand)`

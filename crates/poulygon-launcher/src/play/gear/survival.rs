@@ -1307,6 +1307,13 @@ impl Gear {
         if alive {
             self.resume_expedition_after_dawn(feet, now);
         }
+        // Bed first: with no valid bed spawn the bed kit outranks the
+        // expedition leg (owner direction, bed checkpoints). Emergencies
+        // already ran in Gear::update; inside the pocket hold this
+        // places and taps the checkpoint bed.
+        if self.tick_bed_checkpoint(stream, collisions, player, feet, now) {
+            return true;
+        }
         if self.tick_expedition_hunt(stream, collisions, player, feet, now) {
             return true;
         }
