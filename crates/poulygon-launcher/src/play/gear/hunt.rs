@@ -193,6 +193,10 @@ pub(super) struct HuntState {
     /// The dusk gate skip for this expedition day already logged, so a
     /// shut gate logs once a day instead of once a tick.
     expedition_gate_skip_logged: bool,
+    /// No new expedition hunt starts before this time. Set when a hunt
+    /// fails within a tick, so one need gets one start and then a
+    /// logged wait instead of a start and fail loop.
+    expedition_backoff_until: Option<Duration>,
 }
 
 impl HuntState {
@@ -276,6 +280,7 @@ impl HuntState {
             lost: self.lost.take(),
             recover: std::mem::take(&mut self.recover),
             expedition_gate_skip_logged: self.expedition_gate_skip_logged,
+            expedition_backoff_until: self.expedition_backoff_until,
             ..Self::default()
         }
     }
@@ -543,6 +548,7 @@ impl Gear {
                 FoodChoiceStep::Succeeded => {
                     self.expedition_hunt = None;
                     self.expedition_hunt_last_target = None;
+                    self.hunt.expedition_backoff_until = None;
                     self.events.push(serde_json::json!({
                         "kind": "expedition_hunt",
                         "phase": "succeeded",
@@ -560,6 +566,35 @@ impl Gear {
                         "reason": reason,
                         "position": feet,
                     }));
+                    // One start per need: a hunt that fails within a
+                    // tick on a threat, a flee break or a far target
+                    // at low health would otherwise restart next tick
+                    // and fail again. On R120 after the second dawn,
+                    // at health 0.281, 465 of 470 starts failed this
+                    // way in a few minutes. The leg resumes during
+                    // the wait, and the next start comes 30 s later,
+                    // past the 20 s flee break.
+                    if matches!(
+                        reason,
+                        "hostile_close" | "hunt_flee_break" | "low_health_far_target"
+                    ) {
+                        const EXPEDITION_HUNT_BACKOFF_SECONDS: u64 = 30;
+                        self.hunt.expedition_backoff_until =
+                            Some(now + Duration::from_secs(EXPEDITION_HUNT_BACKOFF_SECONDS));
+                        self.events.push(serde_json::json!({
+                            "kind": "expedition_hunt",
+                            "phase": "backoff",
+                            "reason": reason,
+                            "backoff_seconds": EXPEDITION_HUNT_BACKOFF_SECONDS,
+                            "position": feet,
+                        }));
+                        tracing::info!(
+                            reason,
+                            backoff_seconds = EXPEDITION_HUNT_BACKOFF_SECONDS,
+                            position = ?feet,
+                            "Expedition hunt backing off after an instant failure"
+                        );
+                    }
                     false
                 }
             };
@@ -682,6 +717,15 @@ impl Gear {
             // Hungry but nothing to hunt here: make tools while the
             // day lasts instead of holding the leg for a hunt.
             return self.start_expedition_tools(stream, collisions, player, feet, now, hunger_frac);
+        }
+        if self
+            .hunt
+            .expedition_backoff_until
+            .is_some_and(|until| now < until)
+        {
+            // The backoff after an instant failure is still running:
+            // the leg keeps the tick and no new start is logged.
+            return false;
         }
         let mut params = std::collections::BTreeMap::new();
         params.insert("kind".to_owned(), serde_json::json!("food"));
