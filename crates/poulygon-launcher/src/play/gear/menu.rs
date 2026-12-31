@@ -645,6 +645,7 @@ pub(in crate::play) fn observe_state(
                 if matches!(
                     identifier.as_ref(),
                     "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+                        | "minecraft:zombie_villager" | "minecraft:zombie_villager_v2"
                         | "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
                         | "minecraft:creeper" | "minecraft:spider" | "minecraft:cave_spider"
                         | "minecraft:enderman" | "minecraft:witch" | "minecraft:slime"
