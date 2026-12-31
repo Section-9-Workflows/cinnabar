@@ -1678,9 +1678,16 @@ impl Gear {
     /// Whether `feet` is already inside `tick_home_route`'s arrival zone
     /// (either `home_reached` or the dusk/night roof handoff near home).
     fn home_route_reached(&self, stream: &WorldStream, feet: [f32; 3], home: [f32; 3]) -> bool {
+        // The roof handoff hands a player at room level (on the roof
+        // or at the floor) to the room entry. The basin below the room
+        // also sits within 8 across and 6 down, and counting it as
+        // arrived re-armed the dusk return 120 times in 17 s on R103
+        // without the player ever entering. Below floor level is not
+        // arrived.
         let roof_handoff = (self.dark || self.dusk_near)
             && (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 8.
             && (feet[1] - home[1]).abs() <= 6.
+            && feet[1] >= home[1] - 1.
             && self
                 .shelter
                 .as_ref()
