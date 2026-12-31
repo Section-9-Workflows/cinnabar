@@ -128,6 +128,9 @@ pub(in crate::play) struct GetSafeTask {
 #[derive(Default)]
 pub struct Gear {
     survival: survival::Survival,
+    /// A death this session, kept outside Survival because death resets it.
+    /// A respawn restore reads it once, then clears it.
+    pub(super) expedition_death_seen: bool,
     pub objective: Objective,
     pub campaign: campaign::CampaignPlan,
     continuity: continuity::Continuity,
@@ -2949,6 +2952,7 @@ impl Gear {
             return;
         }
         if !alive {
+            self.expedition_death_seen = true;
             self.survival = Default::default();
         } else if self.run_survival(stream, collisions, player, feet, now, route_blocked) {
             return;
