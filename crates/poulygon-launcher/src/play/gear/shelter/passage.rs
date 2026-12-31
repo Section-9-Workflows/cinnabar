@@ -368,6 +368,7 @@ impl Gear {
         let id = |c: [i32; 3]| terrain::identifier(stream, collisions, c);
         let open = |c: [i32; 3]| freed == Some(c) || site.walkable(stream, collisions, c);
         let reached = plan.reach(open);
+        let alcove = self.blueprint_table_cell(stream, collisions);
         reached
             .iter()
             .copied()
@@ -390,6 +391,7 @@ impl Gear {
                 let walls = beside(c).into_iter().filter(|q| !reached.contains(q)).count();
                 (
                     spare.contains(&c),
+                    alcove != Some(c),
                     c != planned,
                     c == bed || a == 0,
                     std::cmp::Reverse(walls),
@@ -425,6 +427,12 @@ impl Gear {
             .find(|(c, id)| id == TABLE && usable(*c) && self.owns_table_at(stream, collisions, *c))
         {
             return Some(*c);
+        }
+        if let Some(c) = self
+            .blueprint_table_cell(stream, collisions)
+            .filter(|&c| usable(c))
+        {
+            return Some(c);
         }
         if usable(planned) {
             match terrain::identifier(stream, collisions, planned) {

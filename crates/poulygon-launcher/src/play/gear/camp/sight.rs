@@ -128,6 +128,7 @@ impl Gear {
         let owned = &self.camp.owned;
         let wild = |q: [i32; 3]| {
             !owned.iter().any(|(o, _)| *o == q)
+                && !self.camp.lining.contains(&q)
                 && terrain::identifier(stream, collisions, q).is_some_and(terrain::natural_solid)
         };
         let air = |q: [i32; 3]| terrain::identifier(stream, collisions, q) == Some("minecraft:air");

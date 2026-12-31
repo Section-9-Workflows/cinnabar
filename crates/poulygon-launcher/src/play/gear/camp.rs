@@ -24,6 +24,11 @@ pub struct Camp {
     pub owned: Vec<([i32; 3], String)>,
     pub pending_place: Option<([i32; 3], String)>,
     pub(super) table_move: Option<super::shelter::TableMove>,
+    /// The blueprint fitted to this home, and the cavity cells it filled.
+    pub(super) blueprint: serde_json::Value,
+    pub(super) lining: Vec<[i32; 3]>,
+    #[serde(skip)]
+    pub(super) bank: stores::Bank,
     #[serde(skip)]
     pub pending_since: Option<Duration>,
     pub stored: BTreeMap<String, u32>,
@@ -110,7 +115,7 @@ impl Gear {
         self.shelter.as_ref().is_some_and(|site| {
             site.dimension == stream.current_dimension() && !self.home_adopted_now()
                 && (site.cavity.is_empty() || site.cavity.iter().any(|p| {
-                    !self.camp.owned.iter().any(|(q, _)| q == p)
+                    !self.camp.owned.iter().any(|(q, _)| q == p) && !self.camp.lining.contains(p)
                         && terrain::identifier(stream, collisions, *p).is_some_and(terrain::natural_solid)
                 }))
         })
@@ -161,7 +166,7 @@ impl Gear {
         }
         let unfamiliar_in_cavity = self.shelter.as_ref().is_some_and(|site| {
             site.cavity.iter().any(|p| {
-                !self.camp.owned.iter().any(|(q, _)| q == p)
+                !self.camp.owned.iter().any(|(q, _)| q == p) && !self.camp.lining.contains(p)
                     && !terrain::identifier(stream, collisions, *p).is_some_and(|id| {
                         id == "minecraft:air" || terrain::natural_solid(id) || super::door(id)
                     })
@@ -337,15 +342,29 @@ impl Gear {
             let d_mid = (d_min + 1).min(d_max);
             let d_far = (d_min + 2).min(d_max);
             let (row, lights) = super::shelter::Shelter::fixture_sides(a_min, a_max);
-            let chest = site.cell(d_mid, 0, row);
-            let furnace = site.cell(d_far, 0, row);
+            let spot = |cell, kind, taken: &[[i32; 3]]| {
+                self.camp_fixture_cell(stream, collisions, cell, kind, taken)
+            };
+            let chest = spot(site.cell(d_mid, 0, row), "minecraft:chest", &[]);
+            let furnace = spot(site.cell(d_far, 0, row), "minecraft:furnace", &[chest]);
+            let table = self.camp_table_cell(
+                stream,
+                collisions,
+                site.cell(d_min, 0, row),
+                &[chest, furnace],
+            );
+            let mut taken = vec![chest, furnace];
+            taken.extend(table);
+            let near = spot(site.cell(d_min, 0, lights), "minecraft:torch", &taken);
+            taken.push(near);
+            let far = spot(site.cell(d_max, 0, lights), "minecraft:torch", &taken);
             (
-                self.camp_table_cell(stream, collisions, site.cell(d_min, 0, row), &[chest, furnace]),
+                table,
                 chest,
                 [
                     (furnace, "minecraft:furnace"),
-                    (site.cell(d_min, 0, lights), "minecraft:torch"),
-                    (site.cell(d_max, 0, lights), "minecraft:torch"),
+                    (near, "minecraft:torch"),
+                    (far, "minecraft:torch"),
                 ],
             )
         };
@@ -671,7 +690,8 @@ impl Gear {
         player: &mut PlayerState,
         p: [i32; 3],
     ) -> bool {
-        if !self
+        if self.camp.lining.contains(&p)
+            || !self
             .shelter
             .as_ref()
             .is_some_and(|site| site.cavity.contains(&p))
@@ -727,6 +747,7 @@ impl Gear {
                 q[1] == target[1]
                     && (q[0] - target[0]).abs() + (q[2] - target[2]).abs() == 1
                     && !self.camp.owned.iter().any(|(p, _)| p == *q)
+                    && !self.camp.lining.contains(q)
             })
             .filter_map(|q| terrain::identifier(stream, collisions, *q).map(|id| (*q, id)))
             .filter(|(_, id)| terrain::natural_solid(id))
@@ -872,7 +893,7 @@ impl Gear {
     ) -> bool {
         let site = self.shelter.as_ref().unwrap();
         if site.cavity.iter().any(|p| {
-            if self.camp.owned.iter().any(|(q, _)| q == p) {
+            if self.camp.owned.iter().any(|(q, _)| q == p) || self.camp.lining.contains(p) {
                 return false;
             }
             !terrain::identifier(stream, collisions, *p).is_some_and(|id| {
@@ -887,7 +908,7 @@ impl Gear {
         let next = site
             .cavity
             .iter()
-            .filter(|p| !self.camp.owned.iter().any(|(q, _)| q == *p))
+            .filter(|p| !self.camp.owned.iter().any(|(q, _)| q == *p) && !self.camp.lining.contains(p))
             .filter_map(|p| {
                 terrain::identifier(stream, collisions, *p)
                     .filter(|id| terrain::natural_solid(id))
@@ -937,7 +958,7 @@ impl Gear {
         let inside = self.shelter.as_ref().is_some_and(|site| {
             let cell = feet.map(|v| v.floor() as i32);
             let (d, h, a) = site.local_coords(cell);
-            d >= 0 && (0..=2).contains(&h) && a.abs() <= 3
+            d >= 0 && (0..=2).contains(&h) && (a.abs() <= 3 || site.cavity.contains(&cell))
         });
         let interior = self
             .shelter
@@ -1045,7 +1066,8 @@ impl Gear {
         // in the same cavity row, so a room at least three deep holds both.
         let d = (d_max - 1).max(2);
         let a = (a_min + a_max) / 2;
-        let p = site.cell(d, 0, a);
+        let p = self.camp_bed_cell(stream, collisions, site.cell(d, 0, a));
+        let (d, _, a) = site.local_coords(p);
         let neighbours = [
             site.cell(d.saturating_sub(1), 0, a),
             site.cell(d + 1, 0, a),

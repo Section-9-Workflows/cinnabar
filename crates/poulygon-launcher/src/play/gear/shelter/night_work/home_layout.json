@@ -1,0 +1,80 @@
+{
+  "format": "manders-home-layout",
+  "version": 1,
+  "name": "room0-hillside-home",
+  "frame": "Cells are [depth, height, across] from the doorway mouth. Depth runs inward, height up from the floor air cell, across to the side.",
+  "bounds": {
+    "max_depth": 8,
+    "max_across": 5,
+    "max_reach_sq": 50,
+    "max_carved": 90,
+    "max_floor_drop": 0
+  },
+  "stages": [
+    {"name": "defense", "summary": "Patch and thicken the shell, hang the inner door of the airlock"},
+    {"name": "utility", "summary": "Carve the chest alcove first, then grow the main room and carve alcoves for the table, bed and furnace"},
+    {"name": "decoration", "summary": "Floor border, corner pillars, door frame, wall accents and torches"}
+  ],
+  "stage_spacing_s": 900,
+  "defense": {
+    "shell": 1,
+    "reinforced_shell": 2,
+    "known_breaches": [
+      {"mouth": [-109, 73, -79], "cells": [[-107, 74, -81], [-106, 73, -82], [-106, 74, -82]]}
+    ],
+    "inner_door_depth": 2,
+    "min_free_floor": 7,
+    "max_lining": 18,
+    "landing_sides": [[-1, -1, 1], [-1, -1, -1], [-2, -1, 0]],
+    "max_outside": 24
+  },
+  "room": {
+    "target_floor": 25,
+    "span": 5,
+    "headroom": 3,
+    "min_headroom": 2,
+    "min_gain": 4
+  },
+  "alcoves": [
+    {"kind": "chest", "block": "minecraft:chest", "size": 1, "headroom": 2},
+    {"kind": "table", "block": "minecraft:crafting_table", "size": 1, "headroom": 2},
+    {"kind": "bed", "block": "minecraft:bed", "size": 2, "headroom": 2},
+    {"kind": "furnace", "block": "minecraft:furnace", "size": 1, "headroom": 2}
+  ],
+  "max_fixture_walk": 6,
+  "decoration": {
+    "max_swaps": 16,
+    "max_pillars": 4,
+    "pillar_min_floor": 16,
+    "torches": 2,
+    "automaton": {"solid_percent": 75, "accent_sums": [2, 3], "generations": 10, "max_accents": 4}
+  },
+  "gallery": {"max_columns": 4, "max_ore": 6, "cobblestone_target": 32},
+  "materials": {
+    "stone": ["minecraft:cobblestone", "minecraft:cobbled_deepslate"],
+    "fill": ["minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:dirt", "minecraft:coarse_dirt"],
+    "fill_reserve": 4,
+    "stone_reserve": 3
+  },
+  "palette": {
+    " ": "untouched",
+    ".": "room",
+    ",": "carve",
+    "#": "shell",
+    "=": "lining",
+    "+": "outside_fill",
+    "P": "outer_plug",
+    "D": "inner_door",
+    "r": "rest",
+    "T": "table",
+    "C": "chest",
+    "F": "furnace",
+    "B": "bed",
+    "o": "floor_border",
+    "I": "pillar",
+    "f": "door_frame",
+    "a": "accent",
+    "t": "torch",
+    "g": "gallery"
+  }
+}
