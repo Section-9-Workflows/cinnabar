@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod evidence;
+mod pocket_gate;
 
 const STALL: Duration = Duration::from_secs(5);
 const CLEAR: f32 = 7.;
@@ -59,6 +60,7 @@ pub(super) struct Survival {
     /// The player ended up outside any walled cell after a failed roof, so
     /// the older hide fallback in `tick_night_pocket` keeps this episode.
     pocket_hide_fallback: bool,
+    pocket_gate: pocket_gate::PocketGate,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -1013,6 +1015,8 @@ impl Gear {
         }
         let yield_input = retreat_path || reason.is_some() || backing.is_some() || skill_owns_input;
         self.landing_fill_input(feet, rotation, now, yield_input, input);
+        let reflex_input = reason.is_some() || backing.is_some() || skill_owns_input;
+        self.pocket_gate_input(stream, feet, rotation, grounded, now, reflex_input, input);
         // Sneak while holding a sealed pocket or closed room 0 whenever any
         // remote player is within tracking range, hiding the Bedrock gamertag
         // behind solid blocks without suppressing active block interactions.
@@ -2399,6 +2403,7 @@ impl Gear {
     fn reset_night_pocket_state(&mut self) {
         self.survival.pocket_roof = None;
         self.survival.pocket_hide_fallback = false;
+        self.survival.pocket_gate.reset();
         self.dig_pocket_step = 0;
         self.dig_pocket_target = None;
         self.dig_pocket_goal = None;
@@ -2542,6 +2547,9 @@ impl Gear {
                     self.dig_pocket_step = 6;
                     self.dig_pocket_started_at = now;
                     self.dig_pocket_sent_at = Duration::ZERO;
+                    if self.pocket_seal_refused("decoy_seal", base, stream, collisions, feet, now) {
+                        return true;
+                    }
                     self.hide_sealed = self.hide_sealed || all_solid;
                     self.pocket_state = "sealed_verified";
                     self.set_get_safe_step("hold_pocket", feet);
@@ -2637,6 +2645,11 @@ impl Gear {
         {
             let base = feet.map(|v| v.floor() as i32);
             let (sides, solid, all_solid) = verify_cavity_six_sides(stream, collisions, base);
+            if all_solid
+                && self.pocket_seal_refused("fallback_seal", base, stream, collisions, feet, now)
+            {
+                return true;
+            }
             if all_solid {
                 self.pocket_state = "sealed_verified";
                 self.events.push(json!({
@@ -3067,6 +3080,21 @@ impl Gear {
         feet: [f32; 3],
         now: Duration,
     ) -> bool {
+        let drove = self.dig_down_pocket_step(stream, collisions, player, feet, now);
+        if drove {
+            self.pocket_controls_taken(now);
+        }
+        drove
+    }
+
+    fn dig_down_pocket_step(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        player: &mut PlayerState,
+        feet: [f32; 3],
+        now: Duration,
+    ) -> bool {
         if self.dig_pocket_step != 7
             && (self.doorway_plug_active
                 || self.shelter.as_ref().is_some_and(|site| {
@@ -3213,6 +3241,25 @@ impl Gear {
 
         // STEP 0: Check standing column or walk to nearest eligible natural ground.
         if self.dig_pocket_step == 0 {
+            let watch = self.pocket_watch(stream, collisions, feet, now);
+            let deep = |x: i32, y: i32, z: i32| {
+                !(solid_block([x, y - 3, z]) && has_roof_support(x, y, z))
+            };
+            // Remembers one good column that a mob ruled out.
+            let mob_site = std::cell::Cell::new(None);
+            let mob_free = |x: i32, y: i32, z: i32| {
+                let free = watch.check([x, y, z], || deep(x, y, z)).is_none();
+                if !free && mob_site.get().is_none() {
+                    mob_site.set(Some([x, y, z]));
+                }
+                free
+            };
+            let refused = watch
+                .check(base, || deep(base[0], base[1], base[2]))
+                .map(|v| (v, "dig_start", base));
+            if self.pocket_retreat(&watch, refused, stream, collisions, player, feet, now) {
+                return true;
+            }
             let under = [base[0], base[1] - 1, base[2]];
             let on_ground = (feet[1] - base[1] as f32).abs() <= 0.3;
             let standing_ok = on_ground
@@ -3314,7 +3361,10 @@ impl Gear {
                     let still_hidden = active_attacker
                         .as_ref()
                         .is_none_or(|(_, _, _, att_pos)| !attacker_sees(*att_pos, gx, gy, gz));
-                    if eligible_column(gx, gy, gz, true) && (!evade_standing_site || still_hidden) {
+                    if eligible_column(gx, gy, gz, true)
+                        && (!evade_standing_site || still_hidden)
+                        && mob_free(gx, gy, gz)
+                    {
                         Some(existing)
                     } else {
                         self.dig_pocket_goal = None;
@@ -3341,6 +3391,7 @@ impl Gear {
                                             let cu = [x, y - 1, z];
                                             if rejected_cells.contains(&cu)
                                                 || !eligible_column(x, y, z, allow_hard_third)
+                                                || !mob_free(x, y, z)
                                             {
                                                 continue;
                                             }
@@ -3396,6 +3447,7 @@ impl Gear {
                                         let cu = [x, y - 1, z];
                                         if !rejected_cells.contains(&cu)
                                             && eligible_column(x, y, z, allow_hard_third)
+                                            && mob_free(x, y, z)
                                         {
                                             return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
                                         }
@@ -3422,6 +3474,7 @@ impl Gear {
                                         let cu = [x, y - 1, z];
                                         if !rejected_cells.contains(&cu)
                                             && eligible_column(x, y, z, allow_hard_third)
+                                            && mob_free(x, y, z)
                                         {
                                             return Some([x as f32 + 0.5, y as f32, z as f32 + 0.5]);
                                         }
@@ -3494,9 +3547,16 @@ impl Gear {
                     return true;
                 }
                 if !standing_ok {
+                    if let Some(site) = mob_site.get()
+                        && let Some(v) = Self::pocket_search_refused(&watch, site, feet)
+                    {
+                        let refused = Some((v, "site_search", site));
+                        return self.pocket_retreat(&watch, refused, stream, collisions, player, feet, now);
+                    }
                     return false;
                 }
             }
+            self.pocket_gate_passed(&watch, base, deep(base[0], base[1], base[2]), feet);
             if let Some((att_id, ref att_name, att_dist, _)) = active_attacker {
                 self.events.push(json!({
                     "kind": "player_evasion_pocket_site_ready",
@@ -3811,6 +3871,10 @@ impl Gear {
             let base = night.map_or(base, |r| [r.cell[0], r.cell[1] - 2, r.cell[2]]);
             let roof = [base[0], base[1] + 2, base[2]];
             if solid_block(roof) {
+                if self.pocket_seal_refused("seal", base, stream, collisions, feet, now) {
+                    self.remember_plug(stream.current_dimension(), roof);
+                    return true;
+                }
                 if let Some(r) = night {
                     if r.miss_since.is_some() {
                         self.log_pocket_roof("dig_pocket_roof_recovered", &r, "roof_solid", feet);
@@ -4118,6 +4182,17 @@ impl Gear {
         // STEP 6: Hold sealed inside the verified 6-side pocket until dawn.
         if self.dig_pocket_step == 6 {
             let roof = [base[0], base[1] + 2, base[2]];
+            // Step 6 shuts out the flee and combat owners, so a mob that got
+            // in after the seal has to end the hold here.
+            let held = match self.survival.pocket_roof {
+                Some(r) if r.pinned && r.cell[0] == base[0] && r.cell[2] == base[2] => {
+                    [base[0], r.cell[1] - 2, base[2]]
+                }
+                _ => base,
+            };
+            if self.pocket_seal_refused("hold", held, stream, collisions, feet, now) {
+                return true;
+            }
             let wall_breached = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dz)| {
                 !solid_block([base[0] + dx, base[1], base[2] + dz])
                     || !solid_block([base[0] + dx, base[1] + 1, base[2] + dz])
