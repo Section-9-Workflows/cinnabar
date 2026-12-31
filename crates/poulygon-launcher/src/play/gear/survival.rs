@@ -2323,7 +2323,7 @@ impl Gear {
     /// home, hold until dawn, then hand back to the home route.
     /// Next leg goal, capped at 20 blocks toward home and rotated away from
     /// cells previously rejected for this route. Never returns the far anchor.
-    fn home_route_local_leg(&self, feet: [f32; 3], home: [f32; 3]) -> Option<[f32; 3]> {
+    pub(super) fn home_route_local_leg(&self, feet: [f32; 3], home: [f32; 3]) -> Option<[f32; 3]> {
         let dx = home[0] - feet[0];
         let dz = home[2] - feet[2];
         let dist = dx.hypot(dz);

@@ -126,6 +126,10 @@ pub(super) struct HuntState {
     owner: Option<HuntOwner>,
     /// Committed bounded outward search leg.
     search_leg: Option<[f32; 3]>,
+    /// After a flee or emergency ends a hunt, no new lock until this
+    /// instant: re-approaching the same ground at once is the cycle
+    /// the owner watched on R106.
+    flee_break_until: Option<Duration>,
     target: Option<TrackedPrey>,
     /// Committed short travel leg toward a far live animal: (runtime_id, leg, started_at).
     approach_leg: Option<(u64, [f32; 3], Duration)>,
@@ -219,6 +223,9 @@ impl HuntState {
 
     /// End the owner after the drops are collected, with the reason logged.
     fn release_owner(&mut self, reason: &str, now: Duration) {
+        if reason.contains("flee") || reason.contains("emergency") || reason.contains("hostile") {
+            self.flee_break_until = Some(now + Duration::from_secs(20));
+        }
         if let Some(owner) = self.owner.take() {
             tracing::info!(
                 runtime_id = owner.runtime_id,
@@ -428,6 +435,43 @@ impl Gear {
     pub(super) fn wool_in_range(&self, goal: [f32; 3]) -> bool {
         self.distance_from_home(goal)
             .is_none_or(|d| d <= self.supply_trip_radius())
+    }
+
+    /// Health at or below this fraction hunts under the low-health
+    /// rules. On R106 the player hunted beside a creeper at 0.36 and
+    /// was hit down to 0.23 within the minute.
+    pub(super) fn low_health_hunting(&self) -> bool {
+        self.health_fraction.is_some_and(|h| h <= 0.35)
+    }
+
+    /// A listed hostile inside this distance ends or blocks a hunt.
+    /// The R106 cycle ran on a creeper listed at 6.7 to 9.3 m while
+    /// the hunt kept re-approaching its ground.
+    pub(super) fn hunt_hostile_close(&self) -> bool {
+        self.menu_state.threats.iter().any(|t| {
+            t["distance"].as_f64().unwrap_or(f64::MAX) <= 16.
+        })
+    }
+
+    /// Start the home route after a hunt abort or a low-health kill,
+    /// logging what displaced the hunt.
+    pub(super) fn hunt_home_return(&mut self, feet: [f32; 3], now: Duration, reason: &str) {
+        let Some(home) = self.menu_state.home else {
+            return;
+        };
+        if horizontal(feet, home) <= 3. {
+            return;
+        }
+        self.home_route_active = true;
+        self.home_route_goal = self.home_route_local_leg(feet, home);
+        self.home_route_leg_started_at = now;
+        self.home_route_progress_at = now;
+        self.events.push(serde_json::json!({
+            "kind": "hunt_aborted_home",
+            "reason": reason,
+            "position": feet,
+        }));
+        tracing::info!(reason, position = ?feet, "Hunt aborted: returning home");
     }
 
     pub(in crate::play::gear) fn wool_step_offer(
@@ -1673,6 +1717,19 @@ impl Gear {
             self.hunt.travel_anchor = None;
             self.hunt.step_down = None;
         }
+        // Cheapest food first: anything edible already carried is
+        // eaten before the hunt walks anywhere. On R106 the player
+        // hunted at hunger 0.25 to 0.30 with nothing edible carried,
+        // so this is a guard for the days it does carry food.
+        if self.hunt.kill_site.is_none()
+            && super::count(player, health::edible_food) > 0
+            && player.facts.hunger().is_some_and(|h| {
+                u32::from(h.current()) * 10 < u32::from(h.maximum()).max(1) * 9
+            })
+            && self.nourish(stream, collisions, player, feet, now, false)
+        {
+            return FoodChoiceStep::Active;
+        }
         let food_hunt = hunt_mode
             && active.params.get("kind").and_then(Value::as_str) == Some("food");
         let want_wool = hunt_mode && !food_hunt && needs_bed_wool(player, self.camp.bed_registered);
@@ -1752,6 +1809,9 @@ impl Gear {
                 }
             }
             self.hunt.release_owner("food_eaten", now);
+            if self.low_health_hunting() {
+                self.hunt_home_return(feet, now, "kill_at_low_health");
+            }
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
@@ -1827,6 +1887,9 @@ impl Gear {
                 }
             }
             self.hunt.release_owner("hunt_gain_confirmed", now);
+            if self.low_health_hunting() {
+                self.hunt_home_return(feet, now, "kill_at_low_health");
+            }
             self.hunt.kill_site = None;
             self.hunt.target = None;
             self.hunt.approach_leg = None;
@@ -2221,6 +2284,17 @@ impl Gear {
                 Some(actor) => {
                     let hdist = horizontal(feet, actor.position);
                     let dy = (actor.position[1] - feet[1]).abs();
+                    if hdist > MELEE_RANGE && self.hunt_hostile_close() {
+                        self.hunt.release_owner("hostile_close", now);
+                        self.hunt.target = None;
+                        self.hunt.approach_leg = None;
+                        self.hunt.approach = None;
+                        self.hunt.route_blocked_since = None;
+                        if self.low_health_hunting() {
+                            self.hunt_home_return(feet, now, "low_health_hostile_close");
+                        }
+                        return FoodChoiceStep::Failed("hostile_close");
+                    }
                     let still_allowed = still_roaming(stream, collisions, actor)
                         && if want_wool {
                             self.wool_in_range(actor.position)
@@ -2323,10 +2397,42 @@ impl Gear {
         }
 
         for _ in 0..4 {
+            if self.hunt.target.is_none() {
+                // One owner keeps a hunt until a kill, a real threat or
+                // the daylight deadline. A listed hostile within 16 m
+                // is that threat: it blocks a new lock, and after a
+                // flee ends a hunt a 20 s break stops the immediate
+                // re-approach the owner watched cycling on R106.
+                if self.hunt_hostile_close() {
+                    if self.low_health_hunting() {
+                        self.hunt_home_return(feet, now, "low_health_hostile_close");
+                    }
+                    return FoodChoiceStep::Failed("hostile_close");
+                }
+                if self.hunt.flee_break_until.is_some_and(|until| now < until) {
+                    return FoodChoiceStep::Failed("hunt_flee_break");
+                }
+                if self.low_health_hunting() && want_wool {
+                    self.hunt_home_return(feet, now, "low_health_wool_trip");
+                    return FoodChoiceStep::Failed("low_health_wool_trip");
+                }
+            }
             if self.hunt.target.is_none()
                 && let Some(animal) =
                     pick_live_animal(stream, collisions, self, player, feet, home, now, want_wool)
             {
+                if self.low_health_hunting()
+                    && self
+                        .distance_from_home(animal.position)
+                        .is_some_and(|d| d > 24.)
+                {
+                    tracing::info!(
+                        actor = animal.runtime_id,
+                        position = ?animal.position,
+                        "Low-health hunt: animal too far from home"
+                    );
+                    return FoodChoiceStep::Failed("low_health_far_target");
+                }
                 let hdist = horizontal(feet, animal.position);
                 tracing::info!(
                     kind = actor_kind_str(animal),

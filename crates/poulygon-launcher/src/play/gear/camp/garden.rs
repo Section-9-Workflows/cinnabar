@@ -244,6 +244,33 @@ impl Gear {
                     return true;
                 }
                 Some("minecraft:wheat") => {
+                    // Bone meal from the bones skeletons drop speeds
+                    // one crop instead of waiting out the growth.
+                    if let Some(slot) = items(player)
+                        .find(|(_, id, _)| *id == "minecraft:bone_meal")
+                        .map(|(s, _, _)| s)
+                    {
+                        if equip(player, slot, stream.local_player_runtime_id()) {
+                            self.goal = Some(crop.map(|v| v as f32 + 0.5));
+                            self.use_block = Some((crop, true));
+                            self.note("Feeding wheat with bone meal");
+                        }
+                        return true;
+                    }
+                    if super::super::count(player, |id| id == "minecraft:bone") > 0
+                        && !self.ensure_supply(
+                            stream,
+                            collisions,
+                            player,
+                            feet,
+                            now,
+                            "minecraft:bone_meal",
+                            1,
+                            &mut Vec::new(),
+                        )
+                    {
+                        return true;
+                    }
                     let mature = terrain::runtime_id(stream, crop)
                         .and_then(|id| {
                             collisions.block_canonical_state(stream.network_id_mode(), id)
