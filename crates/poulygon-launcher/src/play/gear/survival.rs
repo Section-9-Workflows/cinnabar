@@ -48,6 +48,7 @@ pub(super) struct Survival {
     door_approach: Option<(Option<u64>, [f32; 3])>,
     door_approach_log_at: Option<Duration>,
     pub(super) door_restore: super::shelter::DoorRestore,
+    pub(super) table_mover: super::shelter::TableMover,
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,

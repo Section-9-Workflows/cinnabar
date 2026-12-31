@@ -220,6 +220,7 @@ impl Gear {
             || id(ground).is_none_or(is_interactive_ground)
             || self.own_home_wall(stream, collisions, ground)
             || self.rejected.iter().any(|(p, until)| *p == cell && *until > now)
+            || (in_shelter_cavity && self.blocks_home_entry(stream, collisions, &[cell]))
         {
             return false;
         }

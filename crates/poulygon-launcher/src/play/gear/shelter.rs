@@ -13,8 +13,10 @@ use std::time::Duration;
 
 mod door_restore;
 mod excavation;
+mod passage;
 mod shell;
 pub(super) use door_restore::DoorRestore;
+pub(super) use passage::{TableMove, TableMover};
 use excavation::SITE_PATIENCE;
 
 pub(super) const ROOM_DEPTH: i32 = 2;
@@ -88,7 +90,7 @@ impl Shelter {
                 let id = terrain::identifier(stream, collisions, self.cell(d, h, 0));
                 id == Some("minecraft:air") || (d == 0 && id.is_some_and(door))
             })
-        })
+        }) && self.passage_clear(stream, collisions)
     }
     pub fn resume(&mut self) {
         self.last_block = None;
@@ -1973,9 +1975,11 @@ impl Gear {
         if self.home_adopted_now()
             || site.dimension != stream.current_dimension()
             || !site.loaded(stream, collisions)
-            || (!site.contains(feet) && !at_approach && !(carrying_door && self.at_home(feet)))
         {
             return false;
+        }
+        if !site.contains(feet) && !at_approach && !(carrying_door && self.at_home(feet)) {
+            return self.move_table_step(stream, collisions, player, feet, now);
         }
         let holes = site.shell_holes(stream, collisions);
         let has_door = site.has_door(stream, collisions);
@@ -2042,6 +2046,10 @@ impl Gear {
                 self.shell_repair_after = now + SHELL_REPAIR_SPACING;
             }
             return false;
+        }
+        // The door waits for a clear passage, so the table moves first.
+        if self.move_table_step(stream, collisions, player, feet, now) {
+            return true;
         }
         let door_floor_solid = terrain::identifier(stream, collisions, door_cell)
             .is_some_and(terrain::shelter_shell_solid);

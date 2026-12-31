@@ -336,6 +336,7 @@ impl Gear {
                 dimension,
             ) || self.own_home_wall(stream, collisions, target)
                 || self.own_home_mouth_plug(stream, collisions, target)
+                || self.moving_own_table(stream, collisions, target)
                 || self
                     .own_home_approach_blocker_at(stream, collisions, target)
                     .is_some();
