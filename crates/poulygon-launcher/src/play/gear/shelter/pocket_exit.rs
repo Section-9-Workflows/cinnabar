@@ -10,6 +10,11 @@
 //! the pocket shut. An enderman counts only when it is angry or
 //! targeting the player. The wait is bounded so the expedition still
 //! has most of the day. Damage during an opening puts the fill back.
+//! When the bound expires with the hostile still near, the exit does
+//! not hold a second time and does not break the roof over the pocket.
+//! It cuts the stair on the side farthest from the hostile, tunnels
+//! at least one cell away underground, and surfaces there. The exit
+//! event names that side and the hostile distance at the bound.
 
 use super::super::{Gear, Objective};
 use chunk_pipeline::WorldStream;
@@ -337,6 +342,7 @@ impl Gear {
                 );
                 return true;
             }
+            self.survival.pocket_exit_bound_threat = Some(threat.clone());
             self.events.push(json!({
                 "kind": "pocket_exit_hold",
                 "reason": "hold_limit",

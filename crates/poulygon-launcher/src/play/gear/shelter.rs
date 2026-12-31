@@ -22,7 +22,7 @@ mod pocket_exit;
 mod shell;
 pub(super) use door_restore::DoorRestore;
 pub(super) use expedition::{Expedition, ExpeditionProgress};
-pub(super) use pocket_exit::{exit_hold_range, threat_holds_exit};
+pub(super) use pocket_exit::{ExitThreat, exit_hold_range, threat_holds_exit};
 pub(super) use inside_fill::{InsideFill, InsideFillNeed};
 pub(super) use landing_fill::{LandingFill, carries_landing_fill};
 pub(super) use night_work::NightWork;

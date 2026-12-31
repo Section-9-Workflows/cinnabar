@@ -246,6 +246,11 @@ impl Gear {
             return;
         }
         self.survival.expedition.yielded = false;
+        // A dawn resume starts a fresh recovery, as a restore does. Without
+        // this, a recover start left over from the join or a respawn stays
+        // set and the dawn walk back logs no start or end of its own.
+        self.survival.expedition.recover_from = None;
+        self.survival.expedition.recover_gap = 0.0;
         self.events.push(json!({
             "kind": "expedition_resumed",
             "reason": reason,

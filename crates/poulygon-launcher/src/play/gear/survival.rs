@@ -74,6 +74,9 @@ pub(super) struct Survival {
     pub(super) pocket_exit_started_at: Option<Duration>,
     /// Stair side chosen away from the last opening threat.
     pub(super) pocket_exit_away: Option<(i32, i32)>,
+    /// Hostile still near when the dawn hold bound expired. The exit then
+    /// leaves by the far side and does not start a second hold.
+    pub(super) pocket_exit_bound_threat: Option<super::shelter::ExitThreat>,
 }
 
 /// How long step 5 retries a missing roof face against the anchored roof.
@@ -2608,6 +2611,7 @@ impl Gear {
         self.survival.pocket_exit_health = None;
         self.survival.pocket_exit_started_at = None;
         self.survival.pocket_exit_away = None;
+        self.survival.pocket_exit_bound_threat = None;
         self.dig_pocket_step = 0;
         self.dig_pocket_target = None;
         self.dig_pocket_goal = None;
@@ -4793,6 +4797,12 @@ impl Gear {
             let roof = self
                 .hide_roof
                 .unwrap_or([base[0], base[1] + 2, base[2]]);
+            // The hold bound already expired once before this exit started.
+            // A second hold in here would block the climb until the 35 s
+            // exit timer ran out, which is how the R118 and R119 exits
+            // aborted. A bound exit keeps cutting by the far side instead.
+            let bound_threat = self.survival.pocket_exit_bound_threat.clone();
+            let far_side_exit = bound_threat.is_some();
             if self.pocket_exit_drew_damage(now) {
                 let fill = self.place_fill_inventory(player).is_some();
                 self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
@@ -4801,8 +4811,9 @@ impl Gear {
                 }
             }
             // Recheck live ranged and explosive hostiles before the roof
-            // breaks, while climbing, and again at exit completion.
-            if self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
+            // breaks, while climbing, and again at exit completion. A
+            // bound exit skips the recheck, for the reason above.
+            if !far_side_exit && self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
                 if !standable_open(roof) {
                     return true;
                 }
@@ -4817,7 +4828,7 @@ impl Gear {
                 && standable_open([base[0], base[1] + 1, base[2]])
                 && standable_open([base[0], base[1] + 2, base[2]]);
             if at_surface {
-                if self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
+                if !far_side_exit && self.hold_pocket_exit_for_threat(stream, collisions, feet, now, roof) {
                     let fill = self.place_fill_inventory(player).is_some();
                     self.reseal_pocket_after_exit_damage(feet, now, roof, fill);
                     return true;
@@ -4825,11 +4836,16 @@ impl Gear {
                 self.events.push(json!({
                     "kind": "dig_pocket_exited", "reason": "dawn",
                     "position": feet, "surface_y": cy,
+                    "exit_side": self.survival.pocket_exit_away,
+                    "far_side_exit": far_side_exit,
+                    "hostile": bound_threat.as_ref().map(|t| t.kind.clone()),
+                    "hostile_distance": bound_threat.as_ref().map(|t| t.distance),
+                    "hostile_position": bound_threat.as_ref().map(|t| t.position),
                 }));
                 self.events.push(json!({
                     "kind": "get_safe_completed", "step": "dawn_exit", "position": feet,
                 }));
-                tracing::info!(position = ?feet, surface_y = cy, "Night pocket dawn exit completed");
+                tracing::info!(position = ?feet, surface_y = cy, far_side_exit, exit_side = ?self.survival.pocket_exit_away, hostile_distance = bound_threat.as_ref().map(|t| t.distance), "Night pocket dawn exit completed");
                 eprintln!("Night pocket dawn exit completed pos={feet:?} surface_y={cy}");
                 self.hide = None;
                 self.hide_sealed = false;
@@ -4851,14 +4867,18 @@ impl Gear {
                 self.reset_night_pocket_state();
                 return false;
             }
-            // Phase 7a: Break any block directly above our head first.
+            // Phase 7a: Break any block directly above our head first. A
+            // bound exit skips this, so it surfaces by the far side and not
+            // through the roof the hostile is standing over.
             let overhead = [base[0], base[1] + 2, base[2]];
-            if !standable_open(overhead)
+            if !far_side_exit
+                && !standable_open(overhead)
                 && self.hold_pocket_exit_for_threat(stream, collisions, feet, now, overhead)
             {
                 return true;
             }
-            if !standable_open(overhead)
+            if !far_side_exit
+                && !standable_open(overhead)
                 && (no_other_build(overhead)
                     || super::escape::own_plug_reopen(
                         stream,
@@ -7154,6 +7174,121 @@ impl Gear {
         self.home_route_reason = None;
     }
 
+    /// Diagnostic-only probe for a blocked flee. It walks the same nine
+    /// rays the flee goal probe uses, one block at a time, and names why
+    /// each ray ends. It chooses no goal and drives no movement. The work
+    /// is bounded: nine rays, sixteen steps each, on a blocked tick only.
+    fn flee_blocked_diagnostic(
+        &self,
+        stream: &WorldStream,
+        collisions: &Blocks,
+        feet: [f32; 3],
+        threat_pos: Option<[f32; 3]>,
+    ) -> Value {
+        let Some(threat) = threat_pos else {
+            return json!({ "threat_position": null, "candidates": [] });
+        };
+        let world = sim::PaletteWorld::for_movement(
+            stream.collision_store(),
+            collisions.registry(stream.network_id_mode()),
+            stream.current_dimension(),
+        );
+        let dx = feet[0] - threat[0];
+        let dz = feet[2] - threat[2];
+        let len = dx.hypot(dz).max(0.01);
+        let (ux, uz) = (dx / len, dz / len);
+        let start_dist = len;
+        let to_threat_x = threat[0] - feet[0];
+        let to_threat_z = threat[2] - feet[2];
+        let to_len = to_threat_x.hypot(to_threat_z).max(0.01);
+        let bearing_deg = (to_threat_z / to_len).atan2(to_threat_x / to_len).to_degrees();
+        let nearby: Vec<([f32; 3], bool)> = self
+            .menu_state
+            .threats
+            .iter()
+            .filter_map(|t| {
+                let pos = t["position"].as_array()?;
+                let kind = t["kind"].as_str().unwrap_or("");
+                Some((
+                    [
+                        pos.first()?.as_f64()? as f32,
+                        pos.get(1)?.as_f64()? as f32,
+                        pos.get(2)?.as_f64()? as f32,
+                    ],
+                    is_ranged_hostile_kind(kind),
+                ))
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        for angle in [
+            0.0_f32, 0.524, -0.524, 1.047, -1.047, 1.571, -1.571, 2.094, -2.094,
+        ] {
+            let (sin_a, cos_a) = angle.sin_cos();
+            let dir_x = ux * cos_a - uz * sin_a;
+            let dir_z = ux * sin_a + uz * cos_a;
+            let mut cur_y = feet[1];
+            let mut furthest: Option<(u32, f32, [f32; 3])> = None;
+            let mut stopped_at: Option<u32> = None;
+            for step in 1u32..=16 {
+                let sx = feet[0] + dir_x * step as f32;
+                let sz = feet[2] + dir_z * step as f32;
+                let Some(next_y) =
+                    crate::play::observer::navigation::standing(&world, sx, sz, cur_y)
+                        .map(|landed| landed[1])
+                else {
+                    stopped_at = Some(step);
+                    break;
+                };
+                cur_y = next_y;
+                let end_dist = (sx - threat[0]).hypot(sz - threat[2]);
+                furthest = Some((step, end_dist - start_dist, [sx, cur_y, sz]));
+            }
+            let (steps, gain, goal) = match furthest {
+                Some((s, g, p)) => (s, g, Some(p)),
+                None => (0, 0.0, None),
+            };
+            let secondary = goal.is_some_and(|g| {
+                nearby.iter().any(|&(t, is_ranged)| {
+                    if (t[0] - threat[0]).hypot(t[2] - threat[2]) <= 0.5 {
+                        return false;
+                    }
+                    let t_start = (feet[0] - t[0]).hypot(feet[2] - t[2]);
+                    let t_goal = (g[0] - t[0]).hypot(g[2] - t[2]);
+                    if is_ranged {
+                        t_goal < 20.0 && t_goal + 0.5 < t_start
+                    } else {
+                        t_goal < 4.5 && t_goal + 0.25 < t_start
+                    }
+                })
+            });
+            let rejected = if steps == 0 {
+                "no_standable_cell"
+            } else if steps < 3 {
+                "no_standable_beyond_2_steps"
+            } else if secondary {
+                "secondary_threat"
+            } else if steps < 6 || gain < 2.0 {
+                "short_or_low_gain"
+            } else {
+                "standable_candidate"
+            };
+            candidates.push(json!({
+                "angle_deg": (angle.to_degrees() * 10.0).round() / 10.0,
+                "goal": goal,
+                "furthest_step": steps,
+                "threat_gain": gain,
+                "stopped_at_step": stopped_at,
+                "rejected_reason": rejected,
+            }));
+        }
+        json!({
+            "threat_position": threat,
+            "threat_bearing_deg": (bearing_deg * 10.0).round() / 10.0,
+            "threat_bearing": [to_threat_x / to_len, to_threat_z / to_len],
+            "candidates": candidates,
+        })
+    }
+
     /// One persistent execution owner for a served flee choice. Moves away from
     /// the threat, preferring the home path when it leads away without closing
     /// on another known ranged hostile, and completes with release hysteresis
@@ -7421,8 +7556,19 @@ impl Gear {
             );
             return false;
         }
+        // Block checks run on the flee owner's own clock. The brain
+        // decision clock can be far older: on R119 a flee that started on
+        // the dawn-exit tick blocked at once with an elapsed of 48.39 s,
+        // because the model decision had started 48 s earlier while the
+        // player was still inside the pocket. That age stays visible as
+        // a diagnostic, and it no longer blocks a new owner by itself.
+        let owner_elapsed = if self.flee_owner_active {
+            now.saturating_sub(self.flee_owner_started_at)
+        } else {
+            Duration::ZERO
+        };
         let blocked_reason = if stalled_for >= Duration::from_secs(10)
-            || (elapsed >= Duration::from_secs(20) && moved_from_anchor < 1.)
+            || (owner_elapsed >= Duration::from_secs(20) && moved_from_anchor < 1.)
         {
             Some("cornered")
         } else if ranged
@@ -7430,21 +7576,33 @@ impl Gear {
             && self.hide.is_none()
             && !self.in_closed_refuge
             && self.route_blocked_hint
-            && elapsed >= Duration::from_secs(10)
+            && owner_elapsed >= Duration::from_secs(10)
         {
             Some("ranged_threat")
-        } else if self.route_blocked_hint && elapsed >= Duration::from_secs(12) {
+        } else if self.route_blocked_hint && owner_elapsed >= Duration::from_secs(12) {
             Some("no_escape_path")
         } else {
             None
         };
         if let Some(reason) = blocked_reason {
+            let diagnostic = self.flee_blocked_diagnostic(stream, collisions, feet, threat_pos);
             self.events.push(json!({
                 "kind": "flee_owner_blocked", "reason": reason,
                 "position": feet, "threat_distance": threat_dist,
-                "elapsed_seconds": elapsed.as_secs_f64(),
+                "elapsed_seconds": owner_elapsed.as_secs_f64(),
+                "diagnostic": true,
+                "decision_elapsed_seconds": elapsed.as_secs_f64(),
+                "owner_elapsed_seconds": owner_elapsed.as_secs_f64(),
+                "threat_position": diagnostic["threat_position"],
+                "threat_bearing_deg": diagnostic["threat_bearing_deg"],
+                "threat_bearing": diagnostic["threat_bearing"],
+                "diagnostic_candidates": diagnostic["candidates"],
+                "committed_goal": self.flee_owner_goal.map(|(g, _, _)| g),
+                "route_blocked_hint": self.route_blocked_hint,
+                "stalled_seconds": stalled_for.as_secs_f32(),
+                "moved_from_anchor": moved_from_anchor,
             }));
-            tracing::info!(reason, position = ?feet, "Flee owner blocked");
+            tracing::info!(reason, position = ?feet, diagnostic = true, "Flee owner blocked");
             self.flee_owner_blocked = Some(reason.to_owned());
             self.flee_owner_started_at = now;
             self.flee_owner_active = false;
@@ -7732,9 +7890,23 @@ impl Gear {
             self.pursue(Objective::Escape, "Flee blocked: digging cover");
             return true;
         }
+        let diagnostic = self.flee_blocked_diagnostic(stream, collisions, feet, threat_pos);
         self.events.push(json!({
             "kind": "flee_owner_blocked", "reason": "no_escape_path",
             "cell": base, "position": feet, "threat_distance": threat_dist,
+            "diagnostic": true,
+            "decision_elapsed_seconds": elapsed.as_secs_f64(),
+            "owner_elapsed_seconds": if self.flee_owner_active {
+                now.saturating_sub(self.flee_owner_started_at).as_secs_f64()
+            } else {
+                0.0
+            },
+            "threat_position": diagnostic["threat_position"],
+            "threat_bearing_deg": diagnostic["threat_bearing_deg"],
+            "threat_bearing": diagnostic["threat_bearing"],
+            "diagnostic_candidates": diagnostic["candidates"],
+            "committed_goal": self.flee_owner_goal.map(|(g, _, _)| g),
+            "route_blocked_hint": self.route_blocked_hint,
         }));
         self.flee_owner_blocked = Some("no_escape_path".to_owned());
         self.flee_owner_started_at = now;
