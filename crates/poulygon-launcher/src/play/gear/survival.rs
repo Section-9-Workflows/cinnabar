@@ -1285,7 +1285,7 @@ impl Gear {
             }
             return false;
         }
-        if self.tick_expedition(stream, collisions, player, feet, now) {
+        if self.tick_expedition(stream, collisions, player, feet, now, alive) {
             return true;
         }
         if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
@@ -2409,7 +2409,8 @@ impl Gear {
             && !self.doorway_plug_active
             && (self.dig_pocket_step > 0
                 || self.pocket_origin.is_some()
-                || self.far_from_home(feet))
+                || self.far_from_home(feet)
+                || self.expedition_pocket_away(feet))
     }
 
     /// True while actively breaking, dropping, sealing, holding sealed, or
@@ -2656,7 +2657,11 @@ impl Gear {
         if self.doorway_plug_active {
             return false;
         }
-        if !self.far_from_home(feet) && self.dig_pocket_step == 0 && self.pocket_origin.is_none() {
+        if !self.far_from_home(feet)
+            && !self.expedition_pocket_away(feet)
+            && self.dig_pocket_step == 0
+            && self.pocket_origin.is_none()
+        {
             return false;
         }
         if !(self.dark && self.survival.pocket_hide_fallback)
@@ -3154,12 +3159,12 @@ impl Gear {
     ) -> bool {
         if self.dig_pocket_step != 7
             && (self.doorway_plug_active
-                || self.shelter.as_ref().is_some_and(|site| {
+                || (self.shelter.as_ref().is_some_and(|site| {
                     site.dimension == stream.current_dimension()
                         && (feet[0] - (site.mouth[0] as f32 + 0.5))
                             .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                             <= 25.
-                }))
+                }) && !self.expedition_pocket_away(feet)))
         {
             if self.dig_pocket_step != 0 {
                 self.reset_night_pocket_state();

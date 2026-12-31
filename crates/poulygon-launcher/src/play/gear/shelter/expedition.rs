@@ -18,8 +18,13 @@ const LEG: f32 = 14.0;
 const SITE_GAP: f32 = 32.0;
 const BUILD_GAP: f32 = 48.0;
 const SETTLE_AT: usize = 10;
-/// About 40% of a 10 minute daylight remains, so 60% has been used.
-const DAYLIGHT_LEFT: f32 = 240.0;
+/// Slow real dig-to-seal sample from earlier pocket nights, rounded up.
+const POCKET_DIG_SECS: f32 = 10.0;
+/// Extra daylight so the pocket can start where the player stands.
+const POCKET_MARGIN_SECS: f32 = 5.0;
+const YIELD_LEFT: f32 = POCKET_DIG_SECS + POCKET_MARGIN_SECS;
+/// After the expedition has left room 0, dusk cover is the night pocket.
+const DUSK_POCKET_DIST: f32 = 20.0;
 const SCORE_EVERY: Duration = Duration::from_secs(4);
 
 type Cell = [i32; 3];
@@ -51,6 +56,8 @@ pub(in crate::play::gear) struct Expedition {
     leg_at: Duration,
     scored_at: Duration,
     started: bool,
+    yielded: bool,
+    left_room0: bool,
 }
 
 impl Default for Expedition {
@@ -65,13 +72,15 @@ impl Default for Expedition {
             leg_at: Duration::ZERO,
             scored_at: Duration::ZERO,
             started: false,
+            yielded: false,
+            left_room0: false,
         }
     }
 }
 
 impl Expedition {
     pub(in crate::play::gear) fn under_way(&self) -> bool {
-        self.started && self.phase != Phase::Done
+        self.started && self.phase != Phase::Done && !self.yielded
     }
 }
 
@@ -84,23 +93,25 @@ impl Gear {
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
+        alive: bool,
     ) -> bool {
         if self.survival.expedition.phase == Phase::Done {
             return false;
         }
-        if self.dark || self.dusk_near {
+        if self.survival.expedition.yielded {
+            if self.expedition_can_resume() {
+                self.survival.expedition.yielded = false;
+            } else {
+                return false;
+            }
+        }
+        if self.expedition_pocket_window() {
             if self.survival.expedition.under_way() {
-                self.finish_expedition_leg(feet, now, "dusk");
+                self.yield_expedition_for_pocket(feet, now);
             }
             return false;
         }
-        if self
-            .seconds_until_dusk
-            .is_some_and(|left| left <= DAYLIGHT_LEFT)
-        {
-            if self.survival.expedition.under_way() {
-                self.finish_expedition_leg(feet, now, "daylight_used");
-            }
+        if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
             return false;
         }
         let room0_home = self
@@ -122,11 +133,48 @@ impl Gear {
             self.home_route_interrupted_at = None;
         }
         match self.survival.expedition.phase {
-            Phase::Leave => self.expedition_leave(stream, collisions, player, feet, now),
+            Phase::Leave => self.expedition_leave(stream, collisions, player, feet, now, alive),
             Phase::Travel => self.expedition_travel(stream, collisions, player, feet, now),
             Phase::Carve => self.expedition_carve(stream, collisions, player, feet, now),
             Phase::Done => false,
         }
+    }
+
+    fn expedition_pocket_window(&self) -> bool {
+        let night_or_storm = self.dark && !self.dusk_near && !self.after_dawn;
+        night_or_storm
+            || self.seconds_until_dusk.is_none()
+            || self
+                .seconds_until_dusk
+                .is_some_and(|left| left <= YIELD_LEFT)
+    }
+
+    fn expedition_can_resume(&self) -> bool {
+        if self.dig_pocket_step > 0 || self.pocket_holding_sealed() || self.in_closed_refuge {
+            return false;
+        }
+        if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
+            return false;
+        }
+        !self.expedition_pocket_window()
+    }
+
+    fn yield_expedition_for_pocket(&mut self, feet: [f32; 3], now: Duration) {
+        if self.survival.expedition.yielded {
+            return;
+        }
+        let reason = if self.seconds_until_dusk.is_none() || (self.dark && !self.dusk_near) {
+            "dusk"
+        } else {
+            "pocket_time"
+        };
+        self.finish_expedition_leg(feet, now, reason);
+        self.survival.expedition.yielded = true;
+        tracing::info!(
+            position = ?feet,
+            seconds_until_dusk = ?self.seconds_until_dusk,
+            "Expedition yielded so the night pocket can be dug where the player stands"
+        );
     }
 
     fn begin_expedition(&mut self, feet: [f32; 3], now: Duration) {
@@ -137,6 +185,8 @@ impl Gear {
         // the first heading is further south unless the player is elsewhere.
         let dir = [dx / len, dz / len];
         self.survival.expedition.started = true;
+        self.survival.expedition.yielded = false;
+        self.survival.expedition.left_room0 = false;
         self.survival.expedition.phase = Phase::Leave;
         self.survival.expedition.dir = dir;
         self.survival.expedition.room0 = self.shelter.clone();
@@ -159,13 +209,30 @@ impl Gear {
         player: &mut PlayerState,
         feet: [f32; 3],
         now: Duration,
+        alive: bool,
     ) -> bool {
+        let plugged = self.shelter.as_ref().is_some_and(|site| {
+            let head = [site.mouth[0], site.mouth[1] + 1, site.mouth[2]];
+            self.own_home_mouth_plug(stream, collisions, site.mouth)
+                || self.own_home_mouth_plug(stream, collisions, head)
+        });
+        let still_in_room = self.shelter.as_ref().is_some_and(|site| {
+            let cell = feet.map(|v| v.floor() as i32);
+            site.contains(feet) || cell == site.mouth || cell == site.cell(1, 0, 0)
+        });
+        if plugged || (still_in_room && self.in_closed_refuge) {
+            if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
+                self.pursue(Objective::SecureShelter, "Leaving room 0 for the expedition");
+                return true;
+            }
+        }
         let outside = self.shelter.as_ref().is_none_or(|site| {
             let cell = feet.map(|v| v.floor() as i32);
             !site.contains(feet) && cell != site.mouth && cell != site.cell(1, 0, 0)
         });
         if outside {
             self.survival.expedition.phase = Phase::Travel;
+            self.survival.expedition.left_room0 = true;
             self.survival.expedition.leg_from = feet;
             self.survival.expedition.leg_at = now;
             return self.expedition_travel(stream, collisions, player, feet, now);
@@ -356,16 +423,13 @@ impl Gear {
 
     /// Daylight expedition should take the tick instead of the home route.
     pub(in crate::play::gear) fn expedition_wants_tick(&self) -> bool {
-        if self.dark || self.dusk_near || self.home_adopted {
+        if self.home_adopted || self.survival.expedition.phase == Phase::Done {
             return false;
         }
-        if self
-            .seconds_until_dusk
-            .is_some_and(|left| left <= DAYLIGHT_LEFT)
-        {
+        if self.survival.expedition.yielded || self.expedition_pocket_window() {
             return false;
         }
-        if self.survival.expedition.phase == Phase::Done {
+        if self.after_dawn && (self.in_closed_refuge || self.pocket_holding_sealed()) {
             return false;
         }
         self.survival.expedition.under_way()
@@ -373,6 +437,23 @@ impl Gear {
                 .shelter
                 .as_ref()
                 .is_some_and(|site| site.mouth == ROOM0)
+    }
+
+    /// True after the expedition has walked out of room 0 and has not settled.
+    pub(in crate::play::gear) fn expedition_left_room0(&self) -> bool {
+        self.survival.expedition.started
+            && self.survival.expedition.left_room0
+            && self.survival.expedition.phase != Phase::Done
+    }
+
+    /// After a pocket-time yield away from room 0, dusk cover is the night pocket.
+    pub(in crate::play::gear) fn expedition_pocket_away(&self, feet: [f32; 3]) -> bool {
+        if !self.survival.expedition.yielded || !self.expedition_left_room0() {
+            return false;
+        }
+        self.home_center()
+            .or_else(|| self.home_entrance())
+            .is_some_and(|home| (feet[0] - home[0]).hypot(feet[2] - home[2]) > DUSK_POCKET_DIST)
     }
 }
 

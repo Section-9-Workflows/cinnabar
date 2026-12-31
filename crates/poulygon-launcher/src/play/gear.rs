@@ -2440,7 +2440,9 @@ impl Gear {
             {
                 self.respawn_cave_until = None;
             }
-            if self.restore_home_at_day(stream, collisions, player, feet, now) {
+            if !self.expedition_wants_tick()
+                && self.restore_home_at_day(stream, collisions, player, feet, now)
+            {
                 return;
             }
             if self.dark || self.dusk_near {
@@ -2470,7 +2472,7 @@ impl Gear {
             let return_owns_tick = self.lost_drops_open(stream.current_dimension())
                 || self.home_route_active
                 || self.active_decision.as_ref().is_some_and(|a| a.choice == "go_home");
-            if !daylight_respawn_route && !return_owns_tick {
+            if !daylight_respawn_route && !return_owns_tick && !self.expedition_wants_tick() {
                 if !self.dark
                     && !self.dusk_near
                     && self.gather_fill_step(stream, collisions, player, feet, now)
@@ -2479,7 +2481,7 @@ impl Gear {
                 }
                 self.respawn_fill_step(stream, collisions, player, feet, now);
             }
-            if !self.dark && !self.dusk_near {
+            if !self.dark && !self.dusk_near && !self.expedition_wants_tick() {
                 if self.home_shell_repair_if_due(stream, collisions, player, feet, now) {
                     return;
                 }
@@ -2497,6 +2499,7 @@ impl Gear {
                 }
             }
             if self.at_home(feet)
+                && !self.expedition_wants_tick()
                 && (self.dusk_near
                     || self.dark
                     || now >= self.camp.store_due
@@ -2709,6 +2712,7 @@ impl Gear {
             && !self.in_closed_refuge
             && !self.landing_fill_under_way(now)
             && !self.doorway_approach_under_way(now)
+            && !self.expedition_left_room0()
             && self.shelter.is_some()
             && self.home_center().is_some_and(|home| {
                 (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 20.
@@ -3346,6 +3350,7 @@ impl Gear {
         let was_dusk_return = self.dusk_return_active;
         self.dusk_return_active = !self.dark
             && home_dist > 20.
+            && !self.expedition_left_room0()
             && self.seconds_until_dusk.is_some_and(|left| left <= home_dist / 2. + 30.);
         if self.dusk_return_active && !was_dusk_return {
             self.events.push(serde_json::json!({
@@ -4095,6 +4100,7 @@ impl Gear {
             && !finishing_starter_wood
             && self.hide.is_none()
             && !self.in_closed_refuge
+            && !self.expedition_left_room0()
             && unarmed_recall_ok
             // By day the weapon comes first. The leash below and the death
             // area otherwise passed an empty-handed player back and forth.
