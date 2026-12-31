@@ -58,8 +58,8 @@ impl Default for Counted {
     }
 }
 
-/// Camp copy of the trip. Survival resets on death, so this is what
-/// the respawn walk reads.
+/// Camp copy of the trip. Survival resets on death and on a process
+/// restart, so this is what the next walk reads.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(in crate::play::gear) struct ExpeditionProgress {
@@ -137,6 +137,12 @@ impl Gear {
             } else {
                 return false;
             }
+        }
+        // Login loads Camp from disk. Death keeps Camp and resets Survival.
+        // Restore the saved trip before the night or dawn holds, so a
+        // process restart keeps the heading the same way a respawn does.
+        if !self.survival.expedition.started && self.camp.expedition.started {
+            self.restore_expedition(feet, now);
         }
         if self.expedition_pocket_window() {
             if self.survival.expedition.under_way() {
@@ -291,7 +297,7 @@ impl Gear {
             farthest = ?saved.farthest,
             counted = self.survival.expedition.counted.len(),
             returning = far,
-            "Expedition restored after respawn"
+            "Expedition restored from Camp"
         );
     }
 
