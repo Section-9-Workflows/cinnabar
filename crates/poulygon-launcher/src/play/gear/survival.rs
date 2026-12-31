@@ -6263,6 +6263,9 @@ impl Gear {
             return true;
         }
         let open_plugs = door_cells.iter().filter(|&&cell| !solid(cell)).count();
+        if inside_now {
+            self.seed_home_blueprint(stream, collisions, feet);
+        }
         if super::repair::plug_fill_carried(player) < open_plugs
             && self.tick_inside_fill(
                 stream,

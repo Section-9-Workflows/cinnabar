@@ -154,6 +154,7 @@ impl Gear {
             .inside_fill
             .rejected
             .retain(|(_, until)| *until > now);
+        self.seed_home_blueprint(stream, collisions, feet);
         let carried = plug_fill_carried(player);
         if carried >= need.needed() {
             self.survival.inside_fill.job = None;
@@ -368,8 +369,13 @@ impl Gear {
         } else {
             select_tool(player, "_shovel");
         }
+        // Same mine_exact issue the pocket gather uses once the cell is in
+        // reach and a face is visible. The structure guard then lets this
+        // natural cut through beside our own cobble shell.
         self.mine = Some(job.cell);
         self.mine_exact = true;
+        self.home_route_unstuck_target = Some(job.cell);
+        self.home_route_unstuck_sent_at = now;
         self.pursue(
             Objective::SecureShelter,
             "Mining fill from inside the shell",
@@ -641,6 +647,24 @@ impl Gear {
                     .flatten()
                     .is_some_and(|hit| hit.block_pos == cell)
         })
+    }
+
+    /// Lets the digging guard pass the natural cell this inside cut chose.
+    pub(in crate::play::gear) fn inside_fill_cut(
+        &self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        target: Cell,
+    ) -> bool {
+        self.mine_exact
+            && self
+                .survival
+                .inside_fill
+                .job
+                .as_ref()
+                .is_some_and(|job| job.cell == target)
+            && terrain::identifier(stream, collisions, target)
+                .is_some_and(|id| soil(id) || stone(id))
     }
 
     fn log_inside_fill_none(&mut self, need: InsideFillNeed, feet: [f32; 3], now: Duration) {

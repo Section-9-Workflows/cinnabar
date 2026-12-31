@@ -374,6 +374,7 @@ impl Gear {
                 || self.own_home_mouth_plug(stream, collisions, target)
                 || self.moving_own_table(stream, collisions, target)
                 || self.night_work_cut(stream, collisions, target)
+                || self.inside_fill_cut(stream, collisions, target)
                 || self
                     .own_home_approach_blocker_at(stream, collisions, target)
                     .is_some();

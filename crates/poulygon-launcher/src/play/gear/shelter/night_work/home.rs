@@ -234,6 +234,44 @@ impl Gear {
         Blueprint::load(&self.camp.blueprint, self.shelter.as_ref()?)
     }
 
+    /// Fits and saves the home blueprint on the first hold, even while the
+    /// doorway is still open. Inside fill then takes carve cells first.
+    pub(in crate::play::gear) fn seed_home_blueprint(
+        &mut self,
+        stream: &WorldStream,
+        collisions: &PhysicsCollisionRegistries,
+        feet: [f32; 3],
+    ) {
+        if self.home_adopted || self.saved_plan().is_some() {
+            return;
+        }
+        let Some(holes) = self.shelter.as_ref().and_then(|site| {
+            (!site.cavity.is_empty() && site.dimension == stream.current_dimension())
+                .then(|| site.shell_holes(stream, collisions))
+        }) else {
+            return;
+        };
+        let view = View::new(stream, collisions);
+        let (own_shell, foreign) = self.home_guard_cells(&view);
+        let monument = self.monument_cells();
+        let guard = Guard {
+            view: &view,
+            own_shell,
+            foreign,
+            monument,
+        };
+        let Some((plan, cavity)) = self.shelter.as_ref().and_then(|site| {
+            let plan = generate(site, &guard, &holes)?;
+            let cavity: HashSet<Cell> = site.cavity.iter().copied().collect();
+            Some((plan, cavity))
+        }) else {
+            return;
+        };
+        self.camp.lining.retain(|c| cavity.contains(c));
+        self.save_plan(&plan);
+        self.work_event("sealed_work_planned", "home", feet, plan.summary());
+    }
+
     /// The blueprint's waiting spot, out of sight through the doorway.
     pub(in crate::play::gear) fn blueprint_rest(&self) -> Option<Cell> {
         if self.home_adopted || self.camp.blueprint.is_null() {
