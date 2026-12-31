@@ -1019,10 +1019,29 @@ pub fn run(
                             serde_json::json!(executed.and_then(|_| timing.applied_at));
                         observation["action_applied_monotonic_ms"] =
                             serde_json::json!(executed.and_then(|_| timing.applied_monotonic_ms));
+                        let self_action = match game.movement.mining_progress() {
+                            Some(percent) => {
+                                Some(("mine", f32::from(percent.min(100)) / 100.0))
+                            }
+                            None => game
+                                .movement
+                                .use_progress()
+                                .map(|progress| ("use", progress))
+                                .or_else(|| {
+                                    game.movement
+                                        .place_progress()
+                                        .map(|progress| ("place", progress))
+                                })
+                                .or_else(|| {
+                                    game.movement
+                                        .attack_progress()
+                                        .map(|progress| ("attack", progress))
+                                }),
+                        };
                         game.observer_world.capture(&game.stream, &resources.collisions, feet,
                             game.manders.observer_scene(dimension),
                             game.environment.time_of_day(dimension), game.environment.rain,
-                            &game.player, game.movement.mining_progress());
+                            &game.player, self_action);
                         let voxel_started = std::time::Instant::now();
                         let (voxel, voxel_bytes) = game.voxel_view.build(
                             &game.stream,

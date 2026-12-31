@@ -89,6 +89,15 @@ impl super::Movement {
             .bedrock_progress(1.)
     }
 
+    /// Bedrock swing progress while a swing is running on its real
+    /// swing ticks, for the observer feed. Idle reads as no action.
+    pub fn attack_progress(&mut self) -> Option<f32> {
+        let progress = self.swing_progress();
+        self.swings
+            .swinging()
+            .then(|| progress.clamp(0., 1.))
+    }
+
     pub(super) fn melee_frame(
         &mut self,
         stream: &chunk_pipeline::WorldStream,

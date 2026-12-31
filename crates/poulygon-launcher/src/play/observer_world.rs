@@ -42,13 +42,15 @@ fn gear_field(
 /// slot the client has not observed is omitted, never guessed. No
 /// distinct local body yaw is tracked (the physics sample derives
 /// head yaw from the same camera yaw), so `body_yaw` is omitted
-/// rather than relabelled. Only mining carries a real progress
-/// value; attack, place and use are start/finish events in this
-/// client, so they stay null instead of borrowing a swing curve.
+/// rather than relabelled. The action carries only progress the
+/// client measures: destroy percent for mining, the swing curve
+/// over its real swing ticks for an attack, elapsed ticks over the
+/// accepted tick budget for item use, and elapsed ticks over the
+/// build swing duration from the real placement packet time.
 fn self_snapshot(
     player: &player_state::PlayerState,
     feet: [f32; 3],
-    mining_progress: Option<u8>,
+    action: Option<(&'static str, f32)>,
 ) -> serde_json::Value {
     use inventory::inventory_ledger::InventoryTarget;
     let ledger = player.inventory.ledger();
@@ -71,11 +73,11 @@ fn self_snapshot(
             object.insert(field.into(), value);
         }
     }
-    let action = match mining_progress {
-        Some(percent) => json!({
+    let action = match action {
+        Some((kind, progress)) => json!({
             "hand": "main",
-            "kind": "mine",
-            "progress": f32::from(percent.min(100)) / 100.0,
+            "kind": kind,
+            "progress": progress.clamp(0., 1.),
         }),
         None => serde_json::Value::Null,
     };
@@ -86,7 +88,8 @@ fn self_snapshot(
 impl ObserverWorld {
     pub fn capture(&mut self, stream: &WorldStream, collisions: &PhysicsCollisionRegistries,
                    feet: [f32; 3], scene: String, day: Option<f32>, rain: f32,
-                   player: &player_state::PlayerState, mining_progress: Option<u8>) {
+                   player: &player_state::PlayerState,
+                   action: Option<(&'static str, f32)>) {
         if !self.initialized {
             self.initialized = true;
             let Some(path) = std::env::var_os("POULYGON_OBSERVER_WORLD_PATH") else { return; };
@@ -158,7 +161,7 @@ impl ObserverWorld {
             })).collect();
             let _ = sender.try_send(json!({"v":1, "scene":self.scene, "started_at":self.started,
                 "captured_at":stamp(), "entities":entities,
-                "self":self_snapshot(player, feet, mining_progress),
+                "self":self_snapshot(player, feet, action),
                 "environment":{"day":day, "rain":rain, "dimension":stream.current_dimension()}, "dims":DIMS, "origin":self.origin,
                 "classes":base64::engine::general_purpose::STANDARD.encode(&self.classes)}));
             self.cursor = 0;

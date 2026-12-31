@@ -266,6 +266,11 @@ impl SwingTracker {
         }
     }
 
+    /// Whether the Bedrock swing counter is still running on its real swing ticks.
+    pub fn swinging(&self) -> bool {
+        self.states[0].counter.is_some()
+    }
+
     /// Returns the latest accepted wire duration for callers that use the scalar start API.
     pub fn take_started(&mut self) -> Option<i32> {
         self.started.take()

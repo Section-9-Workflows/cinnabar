@@ -3,6 +3,21 @@ use gameplay::item_use::{UseFrame, admit_on_tick, classify};
 use std::time::Duration;
 
 impl super::Movement {
+    /// Elapsed share of an accepted item use, from the use runtime's
+    /// own started tick and tick budget. None when no use is running.
+    pub fn use_progress(&self) -> Option<f32> {
+        let (started, max) = self.item_use.active_timing()?;
+        if max == 0 {
+            return None;
+        }
+        let elapsed = self
+            .ticker
+            .completed_tick()
+            .saturating_sub(started)
+            .saturating_add(1);
+        Some((elapsed as f32 / max as f32).clamp(0., 1.))
+    }
+
     pub(super) fn eat_frame(
         &mut self,
         stream: &chunk_pipeline::WorldStream,

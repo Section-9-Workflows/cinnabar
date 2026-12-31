@@ -1,5 +1,16 @@
 //! Ray-checked worksite interactions and manual door use.
 impl super::Movement {
+    /// Swing progress of the last placement packet this client sent,
+    /// over the same swing duration a build swing uses at that tick.
+    pub fn place_progress(&self) -> Option<f32> {
+        let (tick, duration) = self.last_place?;
+        if duration <= 0 {
+            return None;
+        }
+        let elapsed = self.ticker.completed_tick().saturating_sub(tick);
+        (elapsed < duration as u64).then(|| elapsed as f32 / duration as f32)
+    }
+
     pub(super) fn gear_use(
         &mut self,
         stream: &chunk_pipeline::WorldStream,
@@ -102,6 +113,13 @@ impl super::Movement {
         ];
         match network.send_inventory_packets(packets) {
             Ok(()) => {
+                if placement {
+                    let tick = self.ticker.completed_tick();
+                    let duration = gameplay::melee::swing_duration(
+                        self.effects.mining_tick(tick, tick).0,
+                    );
+                    self.last_place = Some((tick, duration));
+                }
                 tracing::info!(
                     ?expected,
                     hit = ?hit.block_pos,

@@ -31,6 +31,8 @@ pub struct Movement {
     item_use: gameplay::item_use::ItemUseRuntime,
     eat_held: bool,
     eat_tick: Option<u64>,
+    /// Tick and swing duration of the last placement packet this client sent.
+    last_place: Option<(u64, i32)>,
     swings: gameplay::melee::SwingTracker,
     mining: gameplay::survival_mining::SurvivalMiningRuntime,
     pub(super) attack_after: Duration,
@@ -120,6 +122,7 @@ impl Movement {
             item_use: Default::default(),
             eat_held: false,
             eat_tick: None,
+            last_place: None,
             swings: Default::default(),
             mining: Default::default(),
             attack_after: Duration::ZERO,
