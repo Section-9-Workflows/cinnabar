@@ -363,6 +363,24 @@ impl Shelter {
 }
 
 impl Gear {
+    /// Whether a dusk landing-fill walk or placement is under way and
+    /// still inside its own limits: 15 s of walk from the attempt
+    /// start, then 6 s of placement. Shared arbitration reads this so
+    /// the home route leaves the tick with the doorway owner for
+    /// exactly that long and no longer.
+    pub(in crate::play::gear) fn landing_fill_under_way(&self, now: Duration) -> bool {
+        let Some(attempt) = self.survival.landing_fill.attempt.as_ref() else {
+            return false;
+        };
+        if !attempt.dusk {
+            return false;
+        }
+        match attempt.placing_since {
+            Some(since) => now.saturating_sub(since) <= Duration::from_secs(6),
+            None => now.saturating_sub(attempt.started) <= Duration::from_secs(15),
+        }
+    }
+
     /// Whether the landing fill looks after this home's entry.
     pub(in crate::play::gear) fn owns_landing_fill(&self, dimension: i32) -> bool {
         !self.home_adopted

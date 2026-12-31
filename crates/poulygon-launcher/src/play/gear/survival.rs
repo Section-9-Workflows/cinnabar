@@ -1252,7 +1252,9 @@ impl Gear {
                 self.home_route_interrupted_at = None;
                 self.clear_pathfind_flags();
             }
-        } else if self.home_route_active || self.home_route_interrupted_at.is_some() {
+        } else if (self.home_route_active || self.home_route_interrupted_at.is_some())
+            && !self.landing_fill_under_way(now)
+        {
             if self.get_safe.active {
                 self.get_safe.active = false;
             }
@@ -1741,6 +1743,14 @@ impl Gear {
                 self.home_route_interrupted_at = None;
                 self.clear_pathfind_flags();
             }
+            return false;
+        }
+        // While a dusk landing fill is walking or placing (bounded by
+        // its own 15 s walk and 6 s place limits), the route leaves
+        // the tick with the doorway owner. The fill walk leaves the
+        // 3.5 m arrival zone on the east hillside, and taking the tick
+        // back here is what logged no_reachable_stance.
+        if self.landing_fill_under_way(now) {
             return false;
         }
         // A hostile within combat range, or any exposed hostile with a line of
