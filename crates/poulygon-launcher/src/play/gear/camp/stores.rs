@@ -78,6 +78,14 @@ impl Gear {
             return false;
         }
         let stash_for_night = self.dark || self.dusk_near;
+        // Room 0 without its door changes what storage may stash: the
+        // one carried door is the room's only way to close for the
+        // night (R102 deposited it at 7:17:12 PM EST, one second into
+        // dusk_near, and the player died outside the open room).
+        let home_doorless = self
+            .shelter
+            .as_ref()
+            .is_some_and(|site| !site.has_door(stream, collisions));
         self.pursue(
             Objective::StoreSupplies,
             "Verify and deposit supplies in the owned chest",
@@ -312,6 +320,30 @@ impl Gear {
                 .as_ref()
                 .is_some_and(|site| !site.has_door(stream, collisions))
         {
+            // A stored door goes back into inventory before any plank
+            // withdrawal: crafting a second door while one sits in the
+            // chest leaves the room open tonight.
+            if let Some((slot, _, _, _)) = stacks
+                .iter()
+                .find(|(_, stack_id, _, _)| super::super::door(stack_id))
+                .cloned()
+            {
+                if let Some(dest) = (0..protocol::PLAYER_INVENTORY_SLOTS)
+                    .find(|s| player.inventory.ledger().backing_stack(*s).is_none())
+                {
+                    tracing::info!(
+                        "Storage took a door from the chest because home has none"
+                    );
+                    self.transfer(
+                        player,
+                        InventoryTarget::Storage(slot),
+                        InventoryTarget::Player(dest),
+                        1,
+                        now,
+                    );
+                    return true;
+                }
+            }
             let mut carried_boards: std::collections::BTreeMap<String, u32> =
                 std::collections::BTreeMap::new();
             for (_, id, n) in items(player) {
@@ -361,7 +393,13 @@ impl Gear {
         }
         let main_wool = wool_counts.values().copied().max().unwrap_or(0);
         let reserve = |id: &str| -> u32 {
-            if stash_for_night
+            if stash_for_night && home_doorless && super::super::door(id) {
+                // Keep one door carried while home cannot close.
+                1
+            } else if stash_for_night && home_doorless && super::super::planks(id) {
+                // And the six planks a replacement door needs.
+                6
+            } else if stash_for_night
                 && (super::super::planks(id)
                     || super::super::log(id)
                     || super::super::door(id)
