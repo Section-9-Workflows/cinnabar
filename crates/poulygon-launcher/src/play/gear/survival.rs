@@ -44,6 +44,9 @@ pub(super) struct Survival {
     light_scan: Duration,
     dark_floor: bool,
     doorway: Option<([i32; 3], Duration)>,
+    /// Tick and walk step of the doorway owner's approach to its closed door.
+    door_approach: Option<(Option<u64>, [f32; 3])>,
+    door_approach_log_at: Option<Duration>,
     yielded_to_retreat: bool,
     player_fight_log_at: std::cell::Cell<Option<Duration>>,
     player_door_log_at: Option<Duration>,
@@ -4320,6 +4323,48 @@ impl Gear {
 }
 
 impl Gear {
+    /// True while the current goal is the step `tick_home_doorway_plug`
+    /// chose on this tick to reach its own closed door. That owner opens
+    /// the door itself once it can see it.
+    pub(super) fn door_approach_owned(&self) -> bool {
+        self.doorway_plug_active
+            && self.pathfind_close
+            && self
+                .survival
+                .door_approach
+                .is_some_and(|(tick, step)| tick == self.last_tick && self.goal == Some(step))
+    }
+
+    /// Rate-limited record of a shared door override skipped on that approach.
+    pub(super) fn note_door_approach_kept(
+        &mut self,
+        reason: &'static str,
+        door: [i32; 3],
+        feet: [f32; 3],
+        now: Duration,
+    ) {
+        if self
+            .survival
+            .door_approach_log_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.survival.door_approach_log_at = Some(now);
+        let step = self.goal;
+        self.events.push(json!({
+            "kind": "home_door_approach_kept", "reason": reason,
+            "door": door, "step": step, "position": feet,
+        }));
+        tracing::info!(
+            reason, door = ?door, step = ?step, position = ?feet,
+            "Kept the doorway owner's approach step past the closed door"
+        );
+        eprintln!(
+            "Home door approach kept reason={reason} door={door:?} step={step:?} pos={feet:?}"
+        );
+    }
+
     /// At dusk or night near a doorless home, enter room 0 and plug the open
     /// doorway cells from inside with our own fill; at daylight break only
     /// those plug blocks so the player can leave.
@@ -5689,6 +5734,8 @@ impl Gear {
                                 "position": feet,
                             }));
                         }
+                        self.survival.door_approach =
+                            self.goal.map(|step| (self.last_tick, step));
                         self.pursue(
                             Objective::SecureShelter,
                             "Approaching closed home door to enter room 0",

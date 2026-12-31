@@ -34,6 +34,12 @@ impl Gear {
         let Some(mut goal) = self.goal else {
             return;
         };
+        // The doorway owner is walking to its own closed door and opens it
+        // once it is in view. Its planned steps go over or around that door,
+        // so a horizontal crossing here is false. On R101 the overrides below
+        // held the player above the door for 4 s. A player leaving from
+        // inside keeps the shared handling.
+        let approach_owned = self.door_approach_owned() && self.doorstep_exit(feet).is_none();
         if let Some(step) = self.doorstep_first(feet, goal) {
             goal = step;
             self.goal = Some(step);
@@ -84,7 +90,24 @@ impl Gear {
             let crosses = (0.0..=1.0).contains(&along)
                 && (feet[0] + along * dx - center[0]).hypot(feet[2] + along * dz - center[2]) < 0.8;
             let distance = (feet[0] - center[0]).hypot(feet[2] - center[2]);
-            if (feet[1] - center[1]).abs() > 2. || distance > 3. {
+            let far = (feet[1] - center[1]).abs() > 2. || distance > 3.;
+            if approach_owned
+                && !open
+                && crosses
+                && distance <= 7.
+                && self.shelter.as_ref().is_some_and(|home| {
+                    let (depth, height, across) = home.local_coords(p);
+                    home.dimension == stream.current_dimension()
+                        && across == 0
+                        && (-1..=3).contains(&depth)
+                        && (0..=1).contains(&height)
+                })
+            {
+                let reason = if far { "skipped_goal_rewrite" } else { "skipped_early_open" };
+                self.note_door_approach_kept(reason, p, feet, now);
+                continue;
+            }
+            if far {
                 // Too far to toggle, but the goal lies through this
                 // closed door and the walking route treats it as a
                 // wall: walk up to the near side first, then the
