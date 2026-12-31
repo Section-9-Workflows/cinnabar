@@ -685,6 +685,9 @@ pub struct Gear {
     pub(in crate::play) flee_owner_goal: Option<([f32; 3], bool, Duration)>,
     pub(in crate::play) flee_owner_astar_since: Option<Duration>,
     pub(in crate::play) flee_owner_blocked: Option<String>,
+    /// After a pocket preemption for a mob in the shaft, flee owns the
+    /// tick until this instant and the dig may not restart.
+    pub(in crate::play) pocket_preempt_flee_until: Option<Duration>,
     pub(in crate::play) idle_hold_log_at: Duration,
     pub(in crate::play) critical_health_log_at: Duration,
     pub(in crate::play) basin_escape_active: bool,
@@ -2653,11 +2656,17 @@ impl Gear {
             self.creeper_close_latched = false;
         }
         let close_creeper = self.creeper_close_latched;
+        // While the doorway owner is plugging, its own plug block can
+        // make room_clear false for a tick; that must not end the
+        // enter-home hold and hand the tick to flee mid-plug (R105:
+        // flee took over 50 ms after the lower plug block and moved
+        // the player toward the breach).
         let enter_home_now = (self.dark || self.dusk_near)
             && !close_creeper
             && self.shelter.as_ref().is_some_and(|site| {
                 site.dimension == stream.current_dimension()
-                    && site.room_clear(stream, collisions)
+                    && (site.room_clear(stream, collisions)
+                        || self.doorway_approach_under_way(now))
                     && (feet[0] - (site.mouth[0] as f32 + 0.5))
                         .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
                         <= 12.

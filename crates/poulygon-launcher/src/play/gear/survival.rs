@@ -1264,7 +1264,11 @@ impl Gear {
         if self.tick_home_doorway_plug(stream, collisions, player, feet, now, alive) {
             return true;
         }
-        if self.tick_night_pocket(stream, collisions, player, feet, now, alive) {
+        if !self
+            .pocket_preempt_flee_until
+            .is_some_and(|until| now < until)
+            && self.tick_night_pocket(stream, collisions, player, feet, now, alive)
+        {
             return true;
         }
         if !self.get_safe.active {
@@ -2438,6 +2442,11 @@ impl Gear {
             true
         } else if mob_in_shaft {
             self.preempt_night_pocket("mob_in_shaft", feet, now);
+            // Hand the tick to an owner that acts: flee takes the next
+            // 10 s even at full health, and the dig may not restart in
+            // the same cell meanwhile (R105: preempt and restart every
+            // 35 ms with no owner acting).
+            self.pocket_preempt_flee_until = Some(now + Duration::from_secs(10));
             true
         } else if !below_surface && model_flee {
             self.preempt_night_pocket("model_flee_on_surface", feet, now);
@@ -6547,7 +6556,11 @@ impl Gear {
             && self.flee_owner_active
             && health <= 0.3;
         let critical_flee = critical_enter || critical_hold;
-        if active_flee.is_none() && !critical_flee {
+        let pocket_emergency = self
+            .pocket_preempt_flee_until
+            .is_some_and(|until| now < until)
+            && threat_dist <= 16.;
+        if active_flee.is_none() && !critical_flee && !pocket_emergency {
             if self.flee_owner_active {
                 self.flee_owner_active = false;
                 self.flee_owner_goal = None;
