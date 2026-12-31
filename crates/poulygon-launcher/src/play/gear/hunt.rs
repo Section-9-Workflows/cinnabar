@@ -15,7 +15,7 @@ use chunk_pipeline::WorldStream;
 use gameplay::movement::PhysicsCollisionRegistries;
 use player_state::PlayerState;
 use scan::{
-    HUNT_SCAN_RADIUS, actor_kind_str, animal_stand, animal_vertical_limit,
+    actor_kind_str, animal_stand, animal_vertical_limit,
     berry_stand_position, best_edible_food, distance3, horizontal, is_underground,
     loaded_food_animal_present, loaded_sheep_present, nearest_wild_drop, nearest_wild_food_block,
     needs_bed_wool, open_grass_goal, outward_search_goal, pick_live_animal, still_roaming, trip_leg,
@@ -426,7 +426,8 @@ fn bed_wool_params(
 impl Gear {
     /// Home bounds a wool trip even when the player is returning from spawn.
     pub(super) fn wool_in_range(&self, goal: [f32; 3]) -> bool {
-        self.distance_from_home(goal).is_none_or(|d| d <= HUNT_SCAN_RADIUS)
+        self.distance_from_home(goal)
+            .is_none_or(|d| d <= self.supply_trip_radius())
     }
 
     pub(in crate::play::gear) fn wool_step_offer(
@@ -2224,7 +2225,7 @@ impl Gear {
                         && if want_wool {
                             self.wool_in_range(actor.position)
                         } else {
-                            hdist <= HUNT_SCAN_RADIUS + 8.
+                            hdist <= self.supply_trip_radius() + 8.
                                 && dy <= animal_vertical_limit(home, feet) + 4.
                         };
                     if !still_allowed {

@@ -7,8 +7,9 @@ use player_state::PlayerState;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
-/// Maximum horizontal distance to scan loaded wild food and wool animals.
-pub(super) const HUNT_SCAN_RADIUS: f32 = 64.;
+// Loaded actors are the real scan bound: the server only tracks
+// actors in loaded chunks, so there is no fixed scan radius. Trip
+// range comes from the daylight supply radius in `home.rs`.
 /// Bedrock sheep colour index 0 is white through 15 black.
 const WOOL_BY_SHEEP_COLOUR: [&str; 16] = [
     "minecraft:white_wool",
@@ -217,10 +218,6 @@ pub(in super::super) fn observe_animals(
     let mut entries: Vec<(f32, bool, [f32; 3], Value)> = Vec::new();
     for actor in stream.authority().remote_actors() {
         if !wild_animal_allowed(stream, collisions, actor) {
-            continue;
-        }
-        let hdist = horizontal(feet, actor.position);
-        if hdist > HUNT_SCAN_RADIUS {
             continue;
         }
         let dist = distance3(feet, actor.position);
@@ -601,7 +598,6 @@ pub(super) fn loaded_sheep_present(
         wild_animal_allowed(stream, collisions, actor)
             && actor_kind_str(actor) == "minecraft:sheep"
             && sheep_matches_held_wool(player, actor)
-            && horizontal(feet, actor.position) <= HUNT_SCAN_RADIUS
             && (actor.position[1] - feet[1]).abs() <= dy_limit
     })
 }
@@ -663,7 +659,7 @@ pub(super) fn pick_live_animal<'a>(
         }
         let hdist = horizontal(feet, actor.position);
         let dy = (actor.position[1] - feet[1]).abs();
-        if !want_wool && (hdist > HUNT_SCAN_RADIUS || dy > dy_limit) {
+        if !want_wool && (hdist > gear.supply_trip_radius() || dy > dy_limit) {
             continue;
         }
         let kind = actor_kind_str(actor);
@@ -712,7 +708,6 @@ pub(super) fn loaded_food_animal_present(
     let dy_limit = animal_vertical_limit(home, feet);
     stream.authority().remote_actors().any(|actor| {
         wild_animal_allowed(stream, collisions, actor)
-            && horizontal(feet, actor.position) <= HUNT_SCAN_RADIUS
             && (actor.position[1] - feet[1]).abs() <= dy_limit
     })
 }

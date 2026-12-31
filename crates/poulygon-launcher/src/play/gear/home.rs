@@ -241,17 +241,36 @@ impl Gear {
         !self.dark || self.dusk_near
     }
 
+    /// How far a supply trip may range from home, from the real
+    /// limits: the daylight left to walk out and back before dusk
+    /// (the day runs about 9.1 minutes), at the speeds the home route
+    /// itself plans with (about 4 m/s out, 2 m/s back), less a minute
+    /// of reserve. Chunk loading binds first in practice: targets
+    /// only exist in loaded chunks. The old fixed 40 m and 90 m radii
+    /// were arbitrary, so they are gone; at night the local bound
+    /// still applies because there is no supply trip to range on.
+    pub(super) fn supply_trip_radius(&self) -> f32 {
+        if self.dark && !self.dusk_near {
+            return DAY_HOME_RADIUS;
+        }
+        let Some(left) = self.seconds_until_dusk else {
+            return MATERIAL_TRIP_RADIUS;
+        };
+        let budget = (left - 60.).max(0.);
+        (budget * 4. / 3.).clamp(DAY_HOME_RADIUS, 1024.)
+    }
+
     /// Whether `goal` stays inside the daylight work radius around home.
     /// Without a registered home no bound applies.
     pub(super) fn within_day_home_radius(&self, goal: [f32; 3]) -> bool {
         self.distance_from_home(goal)
-            .is_none_or(|dist| dist <= DAY_HOME_RADIUS)
+            .is_none_or(|dist| dist <= self.supply_trip_radius())
     }
 
     /// Whether a goal sits inside the wider daylight material-trip radius.
     pub(super) fn within_material_radius(&self, goal: [f32; 3]) -> bool {
         self.distance_from_home(goal)
-            .is_none_or(|dist| dist <= MATERIAL_TRIP_RADIUS)
+            .is_none_or(|dist| dist <= self.supply_trip_radius())
     }
 
     /// Like `outside_day_home_radius` for a wider material trip.
@@ -265,9 +284,9 @@ impl Gear {
             match goal {
                 Some(goal) => {
                     let goal_dist = (goal[0] - center[0]).hypot(goal[2] - center[2]);
-                    goal_dist > MATERIAL_TRIP_RADIUS && goal_dist >= foot_dist - 1.
+                    goal_dist > self.supply_trip_radius() && goal_dist >= foot_dist - 1.
                 }
-                None => foot_dist > MATERIAL_TRIP_RADIUS,
+                None => foot_dist > self.supply_trip_radius(),
             }
         })
     }

@@ -25,7 +25,17 @@ use search::{
 
 type Cell = [i32; 3];
 
-const SCAN_RADIUS: i32 = 48;
+/// Widest grounded scan, bounded by the daylight supply radius and
+/// by chunk loading (the scan also stops at the first ring with no
+/// loaded column). 384 is a compute bound for one scan sweep, not a
+/// trip limit: a wider sweep at the slice budget would take minutes
+/// of ticks to finish.
+const MAX_SCAN_RADIUS: i32 = 384;
+
+/// Grounded-scan radius from the daylight supply radius.
+fn supply_scan_radius(gear: &Gear) -> i32 {
+    (gear.supply_trip_radius() as i32).clamp(48, MAX_SCAN_RADIUS)
+}
 /// Prefer wild trunks within this horizontal distance of home before wandering
 /// farther out within the material radius.
 const PREFERRED_HOME_WOOD_RADIUS: f32 = 30.0;
@@ -49,6 +59,8 @@ struct GroundedScan {
     own: Vec<Cell>,
     next_radius: i32,
     next_column: i32,
+    /// Whether the current ring has touched any loaded column.
+    ring_loaded: bool,
     found: Vec<(Cell, bool, f32)>,
     no_log: u32,
     unsupported: u32,
@@ -164,7 +176,8 @@ fn grounded_logs_slice(
         scan.next_radius = 1;
         scan.next_column = 0;
     }
-    while scan.next_radius <= SCAN_RADIUS {
+    let max_radius = supply_scan_radius(gear);
+    while scan.next_radius <= max_radius {
         if started.elapsed() >= GROUNDED_SCAN_BUDGET {
             break;
         }
@@ -181,10 +194,17 @@ fn grounded_logs_slice(
         if scan.next_column < perimeter {
             break;
         }
+        // Past the loaded chunks there is nothing to find: a full
+        // ring with no loaded column ends the sweep.
+        if radius >= 16 && !scan.ring_loaded {
+            scan.next_radius = max_radius + 1;
+            break;
+        }
+        scan.ring_loaded = false;
         scan.next_radius = radius + 1;
         scan.next_column = 0;
     }
-    scan.next_radius > SCAN_RADIUS
+    scan.next_radius > max_radius
 }
 
 /// One cell on the perimeter of the square ring at `radius`, near sides first.
@@ -594,14 +614,14 @@ impl Gear {
                 && cache.exhausted_count == exhausted_count
                 && horizontal(feet, cache.origin_feet) <= 4.0
                 && (feet[1] - cache.origin_feet[1]).abs() <= 3.0
-                && (cache.next_radius <= SCAN_RADIUS
+                && (cache.next_radius <= supply_scan_radius(self)
                     || now.saturating_sub(cache.at) < LIVE_LOG_CACHE_TTL)
         });
 
         let mut cached_invalid = false;
         if reusable {
             let cache = slot.as_ref().unwrap();
-            if cache.next_radius > SCAN_RADIUS {
+            if cache.next_radius > supply_scan_radius(self) {
                 match cache.result {
                     Some((cell, pos))
                         if self.valid_live_log(stream, collisions, dimension, cell, pos, now) =>
@@ -689,13 +709,13 @@ impl Gear {
             };
 
         let mut timed_out = false;
-        while cache.next_radius <= SCAN_RADIUS {
+        while cache.next_radius <= supply_scan_radius(self) {
             let radius = cache.next_radius;
             if cache
                 .scan_best
                 .is_some_and(|(_, _, outside, best_score)| !outside && radius as f32 > best_score + 1.0)
             {
-                cache.next_radius = SCAN_RADIUS + 1;
+                cache.next_radius = supply_scan_radius(self) + 1;
                 break;
             }
             if radius == 0 {
@@ -728,7 +748,7 @@ impl Gear {
             }
         }
 
-        if cache.next_radius > SCAN_RADIUS {
+        if cache.next_radius > supply_scan_radius(self) {
             cache.at = now;
             cache.result = cache.scan_best.map(|(cell, pos, _, _)| (cell, pos));
         } else if let Some((cell, pos, _, _)) = cache.scan_best {
