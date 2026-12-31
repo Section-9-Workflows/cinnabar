@@ -1684,8 +1684,15 @@ impl Gear {
         // arrived re-armed the dusk return 120 times in 17 s on R103
         // without the player ever entering. Below floor level is not
         // arrived.
+        // The horizontal bound stays near the room (3.5 m): at 8 m the
+        // hillside east and west of the room counted as arrived, the
+        // route handed to the doorway owner, the player dropped below
+        // floor level, and the route took the tick back - 20 handbacks
+        // mid-jump on R104 night 2 and 548 arm/arrive pairs in three
+        // minutes. At 3.5 m the route keeps walking to the doorstep
+        // instead of trading control at the y72 line.
         let roof_handoff = (self.dark || self.dusk_near)
-            && (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 8.
+            && (feet[0] - home[0]).hypot(feet[2] - home[2]) <= 3.5
             && (feet[1] - home[1]).abs() <= 6.
             && feet[1] >= home[1] - 1.
             && self
@@ -1765,7 +1772,29 @@ impl Gear {
             } else {
                 None
             };
-            if let Some(reason) = preempt_reason {
+            // Near home at dusk or dark, preempting hands the tick to
+            // a combat owner that Gear::update will not let act within
+            // 25 m of the mouth, and clears the movement goal: on R104
+            // night 2 the player stood goal-less at critical health
+            // 7 m from home and died 9 s later. The route itself is
+            // the acting owner here - it ends in the doorway owner's
+            // hands - so it keeps the tick.
+            let near_home_at_dark = (self.dark || self.dusk_near)
+                && self.shelter.as_ref().is_some_and(|site| {
+                    (feet[0] - (site.mouth[0] as f32 + 0.5))
+                        .hypot(feet[2] - (site.mouth[2] as f32 + 0.5))
+                        <= 12.
+                });
+            if near_home_at_dark {
+                if self.go_home_preempt_held_at.is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(30)) {
+                    self.events.push(json!({
+                        "kind": "go_home_preempt_held_near_home", "reason": preempt_reason,
+                        "position": feet,
+                    }));
+                    tracing::info!(position = ?feet, "go_home preempt held near home: route keeps the tick");
+                    self.go_home_preempt_held_at = Some(now);
+                }
+            } else if let Some(reason) = preempt_reason {
                 if self.home_route_unstuck_active {
                     self.home_route_unstuck_active = false;
                     self.mine = None;
@@ -6932,7 +6961,11 @@ impl Gear {
     /// At night or with a hostile near, no Explorer, mining or manual movement
     /// may run between brain picks. Hold safely and log idle_hold with reason.
     pub(super) fn tick_idle_hold(&mut self, feet: [f32; 3], now: Duration, alive: bool) -> bool {
-        if !alive || self.active_decision.is_some() || self.night_pocket_due(feet) {
+        // While a home route is running, clearing the goal here resets
+        // the doorway approach between brain picks (R104 night 2: the
+        // idle hold flipped in 541 times at one hillside cell and kept
+        // wiping the route the dusk return had just re-armed).
+        if !alive || self.active_decision.is_some() || self.home_route_active || self.night_pocket_due(feet) {
             return false;
         }
         let hostile_close = self.menu_state.threats.iter().any(|t| {
