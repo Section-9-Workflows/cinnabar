@@ -145,6 +145,10 @@ pub struct Gear {
     last_hunt_dispatch_logged: Option<String>,
     /// Reason of the last storage yield to a threat, for one log per cause.
     last_stores_yield_reason: Option<String>,
+    /// Latched close-creeper state for the enter-home gate: set at 6
+    /// blocks, cleared only past 8, so a creeper hovering at the
+    /// boundary cannot flip the home goal every tick.
+    creeper_close_latched: bool,
     /// Decision id of the last hunt whose day-radius hold was logged.
     last_radius_hold_logged: Option<String>,
     /// Latest attributed damage mirrored from movement's retaliation record,
@@ -2632,10 +2636,18 @@ impl Gear {
         {
             return;
         }
-        let close_creeper = self.menu_state.threats.iter().any(|t| {
-            t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
-                && t["distance"].as_f64().unwrap_or(f64::MAX) <= 6.
-        });
+        let creeper_within = |limit: f64| {
+            self.menu_state.threats.iter().any(|t| {
+                t["kind"].as_str().is_some_and(|k| k.contains("creeper"))
+                    && t["distance"].as_f64().unwrap_or(f64::MAX) <= limit
+            })
+        };
+        if creeper_within(6.) {
+            self.creeper_close_latched = true;
+        } else if !creeper_within(8.) {
+            self.creeper_close_latched = false;
+        }
+        let close_creeper = self.creeper_close_latched;
         let enter_home_now = (self.dark || self.dusk_near)
             && !close_creeper
             && self.shelter.as_ref().is_some_and(|site| {
